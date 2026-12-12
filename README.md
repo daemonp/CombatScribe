@@ -58,6 +58,10 @@ Automatic boss detection for all Turtle WoW content: Molten Core, BWL, AQ20, AQ4
 
 Filter by **All Combat**, **All Kills**, **All Wipes**, **Trash**, or any individual encounter.
 
+### WoW: Forever logs
+
+Logs from the WoW: Forever client (`_forever_/Logs/WoWCombatLog-*.txt`, `/combatlog`) are detected automatically. Bosses come straight from the game's `ENCOUNTER_START`/`END`, overhealing is exact, and shield absorbs count as healing. Turn on **Advanced Combat Logging** (System → Network) for the most detail. Class detection and instance maps use tables from [wowdps](https://github.com/kriswill/wowdps) (MIT, see `third_party/`).
+
 ### Export & Formatting
 
 The export pipeline cleans raw logs for upload: resolves "You/Your" to your character name, attributes pet and totem damage to owners, normalizes apostrophes, annotates self-damage, and fixes loot formatting. Optionally compresses to `.zip` and can zero the original log file after export.

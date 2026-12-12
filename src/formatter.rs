@@ -452,6 +452,11 @@ struct FormatterRules {
 /// Takes ownership of lines to avoid an extra clone. Returns
 /// `(processed_lines, player_names_found)`.
 pub fn format_log(mut lines: Vec<String>) -> (Vec<String>, Vec<String>) {
+    // Modern CSV logs name every unit explicitly — nothing to rewrite.
+    if crate::parser::is_modern_log(&lines) {
+        return (lines, Vec::new());
+    }
+
     // Detect player entries
     let player_entries = detect_player_names(&lines);
 

@@ -12,7 +12,8 @@ use super::extraction::{
     bytecount_char, extract_combatant, extract_combatant_year, extract_unit_died,
     extract_you_player_name, extract_zone,
 };
-use super::timestamp::parse_timestamp_fast;
+use super::modern::{self, ENCOUNTER_IDLE_SECS, FIGHT_GAP_SECS, MINE, T_PLAYER};
+use super::timestamp::{is_modern_log, parse_timestamp_fast, timestamp_year};
 
 /// Session gap threshold (30 minutes in seconds).
 const SESSION_GAP_SECS: f64 = 30.0 * 60.0;
@@ -46,13 +47,21 @@ struct ScanEvent {
 ///
 /// Avoids regex entirely — uses manual byte-level parsing for maximum speed.
 pub fn detect_sessions(lines: &[String]) -> Vec<Session> {
-    let (names, events, log_year) = scan_events(lines);
+    let (names, events, log_year, instances) = if is_modern_log(lines) {
+        scan_events_modern(lines)
+    } else {
+        let (names, events, year) = scan_events(lines);
+        (names, events, year, HashSet::new())
+    };
+    // Modern logs flag instances themselves (ZONE_CHANGE difficulty), so
+    // dungeons missing from `raid_data` still count.
+    let is_instance = |zone: &str| is_raid_zone(zone) || instances.contains(zone);
 
     if events.is_empty() {
         return vec![];
     }
 
-    build_sessions(&names, events, lines.len(), log_year)
+    build_sessions(&names, events, lines.len(), log_year, &is_instance)
 }
 
 /// First phase: scan all lines and extract structured events.
@@ -170,6 +179,152 @@ fn scan_events(lines: &[String]) -> (Vec<String>, Vec<ScanEvent>, Option<i32>) {
     (names, events, log_year)
 }
 
+/// Modern-client counterpart of [`scan_events`]: emits the same `ScanEvent`s
+/// from `ZONE_CHANGE`, `ENCOUNTER_*`, `UNIT_DIED` and gap-based fight windows.
+#[allow(clippy::cast_possible_truncation)] // name_idx will never exceed u32::MAX for real logs
+/// Also returns the zone names the log itself marks as instances.
+fn scan_events_modern(
+    lines: &[String],
+) -> (Vec<String>, Vec<ScanEvent>, Option<i32>, HashSet<String>) {
+    let mut names: Vec<String> = Vec::new();
+    let mut events: Vec<ScanEvent> = Vec::with_capacity(lines.len() / 50);
+    let mut log_year = None;
+    let mut last_combat: Option<f64> = None;
+    // (timestamp, line) of the open fight's latest action: becomes its CombatEnd.
+    let mut fight_end: Option<(f64, usize)> = None;
+    let mut in_encounter = false;
+    let mut you: Option<String> = None;
+    let mut instances = HashSet::new();
+    // Map id of the current instance visit, and the `names` slots of every
+    // Zone event emitted for it (renamed together when the client re-logs
+    // the same map under another name).
+    let mut last_instance: Option<(String, Vec<usize>)> = None;
+    let mut cur_zone: Option<String> = None;
+
+    let mut push = |names: &mut Vec<String>, ts: f64, i: usize, ty: EventType, name: String| {
+        let idx = names.len() as u32;
+        names.push(name);
+        events.push(ScanEvent {
+            timestamp_secs: ts,
+            line_index: i,
+            event_type: ty,
+            name_idx: idx,
+        });
+    };
+
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let Some((ts, f)) = modern::split_line(trimmed) else {
+            continue;
+        };
+        if log_year.is_none() {
+            log_year = timestamp_year(trimmed);
+        }
+
+        let mut combat_start = false;
+        match f[0] {
+            "ZONE_CHANGE" if f.len() >= 4 => {
+                // Raw names: the vanilla aliases are Turtle WoW specific.
+                let zone = f[2].to_lowercase();
+                cur_zone = Some(zone.clone());
+                // Some raids log difficulty 0 (Onyxia's Lair), so also check the map id.
+                let is_instance =
+                    f[3] != "0" || f[1].parse().is_ok_and(crate::forever_data::is_instance_map);
+                if !is_instance {
+                    last_instance = None;
+                    push(&mut names, ts, i, EventType::Zone, zone);
+                } else {
+                    instances.insert(zone.clone());
+                    // Zoning in logs the same map twice under different names
+                    // ("Stormwind Stockade", then "The Stockade"); keep one event.
+                    match &last_instance {
+                        Some((map, slots)) if map == f[1] => {
+                            for &slot in slots {
+                                names[slot].clone_from(&zone);
+                            }
+                        }
+                        _ => {
+                            last_instance = Some((f[1].to_string(), vec![names.len()]));
+                            push(&mut names, ts, i, EventType::Zone, zone);
+                        }
+                    }
+                }
+            }
+            "ENCOUNTER_START" => {
+                in_encounter = true;
+                combat_start = true;
+                last_combat = Some(ts);
+                // Wherever a boss encounter fires is an instance.
+                if let Some(zone) = &cur_zone {
+                    instances.insert(zone.clone());
+                }
+            }
+            "ENCOUNTER_END" if f.len() >= 6 => {
+                in_encounter = false;
+                last_combat = Some(ts);
+                fight_end = Some((ts, i));
+                if f[5] == "1" {
+                    push(&mut names, ts, i, EventType::BossKill, f[2].to_string());
+                }
+            }
+            "UNIT_DIED" if f.len() >= 7 => {
+                if is_known_boss(f[6]) {
+                    push(&mut names, ts, i, EventType::BossKill, f[6].to_string());
+                } else if let Some(zone) = raid_data::npc_raid(f[6]) {
+                    push(&mut names, ts, i, EventType::NpcZone, zone.to_string());
+                }
+            }
+            _ => {}
+        }
+
+        if modern::is_unit_event(&f) {
+            let sfl = modern::flags(f[3]);
+            if sfl & MINE != 0 && sfl & T_PLAYER != 0 {
+                you = Some(modern::display_name(f[1], f[2]));
+            }
+        }
+        // A logged encounter whose ENCOUNTER_END never arrives closes after a lull.
+        if in_encounter
+            && !combat_start
+            && last_combat.is_some_and(|t| ts - t > ENCOUNTER_IDLE_SECS)
+        {
+            in_encounter = false;
+        }
+        let combat_event = modern::is_combat_event(&f);
+        if combat_event && !in_encounter {
+            combat_start = last_combat.is_none_or(|t| ts - t > FIGHT_GAP_SECS);
+        }
+        if combat_event {
+            last_combat = Some(ts);
+        }
+        if combat_start {
+            if let Some((t, l)) = fight_end.take() {
+                push(&mut names, t, l, EventType::CombatEnd, String::new());
+            }
+            // Re-state the zone so a session split by a long idle gap
+            // (zone in, AFK, pull) still knows where it is.
+            if let Some(zone) = &cur_zone {
+                if let Some((_, slots)) = &mut last_instance {
+                    slots.push(names.len());
+                }
+                push(&mut names, ts, i, EventType::Zone, zone.clone());
+            }
+            push(&mut names, ts, i, EventType::CombatStart, String::new());
+            if let Some(y) = &you {
+                push(&mut names, ts, i, EventType::FullPlayer, y.clone());
+            }
+        }
+        if combat_event {
+            fight_end = Some((ts, i));
+        }
+    }
+    if let Some((t, l)) = fight_end {
+        push(&mut names, t, l, EventType::CombatEnd, String::new());
+    }
+
+    (names, events, log_year, instances)
+}
+
 struct SessionBuilder {
     start_time_secs: f64,
     end_time_secs: f64,
@@ -206,6 +361,7 @@ fn build_sessions(
     mut events: Vec<ScanEvent>,
     total_lines: usize,
     log_year: Option<i32>,
+    is_instance: &dyn Fn(&str) -> bool,
 ) -> Vec<Session> {
     events.sort_unstable_by(|a, b| a.timestamp_secs.total_cmp(&b.timestamp_secs));
 
@@ -234,7 +390,7 @@ fn build_sessions(
                     }
                     // If the session has a raid zone set and boss is from a different raid -> split
                     if let Some(pz) = cur.primary_zone.as_ref()
-                        && is_raid_zone(pz)
+                        && is_instance(pz)
                         && pz != boss_inst
                     {
                         return true;
@@ -250,9 +406,9 @@ fn build_sessions(
                     return true;
                 }
                 if let Some(zone) = zone_name
-                    && is_raid_zone(zone)
+                    && is_instance(zone)
                 {
-                    let cur_is_raid = cur.primary_zone.as_ref().is_some_and(|pz| is_raid_zone(pz));
+                    let cur_is_raid = cur.primary_zone.as_ref().is_some_and(|pz| is_instance(pz));
                     if !cur_is_raid {
                         // Entering a raid zone from a non-raid session -> split
                         return true;
@@ -300,8 +456,8 @@ fn build_sessions(
                 // Raid zones always take priority and are sticky — once set,
                 // only a different raid zone can replace them.
                 // Non-raid zones only apply if the current zone is also non-raid.
-                let cur_is_raid = cur.primary_zone.as_ref().is_some_and(|pz| is_raid_zone(pz));
-                if is_raid_zone(zone) || !cur_is_raid {
+                let cur_is_raid = cur.primary_zone.as_ref().is_some_and(|pz| is_instance(pz));
+                if is_instance(zone) || !cur_is_raid {
                     cur.primary_zone = Some(zone.clone());
                 }
             }
@@ -336,7 +492,7 @@ fn build_sessions(
     // determine clean split points.
     compute_session_line_ranges(&events, &session_tags, &mut sessions, total_lines);
 
-    finalize_sessions(sessions)
+    finalize_sessions(sessions, is_instance)
 }
 
 /// Compute generous line-range hints for sessions from file-ordered events.
@@ -404,7 +560,10 @@ fn compute_session_line_ranges(
 /// 1. If boss kills are present and all belong to one instance, use that instance name
 ///    (boss-to-instance mapping is the most reliable signal).
 /// 2. Otherwise, use the `ZONE_INFO`-derived zone (already normalized by aliases).
-fn finalize_sessions(sessions: Vec<SessionBuilder>) -> Vec<Session> {
+fn finalize_sessions(
+    sessions: Vec<SessionBuilder>,
+    is_instance: &dyn Fn(&str) -> bool,
+) -> Vec<Session> {
     sessions
         .into_iter()
         .filter(|s| s.combat_count > 0)
@@ -448,7 +607,7 @@ fn finalize_sessions(sessions: Vec<SessionBuilder>) -> Vec<Session> {
 
             let is_dungeon = raid_data::is_dungeon_zone(zone);
 
-            let name = if is_raid_zone(zone) {
+            let name = if is_instance(zone) {
                 let total_bosses = get_boss_count(zone).unwrap_or(0);
                 let kill_count = s.boss_kills.len();
                 if total_bosses > 0 && kill_count > 0 {
@@ -457,7 +616,7 @@ fn finalize_sessions(sessions: Vec<SessionBuilder>) -> Vec<Session> {
                     } else {
                         format!("{zone_display} ({kill_count}/{total_bosses})")
                     }
-                } else if s.combat_count > 0 && kill_count == 0 && !is_dungeon {
+                } else if s.combat_count > 0 && kill_count == 0 && !is_dungeon && total_bosses > 0 {
                     // "wipes" label only for raids — dungeon sessions without
                     // boss kills are normal (trash clearing, partial runs).
                     format!("{zone_display} (wipes)")
@@ -479,7 +638,7 @@ fn finalize_sessions(sessions: Vec<SessionBuilder>) -> Vec<Session> {
                 end_time: s.end_time_secs,
                 combat_count: s.combat_count,
                 duration_secs: duration,
-                is_raid: is_raid_zone(zone),
+                is_raid: is_instance(zone),
                 start_year: s.start_year,
                 you_players,
             }

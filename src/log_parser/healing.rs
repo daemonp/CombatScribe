@@ -106,6 +106,7 @@ pub(super) fn parse_healing_events(
             effective_heal,
             overheal,
             is_crit: is_heal_crit,
+            target_hp: None,
         });
         return;
     }
@@ -151,12 +152,13 @@ pub(super) fn parse_healing_events(
             effective_heal,
             overheal,
             is_crit: false,
+            target_hp: None,
         });
     }
 }
 
 /// Add healing to a source player's stats.
-fn add_healing(
+pub(super) fn add_healing(
     data: &mut LogData,
     source: &str,
     spell: &str,

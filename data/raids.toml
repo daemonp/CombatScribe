@@ -819,6 +819,85 @@ trash = [
 ]
 
 # ══════════════════════════════════════════════════════════════════════════════
+# WoW: Forever raids
+# Boss rosters from observed ENCOUNTER_START names and Emyrk/chronicle's
+# documented Forever 1.60.1 raid data (facts only; provisional where noted there).
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ─── The Barrow Deeps (map 3052, ZONE_CHANGE difficulty 243) ────────────────
+[[raid]]
+name = "The Barrow Deeps"
+encounter_count = 8
+encounters = [
+    "Amethrax",
+    "Chillhowl",
+    "Del'lynar Songwood",
+    "Elder Tangleclaw",
+    "Khalith the Dreadspinner",
+    "Ravus and Darlissa",
+    "Sonya Darkhallow",
+    "Well of Sorrow",
+]
+encounter_groups = [
+    { name = "Ravus and Darlissa", bosses = ["Ravus", "Darlissa"] },
+]
+bosses = [
+    "Amethrax",
+    "Chillhowl",
+    "Darlissa",
+    "Del'lynar Songwood",
+    "Elder Tangleclaw",
+    "Khalith the Dreadspinner",
+    "Ravus",
+    "Ravus and Darlissa",
+    "Sonya Darkhallow",
+    "Well of Sorrow",
+]
+
+# ─── Hyjal Summit (map 2981, ZONE_CHANGE difficulty 242) ────────────────────
+[[raid]]
+name = "Hyjal Summit"
+encounter_count = 13
+encounters = [
+    "Ancient of Decay",
+    "Anara Chillwind",
+    "Bandalar, Summit Guardian",
+    "Council of Thorns",
+    "Elder Minderel",
+    "Gharalis the Abyssal",
+    "Kathris the Haunted",
+    "Nythus the Dreambound",
+    "Old Gloomlurker",
+    "Sylvestris Dusksong",
+    "The Wild King",
+    "Time-Lost Battalion",
+    "Tracker Stillwind",
+]
+encounter_groups = [
+    { name = "Council of Thorns", bosses = ["Elder Sendariel", "Lady Starsong", "Baelin Ashleaf", "Mave Whisperwind"] },
+]
+bosses = [
+    "Ancient of Decay",
+    "Anara Chillwind",
+    "Baelin Ashleaf",
+    "Bandalar, Summit Guardian",
+    "Council of Thorns",
+    "Elder Minderel",
+    "Elder Sendariel",
+    "Gharalis the Abyssal",
+    "Kathris the Haunted",
+    "Lady Starsong",
+    "Mave Whisperwind",
+    "Nythus the Dreambound",
+    "Old Gloomlurker",
+    "Sylvestris Dusksong",
+    "The Wild King",
+    "Time-Lost Battalion",
+    "Tracker Stillwind",
+    "Valdrus Blackthorne",
+]
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Level 60 Dungeons
 # ══════════════════════════════════════════════════════════════════════════════
 

@@ -31,6 +31,7 @@ pub(super) fn parse_metadata(trimmed: &str, data: &mut LogData, state: &mut Pars
                 talent_summary: info.talent_summary,
                 guid: info.guid.map(str::to_string),
                 pet_name: info.pet_name.map(str::to_string),
+                item_level: None,
             };
             // Track ALL combatant sightings for full roster preservation
             data.all_combatants.insert(name_str, combatant);
@@ -69,49 +70,61 @@ pub(super) fn parse_combat_state(
     state: &mut ParseState,
 ) {
     if trimmed.contains("PLAYER_REGEN_DISABLED") {
-        state.in_combat = true;
-        state.combat_start = Some(timestamp);
+        start_combat(timestamp, state);
+    }
+
+    if trimmed.contains("PLAYER_REGEN_ENABLED") {
+        end_combat(timestamp, data, state);
+    }
+}
+
+/// Open a combat window (vanilla: `PLAYER_REGEN_DISABLED`).
+pub(super) fn start_combat(timestamp: f64, state: &mut ParseState) {
+    state.in_combat = true;
+    state.combat_start = Some(timestamp);
+    state.encounter_deaths.clear();
+    state.encounter_active.clear();
+    // Reset per-encounter healing deficit tracking.
+    state.health_deficit.clear();
+}
+
+/// Close the combat window and record the encounter (vanilla: `PLAYER_REGEN_ENABLED`).
+pub(super) fn end_combat(timestamp: f64, data: &mut LogData, state: &mut ParseState) {
+    if state.in_combat
+        && let Some(start) = state.combat_start
+    {
+        let duration = timestamp - start;
+        if duration > 5.0 || state.log_encounter {
+            let is_boss = state.log_encounter || has_known_boss(state.current_boss.as_deref());
+            #[allow(clippy::cast_possible_truncation)] // encounter won't have 4B players
+            let player_deaths = state.encounter_deaths.len() as u32;
+            #[allow(clippy::cast_possible_truncation)] // encounter won't have 4B players
+            let active_players = state.encounter_active.len() as u32;
+            data.encounters.push(Encounter {
+                name: state.current_boss.clone(),
+                start,
+                end: timestamp,
+                duration,
+                is_boss,
+                is_kill: is_boss && state.current_boss_killed,
+                zone: state.current_zone.clone(),
+                attempt: None,
+                player_deaths,
+                active_players,
+                logged: state.log_encounter,
+            });
+        }
+        state.current_boss = None;
+        state.current_boss_killed = false;
+        state.log_encounter = false;
         state.encounter_deaths.clear();
         state.encounter_active.clear();
         // Reset per-encounter healing deficit tracking.
         state.health_deficit.clear();
+        // Clear last damage to prevent cross-encounter attribution
+        state.last_damage.clear();
     }
-
-    if trimmed.contains("PLAYER_REGEN_ENABLED") {
-        if state.in_combat
-            && let Some(start) = state.combat_start
-        {
-            let duration = timestamp - start;
-            if duration > 5.0 {
-                let is_boss = has_known_boss(state.current_boss.as_deref());
-                #[allow(clippy::cast_possible_truncation)] // encounter won't have 4B players
-                let player_deaths = state.encounter_deaths.len() as u32;
-                #[allow(clippy::cast_possible_truncation)] // encounter won't have 4B players
-                let active_players = state.encounter_active.len() as u32;
-                data.encounters.push(Encounter {
-                    name: state.current_boss.clone(),
-                    start,
-                    end: timestamp,
-                    duration,
-                    is_boss,
-                    is_kill: is_boss && state.current_boss_killed,
-                    zone: state.current_zone.clone(),
-                    attempt: None,
-                    player_deaths,
-                    active_players,
-                });
-            }
-            state.current_boss = None;
-            state.current_boss_killed = false;
-            state.encounter_deaths.clear();
-            state.encounter_active.clear();
-            // Reset per-encounter healing deficit tracking.
-            state.health_deficit.clear();
-            // Clear last damage to prevent cross-encounter attribution
-            state.last_damage.clear();
-        }
-        state.in_combat = false;
-    }
+    state.in_combat = false;
 }
 
 /// Grace period (seconds) after combat ends to still attribute a boss kill.
@@ -145,7 +158,18 @@ pub(super) fn parse_unit_died(
         return;
     }
 
-    if is_player_guid(guid) {
+    handle_unit_died(dead_unit, is_player_guid(guid), timestamp, data, state);
+}
+
+/// Record a (non-pet) unit death: player deaths, boss kills, encounter naming.
+pub(super) fn handle_unit_died(
+    dead_unit: &str,
+    is_player: bool,
+    timestamp: f64,
+    data: &mut LogData,
+    state: &mut ParseState,
+) {
+    if is_player {
         // Attribute death to last damage received
         let (killer, killing_blow, damage_amount) =
             if let Some(last_dmg) = state.last_damage.get(dead_unit) {
@@ -177,6 +201,9 @@ pub(super) fn parse_unit_died(
         if state.in_combat {
             state.encounter_deaths.insert(dead_unit.to_string());
         }
+    } else if state.log_encounter {
+        // The game named this encounter and will report kill/wipe itself
+        // (ENCOUNTER_END); a boss or add dying mid-fight changes neither.
     } else if !data.all_combatants.contains_key(dead_unit) && dead_unit != "Unknown" {
         if parser::is_known_boss(dead_unit) {
             if state.in_combat {

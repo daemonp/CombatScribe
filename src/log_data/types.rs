@@ -64,6 +64,9 @@ pub enum LogEntry {
         /// True if the attack was fully blocked (0 damage dealt, block detected).
         #[allow(dead_code)] // Data model — aggregated into AvoidanceStats during parsing
         is_fully_blocked: bool,
+        /// Target's `(current, max)` HP right after the hit (modern logs with
+        /// advanced combat logging). Shown in death recaps.
+        target_hp: Option<(u64, u64)>,
     },
     Healing {
         timestamp: f64,
@@ -74,6 +77,8 @@ pub enum LogEntry {
         effective_heal: u64,
         overheal: u64,
         is_crit: bool,
+        /// Target's `(current, max)` HP right after the heal (modern logs).
+        target_hp: Option<(u64, u64)>,
     },
     Death {
         timestamp: f64,
@@ -261,6 +266,8 @@ pub struct Combatant {
     /// Pet name from `COMBATANT_INFO` — used by `is_pet_target()` in timeline
     /// to distinguish pet heals from MC'd-mob heals.
     pub pet_name: Option<String>,
+    /// Average equipped item level from `COMBATANT_INFO` (modern logs).
+    pub item_level: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +284,9 @@ pub struct Encounter {
     pub player_deaths: u32,
     /// Number of unique players active (dealt/took damage) during this encounter.
     pub active_players: u32,
+    /// Bounded by the game's own `ENCOUNTER_START`/`END` (modern logs): its
+    /// boss identity, window and kill/wipe result are authoritative.
+    pub logged: bool,
 }
 
 #[derive(Debug, Clone, Default)]

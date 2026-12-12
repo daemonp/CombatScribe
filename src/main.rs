@@ -3,6 +3,7 @@ mod config;
 mod consumable_data;
 mod export;
 mod file_io;
+mod forever_data;
 mod formatter;
 mod log_data;
 mod log_parser;

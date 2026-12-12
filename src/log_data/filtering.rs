@@ -315,6 +315,7 @@ mod tests {
             attempt: None,
             player_deaths: 0,
             active_players: 0,
+            logged: false,
         }
     }
 
@@ -337,6 +338,7 @@ mod tests {
             attempt: None,
             player_deaths: 0,
             active_players: 0,
+            logged: false,
         }
     }
 
@@ -358,6 +360,7 @@ mod tests {
             is_fully_resisted: false,
             is_fully_absorbed: false,
             is_fully_blocked: false,
+            target_hp: None,
         }
     }
 
@@ -371,6 +374,7 @@ mod tests {
             effective_heal: amount,
             overheal: 0,
             is_crit: false,
+            target_hp: None,
         }
     }
 

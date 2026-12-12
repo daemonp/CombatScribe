@@ -119,7 +119,7 @@ fn link_trades(data: &mut LogData) {
 /// Classify wipe attempts (downgrade combat-drop encounters if death ratio too low).
 fn classify_wipes(data: &mut LogData) {
     for enc in &mut data.encounters {
-        if enc.is_boss && !enc.is_kill && enc.active_players > 0 {
+        if enc.is_boss && !enc.is_kill && !enc.logged && enc.active_players > 0 {
             #[allow(clippy::cast_precision_loss)] // small player counts
             let death_ratio = f64::from(enc.player_deaths) / f64::from(enc.active_players);
             if death_ratio < WIPE_DEATH_THRESHOLD {
@@ -212,7 +212,7 @@ fn extend_encounters_to_last_activity(data: &mut LogData) {
         //  - Retroactive kills: retroactive_boss_kill() already extended
         //    enc.end to the boss death timestamp.
         // Scanning further would bleed into post-kill trash.
-        if enc.is_kill {
+        if enc.is_kill || enc.logged {
             continue;
         }
 
@@ -327,7 +327,9 @@ fn merge_boss_encounters(encounters: &mut Vec<Encounter>) {
     let mut merged: Vec<Encounter> = Vec::with_capacity(encounters.len());
 
     for enc in encounters.drain(..) {
+        // Logged attempts are already whole; never fold one into another.
         let should_merge = enc.is_boss
+            && !enc.logged
             && enc.name.is_some()
             && merged.last().is_some_and(|prev: &Encounter| {
                 prev.is_boss

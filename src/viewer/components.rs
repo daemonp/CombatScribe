@@ -1017,6 +1017,17 @@ pub(super) fn build_timeline_event_log_text(
 }
 
 /// Format a `LogEntry` into a color + label string for display.
+/// `" [HP 1,234/5,000]"` when the log recorded the target's health (modern logs).
+fn hp_suffix(hp: Option<(u64, u64)>) -> String {
+    hp.map_or(String::new(), |(cur, max)| {
+        format!(
+            " [HP {}/{}]",
+            theme::format_number(cur),
+            theme::format_number(max)
+        )
+    })
+}
+
 fn format_log_entry(entry: &LogEntry) -> (Color, String) {
     match entry {
         LogEntry::Damage {
@@ -1025,14 +1036,16 @@ fn format_log_entry(entry: &LogEntry) -> (Color, String) {
             spell,
             amount,
             is_crit,
+            target_hp,
             ..
         } => {
             let crit = if *is_crit { " (crit)" } else { "" };
             (
                 rgb8(200, 200, 200),
                 format!(
-                    "{source}'s {spell} hits {target} for {}{crit}",
-                    theme::format_number(*amount)
+                    "{source}'s {spell} hits {target} for {}{crit}{}",
+                    theme::format_number(*amount),
+                    hp_suffix(*target_hp)
                 ),
             )
         }
@@ -1043,6 +1056,7 @@ fn format_log_entry(entry: &LogEntry) -> (Color, String) {
             effective_heal,
             overheal,
             is_crit,
+            target_hp,
             ..
         } => {
             let crit = if *is_crit { " (crit)" } else { "" };
@@ -1054,8 +1068,9 @@ fn format_log_entry(entry: &LogEntry) -> (Color, String) {
             (
                 theme::TIMELINE_HPS,
                 format!(
-                    "{source}'s {spell} heals {target} for {}{crit}{oh}",
-                    theme::format_number(*effective_heal)
+                    "{source}'s {spell} heals {target} for {}{crit}{oh}{}",
+                    theme::format_number(*effective_heal),
+                    hp_suffix(*target_hp)
                 ),
             )
         }
