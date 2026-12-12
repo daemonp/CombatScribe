@@ -362,12 +362,6 @@ impl ViewerState {
                 .child(tracker_content),
         );
 
-        // The aura picker floats over the charts (~55pt from the top of the panel)
-        // so it doesn't consume layout space.
-        if self.aura_picker_open {
-            charts_col = charts_col.child(self.view_aura_picker().absolute(0.0, 55.0));
-        }
-
         let charts_panel = ui::panel(charts_col);
 
         // ── Event log ───────────────────────────────────────────────────
@@ -390,13 +384,20 @@ impl ViewerState {
         let event_scroll = ui::scroll(event_log.px(12.0).py(4.0)).key(TIMELINE_LOG_KEY);
 
         // Fixed charts on top, filter bar, scrollable log fills remaining space
-        col()
+        let mut tab = col()
             .w_full()
             .h_full()
             .gap(4.0)
             .child(charts_panel)
             .child(self.view_event_log_filter_bar())
-            .child(event_scroll)
+            .child(event_scroll);
+
+        // The aura picker floats ~55pt below the top of the charts (inside the panel's 12pt
+        // padding). Mounted last so it paints over the filter bar and log, not under them.
+        if self.aura_picker_open {
+            tab = tab.child(self.view_aura_picker().absolute(12.0, 67.0));
+        }
+        tab
     }
 
     /// Aura picker dropdown: presets, search, checklist, clear.
@@ -404,6 +405,7 @@ impl ViewerState {
         let td = &self.timeline_data;
         let search_input = text_input(&self.aura_search, TextStyle::new(11.0, 400.0))
             .key("aura-search")
+            .single_line()
             .label("Search auras")
             .placeholder("Search auras...", theme::TEXT_MUTED)
             .color(Color::WHITE)
@@ -459,7 +461,7 @@ impl ViewerState {
             .gap(4.0)
             .padding(8.0)
             .radius(6.0)
-            .fill(rgba8(25, 27, 35, 0.98))
+            .fill(rgba8(25, 27, 35, 1.0))
             .border(1.0, AURA_ACCENT.alpha(0.3))
             .shadow(4.0, 12.0, rgba8(0, 0, 0, 0.5))
             .child(txt("Presets", 10.0, theme::TEXT_MUTED))
