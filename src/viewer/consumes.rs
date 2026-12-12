@@ -23,17 +23,6 @@ struct MatrixRow {
     total: u64,
 }
 
-/// Small padded, rounded, pointer-cursor button around a text label.
-fn small_button(label: &str, size: f32, color: Color, px: f32, py: f32, radius: f32) -> El {
-    row()
-        .px(px)
-        .py(py)
-        .radius(radius)
-        .center_y()
-        .cursor(Cursor::Pointer)
-        .child(txt(label, size, color))
-}
-
 /// A matrix cell taking `share` of the row width, content centered.
 fn cell(content: El, share: f32) -> El {
     row().grow(share).justify_center().child(content)
@@ -43,29 +32,17 @@ fn cell(content: El, share: f32) -> El {
 
 impl ViewerState {
     pub(super) fn view_consumes_tab(&self) -> El {
-        let modes: Vec<String> = [
-            ConsumesViewMode::RaidOverview,
-            ConsumesViewMode::PlayerBreakdown,
-            ConsumesViewMode::EncounterMatrix,
-            ConsumesViewMode::Timeline,
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        let mode_picker = ui::dropdown(
+        let mode_picker = enum_dropdown(
             "consumes-mode",
-            &modes,
-            Some(&self.consumes_mode.to_string()),
+            &[
+                ConsumesViewMode::RaidOverview,
+                ConsumesViewMode::PlayerBreakdown,
+                ConsumesViewMode::EncounterMatrix,
+                ConsumesViewMode::Timeline,
+            ],
+            self.consumes_mode,
             240.0,
-            |s: &mut App, label, tx| {
-                let mode = match label.as_str() {
-                    "Player Breakdown" => ConsumesViewMode::PlayerBreakdown,
-                    "Encounter Matrix" => ConsumesViewMode::EncounterMatrix,
-                    "Timeline" => ConsumesViewMode::Timeline,
-                    _ => ConsumesViewMode::RaidOverview,
-                };
-                s.update(Message::Viewer(ViewerMessage::SetConsumesMode(mode)), tx);
-            },
+            ViewerMessage::SetConsumesMode,
         );
 
         let consumables = self.log_data.filtered_consumables(&self.encounter_filter);

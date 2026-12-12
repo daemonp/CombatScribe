@@ -1,6 +1,6 @@
 //! Timeline tab rendering: DPS/DTPS/HPS charts, aura lanes, and event log filters.
 
-use rune::{Cursor, GrowthSpec, ScrollSpec, TextStyle, text_input};
+use rune::{GrowthSpec, ScrollSpec, TextStyle, text_input};
 
 use super::charts::{
     DISPEL_LANE_HEIGHT, alive_chart, aura_chart, aura_chart_height, build_aura_layout,
@@ -17,17 +17,6 @@ use crate::theme::{rgb8, rgba8, white};
 const AURA_ACCENT: Color = rgb8(180, 140, 255);
 /// Blue accent of the zoom bar.
 const ZOOM_ACCENT: Color = rgb8(100, 180, 255);
-
-/// Small padded, rounded, pointer-cursor button around a text label.
-fn small_button(label: &str, size: f32, color: Color, px: f32, py: f32, radius: f32) -> El {
-    row()
-        .px(px)
-        .py(py)
-        .radius(radius)
-        .center_y()
-        .cursor(Cursor::Pointer)
-        .child(txt(label, size, color))
-}
 
 /// Hover info strip under a chart (dark card with a thin border).
 fn info_strip(content: String, size: f32, border: Color, px: f32, py: f32) -> El {
@@ -536,20 +525,12 @@ impl ViewerState {
 
         // Death Log window-size picker — only visible in Death Log mode
         if self.event_log_mode == EventLogMode::DeathLog {
-            let options: Vec<String> = DeathLogWindow::ALL
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            bar = bar.child(ui::dropdown(
+            bar = bar.child(enum_dropdown(
                 "death-log-window",
-                &options,
-                Some(&self.death_log_window.to_string()),
+                DeathLogWindow::ALL,
+                self.death_log_window,
                 90.0,
-                |s: &mut App, label, tx| {
-                    if let Some(w) = DeathLogWindow::ALL.iter().find(|w| w.to_string() == label) {
-                        s.update(Message::Viewer(ViewerMessage::SetDeathLogWindow(*w)), tx);
-                    }
-                },
+                ViewerMessage::SetDeathLogWindow,
             ));
         }
 

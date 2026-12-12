@@ -382,12 +382,16 @@ impl ViewerState {
                 .gap(6.0)
                 .center_y()
                 .child(
-                    txt(format!("{}. {display_spell}", rank + 1), 11.0, Color::WHITE)
-                        .shrink()
-                        .truncate(),
+                    on_bar(txt(
+                        format!("{}. {display_spell}", rank + 1),
+                        11.0,
+                        Color::WHITE,
+                    ))
+                    .shrink()
+                    .truncate(),
                 )
                 .child(ui::fill())
-                .child(txt(value_text, 11.0, theme::rgb8(220, 225, 230)));
+                .child(on_bar(txt(value_text, 11.0, theme::rgb8(220, 225, 230))));
 
             // Percentage label (outside bar, right side)
             let pct_label = row().w(45.0).justify_end().child(txt(

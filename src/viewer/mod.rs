@@ -673,10 +673,7 @@ impl ViewerState {
             ViewerMessage::ToggleTimelineYAxis => {
                 self.timeline_shared_y = !self.timeline_shared_y;
             }
-            ViewerMessage::TimelineHover(idx) => {
-                self.timeline_hover = idx;
-                // Don't clear cache — hover is drawn as an overlay
-            }
+            ViewerMessage::TimelineHover(idx) => self.timeline_hover = idx,
             ViewerMessage::SetEventLogMode(mode) => self.event_log_mode = mode,
             ViewerMessage::SetDeathLogWindow(w) => self.death_log_window = w,
             ViewerMessage::ToggleEventLogType(kind) => {

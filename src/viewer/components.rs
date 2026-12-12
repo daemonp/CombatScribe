@@ -109,10 +109,10 @@ pub(super) fn aggregate_by_player<'a, T>(
 
 // ── Free Functions ──────────────────────────────────────────────────────────
 
-/// Visual separator in the encounter `pick_list` between quick filters and bosses.
+/// Visual separator in the encounter dropdown between quick filters and bosses.
 pub(super) const ENCOUNTER_SEPARATOR: &str = "-------------------";
 
-/// Build the encounter names list for the `pick_list`.
+/// Build the encounter names list for the encounter dropdown.
 ///
 /// Single pass over encounters to collect counts and durations.
 pub(super) fn build_encounter_names(data: &LogData) -> Vec<String> {
@@ -939,7 +939,6 @@ pub(super) fn timeline_log_text(rows: &[LogRow]) -> String {
     lines.join("\n")
 }
 
-/// Format a `LogEntry` into a color + label string for display.
 /// `" [HP 1,234/5,000]"` when the log recorded the target's health (modern logs).
 fn hp_suffix(hp: Option<(u64, u64)>) -> String {
     hp.map_or(String::new(), |(cur, max)| {
@@ -951,6 +950,7 @@ fn hp_suffix(hp: Option<(u64, u64)>) -> String {
     })
 }
 
+/// Format a `LogEntry` into a color + label string for display.
 fn format_log_entry(entry: &LogEntry) -> (Color, String) {
     match entry {
         LogEntry::Damage {
@@ -1105,6 +1105,24 @@ pub(super) fn enum_dropdown<T: std::fmt::Display + Copy + 'static>(
             }
         },
     )
+}
+
+/// Small padded, rounded, pointer-cursor button around a text label.
+pub(super) fn small_button(
+    label: &str,
+    size: f32,
+    color: Color,
+    px: f32,
+    py: f32,
+    radius: f32,
+) -> El {
+    row()
+        .px(px)
+        .py(py)
+        .radius(radius)
+        .center_y()
+        .cursor(rune::Cursor::Pointer)
+        .child(txt(label, size, color))
 }
 
 /// Panel header: picker on the left, summary text beside it.

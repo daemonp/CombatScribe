@@ -1103,11 +1103,12 @@ pub(super) fn consume_chart(
         s
     };
 
+    // No click-to-jump here: the Consumes tab has no event log, and this chart's seconds are
+    // in its own (consume) time space, not the timeline log's.
     let chart = chart_frame("consume-chart", height, shape, labels);
-    let chart = hover_seconds(chart, lo, span, active, ViewerMessage::ConsumeHover, |v| {
+    hover_seconds(chart, lo, span, active, ViewerMessage::ConsumeHover, |v| {
         v.consume_hover_second
-    });
-    click_to_jump(chart, lo, span, active)
+    })
 }
 
 /// Translate an encounter-relative aura interval offset to a
