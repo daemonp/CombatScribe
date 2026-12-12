@@ -6,7 +6,7 @@
 //! Overlays (dropdown listboxes, tooltips) are collected in a per-frame layer while the view
 //! builds and mounted above the body by [`root`], so view functions keep plain `-> El`
 //! signatures. Which dropdown is open and which tooltip is hovered live on [`App`]
-//! (`open_select`, `hover_tip`); [`root`] snapshots them for the helpers below.
+//! (`open_select`, `hover_tip`); [`begin`] snapshots them for the helpers below.
 
 use std::cell::RefCell;
 
@@ -238,18 +238,19 @@ pub fn dropdown(
 pub fn tooltip(key: &str, trigger: El, content: impl FnOnce() -> El) -> El {
     let owned = key.to_owned();
     let shown = tip_shown(key);
+    // Watch the trigger: `HoverCard::on_hover` only reports the open card's own surface.
+    let trigger = trigger.on_hover_change(move |s: &mut App, inside: bool, _: &mut Tx| {
+        if inside {
+            s.hover_tip = Some(owned.clone());
+        } else if s.hover_tip.as_deref() == Some(owned.as_str()) {
+            s.hover_tip = None;
+        }
+    });
     let mut card = HoverCard::new(key)
         .trigger(trigger)
         .open(shown)
         .placement(Placement::Bottom)
-        .max_width(480.0)
-        .on_hover(move |s: &mut App, inside: bool| {
-            if inside {
-                s.hover_tip = Some(owned.clone());
-            } else if s.hover_tip.as_deref() == Some(owned.as_str()) {
-                s.hover_tip = None;
-            }
-        });
+        .max_width(480.0);
     if shown {
         card = card.child(content());
     }
