@@ -287,10 +287,15 @@ pub(super) fn meter_text_row(rank: usize, name: &str, name_color: Color, value_t
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(txt(format!("{rank}."), 12.0, theme::TEXT_MUTED))
-        .child(txt(name, 12.0, name_color).shrink().truncate())
+        .child(on_bar(txt(format!("{rank}."), 12.0, theme::TEXT_SECONDARY)))
+        .child(on_bar(txt(name, 12.0, name_color)).shrink().truncate())
         .child(ui::fill())
-        .child(txt(value_text, 12.0, rgb8(220, 225, 230)))
+        .child(on_bar(txt(value_text, 12.0, rgb8(220, 225, 230))))
+}
+
+/// Dark glyph shadow so text stays legible over any class-colored bar.
+pub(super) fn on_bar(text: El) -> El {
+    text.text_shadow(0.0, 1.0, 2.0, Color::BLACK.alpha(0.9))
 }
 
 /// Right-aligned percentage label beside a meter bar.
@@ -305,11 +310,12 @@ pub(super) fn pct_label(pct_text: &str) -> El {
 /// 0.80 in sRGB terms, expressed in linear light: 0.8^2.2.
 const BAR_BRIGHTNESS: f32 = 0.61;
 
-/// Alpha for the main (solid) meter bar segment.
-const BAR_ALPHA: f32 = 0.85;
+/// Alpha for the main meter bar segment: translucent enough that a name drawn in the same
+/// class color on top stays readable.
+const BAR_ALPHA: f32 = 0.45;
 
 /// Alpha for the stacked (translucent) overheal bar segment.
-const STACKED_ALPHA: f32 = 0.35;
+const STACKED_ALPHA: f32 = 0.18;
 
 /// Bar segment color: the class/bar color dimmed, at `alpha`.
 fn bar_segment_color(bar_color: Color, alpha: f32) -> Color {
