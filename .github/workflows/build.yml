@@ -24,8 +24,9 @@ jobs:
             libvulkan-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.1 # keep in step with rust-toolchain.toml
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2

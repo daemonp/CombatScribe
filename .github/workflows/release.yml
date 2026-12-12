@@ -20,7 +20,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1 # keep in step with rust-toolchain.toml
 
       - uses: Swatinem/rust-cache@v2
 
@@ -47,8 +49,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.1 # keep in step with rust-toolchain.toml
           targets: x86_64-apple-darwin,aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
@@ -98,7 +101,9 @@ jobs:
             zstd
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1 # keep in step with rust-toolchain.toml
 
       - uses: Swatinem/rust-cache@v2
 
