@@ -136,6 +136,8 @@ pub struct App {
     show_export_modal: bool,
     export_result: Option<Result<DoneInfo, String>>,
     batch_export_result: Option<Result<BatchExportResult, String>>,
+    /// An export is running; Export/Retry are disabled until it reports back.
+    exporting: bool,
 
     // Update notification
     update_available: Option<update::NewRelease>,
@@ -168,6 +170,7 @@ impl App {
             show_export_modal: false,
             export_result: None,
             batch_export_result: None,
+            exporting: false,
             update_available: None,
             handle: None,
             open_select: None,
@@ -326,10 +329,8 @@ impl App {
                     .map(std::string::ToString::to_string)
                     .collect();
 
-                // Auto-select first raid session
-                if let Some(first) = self.session_names.first() {
-                    self.selected_session = Some(first.clone());
-                }
+                // Auto-select first raid session (or none: don't keep the previous file's)
+                self.selected_session = self.session_names.first().cloned();
 
                 self.state = AppState::Loading;
                 self.loading_phase = "Formatting and parsing log...";
@@ -376,8 +377,14 @@ impl App {
 
             Message::Export => self.start_export(),
 
-            Message::ExportComplete(result) => self.export_result = Some(result),
-            Message::BatchExportComplete(result) => self.batch_export_result = Some(result),
+            Message::ExportComplete(result) => {
+                self.exporting = false;
+                self.export_result = Some(result);
+            }
+            Message::BatchExportComplete(result) => {
+                self.exporting = false;
+                self.batch_export_result = Some(result);
+            }
 
             // ── Update notification ──────────────────────────────────────
             Message::UpdateCheckResult(release) => {
@@ -412,10 +419,7 @@ impl App {
         use viewer::ViewerMessage as VM;
         match viewer_msg {
             VM::LoadFile => self.open_file_dialog(tx),
-            VM::ShowExport => {
-                self.show_export_modal = true;
-                self.export_result = None;
-            }
+            VM::ShowExport => self.open_export(),
             VM::SwitchSession(name) => {
                 self.selected_session = Some(name);
                 self.state = AppState::Loading;
@@ -456,7 +460,20 @@ impl App {
         }
     }
 
+    /// Show the export window fresh: no stale result, no dropdown or tooltip left open above it.
+    fn open_export(&mut self) {
+        self.show_export_modal = true;
+        self.export_result = None;
+        self.batch_export_result = None;
+        self.open_select = None;
+        self.hover_tip = None;
+    }
+
     fn start_export(&mut self) {
+        // One export at a time: a second click would write the same files concurrently.
+        if self.exporting {
+            return;
+        }
         let Some(file_path) = self.file_path.clone() else {
             self.export_result = Some(Err("No file selected".to_string()));
             return;
@@ -471,6 +488,7 @@ impl App {
                 .parent()
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             let zero_log = self.zero_log;
+            self.exporting = true;
             self.spawn(
                 move || {
                     export::do_batch_export(
@@ -519,6 +537,7 @@ impl App {
             session_start_year: start_year,
         };
 
+        self.exporting = true;
         self.spawn(
             move || export::do_export(&lines, &sessions, selected.as_deref(), &opts),
             Message::ExportComplete,
@@ -531,12 +550,14 @@ impl App {
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         use viewer::ViewerMessage as VM;
         let viewing_detail = matches!(&self.state, AppState::Viewing(vs) if vs.detail.is_some());
+        // Shortcuts below act on the main window, not behind the export window.
+        let modal = self.show_export_modal;
         match &ev.key {
             // Escape: close topmost overlay
             Key::Escape => {
-                if self.show_export_modal {
+                if modal {
                     self.update(Message::CloseExportModal, tx);
-                } else if let AppState::Viewing(ref mut vs) = self.state {
+                } else if viewing_detail && let Some(vs) = self.viewer_mut() {
                     vs.detail = None;
                 } else {
                     return false;
@@ -545,16 +566,23 @@ impl App {
             // Up/Down arrows: cycle players in detail view
             Key::Up if viewing_detail => self.update(Message::Viewer(VM::DetailPrev), tx),
             Key::Down if viewing_detail => self.update(Message::Viewer(VM::DetailNext), tx),
-            // Ctrl/Cmd+O: open file
-            _ if ev.is_command('o') => self.open_file_dialog(tx),
+            // Ctrl/Cmd+O: open file (the Load button is disabled while loading, too)
+            _ if ev.is_command('o') && !modal && !matches!(self.state, AppState::Loading) => {
+                self.open_file_dialog(tx);
+            }
             // Ctrl/Cmd+E: export (when viewing)
-            _ if ev.is_command('e') && matches!(self.state, AppState::Viewing(_)) => {
-                self.show_export_modal = true;
+            _ if ev.is_command('e') && !modal && matches!(self.state, AppState::Viewing(_)) => {
+                self.open_export();
             }
             // Ctrl/Cmd+Q: quit
             _ if ev.is_command('q') => tx.quit(),
             // Number keys 1-7: switch tabs (not while typing or in the detail overlay)
-            Key::Text(c) if !ev.mods.cmd && !tx.text_focused() && !viewing_detail => {
+            Key::Text(c)
+                if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt)
+                    && !modal
+                    && !tx.text_focused()
+                    && !viewing_detail =>
+            {
                 let tab = match c.as_str() {
                     "1" => viewer::ViewerTab::Meters,
                     "2" => viewer::ViewerTab::Utility,
@@ -867,7 +895,7 @@ impl App {
         } else if let Some(ref result) = self.export_result {
             Self::view_single_result(result)
         } else {
-            action_row("Export")
+            action_row("Export", self.exporting)
         };
 
         modal_content = modal_content.child(ui::divider()).child(bottom_section);
@@ -949,7 +977,12 @@ pub fn quit_button() -> El {
 }
 
 /// Cancel + primary action, side by side.
-fn action_row(primary: &str) -> El {
+fn action_row(primary: &str, busy: bool) -> El {
+    let action = if busy {
+        ui::primary_button("Exporting\u{2026}", 14.0).opacity(0.6)
+    } else {
+        ui::primary_button(primary, 14.0).on_press(send(Message::Export))
+    };
     row()
         .w_full()
         .gap(8.0)
@@ -958,11 +991,7 @@ fn action_row(primary: &str) -> El {
                 .grow(1.0)
                 .on_press(send(Message::CloseExportModal)),
         )
-        .child(
-            ui::primary_button(primary, 14.0)
-                .grow(1.0)
-                .on_press(send(Message::Export)),
-        )
+        .child(action.grow(1.0))
 }
 
 fn done_button() -> El {
@@ -979,5 +1008,79 @@ fn export_failed(e: &str) -> El {
             13.0,
             srgb(1.0, 0.3, 0.3),
         ))
-        .child(action_row("Retry"))
+        .child(action_row("Retry", false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Mods, Runtime};
+
+    fn runtime() -> Runtime<App> {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        Runtime::new(App::new_unbound(), App::view, (1200.0, 800.0), env)
+    }
+
+    fn key(rt: &mut Runtime<App>, key: Key) -> bool {
+        let mut handled = false;
+        let ev = KeyEvent {
+            key,
+            mods: Mods::NONE,
+        };
+        rt.update(|s, tx| handled = s.on_key(&ev, tx));
+        handled
+    }
+
+    #[test]
+    fn escape_closes_export_window_and_is_unhandled_when_nothing_is_open() {
+        let mut rt = runtime();
+        rt.update(|s, _| s.open_export());
+        assert!(key(&mut rt, Key::Escape));
+        assert!(!rt.state.show_export_modal);
+        assert!(!key(&mut rt, Key::Escape), "nothing left to dismiss");
+    }
+
+    #[test]
+    fn opening_export_clears_stale_results_and_overlays() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.batch_export_result = Some(Err("old".into()));
+            s.export_result = Some(Err("old".into()));
+            s.open_select = Some("encounter".into());
+            s.hover_tip = Some("save-view".into());
+            s.open_export();
+        });
+        let s = &rt.state;
+        assert!(s.batch_export_result.is_none() && s.export_result.is_none());
+        assert!(s.open_select.is_none() && s.hover_tip.is_none());
+    }
+
+    #[test]
+    fn export_is_ignored_while_one_is_running() {
+        let mut rt = runtime();
+        // With no file, Export reports an error at once, unless an export is already running.
+        rt.update(|s, tx| {
+            s.exporting = true;
+            s.update(Message::Export, tx);
+        });
+        assert!(rt.state.export_result.is_none());
+        rt.update(|s, tx| {
+            s.exporting = false;
+            s.update(Message::Export, tx);
+        });
+        assert!(rt.state.export_result.is_some());
+    }
+
+    #[test]
+    fn a_file_without_raid_sessions_clears_the_previous_selection() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.selected_session = Some("Molten Core".into());
+            s.update(Message::SessionsDetected(Vec::new()), tx);
+        });
+        assert!(rt.state.selected_session.is_none());
+    }
 }
