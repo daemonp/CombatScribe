@@ -8,7 +8,18 @@ license = "BSD-2-Clause"
 repository = "https://github.com/daemonp/CombatScribe"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "2a44a64fc705f91a47c8e95be9e8e6cbba47227f", features = ["native-file-dialog"] }
+# Only what the app uses (rune's defaults add spellcheck, PDF preview, media/video and web-only code).
+rune = { git = "https://github.com/anomalyco/rune", rev = "2a44a64fc705f91a47c8e95be9e8e6cbba47227f", default-features = false, features = [
+    "native-file-dialog",
+    "accessibility",
+    "embedded-fonts",
+    "png",
+    "svg",
+    "x11",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "metal-backend",
+] }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "2a44a64fc705f91a47c8e95be9e8e6cbba47227f", default-features = false }
 regex = "1"
 rayon = "1"
