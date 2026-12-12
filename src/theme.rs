@@ -7,7 +7,7 @@ use rune::{Color, Pixels};
 
 // ── sRGB → linear ───────────────────────────────────────────────────────────
 //
-// Rune colours are linear-light; these constants are authored in sRGB (as CSS/iced were),
+// Rune colours are linear-light; these constants are authored in sRGB (as CSS is),
 // so decode at compile time.
 
 /// x^(1/5) by Newton's method, const-evaluable (`powf` is not `const`).
@@ -52,12 +52,12 @@ pub const fn srgb(r: f32, g: f32, b: f32) -> Color {
     srgba(r, g, b, 1.0)
 }
 
-/// 8-bit sRGB channels, opaque (replaces iced `Color::from_rgb8`).
+/// 8-bit sRGB channels, opaque.
 pub const fn rgb8(r: u8, g: u8, b: u8) -> Color {
     rgba8(r, g, b, 1.0)
 }
 
-/// 8-bit sRGB channels with float alpha (replaces iced `Color::from_rgba8`).
+/// 8-bit sRGB channels with float alpha.
 pub const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Color {
     srgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a)
 }

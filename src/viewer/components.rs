@@ -302,7 +302,7 @@ pub(super) fn pct_label(pct_text: &str) -> El {
 }
 
 /// Brightness multiplier for meter bar class colors (Chronicle-style pop).
-/// 0.80 in sRGB terms (as iced applied it), expressed in linear light: 0.8^2.2.
+/// 0.80 in sRGB terms, expressed in linear light: 0.8^2.2.
 const BAR_BRIGHTNESS: f32 = 0.61;
 
 /// Alpha for the main (solid) meter bar segment.

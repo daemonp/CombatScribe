@@ -25,7 +25,7 @@ impl std::fmt::Display for DeathLogMode {
 
 // ── Death Log Tab ───────────────────────────────────────────────────────────
 
-/// A table cell taking `portion` shares of the row width (iced `FillPortion`).
+/// A table cell taking `portion` shares of the row width.
 fn cell(content: impl Into<String>, size: f32, color: Color, portion: f32) -> El {
     txt(content, size, color).grow(portion).truncate()
 }

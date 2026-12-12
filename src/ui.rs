@@ -1,7 +1,7 @@
 //! Rune building blocks shared by the app shell and the viewer.
 //!
-//! Replaces the iced widgets and `*_style` functions: text, buttons, panels, dropdowns,
-//! rich tooltips, checkboxes and icons, all styled with `crate::theme` colours.
+//! Text, buttons, panels, dropdowns, rich tooltips, checkboxes and icons, all styled with
+//! `crate::theme` colours.
 //!
 //! Overlays (dropdown listboxes, tooltips) are collected in a per-frame layer while the view
 //! builds and mounted above the body by [`root`], so view functions keep plain `-> El`
@@ -16,9 +16,9 @@ use rune_kit_core::{Checkbox, HoverCard, Kit, PaletteSeed, Placement, Select};
 use crate::App;
 use crate::theme::{self, white};
 
-/// App background (iced's `Theme::Dark` background).
+/// App background.
 pub const BG: Color = theme::rgb8(32, 34, 37);
-/// Accent used for focus and selection (iced dark palette primary).
+/// Accent used for focus and selection.
 pub const ACCENT: Color = theme::rgb8(90, 130, 255);
 
 thread_local! {
@@ -81,12 +81,12 @@ pub fn space(w: f32, h: f32) -> El {
     el().w(w).h(h)
 }
 
-/// 1-pt horizontal divider (iced `rule::horizontal`).
+/// 1-pt horizontal divider.
 pub fn divider() -> El {
     el().w_full().h(1.0).fill(theme::SURFACE_BORDER)
 }
 
-/// Bordered card/panel (iced `panel_style`).
+/// Bordered card/panel.
 pub fn panel(content: El) -> El {
     col()
         .w_full()
@@ -119,8 +119,7 @@ pub fn icon(pixels: &Pixels, size: f32) -> El {
 
 // ── Buttons ─────────────────────────────────────────────────────────────────
 
-/// Bare clickable container: pointer cursor, rounded, transparent with a faint hover
-/// (iced `transparent_button_style`).
+/// Bare clickable container: pointer cursor, rounded, transparent with a faint hover.
 pub fn ghost(content: El) -> El {
     row()
         .center_y()
@@ -130,7 +129,7 @@ pub fn ghost(content: El) -> El {
         .child(content)
 }
 
-/// Header action button (iced `header_action_button_style`).
+/// Header action button.
 pub fn header_button(label: &str) -> El {
     row()
         .center_y()
@@ -144,7 +143,7 @@ pub fn header_button(label: &str) -> El {
         .child(txt(label, 12.0, Color::WHITE))
 }
 
-/// Filled accent button, centered label (iced `primary_button_style`).
+/// Filled accent button, centered label.
 pub fn primary_button(label: &str, size: f32) -> El {
     row()
         .center()
@@ -158,7 +157,7 @@ pub fn primary_button(label: &str, size: f32) -> El {
         .child(txt(label, size, Color::WHITE))
 }
 
-/// Neutral button, centered label (iced default button).
+/// Neutral button, centered label.
 pub fn secondary_button(label: &str, size: f32) -> El {
     row()
         .center()
@@ -197,7 +196,7 @@ pub fn chip(label: &str, size: f32, active: bool, accent: Color) -> El {
     base.child(txt(label, size, ink))
 }
 
-// ── Dropdown (iced `pick_list`) ─────────────────────────────────────────────
+// ── Dropdown ─────────────────────────────────────────────
 
 /// A dropdown of `options`, showing `current`; `on_pick` runs with the chosen label.
 /// `key` must be unique in the window.
@@ -232,7 +231,7 @@ pub fn dropdown(
     with_kit(|k| LAYER.with_borrow_mut(|layer| select.build(k, layer)))
 }
 
-// ── Tooltip (iced `tooltip`) ────────────────────────────────────────────────
+// ── Tooltip ────────────────────────────────────────────────
 
 /// Show `content` in a floating card while the pointer is over `trigger`.
 /// `key` must be unique in the window.

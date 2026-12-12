@@ -52,7 +52,7 @@ struct DamageTakenRow {
     percent: f64,
 }
 
-// ── Table Helper (iced `table` widget) ─────────────────────────────────────
+// ── Table Helper ─────────────────────────────────────────────────────────
 
 /// A table: header row, then rows separated by 1-pt rules. Each column is
 /// `(header label, flex share)`; every row supplies one cell per column.

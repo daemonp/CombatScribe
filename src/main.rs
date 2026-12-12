@@ -175,7 +175,7 @@ impl App {
     }
 
     /// Run `work` on a background thread and feed its result back as a message
-    /// (the iced `Task::perform` equivalent).
+    /// on the UI thread.
     fn spawn<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
