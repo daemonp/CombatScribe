@@ -273,7 +273,9 @@ pub(super) fn build_meter_row(
 
     // Make the row clickable if it opens a detail view
     if let Some((player, dtype)) = on_click {
-        ui::ghost(full_row).w_full().on_press(on(ViewerMessage::ShowDetail(player, dtype)))
+        ui::ghost(full_row)
+            .w_full()
+            .on_press(on(ViewerMessage::ShowDetail(player, dtype)))
     } else {
         full_row
     }
@@ -293,7 +295,10 @@ pub(super) fn meter_text_row(rank: usize, name: &str, name_color: Color, value_t
 
 /// Right-aligned percentage label beside a meter bar.
 pub(super) fn pct_label(pct_text: &str) -> El {
-    row().w(50.0).justify_end().child(txt(pct_text, 12.0, theme::TEXT_MUTED))
+    row()
+        .w(50.0)
+        .justify_end()
+        .child(txt(pct_text, 12.0, theme::TEXT_MUTED))
 }
 
 /// Brightness multiplier for meter bar class colors (Chronicle-style pop).
@@ -466,8 +471,16 @@ pub(super) fn build_damage_tooltip(
     col = col.child(
         row()
             .gap(4.0)
-            .child(txt(format!("{} total", theme::format_number(value)), 11.0, Color::WHITE))
-            .child(txt(format!("- {}/s", theme::format_number_f64(pps)), 11.0, theme::TEXT_SECONDARY)),
+            .child(txt(
+                format!("{} total", theme::format_number(value)),
+                11.0,
+                Color::WHITE,
+            ))
+            .child(txt(
+                format!("- {}/s", theme::format_number_f64(pps)),
+                11.0,
+                theme::TEXT_SECONDARY,
+            )),
     );
 
     // Hits / Crits / Crit%
@@ -528,14 +541,20 @@ pub(super) fn build_damage_taken_tooltip(
     col = col.child(
         row()
             .gap(4.0)
-            .child(txt(format!("{} total taken", theme::format_number(total)), 11.0, Color::WHITE))
-            .child(txt(format!("- {}/s", theme::format_number_f64(dtps)), 11.0, theme::TEXT_SECONDARY)),
+            .child(txt(
+                format!("{} total taken", theme::format_number(total)),
+                11.0,
+                Color::WHITE,
+            ))
+            .child(txt(
+                format!("- {}/s", theme::format_number_f64(dtps)),
+                11.0,
+                theme::TEXT_SECONDARY,
+            )),
     );
 
     col = col.child(txt(
-        format!(
-            "{total_hits} hits | {total_crits} crits ({crit_pct:.1}%)"
-        ),
+        format!("{total_hits} hits | {total_crits} crits ({crit_pct:.1}%)"),
         11.0,
         theme::TEXT_SECONDARY,
     ));
@@ -573,16 +592,21 @@ pub(super) fn build_healing_tooltip(
     col = col.child(
         row()
             .gap(4.0)
-            .child(txt(format!("{} effective", theme::format_number(eff)), 11.0, Color::WHITE))
-            .child(txt(format!("- {}/s", theme::format_number_f64(eff_ps)), 11.0, theme::TEXT_SECONDARY)),
+            .child(txt(
+                format!("{} effective", theme::format_number(eff)),
+                11.0,
+                Color::WHITE,
+            ))
+            .child(txt(
+                format!("- {}/s", theme::format_number_f64(eff_ps)),
+                11.0,
+                theme::TEXT_SECONDARY,
+            )),
     );
 
     // Overheal
     col = col.child(txt(
-        format!(
-            "{} overheal ({oh_pct:.1}%)",
-            theme::format_number(oh)
-        ),
+        format!("{} overheal ({oh_pct:.1}%)", theme::format_number(oh)),
         11.0,
         theme::TEXT_SECONDARY,
     ));
@@ -648,9 +672,18 @@ pub(super) fn format_encounter_time(seconds: f64) -> String {
 /// Build a clickable legend toggle button.
 ///
 /// Active: full-color dot + white text. Inactive: dimmed dot + muted text.
-pub(super) fn legend_toggle(color: Color, label: &str, active: bool, kind: TimelineSeriesKind) -> El {
+pub(super) fn legend_toggle(
+    color: Color,
+    label: &str,
+    active: bool,
+    kind: TimelineSeriesKind,
+) -> El {
     let dot_color = if active { color } else { color.alpha(0.25) };
-    let text_color = if active { Color::WHITE } else { theme::TEXT_MUTED };
+    let text_color = if active {
+        Color::WHITE
+    } else {
+        theme::TEXT_MUTED
+    };
 
     let mut btn = row()
         .gap(4.0)
@@ -1052,10 +1085,9 @@ fn format_log_entry(entry: &LogEntry) -> (Color, String) {
             rgb8(180, 140, 255),
             format!("{player} gains {aura} ({stacks})"),
         ),
-        LogEntry::AuraFade { player, aura, .. } => (
-            rgb8(140, 100, 200),
-            format!("{aura} fades from {player}"),
-        ),
+        LogEntry::AuraFade { player, aura, .. } => {
+            (rgb8(140, 100, 200), format!("{aura} fades from {player}"))
+        }
     }
 }
 
@@ -1101,7 +1133,11 @@ fn build_death_windows<'a>(
 
 /// Create an empty-state text element.
 pub(super) fn empty_state(msg: &str) -> El {
-    row().w_full().padding(30.0).justify_center().child(txt(msg, 13.0, theme::TEXT_MUTED))
+    row()
+        .w_full()
+        .padding(30.0)
+        .justify_center()
+        .child(txt(msg, 13.0, theme::TEXT_MUTED))
 }
 
 /// Dropdown over a small enum: shows `Display` labels, sends `msg(choice)` when one is picked.
@@ -1114,19 +1150,24 @@ pub(super) fn enum_dropdown<T: std::fmt::Display + Copy + 'static>(
 ) -> El {
     let labels: Vec<String> = choices.iter().map(ToString::to_string).collect();
     let choices = choices.to_vec();
-    ui::dropdown(key, &labels, Some(&current.to_string()), width, move |s, v, tx| {
-        if let Some(&c) = choices.iter().find(|c| c.to_string() == v) {
-            s.update(crate::Message::Viewer(msg(c)), tx);
-        }
-    })
+    ui::dropdown(
+        key,
+        &labels,
+        Some(&current.to_string()),
+        width,
+        move |s, v, tx| {
+            if let Some(&c) = choices.iter().find(|c| c.to_string() == v) {
+                s.update(crate::Message::Viewer(msg(c)), tx);
+            }
+        },
+    )
 }
 
 /// Panel header: picker on the left, summary text beside it.
 pub(super) fn picker_header(picker: El, summary: impl Into<String>) -> El {
-    row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(picker)
-        .child(txt(summary, 12.0, theme::TEXT_SECONDARY))
+    row().w_full().gap(8.0).center_y().child(picker).child(txt(
+        summary,
+        12.0,
+        theme::TEXT_SECONDARY,
+    ))
 }

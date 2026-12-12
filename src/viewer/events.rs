@@ -19,7 +19,10 @@ impl ViewerState {
             Some(&self.event_player_filter),
             240.0,
             |s: &mut App, name, tx| {
-                s.update(Message::Viewer(ViewerMessage::SetEventPlayerFilter(name)), tx);
+                s.update(
+                    Message::Viewer(ViewerMessage::SetEventPlayerFilter(name)),
+                    tx,
+                );
             },
         );
 
@@ -152,10 +155,9 @@ impl ViewerState {
                 format!("{player} gains {aura} ({stacks})"),
                 rgb8(180, 140, 255),
             ),
-            LogEntry::AuraFade { player, aura, .. } => (
-                format!("{aura} fades from {player}"),
-                rgb8(140, 100, 200),
-            ),
+            LogEntry::AuraFade { player, aura, .. } => {
+                (format!("{aura} fades from {player}"), rgb8(140, 100, 200))
+            }
         };
 
         row()

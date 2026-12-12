@@ -973,32 +973,6 @@ impl ViewerState {
         info_parts
     }
 
-    // ── Meter Bar Components ────────────────────────────────────────────
-
-    /// Meter bar with custom detail text (for avoidance breakdown).
-    #[allow(clippy::too_many_arguments, clippy::unused_self)]
-    pub(super) fn meter_bar_row_with_detail_text(
-        &self,
-        rank: usize,
-        name: &str,
-        class: &str,
-        detail_text: &str,
-        percent: f64,
-        bar_color: Color,
-        on_click: Option<(String, DetailType)>,
-    ) -> El {
-        build_meter_row(
-            rank,
-            name,
-            class,
-            detail_text,
-            "",
-            percent,
-            bar_color,
-            on_click,
-        )
-    }
-
     fn view_death_detail(&self, player: &str) -> El {
         let deaths: Vec<&DeathEvent> = self
             .log_data

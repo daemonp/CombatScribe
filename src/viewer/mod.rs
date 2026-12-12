@@ -54,13 +54,6 @@ pub(super) fn on(msg: ViewerMessage) -> impl Fn(&mut App, &mut Tx) + 'static {
     crate::send(Message::Viewer(msg))
 }
 
-/// Run `f` on the viewer state (if a log is being viewed), e.g. from a pointer handler.
-pub(super) fn with_viewer(app: &mut App, f: impl FnOnce(&mut ViewerState)) {
-    if let Some(vs) = app.viewer_mut() {
-        f(vs);
-    }
-}
-
 // ── State ───────────────────────────────────────────────────────────────────
 
 #[allow(clippy::struct_excessive_bools)] // UI state — toggle flags are independent user preferences
@@ -771,7 +764,13 @@ impl ViewerState {
             .child(self.view_header())
             .child(self.view_controls())
             .child(self.view_tab_bar())
-            .child(col().w_full().grow(1.0).min_h(0.0).child(content.grow(1.0).min_h(0.0)))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(content.grow(1.0).min_h(0.0)),
+            )
     }
 
     // ── Header ──────────────────────────────────────────────────────────
@@ -812,7 +811,10 @@ impl ViewerState {
             .unwrap_or("Combat Log");
         let zone = crate::parser::format_zone_name(zone_raw);
 
-        let mut right_row = row().gap(8.0).center_y().child(txt(zone, 20.0, Color::WHITE));
+        let mut right_row = row()
+            .gap(8.0)
+            .center_y()
+            .child(txt(zone, 20.0, Color::WHITE));
 
         // Raid size badge
         let player_count = self.log_data.combatants.len();
@@ -823,8 +825,11 @@ impl ViewerState {
                 theme::TEXT_MUTED,
             ));
         } else if player_count > 0 {
-            right_row =
-                right_row.child(txt(format!("{player_count} players"), 12.0, theme::TEXT_MUTED));
+            right_row = right_row.child(txt(
+                format!("{player_count} players"),
+                12.0,
+                theme::TEXT_MUTED,
+            ));
         }
 
         // Boss kill count (unique bosses, not total encounters)
@@ -835,7 +840,11 @@ impl ViewerState {
             .map(|e| &e.name)
             .collect::<HashSet<_>>()
             .len();
-        let total_unique_count = bosses.clone().map(|e| &e.name).collect::<HashSet<_>>().len();
+        let total_unique_count = bosses
+            .clone()
+            .map(|e| &e.name)
+            .collect::<HashSet<_>>()
+            .len();
         // Count wipe attempts separately
         let wipe_count = bosses.filter(|e| !e.is_kill).count();
 
@@ -855,9 +864,13 @@ impl ViewerState {
         } else {
             "Save current view as default\n\nYour damage, healing, and tab preferences\nwill be restored when opening future logs."
         };
-        let eye_btn = ui::ghost(txt("\u{1F441}", 14.0, theme::white(eye_opacity)).px(10.0).py(5.0))
-            .label("Save view")
-            .on_press(on(ViewerMessage::SaveViewPrefs));
+        let eye_btn = ui::ghost(
+            txt("\u{1F441}", 14.0, theme::white(eye_opacity))
+                .px(10.0)
+                .py(5.0),
+        )
+        .label("Save view")
+        .on_press(on(ViewerMessage::SaveViewPrefs));
         right_row = right_row.child(ui::tooltip_text("save-view", eye_btn, save_tooltip));
 
         right_row = right_row.child(crate::quit_button());

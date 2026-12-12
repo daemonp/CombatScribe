@@ -64,7 +64,12 @@ pub const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Color {
 
 /// White at the given alpha.
 pub const fn white(a: f32) -> Color {
-    Color { r: 1.0, g: 1.0, b: 1.0, a }
+    Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a,
+    }
 }
 
 // ── Class Colors ────────────────────────────────────────────────────────────
@@ -127,11 +132,11 @@ pub fn class_icon(class: &str) -> Pixels {
 pub fn quality_color(quality: crate::log_data::ItemQuality) -> Color {
     use crate::log_data::ItemQuality;
     match quality {
-        ItemQuality::Poor => rgb8(157, 157, 157), // #9D9D9D
-        ItemQuality::Common => rgb8(255, 255, 255), // #FFFFFF
-        ItemQuality::Uncommon => rgb8(30, 255, 0), // #1EFF00
-        ItemQuality::Rare => rgb8(0, 112, 221),   // #0070DD
-        ItemQuality::Epic => rgb8(163, 53, 238),  // #A335EE
+        ItemQuality::Poor => rgb8(157, 157, 157),    // #9D9D9D
+        ItemQuality::Common => rgb8(255, 255, 255),  // #FFFFFF
+        ItemQuality::Uncommon => rgb8(30, 255, 0),   // #1EFF00
+        ItemQuality::Rare => rgb8(0, 112, 221),      // #0070DD
+        ItemQuality::Epic => rgb8(163, 53, 238),     // #A335EE
         ItemQuality::Legendary => rgb8(255, 128, 0), // #FF8000
     }
 }
@@ -204,7 +209,7 @@ pub const TIMELINE_ALIVE: Color = srgba(0.4, 0.6, 0.9, 1.0);
 pub const AURA_COLORS: [Color; 6] = [
     srgba(0.71, 0.55, 1.0, 1.0), // lavender
     srgba(1.0, 0.55, 0.55, 1.0), // soft red
-    srgba(0.55, 0.9, 1.0, 1.0), // cyan
+    srgba(0.55, 0.9, 1.0, 1.0),  // cyan
     srgba(1.0, 0.82, 0.35, 1.0), // gold
     srgba(0.55, 1.0, 0.65, 1.0), // mint green
     srgba(1.0, 0.55, 0.82, 1.0), // pink
@@ -217,7 +222,7 @@ pub const TIMELINE_CONSUME: Color = srgba(0.863, 0.706, 0.314, 1.0);
 /// Cycles through these for different tracked categories.
 pub const CONSUME_COLORS: [Color; 6] = [
     srgba(1.0, 0.82, 0.35, 1.0), // gold
-    srgba(0.55, 0.9, 1.0, 1.0), // cyan
+    srgba(0.55, 0.9, 1.0, 1.0),  // cyan
     srgba(1.0, 0.55, 0.55, 1.0), // soft red
     srgba(0.55, 1.0, 0.65, 1.0), // mint green
     srgba(0.71, 0.55, 1.0, 1.0), // lavender
@@ -284,7 +289,12 @@ mod tests {
         for v in [0u8, 1, 10, 37, 90, 128, 200, 254, 255] {
             let ours = rgb8(v, v, v);
             let rune = Color::srgb_u8(v, v, v);
-            assert!((ours.r - rune.r).abs() < 1e-4, "{v}: {} vs {}", ours.r, rune.r);
+            assert!(
+                (ours.r - rune.r).abs() < 1e-4,
+                "{v}: {} vs {}",
+                ours.r,
+                rune.r
+            );
         }
     }
 }

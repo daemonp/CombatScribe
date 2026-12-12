@@ -66,12 +66,21 @@ fn main() {
         None
     };
     // Everything else goes to Rune (its headless `--snap`/`--tree` tooling in debug builds).
-    let rune_args: Vec<String> = args.iter().skip(1 + usize::from(initial_file.is_some())).cloned().collect();
+    let rune_args: Vec<String> = args
+        .iter()
+        .skip(1 + usize::from(initial_file.is_some()))
+        .cloned()
+        .collect();
 
     let spec = AppSpec {
         on_key: Some(App::on_key),
         min_size: Some((800.0, 500.0)),
-        ..AppSpec::new("WoW Log Viewer", (1200.0, 800.0), App::new_unbound, App::view)
+        ..AppSpec::new(
+            "WoW Log Viewer",
+            (1200.0, 800.0),
+            App::new_unbound,
+            App::view,
+        )
     };
     let app = rune::App::new(spec).args(rune_args);
     let handle = app.handle();
@@ -597,7 +606,12 @@ impl App {
         } else {
             ui::header_button("Load File").opacity(0.5)
         };
-        let mut header = row().w_full().gap(8.0).center_y().child(load).child(ui::fill());
+        let mut header = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(load)
+            .child(ui::fill());
         if enabled {
             header = header.child(quit_button());
         }
@@ -623,7 +637,11 @@ impl App {
             .gap(8.0)
             .items_center()
             .child(txt("CombatScribe", 32.0, Color::WHITE))
-            .child(txt("WoW Vanilla Combat Log Viewer", 14.0, theme::TEXT_SECONDARY))
+            .child(txt(
+                "WoW Vanilla Combat Log Viewer",
+                14.0,
+                theme::TEXT_SECONDARY,
+            ))
             .child(
                 el().py(20.0).child(
                     ui::primary_button("Load Combat Log", 16.0)
@@ -633,7 +651,11 @@ impl App {
                         .on_press(send(Message::OpenFile)),
                 ),
             )
-            .child(txt("Supports WoWCombatLog.txt and .zip files", 12.0, theme::TEXT_MUTED));
+            .child(txt(
+                "Supports WoWCombatLog.txt and .zip files",
+                12.0,
+                theme::TEXT_MUTED,
+            ));
         Self::screen(true, welcome)
     }
 
@@ -699,8 +721,12 @@ impl App {
         let dismiss_btn = ui::ghost(txt("Dismiss", 11.0, theme::TEXT_SECONDARY).px(10.0).py(4.0))
             .on_press(send(Message::DismissUpdate));
 
-        let skip_btn = ui::ghost(txt("Skip this version", 11.0, theme::TEXT_MUTED).px(10.0).py(4.0))
-            .on_press(send(Message::DismissUpdateForever));
+        let skip_btn = ui::ghost(
+            txt("Skip this version", 11.0, theme::TEXT_MUTED)
+                .px(10.0)
+                .py(4.0),
+        )
+        .on_press(send(Message::DismissUpdateForever));
 
         row()
             .w_full()
@@ -874,10 +900,12 @@ impl App {
                     ));
                 }
                 if info.zipped {
-                    details = details.child(txt("ZIP archive created", 11.0, theme::TEXT_SECONDARY));
+                    details =
+                        details.child(txt("ZIP archive created", 11.0, theme::TEXT_SECONDARY));
                 }
                 if info.zeroed {
-                    details = details.child(txt("Original log file cleared", 11.0, srgb(1.0, 0.6, 0.2)));
+                    details =
+                        details.child(txt("Original log file cleared", 11.0, srgb(1.0, 0.6, 0.2)));
                 }
                 col().gap(12.0).child(details).child(done_button())
             }
@@ -901,7 +929,8 @@ impl App {
                     details = details.child(txt(f.clone(), 11.0, theme::TEXT_SECONDARY));
                 }
                 if info.zeroed {
-                    details = details.child(txt("Original log file cleared", 11.0, srgb(1.0, 0.6, 0.2)));
+                    details =
+                        details.child(txt("Original log file cleared", 11.0, srgb(1.0, 0.6, 0.2)));
                 }
                 col().gap(12.0).child(details).child(done_button())
             }
@@ -944,6 +973,10 @@ fn done_button() -> El {
 fn export_failed(e: &str) -> El {
     col()
         .gap(12.0)
-        .child(txt(format!("Export failed: {e}"), 13.0, srgb(1.0, 0.3, 0.3)))
+        .child(txt(
+            format!("Export failed: {e}"),
+            13.0,
+            srgb(1.0, 0.3, 0.3),
+        ))
         .child(action_row("Retry"))
 }

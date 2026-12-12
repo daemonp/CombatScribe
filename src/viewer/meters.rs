@@ -236,10 +236,12 @@ impl ViewerState {
                 .child(ui::class_icon(&class_str, 22.0))
                 .child(make_stacked_bar(inner, main_pct, stacked_pct, class_color));
 
-            let clickable = ui::ghost(full_row).w_full().on_press(on(ViewerMessage::ShowDetail(
-                player_name.clone(),
-                DetailType::Healing,
-            )));
+            let clickable = ui::ghost(full_row)
+                .w_full()
+                .on_press(on(ViewerMessage::ShowDetail(
+                    player_name.clone(),
+                    DetailType::Healing,
+                )));
 
             // Wrap in tooltip with healing stats summary
             let row_with_tooltip = if let Some(ps) = stats.get(player_name.as_str()) {
@@ -603,12 +605,26 @@ const PICKER_W: f32 = 200.0;
 
 /// One half of a side-by-side tab: header, divider, then the meter rows.
 fn meter_panel(header: El, rows: El) -> El {
-    ui::panel(col().w_full().gap(8.0).child(header).child(ui::divider()).child(rows))
-        .grow(1.0)
-        .min_w(0.0)
+    ui::panel(
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(header)
+            .child(ui::divider())
+            .child(rows),
+    )
+    .grow(1.0)
+    .min_w(0.0)
 }
 
 /// Two equal-width panels in one scroll view.
 fn side_by_side(left: El, right: El) -> El {
-    ui::scroll(row().w_full().gap(12.0).items_start().child(left).child(right))
+    ui::scroll(
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(left)
+            .child(right),
+    )
 }

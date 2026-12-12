@@ -57,17 +57,16 @@ fn tip_shown(key: &str) -> bool {
 
 /// Text at `size` points in `color` (regular weight).
 pub fn txt(content: impl Into<String>, size: f32, color: Color) -> El {
-    text(content.into()).font(TextStyle::new(size, 400.0)).color(color)
+    text(content.into())
+        .font(TextStyle::new(size, 400.0))
+        .color(color)
 }
 
 /// Semibold text.
 pub fn bold(content: impl Into<String>, size: f32, color: Color) -> El {
-    text(content.into()).font(TextStyle::new(size, 600.0)).color(color)
-}
-
-/// Monospace text.
-pub fn mono(content: impl Into<String>, size: f32, color: Color) -> El {
-    text(content.into()).font(TextStyle::new(size, 400.0).mono()).color(color)
+    text(content.into())
+        .font(TextStyle::new(size, 600.0))
+        .color(color)
 }
 
 // ── Layout ──────────────────────────────────────────────────────────────────
@@ -100,12 +99,12 @@ pub fn panel(content: El) -> El {
 
 /// A scroll viewport filling the remaining height of its column.
 pub fn scroll(content: El) -> El {
-    col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content)
-}
-
-/// Centered message (iced `center(text(..))`).
-pub fn centered(content: El) -> El {
-    col().w_full().h_full().center().child(content)
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(content)
 }
 
 /// Class icon at `size` points.
@@ -123,7 +122,12 @@ pub fn icon(pixels: &Pixels, size: f32) -> El {
 /// Bare clickable container: pointer cursor, rounded, transparent with a faint hover
 /// (iced `transparent_button_style`).
 pub fn ghost(content: El) -> El {
-    row().center_y().radius(4.0).cursor(Cursor::Pointer).hover_fill(white(0.06)).child(content)
+    row()
+        .center_y()
+        .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .hover_fill(white(0.06))
+        .child(content)
 }
 
 /// Header action button (iced `header_action_button_style`).
@@ -174,8 +178,17 @@ pub fn spinner(size: f32) -> El {
 
 /// Toggle-style chip: highlighted when `active` (tab bar, mode switches).
 pub fn chip(label: &str, size: f32, active: bool, accent: Color) -> El {
-    let ink = if active { Color::WHITE } else { theme::TEXT_SECONDARY };
-    let base = row().center_y().px(12.0).py(5.0).radius(6.0).cursor(Cursor::Pointer);
+    let ink = if active {
+        Color::WHITE
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let base = row()
+        .center_y()
+        .px(12.0)
+        .py(5.0)
+        .radius(6.0)
+        .cursor(Cursor::Pointer);
     let base = if active {
         base.fill(accent.alpha(0.18)).border(1.0, accent.alpha(0.4))
     } else {
@@ -203,6 +216,7 @@ pub fn dropdown(
         .open(open)
         .width(width)
         .appearance(rune_kit_core::SelectAppearance::Field)
+        .placement(Placement::BottomStart)
         .on_toggle(move |s: &mut App| {
             s.open_select = if s.open_select.as_deref() == Some(owned.as_str()) {
                 None
