@@ -1102,3 +1102,30 @@ fn build_death_windows<'a>(
 pub(super) fn empty_state(msg: &str) -> El {
     row().w_full().padding(30.0).justify_center().child(txt(msg, 13.0, theme::TEXT_MUTED))
 }
+
+/// Dropdown over a small enum: shows `Display` labels, sends `msg(choice)` when one is picked.
+pub(super) fn enum_dropdown<T: std::fmt::Display + Copy + 'static>(
+    key: &str,
+    choices: &[T],
+    current: T,
+    width: f32,
+    msg: fn(T) -> ViewerMessage,
+) -> El {
+    let labels: Vec<String> = choices.iter().map(ToString::to_string).collect();
+    let choices = choices.to_vec();
+    ui::dropdown(key, &labels, Some(&current.to_string()), width, move |s, v, tx| {
+        if let Some(&c) = choices.iter().find(|c| c.to_string() == v) {
+            s.update(crate::Message::Viewer(msg(c)), tx);
+        }
+    })
+}
+
+/// Panel header: picker on the left, summary text beside it.
+pub(super) fn picker_header(picker: El, summary: impl Into<String>) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(picker)
+        .child(txt(summary, 12.0, theme::TEXT_SECONDARY))
+}
