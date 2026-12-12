@@ -710,28 +710,49 @@ pub(super) fn legend_toggle(
 
 // ── Event Log Functions ─────────────────────────────────────────────────────
 
-/// Build the encounter event log for the timeline tab.
+/// One line of the timeline event log, computed once per filter change (see
+/// `ViewerState::log_rows`) and rendered only while scrolled into view.
+#[derive(Debug)]
+pub(super) enum LogRow {
+    /// Death Log mode: "Player — died at M:SS" above that death's window.
+    DeathHeader(String),
+    /// Gap between two death windows.
+    Spacer,
+    Event {
+        /// Seconds into the selection, for highlighting and chart click-to-jump.
+        second: usize,
+        time: String,
+        label: String,
+        color: Color,
+    },
+    Truncated(usize),
+}
+
+impl LogRow {
+    pub(super) fn second(&self) -> Option<usize> {
+        match self {
+            Self::Event { second, .. } => Some(*second),
+            _ => None,
+        }
+    }
+}
+
+/// The encounter event log's rows for the timeline tab and its Copy button.
 ///
 /// Supports three modes:
 /// - `AllEvents`: every entry matching type filters
 /// - `KeyEvents`: deaths, big hits, dispels, interrupts, resurrects only
 /// - `DeathLog`: for each player death, all events involving that player
 ///   in the configurable window before death
-#[allow(clippy::too_many_lines)] // Event log builder — single pass with mode dispatch
-#[allow(clippy::too_many_arguments)] // Will be refactored into a struct in future
-pub(super) fn build_timeline_event_log(
+pub(super) fn timeline_log_rows(
     log_data: &LogData,
     filter: &EncounterFilter,
     type_filter: &EventLogTypeFilter,
     mode: EventLogMode,
     player_filter: Option<&str>,
-    clicked_second: Option<usize>,
     death_window_secs: f64,
-) -> El {
+) -> Vec<LogRow> {
     let encounters = log_data.selected_encounters(filter);
-    if encounters.is_empty() {
-        return empty_state("No encounter selected");
-    }
 
     // For Death Log mode, pre-compute death windows
     let death_windows: Vec<(f64, f64, &str)> = if mode == EventLogMode::DeathLog {
@@ -740,43 +761,14 @@ pub(super) fn build_timeline_event_log(
         Vec::new()
     };
 
-    let mut col = col().w_full().gap(1.0);
-
-    // Header
-    #[allow(clippy::cast_possible_truncation)] // window seconds always ≤ 30
-    let header_text = match mode {
-        EventLogMode::AllEvents => "Event Log — click chart to jump".to_string(),
-        EventLogMode::KeyEvents => "Key Events — deaths, big hits, dispels, interrupts".to_string(),
-        EventLogMode::DeathLog => {
-            format!(
-                "Death Log — {}s before each death",
-                death_window_secs as u32
-            )
-        }
-    };
-    col = col.child(
-        row()
-            .gap(8.0)
-            .child(txt("Time", 10.0, theme::TEXT_MUTED).w(50.0))
-            .child(txt(header_text, 11.0, theme::TEXT_SECONDARY)),
-    );
-    col = col.child(ui::divider());
-
-    // Per-second scroll targets for chart clicks (see `with_markers`); seconds after the last
-    // shown event go on a trailing element, so a click past the end lands at the bottom.
-    let mut next_marker: usize = 0;
-    let total_secs = encounters.iter().map(|e| e.duration).sum::<f64>().ceil() as usize;
-
+    let mut rows = Vec::new();
     let mut offset_base: f64 = 0.0;
-    let mut row_count: usize = 0;
+    let mut event_count: usize = 0;
     let max_rows = 5000;
-
-    // For Death Log mode, insert separator headers before each death window
     let mut last_death_label: Option<String> = None;
 
     for enc in &encounters {
         let enc_start = enc.start;
-        let enc_duration = enc.duration;
 
         for entry in &log_data.entries {
             let ts = entry.timestamp();
@@ -785,7 +777,6 @@ pub(super) fn build_timeline_event_log(
             }
 
             let relative = ts - enc_start + offset_base;
-            let second = relative.floor() as usize;
 
             // ── Type filter ────────────────────────────────────────────
             if !type_filter.accepts(entry) {
@@ -820,42 +811,28 @@ pub(super) fn build_timeline_event_log(
                             && (entry.source() == *player
                                 || entry.target().is_some_and(|t| t == *player))
                     });
-                    if let Some((_, end_ts, dead_player)) = in_window {
-                        current_death_ts = Some(*end_ts);
-                        // Insert a death header separator when entering a new window
-                        let death_label = format!(
-                            "{} — died at {}",
-                            dead_player,
-                            format_encounter_time(*end_ts - enc_start + offset_base)
-                        );
-                        if last_death_label.as_deref() != Some(&death_label) {
-                            if last_death_label.is_some() {
-                                col = col.child(ui::space(0.0, 6.0));
-                            }
-                            col = col.child(
-                                row()
-                                    .w_full()
-                                    .px(8.0)
-                                    .py(4.0)
-                                    .radius(3.0)
-                                    .fill(rgba8(255, 50, 50, 0.08))
-                                    .child(txt(death_label.clone(), 11.0, theme::TIMELINE_DEATH)),
-                            );
-                            last_death_label = Some(death_label);
-                        }
-                    } else {
+                    let Some((_, end_ts, dead_player)) = in_window else {
                         continue;
+                    };
+                    current_death_ts = Some(*end_ts);
+                    // Insert a death header when entering a new window
+                    let death_label = format!(
+                        "{} — died at {}",
+                        dead_player,
+                        format_encounter_time(*end_ts - enc_start + offset_base)
+                    );
+                    if last_death_label.as_deref() != Some(&death_label) {
+                        if last_death_label.is_some() {
+                            rows.push(LogRow::Spacer);
+                        }
+                        rows.push(LogRow::DeathHeader(death_label.clone()));
+                        last_death_label = Some(death_label);
                     }
                 }
             }
 
-            // ── Render row ─────────────────────────────────────────────
-            let (color, label) = format_log_entry(entry);
-
-            let is_highlighted = clicked_second.is_some_and(|cs| second == cs);
-
             // In Death Log mode, show time relative to death (e.g. "-8.2s", "0.0s")
-            let time_str = if let Some(death_ts) = current_death_ts {
+            let time = if let Some(death_ts) = current_death_ts {
                 let delta = ts - death_ts;
                 if delta.abs() < 0.05 {
                     " 0.0s".to_string()
@@ -865,168 +842,100 @@ pub(super) fn build_timeline_event_log(
             } else {
                 format_encounter_time(relative)
             };
+            let (color, label) = format_log_entry(entry);
+            rows.push(LogRow::Event {
+                second: relative.floor() as usize,
+                time,
+                label,
+                color,
+            });
+            event_count += 1;
+            if event_count >= max_rows {
+                rows.push(LogRow::Truncated(max_rows));
+                return rows;
+            }
+        }
 
+        offset_base += enc.duration;
+    }
+    rows
+}
+
+/// Column header above the event log.
+pub(super) fn timeline_log_header(mode: EventLogMode, death_window_secs: f64) -> El {
+    #[allow(clippy::cast_possible_truncation)] // window seconds always ≤ 30
+    let header_text = match mode {
+        EventLogMode::AllEvents => "Event Log — click chart to jump".to_string(),
+        EventLogMode::KeyEvents => "Key Events — deaths, big hits, dispels, interrupts".to_string(),
+        EventLogMode::DeathLog => {
+            format!(
+                "Death Log — {}s before each death",
+                death_window_secs as u32
+            )
+        }
+    };
+    col()
+        .w_full()
+        .gap(1.0)
+        .child(
+            row()
+                .gap(8.0)
+                .child(txt("Time", 10.0, theme::TEXT_MUTED).w(50.0))
+                .child(txt(header_text, 11.0, theme::TEXT_SECONDARY)),
+        )
+        .child(ui::divider())
+}
+
+/// One rendered event-log row; the row at `clicked_second` is highlighted.
+pub(super) fn timeline_log_row(row_data: &LogRow, clicked_second: Option<usize>) -> El {
+    match row_data {
+        LogRow::DeathHeader(label) => row()
+            .w_full()
+            .px(8.0)
+            .py(4.0)
+            .mb(1.0)
+            .radius(3.0)
+            .fill(rgba8(255, 50, 50, 0.08))
+            .child(txt(label.clone(), 11.0, theme::TIMELINE_DEATH)),
+        LogRow::Spacer => ui::space(0.0, 7.0),
+        LogRow::Event {
+            second,
+            time,
+            label,
+            color,
+        } => {
             let mut event_row = row()
                 .w_full()
                 .gap(6.0)
                 .px(4.0)
                 .py(1.0)
-                .child(txt(time_str, 10.0, theme::TEXT_MUTED).w(50.0))
-                .child(txt(label, 10.0, color).shrink());
-            if is_highlighted {
+                .mb(1.0)
+                .child(txt(time.clone(), 10.0, theme::TEXT_MUTED).w(50.0))
+                .child(txt(label.clone(), 10.0, *color).shrink());
+            if clicked_second == Some(*second) {
                 event_row = event_row.fill(rgba8(100, 180, 255, 0.15));
             }
-
-            col = col.child(with_markers(event_row, &mut next_marker, second));
-            row_count += 1;
-            if row_count >= max_rows {
-                col = col.child(with_markers(
-                    txt(
-                        format!("... truncated at {max_rows} events"),
-                        10.0,
-                        theme::TEXT_MUTED,
-                    ),
-                    &mut next_marker,
-                    total_secs,
-                ));
-                return col;
-            }
+            event_row
         }
-
-        offset_base += enc_duration;
+        LogRow::Truncated(max) => txt(
+            format!("... truncated at {max} events"),
+            10.0,
+            theme::TEXT_MUTED,
+        ),
     }
-
-    if row_count == 0 {
-        col = col.child(empty_state("No events matching filters"));
-    }
-
-    col.child(with_markers(el(), &mut next_marker, total_secs))
 }
 
-/// Attach the scroll-target markers for seconds `next..=upto` to `row`. They are absolutely
-/// positioned, so they take no space (no list gap) and scroll to the row's top.
-fn with_markers(mut row: El, next: &mut usize, upto: usize) -> El {
-    while *next <= upto {
-        row = row.child(
-            el().key(super::timeline_log_marker_key(*next))
-                .absolute(0.0, 0.0),
-        );
-        *next += 1;
-    }
-    row
-}
-
-/// Build the event log as plain text for clipboard copy.
-///
-/// Mirrors the filtering logic of `build_timeline_event_log` but produces a
-/// newline-separated string instead of UI elements.
-pub(super) fn build_timeline_event_log_text(
-    log_data: &LogData,
-    filter: &EncounterFilter,
-    type_filter: &EventLogTypeFilter,
-    mode: EventLogMode,
-    player_filter: Option<&str>,
-    death_window_secs: f64,
-) -> String {
-    let encounters = log_data.selected_encounters(filter);
-    if encounters.is_empty() {
-        return String::new();
-    }
-
-    let death_windows: Vec<(f64, f64, &str)> = if mode == EventLogMode::DeathLog {
-        build_death_windows(log_data, &encounters, death_window_secs)
-    } else {
-        Vec::new()
-    };
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut offset_base: f64 = 0.0;
-    let mut row_count: usize = 0;
-    let max_rows = 5000;
-    let mut last_death_label: Option<String> = None;
-
-    for enc in &encounters {
-        let enc_start = enc.start;
-        let enc_duration = enc.duration;
-
-        for entry in &log_data.entries {
-            let ts = entry.timestamp();
-            if ts < enc_start || ts > enc.end {
-                continue;
-            }
-
-            let relative = ts - enc_start + offset_base;
-
-            if !type_filter.accepts(entry) {
-                continue;
-            }
-
-            if let Some(player) = player_filter {
-                let involves_player =
-                    entry.source() == player || entry.target().is_some_and(|t| t == player);
-                if !involves_player {
-                    continue;
-                }
-            }
-
-            let mut current_death_ts: Option<f64> = None;
-            match mode {
-                EventLogMode::AllEvents => {}
-                EventLogMode::KeyEvents => {
-                    if !is_key_event(entry, &log_data.combatants) {
-                        continue;
-                    }
-                }
-                EventLogMode::DeathLog => {
-                    let in_window = death_windows.iter().find(|(start, end, player)| {
-                        ts >= *start
-                            && ts <= *end
-                            && (entry.source() == *player
-                                || entry.target().is_some_and(|t| t == *player))
-                    });
-                    if let Some((_, end_ts, dead_player)) = in_window {
-                        current_death_ts = Some(*end_ts);
-                        let death_label = format!(
-                            "{} — died at {}",
-                            dead_player,
-                            format_encounter_time(*end_ts - enc_start + offset_base)
-                        );
-                        if last_death_label.as_deref() != Some(&death_label) {
-                            if last_death_label.is_some() {
-                                lines.push(String::new());
-                            }
-                            lines.push(format!("--- {death_label} ---"));
-                            last_death_label = Some(death_label);
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-            }
-
-            // In Death Log mode, show time relative to death (e.g. "-8.2s", "0.0s")
-            let time_str = if let Some(death_ts) = current_death_ts {
-                let delta = ts - death_ts;
-                if delta.abs() < 0.05 {
-                    " 0.0s".to_string()
-                } else {
-                    format!("{delta:+.1}s")
-                }
-            } else {
-                format_encounter_time(relative)
-            };
-            let (_color, label) = format_log_entry(entry);
-            lines.push(format!("{time_str}  {label}"));
-            row_count += 1;
-            if row_count >= max_rows {
-                lines.push(format!("... truncated at {max_rows} events"));
-                break;
-            }
-        }
-
-        offset_base += enc_duration;
-    }
-
+/// The event log as plain text for the Copy button: the same rows the tab shows.
+pub(super) fn timeline_log_text(rows: &[LogRow]) -> String {
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| match r {
+            LogRow::DeathHeader(label) => format!("--- {label} ---"),
+            LogRow::Spacer => String::new(),
+            LogRow::Event { time, label, .. } => format!("{time}  {label}"),
+            LogRow::Truncated(max) => format!("... truncated at {max} events"),
+        })
+        .collect();
     lines.join("\n")
 }
 

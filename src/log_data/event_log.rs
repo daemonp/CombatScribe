@@ -5,7 +5,7 @@ use super::types::LogEntry;
 // ── Event Log Facets ────────────────────────────────────────────────────────
 
 /// Which preset view mode the event log is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum EventLogMode {
     /// Show all events matching the type toggles.
     #[default]
@@ -27,7 +27,7 @@ impl std::fmt::Display for EventLogMode {
 }
 
 /// Selectable lookback window for Death Log mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum DeathLogWindow {
     #[default]
     Seconds10,
@@ -68,7 +68,7 @@ impl std::fmt::Display for DeathLogWindow {
 }
 
 /// Which event types are visible in the event log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 #[allow(clippy::struct_excessive_bools)] // One bool per event type — clearest representation
 pub struct EventLogTypeFilter {
     pub show_damage: bool,

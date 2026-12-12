@@ -195,6 +195,14 @@ impl App {
     }
 
     /// The viewer state, when a log is being viewed.
+    pub fn viewer(&self) -> Option<&viewer::ViewerState> {
+        match &self.state {
+            AppState::Viewing(vs) => Some(vs),
+            _ => None,
+        }
+    }
+
+    /// The viewer state, when a log is being viewed.
     pub fn viewer_mut(&mut self) -> Option<&mut viewer::ViewerState> {
         match &mut self.state {
             AppState::Viewing(vs) => Some(vs),

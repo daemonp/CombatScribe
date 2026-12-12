@@ -558,7 +558,7 @@ impl ItemQuality {
 
 // ── Encounter Filter ────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EncounterFilter {
     All,
     AllKills,

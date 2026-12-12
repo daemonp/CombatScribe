@@ -1,6 +1,6 @@
 //! Timeline tab rendering: DPS/DTPS/HPS charts, aura lanes, and event log filters.
 
-use rune::{Cursor, ScrollSpec, TextStyle, text_input};
+use rune::{Cursor, GrowthSpec, ScrollSpec, TextStyle, text_input};
 
 use super::charts::{
     DISPEL_LANE_HEIGHT, alive_chart, aura_chart, aura_chart_height, build_aura_layout,
@@ -193,6 +193,7 @@ impl ViewerState {
 
         let chart = timeline_chart(
             td,
+            (self.log_gen, self.encounter_filter),
             vis,
             self.timeline_shared_y,
             self.timeline_hover,
@@ -343,13 +344,10 @@ impl ViewerState {
                     10.0,
                     theme::TEXT_MUTED,
                 ));
-            tracker_content = tracker_content.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .child(alive_label)
-                    .child(alive_chart(td, self.zoom_range)),
-            );
+            tracker_content =
+                tracker_content.child(col().w_full().gap(4.0).child(alive_label).child(
+                    alive_chart(td, (self.log_gen, self.encounter_filter), self.zoom_range),
+                ));
         }
 
         // Capped at 300pt and scrollable so all three stay reachable without
@@ -365,23 +363,40 @@ impl ViewerState {
         let charts_panel = ui::panel(charts_col);
 
         // ── Event log ───────────────────────────────────────────────────
-        let player_filter = if self.event_log_player.is_empty() {
-            None
+        // Rows are computed once per filter change (`log_rows`) and only the visible ones are
+        // built, so chart hover and drag don't lay out thousands of lines on every move.
+        let (version, rows) = self.log_rows();
+        let log_body = if self
+            .log_data
+            .selected_encounters(&self.encounter_filter)
+            .is_empty()
+        {
+            empty_state("No encounter selected")
+        } else if rows.is_empty() {
+            empty_state("No events matching filters")
         } else {
-            Some(self.event_log_player.as_str())
+            col()
+                .key("timeline-log-rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows_version(version)
+                .virtual_rows(
+                    rows.len(),
+                    16.0,
+                    move |_: &App, i| timeline_log_row_key(version, i).into(),
+                    |s: &App, i| {
+                        s.viewer()
+                            .and_then(|v| {
+                                v.log_rows()
+                                    .1
+                                    .get(i)
+                                    .map(|r| timeline_log_row(r, v.timeline_clicked_second))
+                            })
+                            .unwrap_or_else(rune::el)
+                    },
+                )
         };
-
-        let event_log = build_timeline_event_log(
-            &self.log_data,
-            &self.encounter_filter,
-            &self.event_log_types,
-            self.event_log_mode,
-            player_filter,
-            self.timeline_clicked_second,
-            self.death_log_window.as_secs(),
-        );
-
-        let event_scroll = ui::scroll(event_log.px(12.0).py(4.0)).key(TIMELINE_LOG_KEY);
+        let event_scroll = ui::scroll(log_body.px(12.0)).key(TIMELINE_LOG_KEY);
 
         // Fixed charts on top, filter bar, scrollable log fills remaining space
         let mut tab = col()
@@ -390,6 +405,11 @@ impl ViewerState {
             .gap(4.0)
             .child(charts_panel)
             .child(self.view_event_log_filter_bar())
+            .child(
+                timeline_log_header(self.event_log_mode, self.death_log_window.as_secs())
+                    .px(12.0)
+                    .pt(4.0),
+            )
             .child(event_scroll);
 
         // The aura picker floats ~55pt below the top of the charts (inside the panel's 12pt

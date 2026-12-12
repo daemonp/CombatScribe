@@ -173,7 +173,7 @@ pub enum TimelineSeriesKind {
 }
 
 /// Visibility toggles for each timeline data series.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 #[allow(clippy::struct_excessive_bools)] // One bool per toggleable series — clearest representation
 pub struct TimelineVisibility {
     pub show_dps: bool,

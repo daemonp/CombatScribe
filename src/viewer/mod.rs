@@ -36,7 +36,6 @@ use crate::log_data::{
 use crate::theme;
 use crate::ui::{self, txt};
 use crate::{App, Message};
-use components::build_timeline_event_log_text;
 #[allow(clippy::wildcard_imports)]
 // viewer UI — many shared component functions used throughout
 use components::*;
@@ -44,9 +43,10 @@ use components::*;
 /// Scroll viewport key for the timeline event log panel.
 pub(super) const TIMELINE_LOG_KEY: &str = "timeline-events";
 
-/// Key of the event-log marker for `second` (one per second, so a chart click can scroll there).
-pub(super) fn timeline_log_marker_key(second: usize) -> String {
-    format!("tl-at-{second}")
+/// Key of the timeline event log's `i`th row (rows are virtual: only visible ones are built).
+/// `version` is the rows' filter version, so rows never keep a key across a filter change.
+pub(super) fn timeline_log_row_key(version: u64, i: usize) -> String {
+    format!("tl{:x}-{i}", version as u32)
 }
 
 /// `on_press` handler that sends a viewer message through `App::update`.
@@ -60,6 +60,8 @@ pub(super) fn on(msg: ViewerMessage) -> impl Fn(&mut App, &mut Tx) + 'static {
 #[derive(Debug)]
 pub struct ViewerState {
     pub log_data: LogData,
+    /// Unique per parsed log, so cached (memoized) views never outlive their data.
+    pub log_gen: u64,
     pub current_tab: ViewerTab,
     pub encounter_filter: EncounterFilter,
     pub encounter_names: Vec<String>,
@@ -141,6 +143,9 @@ pub struct ViewerState {
 
     // Detail overlay
     pub detail: Option<DetailView>,
+
+    /// The timeline event log's rows for the filters they were built with (see `log_rows`).
+    log_rows_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[LogRow]>)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,8 +448,10 @@ impl ViewerState {
             (ViewerTab::Meters, DamageType::Damage, HealingType::Healing)
         };
 
+        static NEXT_LOG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             log_data,
+            log_gen: NEXT_LOG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             current_tab,
             encounter_filter: EncounterFilter::All,
             encounter_names,
@@ -483,6 +490,7 @@ impl ViewerState {
             zoom_drag_start: None,
             zoom_drag_end: None,
             zoom_range: None,
+            log_rows_cache: std::cell::RefCell::default(),
         }
     }
 
@@ -520,12 +528,54 @@ impl ViewerState {
         players.into_iter().map(|(name, _)| name).collect()
     }
 
-    /// Highlight `second` in the timeline event log and scroll it into view.
+    /// The timeline event log's rows: rebuilt only when the log or a filter changes, since
+    /// scanning every entry is far too slow to repeat on each hover or scroll frame.
+    fn log_rows(&self) -> (u64, std::rc::Rc<[LogRow]>) {
+        let player = (!self.event_log_player.is_empty()).then_some(self.event_log_player.as_str());
+        let version = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (
+                self.log_gen,
+                self.encounter_filter,
+                &self.event_log_types,
+                self.event_log_mode,
+                player,
+                self.death_log_window,
+            )
+                .hash(&mut h);
+            h.finish()
+        };
+        let mut cache = self.log_rows_cache.borrow_mut();
+        if let Some((v, rows)) = cache.as_ref()
+            && *v == version
+        {
+            return (version, rows.clone());
+        }
+        let rows: std::rc::Rc<[LogRow]> = timeline_log_rows(
+            &self.log_data,
+            &self.encounter_filter,
+            &self.event_log_types,
+            self.event_log_mode,
+            player,
+            self.death_log_window.as_secs(),
+        )
+        .into();
+        *cache = Some((version, rows.clone()));
+        (version, rows)
+    }
+
+    /// Highlight `second` in the timeline event log and scroll to its first event at or after
+    /// that second (the last row if the click is past the end).
     fn jump_log_to(&mut self, second: usize, tx: &mut Tx) {
         self.timeline_clicked_second = Some(second);
-        if self.timeline_data.duration > 0.0 {
-            // The log keys a marker per second (`timeline_log_marker_key`).
-            tx.scroll_center_in(TIMELINE_LOG_KEY, timeline_log_marker_key(second));
+        let (version, rows) = self.log_rows();
+        let target = rows
+            .iter()
+            .position(|r| r.second().is_some_and(|s| s >= second))
+            .or(rows.len().checked_sub(1));
+        if let Some(i) = target {
+            tx.scroll_center_in(TIMELINE_LOG_KEY, timeline_log_row_key(version, i));
         }
     }
 
@@ -640,22 +690,7 @@ impl ViewerState {
                 }
             }
             ViewerMessage::SetEventLogPlayer(name) => self.event_log_player = name,
-            ViewerMessage::CopyEventLog => {
-                let player_filter = if self.event_log_player.is_empty() {
-                    None
-                } else {
-                    Some(self.event_log_player.as_str())
-                };
-                let text = build_timeline_event_log_text(
-                    &self.log_data,
-                    &self.encounter_filter,
-                    &self.event_log_types,
-                    self.event_log_mode,
-                    player_filter,
-                    self.death_log_window.as_secs(),
-                );
-                tx.copy(text);
-            }
+            ViewerMessage::CopyEventLog => tx.copy(timeline_log_text(&self.log_rows().1)),
             ViewerMessage::TimelineClick(second) => self.jump_log_to(second, tx),
             ViewerMessage::ToggleAura(name) => {
                 if self.tracked_auras.contains(&name) {

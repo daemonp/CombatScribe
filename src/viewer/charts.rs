@@ -17,8 +17,8 @@ use crate::theme::{self, rgb8, rgba8, white};
 use crate::ui::txt;
 use crate::{App, Message};
 
-use super::ViewerMessage;
 use super::components::format_encounter_time;
+use super::{ViewerMessage, ViewerState};
 
 /// Left margin reserved for labels across all timeline charts.
 const CHART_LEFT_MARGIN: f32 = 80.0;
@@ -148,6 +148,14 @@ fn plot_layer() -> El {
     )
 }
 
+/// A full-height 1-pt line at `frac` of the plot width, inside a `plot_layer`.
+fn plot_vline(frac: f32, color: Color) -> El {
+    el().w(1.0)
+        .pin(None, Some(0.0), None, Some(0.0))
+        .left_frac(frac)
+        .fill(color)
+}
+
 /// Count label in the right margin.
 fn right_label(y: f32, content: impl Into<String>, color: Color) -> El {
     txt(content, 9.0, color)
@@ -173,19 +181,28 @@ fn chart_frame(
     frame
 }
 
-/// Hover reports the second under the pointer through `msg`; leaving reports `None`.
+/// Hover reports the whole second under the pointer through `msg` (`current` reads the
+/// stored one); leaving reports `None`. Moves within the same second change nothing, so they
+/// don't rebuild the view.
 fn hover_seconds(
     chart: El,
     lo: f64,
     span: f64,
     active: bool,
     msg: fn(Option<f64>) -> ViewerMessage,
+    current: fn(&ViewerState) -> Option<f64>,
 ) -> El {
     chart
         .on_pointer_move_local(move |s: &mut App, p: PointerEvent, tx: &mut Tx| {
-            if active {
-                send(s, tx, msg(Some(second_at(p.x, p.w, lo, span))));
+            if !active {
+                return;
             }
+            let second = second_at(p.x, p.w, lo, span).floor();
+            if s.viewer_mut().is_some_and(|v| current(v) == Some(second)) {
+                tx.live_only();
+                return;
+            }
+            send(s, tx, msg(Some(second)));
         })
         .on_hover_change(move |s: &mut App, inside: bool, tx: &mut Tx| {
             if !inside {
@@ -222,6 +239,7 @@ const TIMELINE_HEIGHT: f32 = 220.0;
 #[allow(clippy::too_many_lines)] // single chart: series, markers, axes, drag overlay, handlers
 pub(super) fn timeline_chart(
     td: &TimelineData,
+    data_version: impl std::hash::Hash,
     vis: &TimelineVisibility,
     shared_y: bool,
     hover_idx: Option<usize>,
@@ -235,178 +253,202 @@ pub(super) fn timeline_chart(
     let (lo, span) = view_range(zoom, td.duration);
     let (view_lo, view_span) = (lo as f32, span as f32);
 
-    // Compute Y-axis maximums
-    let shared_max = td
-        .max_dps
-        .max(td.max_dtps)
-        .max(td.max_hps)
-        .max(td.max_boss_hps)
-        .max(1) as f32;
-    let y_max = |m: u64| {
-        if shared_y {
-            shared_max
-        } else {
-            m.max(1) as f32
-        }
-    };
-
-    // Series in back-to-front order: DPS, Boss Heals, HPS, DTPS (front).
-    let get: [Series; 4] = [
-        (
-            vis.show_dps,
-            |b| b.damage,
-            y_max(td.max_dps),
-            theme::TIMELINE_DPS,
-        ),
-        (
-            vis.show_boss_heals,
-            |b| b.boss_healing,
-            y_max(td.max_boss_hps),
-            theme::TIMELINE_BOSS_HEAL,
-        ),
-        (
-            vis.show_hps,
-            |b| b.healing,
-            y_max(td.max_hps),
-            theme::TIMELINE_HPS,
-        ),
-        (
-            vis.show_dtps,
-            |b| b.damage_taken,
-            y_max(td.max_dtps),
-            theme::TIMELINE_DTPS,
-        ),
-    ];
-    let series: Vec<(Vec<f32>, Color)> = get
-        .iter()
-        .filter(|(on, ..)| *on)
-        .map(|&(_, f, max, color)| {
-            (
-                td.buckets.iter().map(|b| f(b) as f32 / max).collect(),
-                color,
-            )
-        })
-        .collect();
-
-    // Event markers (deaths, resurrects, big hits); dispels/interrupts show in the log only.
-    let markers: Vec<(f32, Color)> = td
-        .events
-        .iter()
-        .filter_map(|e| {
-            let color = match e.kind {
-                TimelineEventKind::Death if vis.show_deaths => theme::TIMELINE_DEATH,
-                TimelineEventKind::Resurrect if vis.show_deaths => theme::TIMELINE_RESURRECT,
-                TimelineEventKind::BigHit if vis.show_big_hits => theme::TIMELINE_BIG_HIT,
-                _ => return None,
-            };
-            Some((e.offset as f32, color))
-        })
-        .collect();
-
-    let shape = move |[w, h]: [f32; 2], _: f32| {
-        let mut s = Shape::new();
-        if w < 2.0 || h < 2.0 {
-            return s;
-        }
-        s = s.rect([0.0, 0.0, w, h], rgba8(0, 0, 0, 0.3));
-        let x = |t: f32| x_at(w, view_lo, view_span, t);
-
-        for (vals, color) in &series {
-            s = area_series(s, vals, &x, plot_span(w), h, 0.2, *color);
-        }
-
-        for &(t, color) in &markers {
-            if in_plot(w, x(t)) {
-                s = vline(s, x(t), h, color.alpha(0.5));
-                s = dot(s, x(t), 4.0, 3.0, color);
-            }
-        }
-
-        if let Some(idx) = hover_idx {
-            s = vline(s, x(idx as f32), h, white(0.6));
-        }
-
-        // Drag selection highlight
-        if let Some((d_lo, d_hi)) = drag {
-            let (x_lo, x_hi) = (x(d_lo as f32), x(d_hi as f32));
-            let (a, b) = plot_span(w);
-            let (sel_a, sel_b) = (x_lo.min(x_hi).max(a), x_lo.max(x_hi).min(b));
-            if sel_b > sel_a {
-                s = s.rect([sel_a, 0.0, sel_b - sel_a, h], rgba8(100, 180, 255, 0.15));
-            }
-            for edge in [x_lo, x_hi] {
-                if in_plot(w, edge) {
-                    s = vline(s, edge, h, rgba8(100, 180, 255, 0.7));
+    // The series, markers and axis labels only change with the data, the visible series, the
+    // Y-axis mode or the zoom: build them once, not on every hover or drag move (re-tessellating
+    // ~1,500-point paths each time). Hover and drag draw on top as plain elements.
+    let zoom_bits = zoom.map(|(a, b)| (a.to_bits(), b.to_bits()));
+    let base = rune::memo(
+        "timeline-chart-base",
+        (data_version, vis, shared_y, zoom_bits),
+        || {
+            // Compute Y-axis maximums
+            let shared_max = td
+                .max_dps
+                .max(td.max_dtps)
+                .max(td.max_hps)
+                .max(td.max_boss_hps)
+                .max(1) as f32;
+            let y_max = |m: u64| {
+                if shared_y {
+                    shared_max
+                } else {
+                    m.max(1) as f32
                 }
+            };
+
+            // Series in back-to-front order: DPS, Boss Heals, HPS, DTPS (front).
+            let get: [Series; 4] = [
+                (
+                    vis.show_dps,
+                    |b| b.damage,
+                    y_max(td.max_dps),
+                    theme::TIMELINE_DPS,
+                ),
+                (
+                    vis.show_boss_heals,
+                    |b| b.boss_healing,
+                    y_max(td.max_boss_hps),
+                    theme::TIMELINE_BOSS_HEAL,
+                ),
+                (
+                    vis.show_hps,
+                    |b| b.healing,
+                    y_max(td.max_hps),
+                    theme::TIMELINE_HPS,
+                ),
+                (
+                    vis.show_dtps,
+                    |b| b.damage_taken,
+                    y_max(td.max_dtps),
+                    theme::TIMELINE_DTPS,
+                ),
+            ];
+            let series: Vec<(Vec<f32>, Color)> = get
+                .iter()
+                .filter(|(on, ..)| *on)
+                .map(|&(_, f, max, color)| {
+                    (
+                        td.buckets.iter().map(|b| f(b) as f32 / max).collect(),
+                        color,
+                    )
+                })
+                .collect();
+
+            // Event markers (deaths, resurrects, big hits); dispels/interrupts show in the log only.
+            let markers: Vec<(f32, Color)> = td
+                .events
+                .iter()
+                .filter_map(|e| {
+                    let color = match e.kind {
+                        TimelineEventKind::Death if vis.show_deaths => theme::TIMELINE_DEATH,
+                        TimelineEventKind::Resurrect if vis.show_deaths => {
+                            theme::TIMELINE_RESURRECT
+                        }
+                        TimelineEventKind::BigHit if vis.show_big_hits => theme::TIMELINE_BIG_HIT,
+                        _ => return None,
+                    };
+                    Some((e.offset as f32, color))
+                })
+                .collect();
+
+            let shape = move |[w, h]: [f32; 2], _: f32| {
+                let mut s = Shape::new();
+                if w < 2.0 || h < 2.0 {
+                    return s;
+                }
+                s = s.rect([0.0, 0.0, w, h], rgba8(0, 0, 0, 0.3));
+                let x = |t: f32| x_at(w, view_lo, view_span, t);
+
+                for (vals, color) in &series {
+                    s = area_series(s, vals, &x, plot_span(w), h, 0.2, *color);
+                }
+
+                for &(t, color) in &markers {
+                    if in_plot(w, x(t)) {
+                        s = vline(s, x(t), h, color.alpha(0.5));
+                        s = dot(s, x(t), 4.0, 3.0, color);
+                    }
+                }
+
+                s
+            };
+
+            // Y-axis scale labels
+            let y_max_display = if shared_y {
+                shared_max as u64
+            } else {
+                // Show the largest visible series max
+                [
+                    (vis.show_dps, td.max_dps),
+                    (vis.show_dtps, td.max_dtps),
+                    (vis.show_hps, td.max_hps),
+                    (vis.show_boss_heals, td.max_boss_hps),
+                ]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, m)| *m)
+                .max()
+                .unwrap_or(0)
+                .max(1)
+            };
+            let mut labels = vec![
+                label_at(
+                    4.0,
+                    0.0,
+                    theme::format_number(y_max_display),
+                    10.0,
+                    theme::TEXT_MUTED,
+                ),
+                label_at(
+                    4.0,
+                    h / 2.0,
+                    theme::format_number(y_max_display / 2),
+                    10.0,
+                    theme::TEXT_MUTED,
+                ),
+                label_at(4.0, h - 10.0, "0", 10.0, theme::TEXT_MUTED),
+            ];
+
+            // X-axis time labels, from the first whole interval at or after the view start
+            let label_interval = if span > 300.0 {
+                60.0
+            } else if span > 120.0 {
+                30.0
+            } else if span > 30.0 {
+                15.0
+            } else {
+                5.0
+            };
+            let mut plot = plot_layer();
+            let mut t = (lo / label_interval).ceil() * label_interval;
+            while t < lo + span {
+                let frac = ((t - lo) / span) as f32;
+                plot = plot.child(plot_label(
+                    frac,
+                    h - 12.0,
+                    2.0,
+                    format_encounter_time(t),
+                    9.0,
+                    white(0.3),
+                ));
+                t += label_interval;
             }
-        }
-        s
-    };
+            labels.push(plot);
+            chart_frame("timeline-chart-base", h, shape, labels)
+        },
+    );
 
-    // Y-axis scale labels
-    let y_max_display = if shared_y {
-        shared_max as u64
-    } else {
-        // Show the largest visible series max
-        [
-            (vis.show_dps, td.max_dps),
-            (vis.show_dtps, td.max_dtps),
-            (vis.show_hps, td.max_hps),
-            (vis.show_boss_heals, td.max_boss_hps),
-        ]
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, m)| *m)
-        .max()
-        .unwrap_or(0)
-        .max(1)
-    };
-    let mut labels = vec![
-        label_at(
-            4.0,
-            0.0,
-            theme::format_number(y_max_display),
-            10.0,
-            theme::TEXT_MUTED,
-        ),
-        label_at(
-            4.0,
-            h / 2.0,
-            theme::format_number(y_max_display / 2),
-            10.0,
-            theme::TEXT_MUTED,
-        ),
-        label_at(4.0, h - 10.0, "0", 10.0, theme::TEXT_MUTED),
-    ];
-
-    // X-axis time labels, from the first whole interval at or after the view start
-    let label_interval = if span > 300.0 {
-        60.0
-    } else if span > 120.0 {
-        30.0
-    } else if span > 30.0 {
-        15.0
-    } else {
-        5.0
-    };
-    let mut plot = plot_layer();
-    let mut t = (lo / label_interval).ceil() * label_interval;
-    while t < lo + span {
-        let frac = ((t - lo) / span) as f32;
-        plot = plot.child(plot_label(
-            frac,
-            h - 12.0,
-            2.0,
-            format_encounter_time(t),
-            9.0,
-            white(0.3),
-        ));
-        t += label_interval;
+    // Hover line and drag selection, as fractions of the plot width.
+    let frac = |t: f64| ((t - lo) / span) as f32;
+    let on_plot = |f: f32| (0.0..=1.0).contains(&f);
+    let mut overlay = plot_layer();
+    if let Some(f) = hover_idx
+        .map(|idx| frac(idx as f64))
+        .filter(|&f| on_plot(f))
+    {
+        overlay = overlay.child(plot_vline(f, white(0.6)));
     }
-    labels.push(plot);
+    if let Some((d_lo, d_hi)) = drag {
+        let (a, b) = (frac(d_lo).clamp(0.0, 1.0), frac(d_hi).clamp(0.0, 1.0));
+        if b > a {
+            overlay = overlay.child(
+                el().pin(None, Some(0.0), None, Some(0.0))
+                    .left_frac(a)
+                    .w_frac(b - a)
+                    .fill(rgba8(100, 180, 255, 0.15)),
+            );
+        }
+        for f in [frac(d_lo), frac(d_hi)].into_iter().filter(|&f| on_plot(f)) {
+            overlay = overlay.child(plot_vline(f, rgba8(100, 180, 255, 0.7)));
+        }
+    }
 
     let n = td.buckets.len();
-    chart_frame("timeline-chart", h, shape, labels)
+    el().key("timeline-chart")
+        .w_full()
+        .h(h)
+        .child(base)
+        .child(overlay)
         .on_pointer_move_local(move |s: &mut App, p: PointerEvent, tx: &mut Tx| {
             let second = second_at(p.x, p.w, lo, span);
             let idx = (second.floor() as usize).min(n.saturating_sub(1));
@@ -445,27 +487,35 @@ pub(super) fn timeline_chart(
 // ── Alive count chart ───────────────────────────────────────────────────────
 
 /// The alive-count sparkline below the main chart.
-pub(super) fn alive_chart(td: &TimelineData, zoom: Option<(f64, f64)>) -> El {
-    // Same x scale as `timeline_chart` (the fight's duration), so the two line up.
-    let (lo, span) = view_range(zoom, td.duration);
-    let (view_lo, view_span) = (lo as f32, span as f32);
-    let y_max = td.raid_count.max(1) as f32;
-    let vals: Vec<f32> = td
-        .buckets
-        .iter()
-        .map(|b| b.alive_count as f32 / y_max)
-        .collect();
+/// Static per data and zoom, so memoized: hover and drag elsewhere don't rebuild it.
+pub(super) fn alive_chart(
+    td: &TimelineData,
+    data_version: impl std::hash::Hash,
+    zoom: Option<(f64, f64)>,
+) -> El {
+    let zoom_bits = zoom.map(|(a, b)| (a.to_bits(), b.to_bits()));
+    rune::memo("alive-chart-base", (data_version, zoom_bits), || {
+        // Same x scale as `timeline_chart` (the fight's duration), so the two line up.
+        let (lo, span) = view_range(zoom, td.duration);
+        let (view_lo, view_span) = (lo as f32, span as f32);
+        let y_max = td.raid_count.max(1) as f32;
+        let vals: Vec<f32> = td
+            .buckets
+            .iter()
+            .map(|b| b.alive_count as f32 / y_max)
+            .collect();
 
-    let shape = move |[w, h]: [f32; 2], _: f32| {
-        let mut s = Shape::new();
-        if vals.is_empty() || w < 2.0 || h < 2.0 {
-            return s;
-        }
-        s = s.rect([0.0, 0.0, w, h], rgba8(0, 0, 0, 0.2));
-        let x = |t: f32| x_at(w, view_lo, view_span, t);
-        area_series(s, &vals, &x, plot_span(w), h, 0.25, theme::TIMELINE_ALIVE)
-    };
-    chart_frame("alive-chart", 40.0, shape, Vec::new())
+        let shape = move |[w, h]: [f32; 2], _: f32| {
+            let mut s = Shape::new();
+            if vals.is_empty() || w < 2.0 || h < 2.0 {
+                return s;
+            }
+            s = s.rect([0.0, 0.0, w, h], rgba8(0, 0, 0, 0.2));
+            let x = |t: f32| x_at(w, view_lo, view_span, t);
+            area_series(s, &vals, &x, plot_span(w), h, 0.25, theme::TIMELINE_ALIVE)
+        };
+        chart_frame("alive-chart", 40.0, shape, Vec::new())
+    })
 }
 
 /// A filled area under a line through per-second values (0..=1 of `h`), bucket `i` at
@@ -590,6 +640,7 @@ pub(super) fn dispel_chart(
         span,
         active,
         ViewerMessage::AuraHover,
+        |v| v.aura_hover_second,
     )
 }
 
@@ -785,7 +836,9 @@ pub(super) fn aura_chart(
     };
 
     let chart = chart_frame("aura-chart", height, shape, labels);
-    let chart = hover_seconds(chart, lo, span, active, ViewerMessage::AuraHover);
+    let chart = hover_seconds(chart, lo, span, active, ViewerMessage::AuraHover, |v| {
+        v.aura_hover_second
+    });
     click_to_jump(chart, lo, span, active)
 }
 
@@ -1051,7 +1104,9 @@ pub(super) fn consume_chart(
     };
 
     let chart = chart_frame("consume-chart", height, shape, labels);
-    let chart = hover_seconds(chart, lo, span, active, ViewerMessage::ConsumeHover);
+    let chart = hover_seconds(chart, lo, span, active, ViewerMessage::ConsumeHover, |v| {
+        v.consume_hover_second
+    });
     click_to_jump(chart, lo, span, active)
 }
 
