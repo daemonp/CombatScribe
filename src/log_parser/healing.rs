@@ -172,7 +172,6 @@ pub(super) fn add_healing(
 
 #[cfg(test)]
 mod tests {
-    use super::super::regex::*;
     use super::*;
     use crate::log_parser::parse_log;
 

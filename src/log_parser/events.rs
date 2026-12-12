@@ -361,7 +361,6 @@ pub(super) fn parse_consumable(trimmed: &str, timestamp: f64, data: &mut LogData
 
 #[cfg(test)]
 mod tests {
-    use super::super::regex::*;
     use super::*;
     use crate::log_parser::parse_log;
 

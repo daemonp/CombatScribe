@@ -398,7 +398,6 @@ fn add_damage_taken(data: &mut LogData, event: &DamageEvent<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::regex::*;
     use super::*;
     use crate::log_parser::parse_log;
 
