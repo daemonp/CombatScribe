@@ -243,10 +243,11 @@ pub fn tooltip(key: &str, trigger: El, content: impl FnOnce() -> El) -> El {
     with_kit(|k| LAYER.with_borrow_mut(|layer| card.build(k, layer)))
 }
 
-/// Plain-text tooltip.
+/// Plain-text tooltip on a content-sized trigger (`tooltip` fills its parent's width, as
+/// meter rows want; the hugging row makes that 100% resolve to the trigger's own width).
 pub fn tooltip_text(key: &str, trigger: El, tip: &str) -> El {
     let tip = tip.to_owned();
-    tooltip(key, trigger, move || txt(tip, 12.0, Color::WHITE))
+    row().child(tooltip(key, trigger, move || txt(tip, 12.0, Color::WHITE)))
 }
 
 // ── Checkbox ────────────────────────────────────────────────────────────────
