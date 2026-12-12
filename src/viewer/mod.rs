@@ -1,6 +1,6 @@
 //! Viewer mode — state management, messages, and all UI rendering.
 //!
-//! This is the native iced implementation of the web-based combat log viewer.
+//! This is the native Rune implementation of the web-based combat log viewer.
 //! Renders damage/healing meters, utility panels, loot tables, and event logs.
 
 // DPS meter values are u64 (max ~18 quintillion); precision loss at 2^52 is
@@ -22,15 +22,9 @@ mod loot;
 mod meters;
 mod timeline;
 
-use iced::widget::{
-    Column, Row, Space, button, canvas, column, container, image, pick_list, row, rule, scrollable,
-    text, text_input, tooltip,
-};
-use iced::{Center, Color, Element, Fill, Length};
+use rune::{Color, El, TextEdit, Tx, col, row};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-
-use std::sync::LazyLock;
 
 use crate::log_data;
 use crate::log_data::{
@@ -40,20 +34,35 @@ use crate::log_data::{
     TimelineVisibility,
 };
 use crate::theme;
+use crate::ui::{self, txt};
+use crate::{App, Message};
 use components::build_timeline_event_log_text;
-pub use components::transparent_button_style;
 #[allow(clippy::wildcard_imports)]
 // viewer UI — many shared component functions used throughout
 use components::*;
 
-/// Scrollable ID for the timeline event log panel.
-static TIMELINE_LOG_ID: LazyLock<iced::widget::Id> =
-    LazyLock::new(|| iced::widget::Id::new("timeline_events"));
+/// Scroll viewport key for the timeline event log panel.
+pub(super) const TIMELINE_LOG_KEY: &str = "timeline-events";
+
+/// Key of the event-log marker for `second` (one per second, so a chart click can scroll there).
+pub(super) fn timeline_log_marker_key(second: usize) -> String {
+    format!("tl-at-{second}")
+}
+
+/// `on_press` handler that sends a viewer message through `App::update`.
+pub(super) fn on(msg: ViewerMessage) -> impl Fn(&mut App, &mut Tx) + 'static {
+    crate::send(Message::Viewer(msg))
+}
+
+/// Run `f` on the viewer state (if a log is being viewed), e.g. from a pointer handler.
+pub(super) fn with_viewer(app: &mut App, f: impl FnOnce(&mut ViewerState)) {
+    if let Some(vs) = app.viewer_mut() {
+        f(vs);
+    }
+}
 
 // ── State ───────────────────────────────────────────────────────────────────
 
-// ViewerState cannot derive Clone because canvas::Cache is not Clone.
-// This is acceptable since ViewerState is only held in a Box by the app.
 #[allow(clippy::struct_excessive_bools)] // UI state — toggle flags are independent user preferences
 #[derive(Debug)]
 pub struct ViewerState {
@@ -86,7 +95,7 @@ pub struct ViewerState {
     pub death_log_mode: death_log::DeathLogMode,
 
     // Loot tab
-    pub loot_search: String,
+    pub loot_search: TextEdit,
     pub collapsed_bosses: HashSet<String>,
 
     // Events tab
@@ -110,11 +119,6 @@ pub struct ViewerState {
     pub event_log_types: EventLogTypeFilter,
     /// Player filter for the event log (empty string = all players).
     pub event_log_player: String,
-    /// Canvas geometry caches — cleared when data or visibility changes.
-    pub timeline_cache: canvas::Cache,
-    pub alive_cache: canvas::Cache,
-    pub aura_cache: canvas::Cache,
-    pub dispel_cache: canvas::Cache,
 
     // Aura overlay on the timeline chart
     /// Which aura names the user has checked for display.
@@ -122,7 +126,7 @@ pub struct ViewerState {
     /// Whether the aura picker dropdown is open.
     pub aura_picker_open: bool,
     /// Search text for filtering the aura picker list.
-    pub aura_search: String,
+    pub aura_search: TextEdit,
     /// Hovered second offset on the aura chart (for tooltip).
     pub aura_hover_second: Option<f64>,
 
@@ -133,8 +137,6 @@ pub struct ViewerState {
     pub consume_view_mode: ConsumeViewMode,
     /// Hovered second offset on the consumable chart (for tooltip).
     pub consume_hover_second: Option<f64>,
-    /// Canvas geometry cache for the consumable chart.
-    pub consume_cache: canvas::Cache,
 
     // Timeline zoom (click-drag to select a time range)
     /// Drag start second (set on mouse-down, cleared on release).
@@ -367,7 +369,6 @@ pub enum ViewerMessage {
     DetailNext,
     /// Navigate to the previous player in the detail overlay (Up arrow).
     DetailPrev,
-    SetLootSearch(String),
     ToggleBossCollapse(String),
     ExpandAllLoot,
     CollapseAllLoot,
@@ -387,8 +388,6 @@ pub enum ViewerMessage {
     ToggleAura(String),
     /// Open/close the aura picker dropdown.
     ToggleAuraPicker,
-    /// Update the aura picker search text.
-    SetAuraSearch(String),
     /// Hover on the aura chart — stores the hovered second offset.
     AuraHover(Option<f64>),
     /// Apply an aura preset (adds all auras from the preset to tracked set).
@@ -467,7 +466,7 @@ impl ViewerState {
             consumes_mode: ConsumesViewMode::RaidOverview,
             collapsed_consume_players: HashSet::new(),
             death_log_mode: death_log::DeathLogMode::PlayerDeaths,
-            loot_search: String::new(),
+            loot_search: TextEdit::default(),
             collapsed_bosses: HashSet::new(),
             detail: None,
             event_player_filter: "All Players".to_string(),
@@ -481,18 +480,13 @@ impl ViewerState {
             death_log_window: DeathLogWindow::default(),
             event_log_types: EventLogTypeFilter::default(),
             event_log_player: String::new(),
-            timeline_cache: canvas::Cache::default(),
-            alive_cache: canvas::Cache::default(),
-            aura_cache: canvas::Cache::default(),
-            dispel_cache: canvas::Cache::default(),
             tracked_auras: HashSet::new(),
             aura_picker_open: false,
-            aura_search: String::new(),
+            aura_search: TextEdit::default(),
             aura_hover_second: None,
             tracked_consume_categories: HashSet::new(),
             consume_view_mode: ConsumeViewMode::default(),
             consume_hover_second: None,
-            consume_cache: canvas::Cache::default(),
             zoom_drag_start: None,
             zoom_drag_end: None,
             zoom_range: None,
@@ -533,22 +527,10 @@ impl ViewerState {
         players.into_iter().map(|(name, _)| name).collect()
     }
 
-    /// Clear all chart canvas geometry caches.
-    ///
-    /// Called when the underlying data or visible range changes (encounter
-    /// selection, zoom, etc.) so that the canvas programs redraw.
-    fn clear_all_chart_caches(&mut self) {
-        self.timeline_cache.clear();
-        self.alive_cache.clear();
-        self.aura_cache.clear();
-        self.dispel_cache.clear();
-        self.consume_cache.clear();
-    }
-
     // ── Update ──────────────────────────────────────────────────────────
 
-    #[allow(clippy::too_many_lines)] // iced message dispatch — one arm per variant
-    pub fn update(&mut self, message: ViewerMessage) -> iced::Task<ViewerMessage> {
+    #[allow(clippy::too_many_lines)] // message dispatch — one arm per variant
+    pub fn update(&mut self, message: ViewerMessage, tx: &mut Tx) {
         match message {
             ViewerMessage::SwitchTab(tab) => {
                 self.current_tab = tab;
@@ -558,7 +540,7 @@ impl ViewerState {
             ViewerMessage::SelectEncounter(name) => {
                 // Ignore separator lines — keep current selection
                 if name == ENCOUNTER_SEPARATOR {
-                    return iced::Task::none();
+                    return;
                 }
                 self.encounter_filter = parse_encounter_filter(&name, &self.log_data);
                 self.selected_encounter_name = Some(name);
@@ -572,7 +554,6 @@ impl ViewerState {
                 self.zoom_range = None;
                 self.zoom_drag_start = None;
                 self.zoom_drag_end = None;
-                self.clear_all_chart_caches();
             }
             ViewerMessage::SetDamageType(dt) => {
                 self.damage_type = dt;
@@ -620,7 +601,6 @@ impl ViewerState {
                     }
                 }
             }
-            ViewerMessage::SetLootSearch(s) => self.loot_search = s,
             ViewerMessage::ToggleBossCollapse(boss) => {
                 if self.collapsed_bosses.contains(&boss) {
                     self.collapsed_bosses.remove(&boss);
@@ -637,13 +617,9 @@ impl ViewerState {
             ViewerMessage::SetEventPlayerFilter(name) => self.event_player_filter = name,
             ViewerMessage::ToggleTimelineSeries(kind) => {
                 self.timeline_visibility.toggle(kind);
-                self.timeline_cache.clear();
-                self.alive_cache.clear();
-                self.dispel_cache.clear();
             }
             ViewerMessage::ToggleTimelineYAxis => {
                 self.timeline_shared_y = !self.timeline_shared_y;
-                self.timeline_cache.clear();
             }
             ViewerMessage::TimelineHover(idx) => {
                 self.timeline_hover = idx;
@@ -676,14 +652,7 @@ impl ViewerState {
                     player_filter,
                     self.death_log_window.as_secs(),
                 );
-                match arboard::Clipboard::new() {
-                    Ok(mut clipboard) => {
-                        if let Err(e) = clipboard.set_text(text) {
-                            eprintln!("Failed to set clipboard text: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("Failed to open clipboard: {e}"),
-                }
+                tx.copy(text);
             }
             ViewerMessage::TimelineClick(second) => {
                 self.timeline_clicked_second = Some(second);
@@ -691,14 +660,8 @@ impl ViewerState {
                 // corresponding to the clicked second within the encounter.
                 let duration = self.timeline_data.duration;
                 if duration > 0.0 {
-                    let proportion = second as f32 / duration as f32;
-                    return iced::widget::operation::snap_to(
-                        TIMELINE_LOG_ID.clone(),
-                        scrollable::RelativeOffset {
-                            x: 0.0,
-                            y: proportion.clamp(0.0, 1.0),
-                        },
-                    );
+                    // The log keys a marker per second (`timeline_log_marker_key`).
+                    tx.scroll_center_in(TIMELINE_LOG_KEY, timeline_log_marker_key(second));
                 }
             }
             ViewerMessage::ToggleAura(name) => {
@@ -707,27 +670,23 @@ impl ViewerState {
                 } else {
                     self.tracked_auras.insert(name);
                 }
-                self.aura_cache.clear();
             }
             ViewerMessage::ToggleAuraPicker => {
                 self.aura_picker_open = !self.aura_picker_open;
                 if !self.aura_picker_open {
-                    self.aura_search.clear();
+                    self.aura_search = TextEdit::default();
                 }
             }
-            ViewerMessage::SetAuraSearch(s) => self.aura_search = s,
             ViewerMessage::AuraHover(second) => self.aura_hover_second = second,
             ViewerMessage::ApplyAuraPreset(idx) => {
                 if let Some(preset) = log_data::AURA_PRESETS.get(idx) {
                     for &aura_name in preset.auras {
                         self.tracked_auras.insert(aura_name.to_string());
                     }
-                    self.aura_cache.clear();
                 }
             }
             ViewerMessage::ClearAuras => {
                 self.tracked_auras.clear();
-                self.aura_cache.clear();
             }
             ViewerMessage::ToggleConsumeCategory(cat) => {
                 if self.tracked_consume_categories.contains(&cat) {
@@ -735,22 +694,18 @@ impl ViewerState {
                 } else {
                     self.tracked_consume_categories.insert(cat);
                 }
-                self.consume_cache.clear();
             }
             ViewerMessage::SelectAllConsumes => {
                 for &cat in &self.timeline_data.available_consume_categories {
                     self.tracked_consume_categories.insert(cat);
                 }
-                self.consume_cache.clear();
             }
             ViewerMessage::SetConsumeViewMode(mode) => {
                 self.consume_view_mode = mode;
-                self.consume_cache.clear();
             }
             ViewerMessage::ConsumeHover(second) => self.consume_hover_second = second,
             ViewerMessage::ClearConsumes => {
                 self.tracked_consume_categories.clear();
-                self.consume_cache.clear();
             }
             ViewerMessage::ZoomDragStart(second) => {
                 self.zoom_drag_start = Some(second);
@@ -769,7 +724,6 @@ impl ViewerState {
                     // Only commit if the selection is at least 2 seconds wide
                     if hi - lo >= 2.0 {
                         self.zoom_range = Some((lo, hi));
-                        self.clear_all_chart_caches();
                     }
                 }
                 self.zoom_drag_start = None;
@@ -779,7 +733,6 @@ impl ViewerState {
                 self.zoom_range = None;
                 self.zoom_drag_start = None;
                 self.zoom_drag_end = None;
-                self.clear_all_chart_caches();
             }
             // SaveViewPrefs is intercepted by App — viewer just clears dirty flag
             ViewerMessage::SaveViewPrefs => {
@@ -791,17 +744,12 @@ impl ViewerState {
             | ViewerMessage::SwitchSession(_)
             | ViewerMessage::Quit => {}
         }
-        iced::Task::none()
     }
 
     // ── View ────────────────────────────────────────────────────────────
 
-    pub fn view(&self) -> Element<'_, ViewerMessage> {
-        let header = self.view_header();
-        let controls = self.view_controls();
-        let tab_bar = self.view_tab_bar();
-
-        let content: Element<ViewerMessage> = if let Some(detail) = &self.detail {
+    pub fn view(&self) -> El {
+        let content = if let Some(detail) = &self.detail {
             self.view_detail_overlay(detail)
         } else {
             match self.current_tab {
@@ -815,44 +763,38 @@ impl ViewerState {
             }
         };
 
-        column![header, controls, tab_bar, content,]
-            .spacing(10)
-            .padding(20)
-            .width(Fill)
-            .height(Fill)
-            .into()
+        col()
+            .w_full()
+            .h_full()
+            .gap(10.0)
+            .padding(20.0)
+            .child(self.view_header())
+            .child(self.view_controls())
+            .child(self.view_tab_bar())
+            .child(col().w_full().grow(1.0).min_h(0.0).child(content.grow(1.0).min_h(0.0)))
     }
 
     // ── Header ──────────────────────────────────────────────────────────
 
-    #[allow(clippy::too_many_lines)] // iced UI layout — header with action buttons and info badges
-    fn view_header(&self) -> Element<'_, ViewerMessage> {
+    fn view_header(&self) -> El {
         // ── Left side: action buttons + session dropdown ────────────
-        let load_btn = button(text("Load File").size(12).color(Color::WHITE))
-            .on_press(ViewerMessage::LoadFile)
-            .padding([6, 16])
-            .style(header_action_button_style);
-
-        let export_btn = button(text("Export").size(12).color(Color::WHITE))
-            .on_press(ViewerMessage::ShowExport)
-            .padding([6, 16])
-            .style(header_action_button_style);
-
-        let mut left_row = Row::new().spacing(6).align_y(Center);
-        left_row = left_row.push(load_btn);
-        left_row = left_row.push(export_btn);
+        let mut left_row = row()
+            .gap(6.0)
+            .center_y()
+            .child(ui::header_button("Load File").on_press(on(ViewerMessage::LoadFile)))
+            .child(ui::header_button("Export").on_press(on(ViewerMessage::ShowExport)));
 
         // Session dropdown (only if multiple sessions)
         if self.session_names.len() > 1 {
-            left_row = left_row.push(
-                pick_list(
-                    self.session_names.clone(),
-                    self.selected_session_name.clone(),
-                    ViewerMessage::SwitchSession,
-                )
-                .padding(4)
-                .text_size(12),
-            );
+            left_row = left_row.child(ui::dropdown(
+                "session",
+                &self.session_names,
+                self.selected_session_name.as_deref(),
+                320.0,
+                |s: &mut App, name, tx| {
+                    s.update(Message::Viewer(ViewerMessage::SwitchSession(name)), tx);
+                },
+            ));
         }
 
         // ── Right side: zone info + quit ────────────────────────────
@@ -870,54 +812,32 @@ impl ViewerState {
             .unwrap_or("Combat Log");
         let zone = crate::parser::format_zone_name(zone_raw);
 
-        let mut right_row = Row::new().spacing(8).align_y(Center);
-        right_row = right_row.push(text(zone).size(20).color(Color::WHITE));
+        let mut right_row = row().gap(8.0).center_y().child(txt(zone, 20.0, Color::WHITE));
 
         // Raid size badge
+        let player_count = self.log_data.combatants.len();
         if let Some((_, total)) = self.log_data.raid_size {
-            let player_count = self.log_data.combatants.len();
-            right_row = right_row.push(
-                text(format!("{player_count}/{total} players"))
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-            );
-        } else {
-            let player_count = self.log_data.combatants.len();
-            if player_count > 0 {
-                right_row = right_row.push(
-                    text(format!("{player_count} players"))
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
-                );
-            }
+            right_row = right_row.child(txt(
+                format!("{player_count}/{total} players"),
+                12.0,
+                theme::TEXT_MUTED,
+            ));
+        } else if player_count > 0 {
+            right_row =
+                right_row.child(txt(format!("{player_count} players"), 12.0, theme::TEXT_MUTED));
         }
 
         // Boss kill count (unique bosses, not total encounters)
-        let unique_bosses_killed: std::collections::HashSet<_> = self
-            .log_data
-            .encounters
-            .iter()
-            .filter(|e| e.is_boss && e.is_kill)
+        let bosses = self.log_data.encounters.iter().filter(|e| e.is_boss);
+        let unique_boss_count = bosses
+            .clone()
+            .filter(|e| e.is_kill)
             .map(|e| &e.name)
-            .collect();
-        let unique_boss_count = unique_bosses_killed.len();
-
-        let total_unique_bosses: std::collections::HashSet<_> = self
-            .log_data
-            .encounters
-            .iter()
-            .filter(|e| e.is_boss)
-            .map(|e| &e.name)
-            .collect();
-        let total_unique_count = total_unique_bosses.len();
-
+            .collect::<HashSet<_>>()
+            .len();
+        let total_unique_count = bosses.clone().map(|e| &e.name).collect::<HashSet<_>>().len();
         // Count wipe attempts separately
-        let wipe_count = self
-            .log_data
-            .encounters
-            .iter()
-            .filter(|e| e.is_boss && !e.is_kill)
-            .count();
+        let wipe_count = bosses.filter(|e| !e.is_kill).count();
 
         if total_unique_count > 0 {
             let boss_text = if wipe_count > 0 {
@@ -925,66 +845,50 @@ impl ViewerState {
             } else {
                 format!("{unique_boss_count}/{total_unique_count} bosses")
             };
-            right_row = right_row.push(text(boss_text).size(12).color(theme::TEXT_MUTED));
+            right_row = right_row.child(txt(boss_text, 12.0, theme::TEXT_MUTED));
         }
 
         // Save View button (eye icon with dirty indicator)
         let eye_opacity = if self.view_prefs_dirty { 1.0 } else { 0.5 };
-        let eye_color = Color {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: eye_opacity,
-        };
         let save_tooltip = if self.view_prefs_dirty {
             "Unsaved changes \u{2014} click to save\n\nYour damage, healing, and tab preferences\nwill be restored when opening future logs."
         } else {
             "Save current view as default\n\nYour damage, healing, and tab preferences\nwill be restored when opening future logs."
         };
-        let eye_btn = button(text("\u{1F441}").size(14).color(eye_color))
-            .on_press(ViewerMessage::SaveViewPrefs)
-            .padding([5, 10])
-            .style(transparent_button_style);
-        let eye_with_tooltip = tooltip(eye_btn, save_tooltip, tooltip::Position::Bottom)
-            .gap(4)
-            .style(tooltip_container_style);
-        right_row = right_row.push(eye_with_tooltip);
+        let eye_btn = ui::ghost(txt("\u{1F441}", 14.0, theme::white(eye_opacity)).px(10.0).py(5.0))
+            .label("Save view")
+            .on_press(on(ViewerMessage::SaveViewPrefs));
+        right_row = right_row.child(ui::tooltip_text("save-view", eye_btn, save_tooltip));
 
-        right_row = right_row.push(
-            button(text("Quit").size(11).color(theme::TEXT_SECONDARY))
-                .on_press(ViewerMessage::Quit)
-                .style(transparent_button_style)
-                .padding([5, 14]),
-        );
+        right_row = right_row.child(crate::quit_button());
 
         // ── Assemble header row ─────────────────────────────────────
-        row![left_row, Space::new().width(Fill), right_row,]
-            .spacing(12)
-            .align_y(Center)
-            .width(Fill)
-            .into()
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(left_row)
+            .child(ui::fill())
+            .child(right_row)
     }
 
     // ── Controls ────────────────────────────────────────────────────────
 
-    fn view_controls(&self) -> Element<'_, ViewerMessage> {
-        row![
-            pick_list(
-                self.encounter_names.clone(),
-                self.selected_encounter_name.clone(),
-                ViewerMessage::SelectEncounter,
-            )
-            .width(Length::FillPortion(2))
-            .padding(6),
-        ]
-        .spacing(8)
-        .width(Fill)
-        .into()
+    fn view_controls(&self) -> El {
+        row().w_full().gap(8.0).child(ui::dropdown(
+            "encounter",
+            &self.encounter_names,
+            self.selected_encounter_name.as_deref(),
+            520.0,
+            |s: &mut App, name, tx| {
+                s.update(Message::Viewer(ViewerMessage::SelectEncounter(name)), tx);
+            },
+        ))
     }
 
     // ── Tab Bar ─────────────────────────────────────────────────────────
 
-    fn view_tab_bar(&self) -> Element<'_, ViewerMessage> {
+    fn view_tab_bar(&self) -> El {
         let tabs = [
             ("Damage/Healing", ViewerTab::Meters),
             ("Utility", ViewerTab::Utility),
@@ -995,57 +899,18 @@ impl ViewerState {
             ("Events", ViewerTab::Events),
         ];
 
-        let mut tab_row = Row::new().spacing(4);
+        let mut tab_row = row().w_full().gap(4.0).role("tablist");
         for (label, tab) in tabs {
-            let is_active = self.current_tab == tab;
-            let label_color = if is_active {
-                Color::WHITE
-            } else {
-                theme::TEXT_SECONDARY
-            };
-
-            let btn = button(text(label).size(13).color(label_color).center())
-                .on_press(ViewerMessage::SwitchTab(tab))
-                .padding([8, 18])
-                .style(move |_theme, status| {
-                    let bg = if is_active {
-                        Some(iced::Background::Color(Color::from_rgba8(
-                            90, 130, 255, 0.18,
-                        )))
-                    } else if matches!(status, button::Status::Hovered) {
-                        Some(iced::Background::Color(Color {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.04,
-                        }))
-                    } else {
-                        None
-                    };
-                    let border = if is_active {
-                        iced::Border {
-                            color: Color::from_rgba8(90, 130, 255, 0.4),
-                            width: 1.0,
-                            radius: 6.0.into(),
-                        }
-                    } else {
-                        iced::Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        }
-                    };
-                    button::Style {
-                        background: bg,
-                        text_color: label_color,
-                        border,
-                        shadow: iced::Shadow::default(),
-                        snap: true,
-                    }
-                });
-
-            tab_row = tab_row.push(btn);
+            let active = self.current_tab == tab;
+            tab_row = tab_row.child(
+                ui::chip(label, 13.0, active, ui::ACCENT)
+                    .key(format!("tab-{}", tab.to_config_key()))
+                    .px(18.0)
+                    .py(8.0)
+                    .role("tab")
+                    .on_press(on(ViewerMessage::SwitchTab(tab))),
+            );
         }
-
-        tab_row.width(Fill).into()
+        tab_row
     }
 }

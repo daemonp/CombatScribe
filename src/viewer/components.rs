@@ -4,16 +4,16 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{Column, Row, Space, button, container, image, row, rule, stack, text};
-use iced::{Center, Color, Element, Fill, Length};
+use rune::{Color, El, col, el, row};
 
 use crate::log_data::{
     Combatant, Encounter, EncounterFilter, EventLogMode, EventLogTypeFilter, LogData, LogEntry,
     TimelineSeriesKind,
 };
-use crate::theme;
+use crate::theme::{self, rgb8, rgba8, white};
+use crate::ui::{self, txt};
 
-use super::{DetailType, ViewerMessage};
+use super::{DetailType, ViewerMessage, on};
 
 // ── Shared Helpers ──────────────────────────────────────────────────────────
 
@@ -21,34 +21,18 @@ use super::{DetailType, ViewerMessage};
 ///
 /// Converts borrowed `&str` slices to owned data so the result doesn't borrow
 /// the caller's local filtered-events vector.
-pub(super) fn view_event_meters_owned<'a>(
+pub(super) fn view_event_meters_owned(
     players: &[(&str, &str, u64)],
     bar_color: Color,
-    empty_msg: &'a str,
+    empty_msg: &str,
     detail_type: Option<DetailType>,
     unit: &str,
-) -> (Element<'a, ViewerMessage>, String) {
+) -> (El, String) {
     let total: u64 = players.iter().map(|(_, _, v)| *v).sum();
-    let max_val = players.first().map_or(1, |(_, _, v)| *v);
-    let mut col = Column::new().spacing(2);
-    for (rank, (name, class, value)) in players.iter().enumerate() {
-        let percent = percent_of(*value, max_val);
-        let on_click = detail_type.map(|dt| ((*name).to_string(), dt));
-        col = col.push(build_meter_row(
-            rank + 1,
-            name,
-            class,
-            &theme::format_number(*value),
-            "",
-            percent,
-            bar_color,
-            on_click,
-        ));
-    }
-    if players.is_empty() {
-        col = col.push(empty_state(empty_msg));
-    }
-    (col.into(), format!("{total} {unit}"))
+    (
+        build_simple_meters(players, bar_color, empty_msg, detail_type),
+        format!("{total} {unit}"),
+    )
 }
 
 /// Per-second rate, guarding against zero duration.
@@ -72,18 +56,18 @@ pub(super) fn percent_of(value: u64, total: u64) -> f64 {
 /// Build a sorted, aggregated meter bar column from `(name, class, value)` tuples.
 ///
 /// Shared by deaths, resurrects, absorbs, consumables, and dispel/interrupt panels.
-pub(super) fn build_simple_meters<'a>(
+pub(super) fn build_simple_meters(
     players: &[(&str, &str, u64)],
     bar_color: Color,
-    empty_msg: &'a str,
+    empty_msg: &str,
     detail_type: Option<DetailType>,
-) -> Column<'a, ViewerMessage> {
+) -> El {
     let max_val = players.first().map_or(1, |(_, _, v)| *v);
-    let mut col = Column::new().spacing(2);
+    let mut col = col().w_full().gap(2.0);
     for (rank, (name, class, value)) in players.iter().enumerate() {
         let percent = percent_of(*value, max_val);
         let on_click = detail_type.map(|dt| ((*name).to_string(), dt));
-        col = col.push(build_meter_row(
+        col = col.child(build_meter_row(
             rank + 1,
             name,
             class,
@@ -95,7 +79,7 @@ pub(super) fn build_simple_meters<'a>(
         ));
     }
     if players.is_empty() {
-        col = col.push(empty_state(empty_msg));
+        col = col.child(empty_state(empty_msg));
     }
     col
 }
@@ -258,10 +242,10 @@ pub(super) fn format_timestamp(ts: f64) -> String {
 
 /// Build a complete meter row: [icon] [bar with rank+name+stats] [percent]
 ///
-/// Layout matches turtlogs: class icon on the left, a `Stack`-based colored bar
+/// Layout matches turtlogs: class icon on the left, a colored proportion bar
 /// in the middle containing rank/name/stats, and percentage pinned to the right.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_meter_row<'a>(
+pub(super) fn build_meter_row(
     rank: usize,
     name: &str,
     class: &str,
@@ -270,100 +254,46 @@ pub(super) fn build_meter_row<'a>(
     percent: f64,
     bar_color: Color,
     on_click: Option<(String, DetailType)>,
-) -> Element<'a, ViewerMessage> {
+) -> El {
     let class_color = theme::class_color(class);
 
-    // Class icon (outside the bar, left side)
-    let icon = image(theme::class_icon(class)).width(22).height(22);
-
     // Inner bar content: rank + name left, stats right
-    let inner: Row<'_, ViewerMessage> = row![
-        text(format!("{rank}.")).size(12).color(theme::TEXT_MUTED),
-        text(name.to_string()).size(12).color(class_color),
-        Space::new().width(Fill),
-        text(value_text.to_string())
-            .size(12)
-            .color(Color::from_rgb8(220, 225, 230)),
-    ]
-    .spacing(6)
-    .align_y(Center)
-    .width(Fill);
-
-    // The bar stack (colored proportion bar + text overlay)
-    let bar = make_bar(inner, percent, bar_color);
-
-    // Percentage label (outside the bar, right side)
-    let pct_label: Element<ViewerMessage> = if pct_text.is_empty() {
-        Space::new().width(0).into()
-    } else {
-        text(pct_text.to_string())
-            .size(12)
-            .color(theme::TEXT_MUTED)
-            .width(50)
-            .align_x(iced::alignment::Horizontal::Right)
-            .into()
-    };
+    let inner = meter_text_row(rank, name, class_color, value_text);
 
     // Assemble: [icon] [bar] [percent]
-    let full_row: Element<ViewerMessage> = row![icon, bar, pct_label]
-        .spacing(6)
-        .align_y(Center)
-        .width(Fill)
-        .into();
+    let mut full_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(ui::class_icon(class, 22.0))
+        .child(make_bar(inner, percent, bar_color));
+    if !pct_text.is_empty() {
+        full_row = full_row.child(pct_label(pct_text));
+    }
 
-    // Wrap in transparent button if clickable
+    // Make the row clickable if it opens a detail view
     if let Some((player, dtype)) = on_click {
-        button(full_row)
-            .on_press(ViewerMessage::ShowDetail(player, dtype))
-            .padding(0)
-            .width(Fill)
-            .style(transparent_button_style)
-            .into()
+        ui::ghost(full_row).w_full().on_press(on(ViewerMessage::ShowDetail(player, dtype)))
     } else {
         full_row
     }
 }
 
-/// Header action button style (subtle background with hover).
-pub(super) fn header_action_button_style(
-    _theme: &iced::Theme,
-    status: button::Status,
-) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.05),
-    };
-    button::Style {
-        background: Some(iced::Background::Color(bg)),
-        text_color: Color::WHITE,
-        border: iced::Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        shadow: iced::Shadow::default(),
-        snap: true,
-    }
+/// "rank. name ........ value" row drawn over a meter bar.
+pub(super) fn meter_text_row(rank: usize, name: &str, name_color: Color, value_text: &str) -> El {
+    row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(txt(format!("{rank}."), 12.0, theme::TEXT_MUTED))
+        .child(txt(name, 12.0, name_color).shrink().truncate())
+        .child(ui::fill())
+        .child(txt(value_text, 12.0, rgb8(220, 225, 230)))
 }
 
-/// Transparent button style with subtle hover highlight.
-pub fn transparent_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let hover_bg = match status {
-        button::Status::Hovered => Some(iced::Background::Color(Color {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.06,
-        })),
-        _ => None,
-    };
-    button::Style {
-        background: hover_bg,
-        text_color: Color::WHITE,
-        border: iced::Border::default(),
-        shadow: iced::Shadow::default(),
-        snap: true,
-    }
+/// Right-aligned percentage label beside a meter bar.
+pub(super) fn pct_label(pct_text: &str) -> El {
+    row().w(50.0).justify_end().child(txt(pct_text, 12.0, theme::TEXT_MUTED))
 }
 
 /// Brightness multiplier for meter bar class colors (Chronicle-style pop).
@@ -375,49 +305,36 @@ const BAR_ALPHA: f32 = 0.85;
 /// Alpha for the stacked (translucent) overheal bar segment.
 const STACKED_ALPHA: f32 = 0.35;
 
-/// Create the colored meter bar element.
-///
-/// Uses a `Stack` to layer a partial-width colored bar behind the full-width
-/// text content, producing the classic DPS-meter look.
-pub(super) fn make_bar(
-    content: Row<'_, ViewerMessage>,
-    percent: f64,
-    bar_color: Color,
-) -> Element<'_, ViewerMessage> {
-    let pct = percent.clamp(1.0, 100.0) as u16;
-    let remainder = 100_u16.saturating_sub(pct).max(1);
-
-    let bg_color = Color {
+/// Bar segment color: the class/bar color dimmed, at `alpha`.
+fn bar_segment_color(bar_color: Color, alpha: f32) -> Color {
+    Color {
         r: bar_color.r * BAR_BRIGHTNESS,
         g: bar_color.g * BAR_BRIGHTNESS,
         b: bar_color.b * BAR_BRIGHTNESS,
-        a: BAR_ALPHA,
-    };
+        a: alpha,
+    }
+}
 
-    // Bottom layer: partial-width colored bar + transparent spacer
-    let bar_layer: Element<ViewerMessage> = row![
-        container("")
-            .width(Length::FillPortion(pct))
-            .height(Fill)
-            .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(bg_color)),
-                border: iced::Border {
-                    radius: 2.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        container("").width(Length::FillPortion(remainder)),
-    ]
-    .width(Fill)
-    .height(Fill)
-    .into();
+/// A 28-pt bar: `segments` (fraction 0..=1, color) laid left to right behind `content`.
+fn bar_with_segments(content: El, segments: &[(f32, Color)]) -> El {
+    let mut layer = row().absolute(0.0, 0.0).w_full().h_full();
+    for &(frac, color) in segments {
+        if frac > 0.0 {
+            layer = layer.child(el().w_frac(frac).h_full().radius(2.0).fill(color));
+        }
+    }
+    el().grow(1.0)
+        .shrink()
+        .h(28.0)
+        .child(layer)
+        .child(content.px(8.0).py(4.0).h_full())
+}
 
-    // Top layer: full-width text content
-    let text_layer: Element<ViewerMessage> = content.padding([4, 8]).into();
-
-    // Fixed height prevents the bar from expanding unboundedly inside a scrollable.
-    stack![bar_layer, text_layer].width(Fill).height(28).into()
+/// Create the colored meter bar element: a partial-width colored bar behind
+/// the full-width text content, producing the classic DPS-meter look.
+pub(super) fn make_bar(content: El, percent: f64, bar_color: Color) -> El {
+    let frac = percent.clamp(1.0, 100.0) as f32 / 100.0;
+    bar_with_segments(content, &[(frac, bar_segment_color(bar_color, BAR_ALPHA))])
 }
 
 /// Compute the adaptive 75%-rule scale factor for meter bars.
@@ -453,90 +370,25 @@ pub(super) fn scaled_percent(value: u64, scale: f64) -> f64 {
 /// Used by the combined healing view to show effective healing (solid) with an
 /// overheal extension (translucent) in the same row.
 pub(super) fn make_stacked_bar(
-    content: Row<'_, ViewerMessage>,
+    content: El,
     main_percent: f64,
     stacked_percent: f64,
     bar_color: Color,
-) -> Element<'_, ViewerMessage> {
-    let main_pct = (main_percent.clamp(0.0, 100.0) as u16).max(1);
-    let stacked_pct = stacked_percent.clamp(0.0, 100.0) as u16;
-    let remainder = 100_u16.saturating_sub(main_pct + stacked_pct).max(1);
-
-    let main_color = Color {
-        r: bar_color.r * BAR_BRIGHTNESS,
-        g: bar_color.g * BAR_BRIGHTNESS,
-        b: bar_color.b * BAR_BRIGHTNESS,
-        a: BAR_ALPHA,
-    };
-
-    // Stacked segment: same hue at reduced alpha (translucent overheal)
-    let stacked_color = Color {
-        r: bar_color.r * BAR_BRIGHTNESS,
-        g: bar_color.g * BAR_BRIGHTNESS,
-        b: bar_color.b * BAR_BRIGHTNESS,
-        a: STACKED_ALPHA,
-    };
-
-    // Bottom layer: main bar + stacked bar + transparent spacer
-    let mut bar_row = Row::new().width(Fill).height(Fill);
-
-    bar_row = bar_row.push(
-        container("")
-            .width(Length::FillPortion(main_pct))
-            .height(Fill)
-            .style(move |_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(main_color)),
-                border: iced::Border {
-                    radius: 2.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-    );
-
-    if stacked_pct > 0 {
-        bar_row = bar_row.push(
-            container("")
-                .width(Length::FillPortion(stacked_pct))
-                .height(Fill)
-                .style(move |_theme: &iced::Theme| container::Style {
-                    background: Some(iced::Background::Color(stacked_color)),
-                    border: iced::Border {
-                        radius: 2.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-        );
-    }
-
-    bar_row = bar_row.push(container("").width(Length::FillPortion(remainder)));
-
-    let bar_layer: Element<ViewerMessage> = bar_row.into();
-
-    // Top layer: full-width text content
-    let text_layer: Element<ViewerMessage> = content.padding([4, 8]).into();
-
-    stack![bar_layer, text_layer].width(Fill).height(28).into()
+) -> El {
+    let main = main_percent.clamp(1.0, 100.0) as f32 / 100.0;
+    let stacked = (stacked_percent.clamp(0.0, 100.0) as f32 / 100.0).min(1.0 - main);
+    bar_with_segments(
+        content,
+        &[
+            (main, bar_segment_color(bar_color, BAR_ALPHA)),
+            (stacked, bar_segment_color(bar_color, STACKED_ALPHA)),
+        ],
+    )
 }
 
-/// Styled container for tooltips (dark background with border).
-pub(super) fn tooltip_container_style(_theme: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(Color::from_rgba8(30, 32, 38, 0.95))),
-        border: iced::Border {
-            color: Color::from_rgba8(80, 85, 95, 0.6),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        text_color: Some(Color::WHITE),
-        shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
-            offset: iced::Vector::new(0.0, 2.0),
-            blur_radius: 6.0,
-        },
-        snap: false,
-    }
+/// Tooltip card body: padded, width-capped column (the card chrome comes from `ui::tooltip`).
+pub(super) fn tooltip_body(content: El) -> El {
+    col().max_w(280.0).child(content)
 }
 
 // ── Meter Tooltip Builders ───────────────────────────────────────────────────
@@ -592,71 +444,62 @@ impl AggregateStats {
 /// Build damage meter tooltip content.
 ///
 /// Shows total, DPS, hit/crit counts, crit rate, and avg hit/crit values.
-pub(super) fn build_damage_tooltip<'a>(
+pub(super) fn build_damage_tooltip(
     name: &str,
     class: &str,
     ps: &crate::log_data::PlayerStats,
     value: u64,
     duration: f64,
-) -> Element<'a, ViewerMessage> {
+) -> El {
     let class_color = theme::class_color(class);
     let agg = AggregateStats::from_abilities(&ps.abilities);
     let pps = per_second(value, duration);
 
-    let mut col = Column::new().spacing(3);
+    let mut col = col().gap(3.0);
 
     // Player name header
-    col = col.push(text(name.to_string()).size(12).color(class_color));
-    col = col.push(rule::horizontal(1));
+    col = col.child(txt(name, 12.0, class_color));
+    col = col.child(ui::divider());
 
     // Total + DPS
-    col = col.push(
-        row![
-            text(format!("{} total", theme::format_number(value)))
-                .size(11)
-                .color(Color::WHITE),
-            text(format!("- {}/s", theme::format_number_f64(pps)))
-                .size(11)
-                .color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(4),
+    col = col.child(
+        row()
+            .gap(4.0)
+            .child(txt(format!("{} total", theme::format_number(value)), 11.0, Color::WHITE))
+            .child(txt(format!("- {}/s", theme::format_number_f64(pps)), 11.0, theme::TEXT_SECONDARY)),
     );
 
     // Hits / Crits / Crit%
-    col = col.push(
-        text(format!(
+    col = col.child(txt(
+        format!(
             "{} hits | {} crits ({:.1}%)",
             agg.hits,
             agg.crits,
             agg.crit_pct()
-        ))
-        .size(11)
-        .color(theme::TEXT_SECONDARY),
-    );
+        ),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
 
     // Avg Hit / Avg Crit
     let avg_hit_str = agg.avg_hit().map_or("-".to_string(), theme::format_number);
     let avg_crit_str = agg.avg_crit().map_or("-".to_string(), theme::format_number);
-    col = col.push(
-        text(format!("Avg Hit: {avg_hit_str} | Avg Crit: {avg_crit_str}"))
-            .size(11)
-            .color(theme::TEXT_SECONDARY),
-    );
+    col = col.child(txt(
+        format!("Avg Hit: {avg_hit_str} | Avg Crit: {avg_crit_str}"),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
 
-    container(col)
-        .padding([6, 10])
-        .max_width(280)
-        .style(tooltip_container_style)
-        .into()
+    tooltip_body(col)
 }
 
 /// Build damage-taken meter tooltip content.
-pub(super) fn build_damage_taken_tooltip<'a>(
+pub(super) fn build_damage_taken_tooltip(
     name: &str,
     class: &str,
     ps: &crate::log_data::PlayerStats,
     duration: f64,
-) -> Element<'a, ViewerMessage> {
+) -> El {
     let class_color = theme::class_color(class);
     let total = ps.damage_taken;
     let dtps = per_second(total, duration);
@@ -676,47 +519,38 @@ pub(super) fn build_damage_taken_tooltip<'a>(
         0.0
     };
 
-    let mut col = Column::new().spacing(3);
+    let mut col = col().gap(3.0);
 
-    col = col.push(text(name.to_string()).size(12).color(class_color));
-    col = col.push(rule::horizontal(1));
+    col = col.child(txt(name, 12.0, class_color));
+    col = col.child(ui::divider());
 
-    col = col.push(
-        row![
-            text(format!("{} total taken", theme::format_number(total)))
-                .size(11)
-                .color(Color::WHITE),
-            text(format!("- {}/s", theme::format_number_f64(dtps)))
-                .size(11)
-                .color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(4),
+    col = col.child(
+        row()
+            .gap(4.0)
+            .child(txt(format!("{} total taken", theme::format_number(total)), 11.0, Color::WHITE))
+            .child(txt(format!("- {}/s", theme::format_number_f64(dtps)), 11.0, theme::TEXT_SECONDARY)),
     );
 
-    col = col.push(
-        text(format!(
+    col = col.child(txt(
+        format!(
             "{total_hits} hits | {total_crits} crits ({crit_pct:.1}%)"
-        ))
-        .size(11)
-        .color(theme::TEXT_SECONDARY),
-    );
+        ),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
 
-    container(col)
-        .padding([6, 10])
-        .max_width(280)
-        .style(tooltip_container_style)
-        .into()
+    tooltip_body(col)
 }
 
 /// Build healing meter tooltip content.
 ///
 /// Shows effective healing, HPS, overheal details, hit/crit counts, and averages.
-pub(super) fn build_healing_tooltip<'a>(
+pub(super) fn build_healing_tooltip(
     name: &str,
     class: &str,
     ps: &crate::log_data::PlayerStats,
     duration: f64,
-) -> Element<'a, ViewerMessage> {
+) -> El {
     let class_color = theme::class_color(class);
     let agg = AggregateStats::from_abilities(&ps.healing_abilities);
     let eff = ps.effective_healing;
@@ -729,45 +563,40 @@ pub(super) fn build_healing_tooltip<'a>(
         0.0
     };
 
-    let mut col = Column::new().spacing(3);
+    let mut col = col().gap(3.0);
 
-    col = col.push(text(name.to_string()).size(12).color(class_color));
-    col = col.push(rule::horizontal(1));
+    col = col.child(txt(name, 12.0, class_color));
+    col = col.child(ui::divider());
 
     // Effective + HPS
-    col = col.push(
-        row![
-            text(format!("{} effective", theme::format_number(eff)))
-                .size(11)
-                .color(Color::WHITE),
-            text(format!("- {}/s", theme::format_number_f64(eff_ps)))
-                .size(11)
-                .color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(4),
+    col = col.child(
+        row()
+            .gap(4.0)
+            .child(txt(format!("{} effective", theme::format_number(eff)), 11.0, Color::WHITE))
+            .child(txt(format!("- {}/s", theme::format_number_f64(eff_ps)), 11.0, theme::TEXT_SECONDARY)),
     );
 
     // Overheal
-    col = col.push(
-        text(format!(
+    col = col.child(txt(
+        format!(
             "{} overheal ({oh_pct:.1}%)",
             theme::format_number(oh)
-        ))
-        .size(11)
-        .color(theme::TEXT_SECONDARY),
-    );
+        ),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
 
     // Hits / Crits / Crit%
-    col = col.push(
-        text(format!(
+    col = col.child(txt(
+        format!(
             "{} hits | {} crits ({:.1}%)",
             agg.hits,
             agg.crits,
             agg.crit_pct()
-        ))
-        .size(11)
-        .color(theme::TEXT_SECONDARY),
-    );
+        ),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
 
     // Avg Hit / Avg Crit (based on effective healing)
     // Recompute using effective values for healing
@@ -795,30 +624,13 @@ pub(super) fn build_healing_tooltip<'a>(
     let avg_crit_str = eff_crit_total
         .checked_div(total_crits)
         .map_or("-".to_string(), theme::format_number);
-    col = col.push(
-        text(format!("Avg Hit: {avg_hit_str} | Avg Crit: {avg_crit_str}"))
-            .size(11)
-            .color(theme::TEXT_SECONDARY),
-    );
+    col = col.child(txt(
+        format!("Avg Hit: {avg_hit_str} | Avg Crit: {avg_crit_str}"),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
 
-    container(col)
-        .padding([6, 10])
-        .max_width(280)
-        .style(tooltip_container_style)
-        .into()
-}
-
-/// Styled container background for card/panel sections.
-pub(super) fn panel_style(_theme: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(theme::SURFACE)),
-        border: iced::Border {
-            color: theme::SURFACE_BORDER,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    }
+    tooltip_body(col)
 }
 
 /// Big hit threshold: damage-taken events above this value are marked on the timeline.
@@ -835,73 +647,25 @@ pub(super) fn format_encounter_time(seconds: f64) -> String {
 /// Build a clickable legend toggle button.
 ///
 /// Active: full-color dot + white text. Inactive: dimmed dot + muted text.
-pub(super) fn legend_toggle(
-    color: Color,
-    label: &str,
-    active: bool,
-    kind: TimelineSeriesKind,
-) -> Element<'_, ViewerMessage> {
-    let dot_color = if active {
-        color
+pub(super) fn legend_toggle(color: Color, label: &str, active: bool, kind: TimelineSeriesKind) -> El {
+    let dot_color = if active { color } else { color.alpha(0.25) };
+    let text_color = if active { Color::WHITE } else { theme::TEXT_MUTED };
+
+    let mut btn = row()
+        .gap(4.0)
+        .center_y()
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .cursor(rune::Cursor::Pointer)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
+        .child(txt(label, 11.0, text_color));
+    btn = if active {
+        btn.fill(white(0.04)).hover_fill(white(0.08))
     } else {
-        Color { a: 0.25, ..color }
+        btn.hover_fill(white(0.04))
     };
-    let text_color = if active {
-        Color::WHITE
-    } else {
-        theme::TEXT_MUTED
-    };
-
-    let dot: Element<ViewerMessage> = container("")
-        .width(8)
-        .height(8)
-        .style(move |_theme: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(dot_color)),
-            border: iced::Border {
-                radius: 4.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into();
-
-    let content = row![dot, text(label).size(11).color(text_color)]
-        .spacing(4)
-        .align_y(Center);
-
-    button(content)
-        .on_press(ViewerMessage::ToggleTimelineSeries(kind))
-        .padding([2, 6])
-        .style(move |_theme: &iced::Theme, status| {
-            let bg = if active {
-                match status {
-                    button::Status::Hovered => Some(iced::Background::Color(Color::from_rgba8(
-                        255, 255, 255, 0.08,
-                    ))),
-                    _ => Some(iced::Background::Color(Color::from_rgba8(
-                        255, 255, 255, 0.04,
-                    ))),
-                }
-            } else {
-                match status {
-                    button::Status::Hovered => Some(iced::Background::Color(Color::from_rgba8(
-                        255, 255, 255, 0.04,
-                    ))),
-                    _ => None,
-                }
-            };
-            button::Style {
-                background: bg,
-                text_color,
-                border: iced::Border {
-                    radius: 4.0.into(),
-                    ..Default::default()
-                },
-                shadow: iced::Shadow::default(),
-                snap: true,
-            }
-        })
-        .into()
+    btn.on_press(on(ViewerMessage::ToggleTimelineSeries(kind)))
 }
 
 // ── Event Log Functions ─────────────────────────────────────────────────────
@@ -915,15 +679,15 @@ pub(super) fn legend_toggle(
 ///   in the configurable window before death
 #[allow(clippy::too_many_lines)] // Event log builder — single pass with mode dispatch
 #[allow(clippy::too_many_arguments)] // Will be refactored into a struct in future
-pub(super) fn build_timeline_event_log<'a>(
-    log_data: &'a LogData,
+pub(super) fn build_timeline_event_log(
+    log_data: &LogData,
     filter: &EncounterFilter,
     type_filter: &EventLogTypeFilter,
     mode: EventLogMode,
     player_filter: Option<&str>,
     clicked_second: Option<usize>,
     death_window_secs: f64,
-) -> Element<'a, ViewerMessage> {
+) -> El {
     let encounters = log_data.selected_encounters(filter);
     if encounters.is_empty() {
         return empty_state("No encounter selected");
@@ -936,7 +700,7 @@ pub(super) fn build_timeline_event_log<'a>(
         Vec::new()
     };
 
-    let mut col = Column::new().spacing(1);
+    let mut col = col().w_full().gap(1.0);
 
     // Header
     #[allow(clippy::cast_possible_truncation)] // window seconds always ≤ 30
@@ -950,14 +714,16 @@ pub(super) fn build_timeline_event_log<'a>(
             )
         }
     };
-    col = col.push(
-        row![
-            text("Time").size(10).color(theme::TEXT_MUTED).width(50),
-            text(header_text).size(11).color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(8),
+    col = col.child(
+        row()
+            .gap(8.0)
+            .child(txt("Time", 10.0, theme::TEXT_MUTED).w(50.0))
+            .child(txt(header_text, 11.0, theme::TEXT_SECONDARY)),
     );
-    col = col.push(rule::horizontal(1));
+    col = col.child(ui::divider());
+
+    // Zero-height markers keyed per second, so a chart click can scroll the log there.
+    let mut next_marker: usize = 0;
 
     let mut offset_base: f64 = 0.0;
     let mut row_count: usize = 0;
@@ -1022,26 +788,16 @@ pub(super) fn build_timeline_event_log<'a>(
                         );
                         if last_death_label.as_deref() != Some(&death_label) {
                             if last_death_label.is_some() {
-                                col = col.push(container("").height(6));
+                                col = col.child(ui::space(0.0, 6.0));
                             }
-                            col = col.push(
-                                container(
-                                    text(death_label.clone())
-                                        .size(11)
-                                        .color(theme::TIMELINE_DEATH),
-                                )
-                                .padding([4, 8])
-                                .width(Fill)
-                                .style(|_theme: &iced::Theme| container::Style {
-                                    background: Some(iced::Background::Color(Color::from_rgba8(
-                                        255, 50, 50, 0.08,
-                                    ))),
-                                    border: iced::Border {
-                                        radius: 3.0.into(),
-                                        ..Default::default()
-                                    },
-                                    ..Default::default()
-                                }),
+                            col = col.child(
+                                row()
+                                    .w_full()
+                                    .px(8.0)
+                                    .py(4.0)
+                                    .radius(3.0)
+                                    .fill(rgba8(255, 50, 50, 0.08))
+                                    .child(txt(death_label.clone(), 11.0, theme::TIMELINE_DEATH)),
                             );
                             last_death_label = Some(death_label);
                         }
@@ -1069,36 +825,30 @@ pub(super) fn build_timeline_event_log<'a>(
                 format_encounter_time(relative)
             };
 
-            let event_row: Element<ViewerMessage> = container(
-                row![
-                    text(time_str).size(10).color(theme::TEXT_MUTED).width(50),
-                    text(label).size(10).color(color),
-                ]
-                .spacing(6),
-            )
-            .padding([1, 4])
-            .width(Fill)
-            .style(move |_theme: &iced::Theme| container::Style {
-                background: if bg_alpha > 0.0 {
-                    Some(iced::Background::Color(Color::from_rgba8(
-                        100, 180, 255, bg_alpha,
-                    )))
-                } else {
-                    None
-                },
-                ..Default::default()
-            })
-            .into();
+            let mut event_row = row()
+                .w_full()
+                .gap(6.0)
+                .px(4.0)
+                .py(1.0)
+                .child(txt(time_str, 10.0, theme::TEXT_MUTED).w(50.0))
+                .child(txt(label, 10.0, color).shrink());
+            if bg_alpha > 0.0 {
+                event_row = event_row.fill(rgba8(100, 180, 255, bg_alpha));
+            }
 
-            col = col.push(event_row);
+            while next_marker <= second {
+                col = col.child(el().key(super::timeline_log_marker_key(next_marker)).h(0.0));
+                next_marker += 1;
+            }
+            col = col.child(event_row);
             row_count += 1;
             if row_count >= max_rows {
-                col = col.push(
-                    text(format!("... truncated at {max_rows} events"))
-                        .size(10)
-                        .color(theme::TEXT_MUTED),
-                );
-                return col.width(Fill).into();
+                col = col.child(txt(
+                    format!("... truncated at {max_rows} events"),
+                    10.0,
+                    theme::TEXT_MUTED,
+                ));
+                return col;
             }
         }
 
@@ -1106,10 +856,10 @@ pub(super) fn build_timeline_event_log<'a>(
     }
 
     if row_count == 0 {
-        col = col.push(empty_state("No events matching filters"));
+        col = col.child(empty_state("No events matching filters"));
     }
 
-    col.width(Fill).into()
+    col
 }
 
 /// Build the event log as plain text for clipboard copy.
@@ -1239,7 +989,7 @@ fn format_log_entry(entry: &LogEntry) -> (Color, String) {
         } => {
             let crit = if *is_crit { " (crit)" } else { "" };
             (
-                Color::from_rgb8(200, 200, 200),
+                rgb8(200, 200, 200),
                 format!(
                     "{source}'s {spell} hits {target} for {}{crit}",
                     theme::format_number(*amount)
@@ -1298,11 +1048,11 @@ fn format_log_entry(entry: &LogEntry) -> (Color, String) {
             stacks,
             ..
         } => (
-            Color::from_rgb8(180, 140, 255),
+            rgb8(180, 140, 255),
             format!("{player} gains {aura} ({stacks})"),
         ),
         LogEntry::AuraFade { player, aura, .. } => (
-            Color::from_rgb8(140, 100, 200),
+            rgb8(140, 100, 200),
             format!("{aura} fades from {player}"),
         ),
     }
@@ -1349,9 +1099,6 @@ fn build_death_windows<'a>(
 }
 
 /// Create an empty-state text element.
-pub(super) fn empty_state(msg: &str) -> Element<'_, ViewerMessage> {
-    container(text(msg).size(13).color(theme::TEXT_MUTED))
-        .padding(30)
-        .center_x(Fill)
-        .into()
+pub(super) fn empty_state(msg: &str) -> El {
+    row().w_full().padding(30.0).justify_center().child(txt(msg, 13.0, theme::TEXT_MUTED))
 }

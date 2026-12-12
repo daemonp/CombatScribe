@@ -9,41 +9,40 @@ mod log_parser;
 mod parser;
 mod raid_data;
 mod theme;
+mod ui;
 mod update;
 mod viewer;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use iced::keyboard;
-use iced::widget::{
-    Column, Space, button, center, checkbox, column, container, row, rule, stack, text,
-};
-use iced::{Center, Color, Element, Fill, Length, Subscription, Task, Theme};
+use rune::{AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Tx, col, el, row};
 
 use crate::export::{BatchExportResult, DoneInfo, ExportOptions};
-use crate::file_io::{load_file, pick_file};
+use crate::file_io::{load_file, pick_file_options};
+use crate::theme::srgb;
+use crate::ui::{bold, txt};
 
-fn main() -> iced::Result {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     // Quick benchmark mode: `combat-scribe --bench <file>`
     if args.len() >= 3 && args[1] == "--bench" {
         cli::run_bench(&args[2]);
-        return Ok(());
+        return;
     }
 
     // Debug session detection: `combat-scribe --debug-sessions <file>`
     if args.len() >= 3 && args[1] == "--debug-sessions" {
         cli::run_debug_sessions(&args[2]);
-        return Ok(());
+        return;
     }
 
     // Debug wipe detection: `combat-scribe --debug-wipes <file> [session#]`
     if args.len() >= 3 && args[1] == "--debug-wipes" {
         let session_num = args.get(3).and_then(|s| s.parse::<usize>().ok());
         cli::run_debug_wipes(&args[2], session_num);
-        return Ok(());
+        return;
     }
 
     // Batch export: `combat-scribe --export <file> [output_dir] [--zero]`
@@ -57,7 +56,7 @@ fn main() -> iced::Result {
             }
         });
         cli::run_export(&args[2], output_dir, zero);
-        return Ok(());
+        return;
     }
 
     // If a file path is passed as the first argument, load it immediately
@@ -66,30 +65,27 @@ fn main() -> iced::Result {
     } else {
         None
     };
+    // Everything else goes to Rune (its headless `--snap`/`--tree` tooling in debug builds).
+    let rune_args: Vec<String> = args.iter().skip(1 + usize::from(initial_file.is_some())).cloned().collect();
 
-    iced::application(
-        move || {
-            let app = App::new();
-            // Always check for updates on startup (runs in background)
-            let update_task = Task::perform(
-                async { update::check_for_update() },
-                Message::UpdateCheckResult,
-            );
-            let init_task = if let Some(ref path) = initial_file {
-                Task::done(Message::FileSelected(Some(path.clone())))
-            } else {
-                Task::none()
-            };
-            (app, Task::batch([update_task, init_task]))
-        },
-        App::update,
-        App::view,
-    )
-    .subscription(App::subscription)
-    .title("WoW Log Viewer")
-    .theme(|_: &App| Theme::Dark)
-    .window_size((1200.0, 800.0))
-    .run()
+    let spec = AppSpec {
+        on_key: Some(App::on_key),
+        min_size: Some((800.0, 500.0)),
+        ..AppSpec::new("WoW Log Viewer", (1200.0, 800.0), App::new_unbound, App::view)
+    };
+    let app = rune::App::new(spec).args(rune_args);
+    let handle = app.handle();
+    app.init(move || {
+        let mut app = App::new_unbound();
+        app.handle = Some(handle.clone());
+        // Always check for updates on startup (runs in background)
+        app.spawn(update::check_for_update, Message::UpdateCheckResult);
+        if let Some(path) = initial_file {
+            handle.update(move |s: &mut App, tx| s.update(Message::FileSelected(Some(path)), tx));
+        }
+        app
+    })
+    .run();
 }
 
 // ── Application State ───────────────────────────────────────────────────────
@@ -107,7 +103,7 @@ enum AppState {
 }
 
 #[allow(clippy::struct_excessive_bools)] // export options are independent toggles
-struct App {
+pub struct App {
     state: AppState,
     config: config::AppConfig,
     file_path: Option<PathBuf>,
@@ -119,7 +115,6 @@ struct App {
 
     // Loading indicator
     loading_phase: &'static str,
-    spinner_tick: usize,
 
     // Export options
     create_zip: bool,
@@ -134,10 +129,18 @@ struct App {
 
     // Update notification
     update_available: Option<update::NewRelease>,
+
+    /// Delivers background-thread results back to the UI thread.
+    handle: Option<AppHandle<App>>,
+    /// Key of the open dropdown, if any (see `ui::dropdown`).
+    pub open_select: Option<String>,
+    /// Key of the hovered tooltip trigger, if any (see `ui::tooltip`).
+    pub hover_tip: Option<String>,
 }
 
 impl App {
-    fn new() -> Self {
+    /// Initial state, before the `AppHandle` is attached.
+    fn new_unbound() -> Self {
         Self {
             state: AppState::Empty,
             config: config::AppConfig::load(),
@@ -148,7 +151,6 @@ impl App {
             session_names: Vec::new(),
             selected_session: None,
             loading_phase: "",
-            spinner_tick: 0,
             create_zip: true,
             zero_log: false,
             rename_output: true,
@@ -157,18 +159,54 @@ impl App {
             export_result: None,
             batch_export_result: None,
             update_available: None,
+            handle: None,
+            open_select: None,
+            hover_tip: None,
         }
     }
 
-    /// Parse the selected session (or the first session if none selected).
-    /// Returns a Task that yields `Message::ViewerParsed`.
-    fn parse_session(&self) -> Task<Message> {
+    /// Run `work` on a background thread and feed its result back as a message
+    /// (the iced `Task::perform` equivalent).
+    fn spawn<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: fn(T) -> Message,
+    ) {
+        let Some(handle) = self.handle.clone() else {
+            return; // headless tests without a handle: nothing to deliver to
+        };
+        std::thread::spawn(move || {
+            let result = work();
+            handle.update(move |s: &mut App, tx| s.update(done(result), tx));
+        });
+    }
+
+    /// The viewer state, when a log is being viewed.
+    pub fn viewer_mut(&mut self) -> Option<&mut viewer::ViewerState> {
+        match &mut self.state {
+            AppState::Viewing(vs) => Some(vs),
+            _ => None,
+        }
+    }
+
+    /// Show the open-file dialog; the answer arrives as `FileSelected`.
+    fn open_file_dialog(&self, tx: &mut Tx) {
+        let options = pick_file_options(self.config.last_directory.clone());
+        tx.open_file(options, |s: &mut App, result, tx| match result {
+            Ok(path) => s.update(Message::FileSelected(path), tx),
+            Err(e) => s.state = AppState::Error(format!("Could not open file dialog: {e}")),
+        });
+    }
+
+    /// Parse the selected session (or the first session if none selected)
+    /// in the background; yields `Message::ViewerParsed`.
+    fn parse_session(&self) {
         let lines = Arc::clone(&self.lines);
         let sessions = self.sessions.clone();
         let selected_name = self.selected_session.clone();
 
-        Task::perform(
-            async move {
+        self.spawn(
+            move || {
                 // Find the session matching the selected name.
                 // Session names are display strings (Session::to_string()),
                 // so match against all sessions regardless of filtering.
@@ -184,14 +222,14 @@ impl App {
                 Box::new(log_parser::parse_log(&formatted_lines))
             },
             Message::ViewerParsed,
-        )
+        );
     }
 }
 
 // ── Messages ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-enum Message {
+pub enum Message {
     // File loading
     OpenFile,
     FileSelected(Option<PathBuf>),
@@ -203,10 +241,10 @@ enum Message {
 
     // Export modal
     CloseExportModal,
-    ToggleZip(bool),
-    ToggleZeroLog(bool),
-    ToggleRename(bool),
-    ToggleExportAll(bool),
+    ToggleZip,
+    ToggleZeroLog,
+    ToggleRename,
+    ToggleExportAll,
     Export,
     ExportComplete(Result<DoneInfo, String>),
     BatchExportComplete(Result<BatchExportResult, String>),
@@ -218,29 +256,25 @@ enum Message {
     DismissUpdate,
     DismissUpdateForever,
 
-    // Loading spinner
-    SpinnerTick,
-
-    // Keyboard
-    KeyPressed(keyboard::Key, keyboard::Modifiers),
-
     // Viewer messages
     Viewer(viewer::ViewerMessage),
+}
+
+/// `on_press` handler that sends `msg` through `App::update`.
+pub fn send(msg: Message) -> impl Fn(&mut App, &mut Tx) + 'static {
+    move |s: &mut App, tx: &mut Tx| s.update(msg.clone(), tx)
 }
 
 // ── Update ──────────────────────────────────────────────────────────────────
 
 impl App {
-    #[allow(clippy::too_many_lines)] // iced update pattern — one match arm per message
-    fn update(&mut self, message: Message) -> Task<Message> {
+    #[allow(clippy::too_many_lines)] // message dispatch — one match arm per message
+    pub fn update(&mut self, message: Message, tx: &mut Tx) {
         match message {
-            Message::OpenFile => {
-                let dir = self.config.last_directory.clone();
-                Task::perform(pick_file(dir), Message::FileSelected)
-            }
+            Message::OpenFile => self.open_file_dialog(tx),
 
-            Message::FileSelected(path) => match path {
-                Some(p) => {
+            Message::FileSelected(path) => {
+                if let Some(p) = path {
                     self.config.set_last_directory_from_file(&p);
                     self.config.save();
 
@@ -252,10 +286,9 @@ impl App {
                     self.state = AppState::Loading;
                     self.loading_phase = "Reading file...";
 
-                    Task::perform(async move { load_file(p).await }, Message::FileLoaded)
-                }
-                None => Task::none(), // User cancelled
-            },
+                    self.spawn(move || load_file(&p), Message::FileLoaded);
+                } // None: user cancelled
+            }
 
             Message::FileLoaded(result) => match result {
                 Ok(lines) => {
@@ -263,15 +296,12 @@ impl App {
                     self.state = AppState::Loading;
                     self.loading_phase = "Detecting sessions...";
 
-                    Task::perform(
-                        async move { parser::detect_sessions(&lines) },
+                    self.spawn(
+                        move || parser::detect_sessions(&lines),
                         Message::SessionsDetected,
-                    )
+                    );
                 }
-                Err(e) => {
-                    self.state = AppState::Error(e);
-                    Task::none()
-                }
+                Err(e) => self.state = AppState::Error(e),
             },
 
             Message::SessionsDetected(sessions) => {
@@ -291,25 +321,24 @@ impl App {
                     self.selected_session = Some(first.clone());
                 }
 
+                self.state = AppState::Loading;
+                self.loading_phase = "Formatting and parsing log...";
+
                 if self.session_names.is_empty() {
                     // No sessions detected — parse entire log as one session
                     let lines = Arc::clone(&self.lines);
-                    self.state = AppState::Loading;
-                    self.loading_phase = "Formatting and parsing log...";
-                    return Task::perform(
-                        async move {
+                    self.spawn(
+                        move || {
                             let (formatted_lines, _player_names) =
                                 formatter::format_log(lines.as_ref().clone());
                             Box::new(log_parser::parse_log(&formatted_lines))
                         },
                         Message::ViewerParsed,
                     );
+                } else {
+                    // Parse the first session automatically
+                    self.parse_session();
                 }
-
-                // Parse the first session automatically
-                self.state = AppState::Loading;
-                self.loading_phase = "Formatting and parsing log...";
-                self.parse_session()
             }
 
             Message::ViewerParsed(log_data) => {
@@ -320,95 +349,6 @@ impl App {
                 // Restore tracked auras from config
                 vs.tracked_auras.clone_from(&self.config.tracked_auras);
                 self.state = AppState::Viewing(Box::new(vs));
-                Task::none()
-            }
-
-            // ── Keyboard shortcuts ───────────────────────────────────────
-            Message::KeyPressed(key, modifiers) => {
-                use keyboard::Key;
-                use keyboard::key::Named;
-
-                match key {
-                    // Escape: close topmost overlay
-                    Key::Named(Named::Escape) => {
-                        if self.show_export_modal {
-                            self.show_export_modal = false;
-                            self.export_result = None;
-                            self.batch_export_result = None;
-                            self.export_all = false;
-                        } else if let AppState::Viewing(ref mut vs) = self.state {
-                            vs.detail = None;
-                        }
-                    }
-
-                    // Up/Down arrows: cycle players in detail view
-                    Key::Named(Named::ArrowUp) => {
-                        if let AppState::Viewing(ref mut vs) = self.state
-                            && vs.detail.is_some()
-                        {
-                            return vs
-                                .update(viewer::ViewerMessage::DetailPrev)
-                                .map(Message::Viewer);
-                        }
-                    }
-                    Key::Named(Named::ArrowDown) => {
-                        if let AppState::Viewing(ref mut vs) = self.state
-                            && vs.detail.is_some()
-                        {
-                            return vs
-                                .update(viewer::ViewerMessage::DetailNext)
-                                .map(Message::Viewer);
-                        }
-                    }
-
-                    // Ctrl/Cmd+O: open file
-                    Key::Character(ref c) if c.as_str() == "o" && modifiers.command() => {
-                        let dir = self.config.last_directory.clone();
-                        return Task::perform(pick_file(dir), Message::FileSelected);
-                    }
-
-                    // Ctrl/Cmd+E: export (when viewing)
-                    Key::Character(ref c)
-                        if c.as_str() == "e"
-                            && modifiers.command()
-                            && matches!(self.state, AppState::Viewing(_)) =>
-                    {
-                        self.show_export_modal = true;
-                    }
-
-                    // Ctrl/Cmd+Q: quit
-                    Key::Character(ref c) if c.as_str() == "q" && modifiers.command() => {
-                        return iced::exit();
-                    }
-
-                    // Number keys 1-7: switch tabs (only when no text input is focused)
-                    Key::Character(ref c) if !modifiers.command() => {
-                        if let AppState::Viewing(ref mut vs) = self.state {
-                            // Skip if detail overlay is open (arrows navigate there)
-                            if vs.detail.is_some() {
-                                return Task::none();
-                            }
-                            let tab = match c.as_str() {
-                                "1" => Some(viewer::ViewerTab::Meters),
-                                "2" => Some(viewer::ViewerTab::Utility),
-                                "3" => Some(viewer::ViewerTab::DeathLog),
-                                "4" => Some(viewer::ViewerTab::Timeline),
-                                "5" => Some(viewer::ViewerTab::Loot),
-                                "6" => Some(viewer::ViewerTab::Consumes),
-                                "7" => Some(viewer::ViewerTab::Events),
-                                _ => None,
-                            };
-                            if let Some(t) = tab {
-                                return vs
-                                    .update(viewer::ViewerMessage::SwitchTab(t))
-                                    .map(Message::Viewer);
-                            }
-                        }
-                    }
-
-                    _ => {}
-                }
-                Task::none()
             }
 
             // ── Export modal ────────────────────────────────────────────
@@ -417,128 +357,32 @@ impl App {
                 self.export_result = None;
                 self.batch_export_result = None;
                 self.export_all = false;
-                Task::none()
             }
 
-            Message::ToggleZip(val) => {
-                self.create_zip = val;
-                Task::none()
-            }
+            Message::ToggleZip => self.create_zip = !self.create_zip,
+            Message::ToggleZeroLog => self.zero_log = !self.zero_log,
+            Message::ToggleRename => self.rename_output = !self.rename_output,
+            Message::ToggleExportAll => self.export_all = !self.export_all,
 
-            Message::ToggleZeroLog(val) => {
-                self.zero_log = val;
-                Task::none()
-            }
+            Message::Export => self.start_export(),
 
-            Message::ToggleRename(val) => {
-                self.rename_output = val;
-                Task::none()
-            }
-
-            Message::ToggleExportAll(val) => {
-                self.export_all = val;
-                Task::none()
-            }
-
-            Message::Export => {
-                let Some(file_path) = self.file_path.clone() else {
-                    self.export_result = Some(Err("No file selected".to_string()));
-                    return Task::none();
-                };
-
-                let lines = Arc::clone(&self.lines);
-                let sessions = self.sessions.clone();
-
-                // Batch export: all raid sessions as individual zips
-                if self.export_all {
-                    let output_dir = file_path
-                        .parent()
-                        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-                    let zero_log = self.zero_log;
-                    return Task::perform(
-                        async move {
-                            export::do_batch_export(
-                                &lines,
-                                &sessions,
-                                &output_dir,
-                                zero_log,
-                                Some(&file_path),
-                            )
-                        },
-                        Message::BatchExportComplete,
-                    );
-                }
-
-                // Single session export
-                let selected = self.selected_session.clone();
-
-                // Look up session metadata for descriptive filename.
-                // Search unfiltered `sessions` directly (session_names is raid-filtered).
-                let session_idx = self
-                    .selected_session
-                    .as_ref()
-                    .and_then(|sel| self.sessions.iter().position(|s| s.to_string() == *sel));
-                let (players, zone, start_time, start_year) = session_idx.map_or_else(
-                    || (Vec::new(), String::new(), 0.0, None),
-                    |idx| {
-                        let s = &self.sessions[idx];
-                        (
-                            s.you_players.clone(),
-                            s.name.clone(),
-                            s.start_time,
-                            s.start_year,
-                        )
-                    },
-                );
-
-                let opts = ExportOptions {
-                    file_path,
-                    create_zip: self.create_zip,
-                    zero_log: self.zero_log,
-                    rename_output: self.rename_output,
-                    session_player_names: players,
-                    session_zone_name: zone,
-                    session_start_time: start_time,
-                    session_start_year: start_year,
-                };
-
-                Task::perform(
-                    async move { export::do_export(&lines, &sessions, selected.as_deref(), &opts) },
-                    Message::ExportComplete,
-                )
-            }
-
-            Message::ExportComplete(result) => {
-                self.export_result = Some(result);
-                Task::none()
-            }
-
-            Message::BatchExportComplete(result) => {
-                self.batch_export_result = Some(result);
-                Task::none()
-            }
+            Message::ExportComplete(result) => self.export_result = Some(result),
+            Message::BatchExportComplete(result) => self.batch_export_result = Some(result),
 
             // ── Update notification ──────────────────────────────────────
             Message::UpdateCheckResult(release) => {
-                if let Some(ref info) = release {
-                    // Don't show if user dismissed this exact version
-                    if self.config.dismissed_version.as_deref() == Some(&info.version) {
-                        return Task::none();
-                    }
+                // Don't show if user dismissed this exact version
+                let dismissed = release.as_ref().is_some_and(|info| {
+                    self.config.dismissed_version.as_deref() == Some(&info.version)
+                });
+                if !dismissed {
+                    self.update_available = release;
                 }
-                self.update_available = release;
-                Task::none()
             }
 
-            Message::OpenReleasePage => {
-                update::open_release_page();
-                Task::none()
-            }
+            Message::OpenReleasePage => update::open_release_page(),
 
-            Message::DismissUpdate => {
-                self.update_available = None;
-                Task::none()
-            }
+            Message::DismissUpdate => self.update_available = None,
 
             Message::DismissUpdateForever => {
                 if let Some(ref info) = self.update_available {
@@ -546,315 +390,332 @@ impl App {
                     self.config.save();
                 }
                 self.update_available = None;
-                Task::none()
-            }
-
-            // ── Loading spinner ──────────────────────────────────────────
-            Message::SpinnerTick => {
-                self.spinner_tick = self.spinner_tick.wrapping_add(1);
-                Task::none()
             }
 
             // ── Viewer messages ─────────────────────────────────────────
-            Message::Viewer(viewer_msg) => {
-                // Intercept viewer messages that need app-level handling
-                match viewer_msg {
-                    viewer::ViewerMessage::LoadFile => {
-                        let dir = self.config.last_directory.clone();
-                        Task::perform(pick_file(dir), Message::FileSelected)
-                    }
-                    viewer::ViewerMessage::ShowExport => {
-                        self.show_export_modal = true;
-                        self.export_result = None;
-                        Task::none()
-                    }
-                    viewer::ViewerMessage::SwitchSession(name) => {
-                        self.selected_session = Some(name);
-                        self.state = AppState::Loading;
-                        self.loading_phase = "Switching session...";
-                        self.parse_session()
-                    }
-                    viewer::ViewerMessage::SaveViewPrefs => {
-                        if let AppState::Viewing(ref mut viewer_state) = self.state {
-                            // Snapshot current view prefs into config
-                            self.config.view = Some(config::ViewPrefs {
-                                damage_type: viewer_state.damage_type.to_config_key().to_string(),
-                                healing_type: viewer_state.healing_type.to_config_key().to_string(),
-                                damage_per_second: false,
-                                healing_per_second: false,
-                                default_tab: viewer_state.current_tab.to_config_key().to_string(),
-                            });
-                            self.config.save();
-                            // Clear dirty flag in viewer
-                            viewer_state.update(viewer_msg).map(Message::Viewer)
-                        } else {
-                            Task::none()
-                        }
-                    }
-                    viewer::ViewerMessage::Quit => iced::exit(),
-                    viewer::ViewerMessage::ToggleAura(_)
-                    | viewer::ViewerMessage::ApplyAuraPreset(_)
-                    | viewer::ViewerMessage::ClearAuras => {
-                        if let AppState::Viewing(ref mut viewer_state) = self.state {
-                            let task = viewer_state.update(viewer_msg).map(Message::Viewer);
-                            // Persist tracked auras to config after change
-                            self.config
-                                .tracked_auras
-                                .clone_from(&viewer_state.tracked_auras);
-                            self.config.save();
-                            task
-                        } else {
-                            Task::none()
-                        }
-                    }
-                    other => {
-                        if let AppState::Viewing(ref mut viewer_state) = self.state {
-                            viewer_state.update(other).map(Message::Viewer)
-                        } else {
-                            Task::none()
-                        }
-                    }
+            Message::Viewer(viewer_msg) => self.update_viewer(viewer_msg, tx),
+        }
+    }
+
+    /// Route a viewer message, intercepting the ones that need app-level handling.
+    fn update_viewer(&mut self, viewer_msg: viewer::ViewerMessage, tx: &mut Tx) {
+        use viewer::ViewerMessage as VM;
+        match viewer_msg {
+            VM::LoadFile => self.open_file_dialog(tx),
+            VM::ShowExport => {
+                self.show_export_modal = true;
+                self.export_result = None;
+            }
+            VM::SwitchSession(name) => {
+                self.selected_session = Some(name);
+                self.state = AppState::Loading;
+                self.loading_phase = "Switching session...";
+                self.parse_session();
+            }
+            VM::SaveViewPrefs => {
+                if let AppState::Viewing(ref mut viewer_state) = self.state {
+                    // Snapshot current view prefs into config
+                    self.config.view = Some(config::ViewPrefs {
+                        damage_type: viewer_state.damage_type.to_config_key().to_string(),
+                        healing_type: viewer_state.healing_type.to_config_key().to_string(),
+                        damage_per_second: false,
+                        healing_per_second: false,
+                        default_tab: viewer_state.current_tab.to_config_key().to_string(),
+                    });
+                    self.config.save();
+                    // Clear dirty flag in viewer
+                    viewer_state.update(viewer_msg, tx);
+                }
+            }
+            VM::Quit => tx.quit(),
+            VM::ToggleAura(_) | VM::ApplyAuraPreset(_) | VM::ClearAuras => {
+                if let AppState::Viewing(ref mut viewer_state) = self.state {
+                    viewer_state.update(viewer_msg, tx);
+                    // Persist tracked auras to config after change
+                    self.config
+                        .tracked_auras
+                        .clone_from(&viewer_state.tracked_auras);
+                    self.config.save();
+                }
+            }
+            other => {
+                if let AppState::Viewing(ref mut viewer_state) = self.state {
+                    viewer_state.update(other, tx);
                 }
             }
         }
     }
 
-    // ── Subscription ────────────────────────────────────────────────────────
-
-    fn subscription(&self) -> Subscription<Message> {
-        let spinner = if matches!(self.state, AppState::Loading) {
-            iced::time::every(std::time::Duration::from_millis(100)).map(|_| Message::SpinnerTick)
-        } else {
-            Subscription::none()
+    fn start_export(&mut self) {
+        let Some(file_path) = self.file_path.clone() else {
+            self.export_result = Some(Err("No file selected".to_string()));
+            return;
         };
 
-        // Keyboard shortcuts: Escape, arrows, Ctrl/Cmd+O, number keys for tabs
-        let keys = keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                Some(Message::KeyPressed(key, modifiers))
-            }
-            _ => None,
-        });
+        let lines = Arc::clone(&self.lines);
+        let sessions = self.sessions.clone();
 
-        Subscription::batch([spinner, keys])
+        // Batch export: all raid sessions as individual zips
+        if self.export_all {
+            let output_dir = file_path
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let zero_log = self.zero_log;
+            self.spawn(
+                move || {
+                    export::do_batch_export(
+                        &lines,
+                        &sessions,
+                        &output_dir,
+                        zero_log,
+                        Some(&file_path),
+                    )
+                },
+                Message::BatchExportComplete,
+            );
+            return;
+        }
+
+        // Single session export
+        let selected = self.selected_session.clone();
+
+        // Look up session metadata for descriptive filename.
+        // Search unfiltered `sessions` directly (session_names is raid-filtered).
+        let session_idx = self
+            .selected_session
+            .as_ref()
+            .and_then(|sel| self.sessions.iter().position(|s| s.to_string() == *sel));
+        let (players, zone, start_time, start_year) = session_idx.map_or_else(
+            || (Vec::new(), String::new(), 0.0, None),
+            |idx| {
+                let s = &self.sessions[idx];
+                (
+                    s.you_players.clone(),
+                    s.name.clone(),
+                    s.start_time,
+                    s.start_year,
+                )
+            },
+        );
+
+        let opts = ExportOptions {
+            file_path,
+            create_zip: self.create_zip,
+            zero_log: self.zero_log,
+            rename_output: self.rename_output,
+            session_player_names: players,
+            session_zone_name: zone,
+            session_start_time: start_time,
+            session_start_year: start_year,
+        };
+
+        self.spawn(
+            move || export::do_export(&lines, &sessions, selected.as_deref(), &opts),
+            Message::ExportComplete,
+        );
+    }
+
+    // ── Keyboard ────────────────────────────────────────────────────────────
+
+    /// Window-wide shortcuts: Escape, arrows, Ctrl/Cmd+O/E/Q, number keys for tabs.
+    fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        use viewer::ViewerMessage as VM;
+        let viewing_detail = matches!(&self.state, AppState::Viewing(vs) if vs.detail.is_some());
+        match &ev.key {
+            // Escape: close topmost overlay
+            Key::Escape => {
+                if self.show_export_modal {
+                    self.update(Message::CloseExportModal, tx);
+                } else if let AppState::Viewing(ref mut vs) = self.state {
+                    vs.detail = None;
+                } else {
+                    return false;
+                }
+            }
+            // Up/Down arrows: cycle players in detail view
+            Key::Up if viewing_detail => self.update(Message::Viewer(VM::DetailPrev), tx),
+            Key::Down if viewing_detail => self.update(Message::Viewer(VM::DetailNext), tx),
+            // Ctrl/Cmd+O: open file
+            _ if ev.is_command('o') => self.open_file_dialog(tx),
+            // Ctrl/Cmd+E: export (when viewing)
+            _ if ev.is_command('e') && matches!(self.state, AppState::Viewing(_)) => {
+                self.show_export_modal = true;
+            }
+            // Ctrl/Cmd+Q: quit
+            _ if ev.is_command('q') => tx.quit(),
+            // Number keys 1-7: switch tabs (not while typing or in the detail overlay)
+            Key::Text(c) if !ev.mods.cmd && !tx.text_focused() && !viewing_detail => {
+                let tab = match c.as_str() {
+                    "1" => viewer::ViewerTab::Meters,
+                    "2" => viewer::ViewerTab::Utility,
+                    "3" => viewer::ViewerTab::DeathLog,
+                    "4" => viewer::ViewerTab::Timeline,
+                    "5" => viewer::ViewerTab::Loot,
+                    "6" => viewer::ViewerTab::Consumes,
+                    "7" => viewer::ViewerTab::Events,
+                    _ => return false,
+                };
+                if !matches!(self.state, AppState::Viewing(_)) {
+                    return false;
+                }
+                self.update(Message::Viewer(VM::SwitchTab(tab)), tx);
+            }
+            _ => return false,
+        }
+        true
     }
 
     // ── View ────────────────────────────────────────────────────────────────
 
-    fn view(&self) -> Element<'_, Message> {
-        let content: Element<Message> = match &self.state {
+    fn view(&self, _cx: &mut Cx<App>) -> El {
+        ui::begin(self);
+        let content = match &self.state {
             AppState::Empty => self.view_empty(),
             AppState::Loading => self.view_loading(),
-            AppState::Viewing(viewer_state) => viewer_state.view().map(Message::Viewer),
-            AppState::Error(err) => self.view_error(err),
+            AppState::Viewing(viewer_state) => viewer_state.view(),
+            AppState::Error(err) => Self::view_error(err),
         };
 
+        let mut body = col().w_full().h_full().fill(ui::BG);
         // Prepend update banner if a new version is available
-        let content = if let Some(ref release) = self.update_available {
-            column![self.view_update_banner(release), content]
-                .width(Fill)
-                .height(Fill)
-                .into()
-        } else {
-            content
-        };
-
-        // Wrap with export modal overlay if needed
-        if self.show_export_modal {
-            stack![content, self.view_export_modal()]
-                .width(Fill)
-                .height(Fill)
-                .into()
-        } else {
-            content
+        if let Some(ref release) = self.update_available {
+            body = body.child(Self::view_update_banner(release));
         }
+        body = body.child(content.grow(1.0).min_h(0.0));
+
+        // Export modal overlays everything
+        if self.show_export_modal {
+            body = body.child(self.view_export_modal());
+        }
+        ui::root(body)
+    }
+
+    /// Top bar shared by the welcome, loading and error screens.
+    fn simple_header(enabled: bool) -> El {
+        let load = if enabled {
+            ui::header_button("Load File").on_press(send(Message::OpenFile))
+        } else {
+            ui::header_button("Load File").opacity(0.5)
+        };
+        let mut header = row().w_full().gap(8.0).center_y().child(load).child(ui::fill());
+        if enabled {
+            header = header.child(quit_button());
+        }
+        header
+    }
+
+    /// Full-window screen: header plus centered `content`.
+    fn screen(enabled: bool, content: El) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .padding(20.0)
+            .gap(10.0)
+            .child(Self::simple_header(enabled))
+            .child(col().w_full().grow(1.0).center().child(content))
     }
 
     // ── Empty State (Welcome Screen) ────────────────────────────────────
 
-    #[allow(clippy::unused_self)] // iced view pattern
-    fn view_empty(&self) -> Element<'_, Message> {
-        let header_row = row![
-            button(text("Load File").size(12).color(Color::WHITE))
-                .on_press(Message::OpenFile)
-                .padding([6, 16])
-                .style(header_button_style),
-            Space::new().width(Fill),
-            button(text("Quit").size(11).color(theme::TEXT_SECONDARY))
-                .on_press(Message::Viewer(viewer::ViewerMessage::Quit))
-                .style(viewer::transparent_button_style)
-                .padding([5, 14]),
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .width(Fill);
-
-        let welcome = column![
-            text("CombatScribe").size(32).color(Color::WHITE),
-            text("WoW Vanilla Combat Log Viewer")
-                .size(14)
-                .color(theme::TEXT_SECONDARY),
-            container(
-                button(
-                    text("Load Combat Log")
-                        .size(16)
-                        .center()
-                        .color(Color::WHITE)
-                )
-                .on_press(Message::OpenFile)
-                .padding([14, 40])
-                .style(primary_button_style)
+    #[allow(clippy::unused_self)] // view method for consistency
+    fn view_empty(&self) -> El {
+        let welcome = col()
+            .gap(8.0)
+            .items_center()
+            .child(txt("CombatScribe", 32.0, Color::WHITE))
+            .child(txt("WoW Vanilla Combat Log Viewer", 14.0, theme::TEXT_SECONDARY))
+            .child(
+                el().py(20.0).child(
+                    ui::primary_button("Load Combat Log", 16.0)
+                        .key("welcome-load")
+                        .px(40.0)
+                        .py(14.0)
+                        .on_press(send(Message::OpenFile)),
+                ),
             )
-            .padding([20, 0]),
-            text("Supports WoWCombatLog.txt and .zip files")
-                .size(12)
-                .color(theme::TEXT_MUTED),
-        ]
-        .spacing(8)
-        .align_x(Center);
-
-        column![header_row, center(welcome).width(Fill).height(Fill),]
-            .spacing(10)
-            .padding(20)
-            .width(Fill)
-            .height(Fill)
-            .into()
+            .child(txt("Supports WoWCombatLog.txt and .zip files", 12.0, theme::TEXT_MUTED));
+        Self::screen(true, welcome)
     }
 
     // ── Loading State ───────────────────────────────────────────────────
 
-    fn view_loading(&self) -> Element<'_, Message> {
-        let header_row = row![
-            button(text("Load File").size(12).color(theme::TEXT_MUTED))
-                .padding([6, 16])
-                .style(header_button_style),
-            Space::new().width(Fill),
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .width(Fill);
-
-        let spinner_frames = ["   ", ".  ", ".. ", "..."];
-        let frame = spinner_frames[self.spinner_tick % spinner_frames.len()];
-
-        let file_hint = if self.file_name.is_empty() {
-            String::new()
-        } else {
-            self.file_name.clone()
-        };
-
-        let loading = column![
-            text(format!("Loading{frame}")).size(20).color(Color::WHITE),
-            text(self.loading_phase)
-                .size(13)
-                .color(theme::TEXT_SECONDARY),
-            text(file_hint).size(11).color(theme::TEXT_MUTED),
-        ]
-        .spacing(8)
-        .align_x(Center);
-
-        column![header_row, center(loading).width(Fill).height(Fill),]
-            .spacing(10)
-            .padding(20)
-            .width(Fill)
-            .height(Fill)
-            .into()
+    fn view_loading(&self) -> El {
+        let loading = col()
+            .gap(8.0)
+            .items_center()
+            .child(
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .child(ui::spinner(18.0))
+                    .child(txt("Loading", 20.0, Color::WHITE)),
+            )
+            .child(txt(self.loading_phase, 13.0, theme::TEXT_SECONDARY))
+            .child(txt(self.file_name.clone(), 11.0, theme::TEXT_MUTED));
+        Self::screen(false, loading)
     }
 
     // ── Error State ─────────────────────────────────────────────────────
 
-    #[allow(clippy::unused_self)] // iced view pattern
-    fn view_error<'a>(&self, err: &'a str) -> Element<'a, Message> {
-        let header_row = row![
-            button(text("Load File").size(12).color(Color::WHITE))
-                .on_press(Message::OpenFile)
-                .padding([6, 16])
-                .style(header_button_style),
-            Space::new().width(Fill),
-            button(text("Quit").size(11).color(theme::TEXT_SECONDARY))
-                .on_press(Message::Viewer(viewer::ViewerMessage::Quit))
-                .style(viewer::transparent_button_style)
-                .padding([5, 14]),
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .width(Fill);
-
-        let error_content = column![
-            text("Error").size(24).color(Color::from_rgb(1.0, 0.3, 0.3)),
-            text(err).size(14).color(Color::from_rgb(1.0, 0.5, 0.5)),
-            button(
-                text("Load Another File")
-                    .size(14)
-                    .center()
-                    .color(Color::WHITE)
-            )
-            .on_press(Message::OpenFile)
-            .padding([10, 28])
-            .style(primary_button_style),
-        ]
-        .spacing(12)
-        .align_x(Center);
-
-        column![header_row, center(error_content).width(Fill).height(Fill),]
-            .spacing(10)
-            .padding(20)
-            .width(Fill)
-            .height(Fill)
-            .into()
+    fn view_error(err: &str) -> El {
+        let error_content = col()
+            .gap(12.0)
+            .items_center()
+            .child(txt("Error", 24.0, srgb(1.0, 0.3, 0.3)))
+            .child(txt(err, 14.0, srgb(1.0, 0.5, 0.5)))
+            .child(
+                ui::primary_button("Load Another File", 14.0)
+                    .px(28.0)
+                    .py(10.0)
+                    .on_press(send(Message::OpenFile)),
+            );
+        Self::screen(true, error_content)
     }
 
     // ── Update Banner ────────────────────────────────────────────────────
 
-    #[allow(clippy::unused_self)] // iced view pattern — method for consistency
-    fn view_update_banner(&self, release: &update::NewRelease) -> Element<'_, Message> {
-        let label = text(format!(
-            "CombatScribe v{} is available  (you have v{})",
-            release.version,
-            update::CURRENT_VERSION,
-        ))
-        .size(13)
-        .color(Color::WHITE);
+    fn view_update_banner(release: &update::NewRelease) -> El {
+        let label = txt(
+            format!(
+                "CombatScribe v{} is available  (you have v{})",
+                release.version,
+                update::CURRENT_VERSION,
+            ),
+            13.0,
+            Color::WHITE,
+        );
 
-        let download_btn = button(text("Download").size(12).color(Color::WHITE))
-            .on_press(Message::OpenReleasePage)
-            .padding([4, 14])
-            .style(update_download_button_style);
+        let download_btn = row()
+            .px(14.0)
+            .py(4.0)
+            .radius(4.0)
+            .fill(srgb(0.15, 0.55, 0.35))
+            .hover_fill(srgb(0.20, 0.65, 0.40))
+            .border(1.0, theme::srgba(0.20, 0.70, 0.45, 0.4))
+            .cursor(rune::Cursor::Pointer)
+            .child(txt("Download", 12.0, Color::WHITE))
+            .on_press(send(Message::OpenReleasePage));
 
-        let dismiss_btn = button(text("Dismiss").size(11).color(theme::TEXT_SECONDARY))
-            .on_press(Message::DismissUpdate)
-            .style(viewer::transparent_button_style)
-            .padding([4, 10]);
+        let dismiss_btn = ui::ghost(txt("Dismiss", 11.0, theme::TEXT_SECONDARY).px(10.0).py(4.0))
+            .on_press(send(Message::DismissUpdate));
 
-        let skip_btn = button(text("Skip this version").size(11).color(theme::TEXT_MUTED))
-            .on_press(Message::DismissUpdateForever)
-            .style(viewer::transparent_button_style)
-            .padding([4, 10]);
+        let skip_btn = ui::ghost(txt("Skip this version", 11.0, theme::TEXT_MUTED).px(10.0).py(4.0))
+            .on_press(send(Message::DismissUpdateForever));
 
-        let banner = row![
-            label,
-            Space::new().width(Fill),
-            download_btn,
-            dismiss_btn,
-            skip_btn,
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .width(Fill);
-
-        container(banner)
-            .padding([8, 16])
-            .width(Fill)
-            .style(|_theme| container::Style {
-                background: Some(iced::Background::Color(Color::from_rgb(0.15, 0.25, 0.45))),
-                border: iced::Border {
-                    color: Color::from_rgb(0.25, 0.40, 0.85),
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            })
-            .into()
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .px(16.0)
+            .py(8.0)
+            .radius(4.0)
+            .fill(srgb(0.15, 0.25, 0.45))
+            .border(1.0, srgb(0.25, 0.40, 0.85))
+            .child(label)
+            .child(ui::fill())
+            .child(download_btn)
+            .child(dismiss_btn)
+            .child(skip_btn)
     }
 
     /// Build a preview string for the rename checkbox label.
@@ -887,337 +748,202 @@ impl App {
 
     // ── Export Modal Overlay ─────────────────────────────────────────────
 
-    #[allow(clippy::too_many_lines)] // iced UI layout — modal with conditional result display
-    fn view_export_modal(&self) -> Element<'_, Message> {
+    fn view_export_modal(&self) -> El {
+        let raid_count = self.sessions.iter().filter(|s| s.is_raid).count();
         let title = if self.export_all {
-            text("Export All Sessions").size(18).color(Color::WHITE)
+            "Export All Sessions"
         } else {
-            text("Export Session").size(18).color(Color::WHITE)
+            "Export Session"
         };
 
-        let session_label: Element<Message> = if self.export_all {
-            let raid_count = self.sessions.iter().filter(|s| s.is_raid).count();
-            text(format!(
-                "{raid_count} raid sessions will be exported as individual zip files"
-            ))
-            .size(12)
-            .color(theme::TEXT_SECONDARY)
-            .into()
+        let session_label = if self.export_all {
+            format!("{raid_count} raid sessions will be exported as individual zip files")
         } else if let Some(ref sel) = self.selected_session {
-            text(sel.as_str())
-                .size(12)
-                .color(theme::TEXT_SECONDARY)
-                .into()
+            sel.clone()
         } else {
-            text("No session selected")
-                .size(12)
-                .color(theme::TEXT_SECONDARY)
-                .into()
+            "No session selected".to_string()
         };
 
-        let rename_label = self.export_filename_preview();
-
-        let export_all_label = format!(
-            "Export all raid sessions ({} sessions)",
-            self.sessions.iter().filter(|s| s.is_raid).count()
-        );
-
-        let mut options = Column::new().spacing(10);
+        let mut options = col().gap(10.0);
 
         // "Export all" checkbox (only shown when multiple raid sessions exist)
-        if self.sessions.iter().filter(|s| s.is_raid).count() > 1 {
-            options = options.push(
-                checkbox(self.export_all)
-                    .label(export_all_label.clone())
-                    .on_toggle(Message::ToggleExportAll)
-                    .size(18),
-            );
+        if raid_count > 1 {
+            options = options.child(ui::checkbox(
+                &format!("Export all raid sessions ({raid_count} sessions)"),
+                self.export_all,
+                send(Message::ToggleExportAll),
+            ));
         }
 
         // Single-session options (hidden when export_all is active)
         if !self.export_all {
-            options = options.push(
-                checkbox(self.create_zip)
-                    .label("Create ZIP archive")
-                    .on_toggle(Message::ToggleZip)
-                    .size(18),
-            );
-            options = options.push(
-                checkbox(self.rename_output)
-                    .label(rename_label.clone())
-                    .on_toggle(Message::ToggleRename)
-                    .size(18),
+            options = options
+                .child(ui::checkbox(
+                    "Create ZIP archive",
+                    self.create_zip,
+                    send(Message::ToggleZip),
+                ))
+                .child(ui::checkbox(
+                    &self.export_filename_preview(),
+                    self.rename_output,
+                    send(Message::ToggleRename),
+                ));
+        }
+
+        options = options.child(ui::checkbox(
+            "Zero (clear) original log file after export",
+            self.zero_log,
+            send(Message::ToggleZeroLog),
+        ));
+
+        let mut modal_content = col()
+            .gap(12.0)
+            .padding(24.0)
+            .w(420.0)
+            .radius(8.0)
+            .fill(srgb(0.12, 0.13, 0.15))
+            .border(1.0, theme::SURFACE_BORDER)
+            .role("dialog")
+            .label(title)
+            // Traps focus; a press outside or Escape closes it.
+            .modal(true, |s: &mut App| {
+                s.show_export_modal = false;
+                s.export_result = None;
+                s.batch_export_result = None;
+                s.export_all = false;
+            })
+            .child(bold(title, 18.0, Color::WHITE))
+            .child(txt(session_label, 12.0, theme::TEXT_SECONDARY))
+            .child(ui::divider())
+            .child(options);
+
+        if self.zero_log {
+            modal_content = modal_content.child(
+                col()
+                    .gap(2.0)
+                    .child(txt(
+                        "The original log file will be emptied after export.",
+                        12.0,
+                        srgb(1.0, 0.6, 0.2),
+                    ))
+                    .child(txt(
+                        "Only use this for the live WoWCombatLog.txt so WoW starts a fresh log.",
+                        11.0,
+                        theme::TEXT_MUTED,
+                    )),
             );
         }
 
-        options = options.push(
-            checkbox(self.zero_log)
-                .label("Zero (clear) original log file after export")
-                .on_toggle(Message::ToggleZeroLog)
-                .size(18),
-        );
-
-        let warning: Element<Message> = if self.zero_log {
-            column![
-                text("The original log file will be emptied after export.")
-                    .size(12)
-                    .color(Color::from_rgb(1.0, 0.6, 0.2)),
-                text("Only use this for the live WoWCombatLog.txt so WoW starts a fresh log.")
-                    .size(11)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(2)
-            .into()
-        } else {
-            column![].into()
-        };
-
         // Show batch result, single result, or action buttons
-        let bottom_section: Element<Message> = if let Some(ref result) = self.batch_export_result {
+        let bottom_section = if let Some(ref result) = self.batch_export_result {
             Self::view_batch_result(result)
         } else if let Some(ref result) = self.export_result {
             Self::view_single_result(result)
         } else {
-            row![
-                button(text("Cancel").size(14).center())
-                    .on_press(Message::CloseExportModal)
-                    .padding([8, 24])
-                    .width(Fill),
-                button(text("Export").size(14).center().color(Color::WHITE))
-                    .on_press(Message::Export)
-                    .padding([8, 24])
-                    .width(Fill)
-                    .style(primary_button_style),
-            ]
-            .spacing(8)
-            .into()
+            action_row("Export")
         };
 
-        let modal_content = column![
-            title,
-            session_label,
-            rule::horizontal(1),
-            options,
-            warning,
-            rule::horizontal(1),
-            bottom_section,
-        ]
-        .spacing(12)
-        .padding(24)
-        .width(Length::Fixed(420.0));
+        modal_content = modal_content.child(ui::divider()).child(bottom_section);
 
-        let modal_card = container(modal_content).style(|_theme| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgb(0.12, 0.13, 0.15))),
-            border: iced::Border {
-                color: theme::SURFACE_BORDER,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        });
-
-        // Semi-transparent backdrop
-        let backdrop = button(container("").width(Fill).height(Fill))
-            .on_press(Message::CloseExportModal)
-            .width(Fill)
-            .height(Fill)
-            .style(|_theme, _status| button::Style {
-                background: Some(iced::Background::Color(Color::from_rgba(
-                    0.0, 0.0, 0.0, 0.6,
-                ))),
-                text_color: Color::TRANSPARENT,
-                border: iced::Border::default(),
-                shadow: iced::Shadow::default(),
-                snap: true,
-            });
-
-        stack![backdrop, center(modal_card).width(Fill).height(Fill),]
-            .width(Fill)
-            .height(Fill)
-            .into()
+        // Semi-transparent backdrop behind the centered card.
+        col()
+            .key("export-modal")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(Color::BLACK.alpha(0.6))
+            .child(modal_content)
     }
 
     /// Render the result section for a single-session export.
-    fn view_single_result(result: &Result<DoneInfo, String>) -> Element<'_, Message> {
+    fn view_single_result(result: &Result<DoneInfo, String>) -> El {
         match result {
             Ok(info) => {
-                let mut details = Column::new().spacing(4);
-                details = details.push(
-                    text(format!("Exported {} lines", info.line_count))
-                        .size(13)
-                        .color(Color::from_rgb(0.3, 0.8, 0.5)),
-                );
-                details = details.push(
-                    text(&info.output_path)
-                        .size(11)
-                        .color(theme::TEXT_SECONDARY),
-                );
+                let mut details = col().gap(4.0).child(txt(
+                    format!("Exported {} lines", info.line_count),
+                    13.0,
+                    srgb(0.3, 0.8, 0.5),
+                ));
+                details = details.child(txt(info.output_path.clone(), 11.0, theme::TEXT_SECONDARY));
                 if !info.player_names.is_empty() {
-                    details = details.push(
-                        text(format!("Players: {}", info.player_names.join(", ")))
-                            .size(11)
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    details = details.child(txt(
+                        format!("Players: {}", info.player_names.join(", ")),
+                        11.0,
+                        theme::TEXT_SECONDARY,
+                    ));
                 }
                 if info.zipped {
-                    details = details.push(
-                        text("ZIP archive created")
-                            .size(11)
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    details = details.child(txt("ZIP archive created", 11.0, theme::TEXT_SECONDARY));
                 }
                 if info.zeroed {
-                    details = details.push(
-                        text("Original log file cleared")
-                            .size(11)
-                            .color(Color::from_rgb(1.0, 0.6, 0.2)),
-                    );
+                    details = details.child(txt("Original log file cleared", 11.0, srgb(1.0, 0.6, 0.2)));
                 }
-                column![
-                    details,
-                    button(text("Done").size(14).center().color(Color::WHITE))
-                        .on_press(Message::DismissExportResult)
-                        .padding([8, 24])
-                        .width(Fill)
-                        .style(primary_button_style),
-                ]
-                .spacing(12)
-                .into()
+                col().gap(12.0).child(details).child(done_button())
             }
-            Err(e) => column![
-                text(format!("Export failed: {e}"))
-                    .size(13)
-                    .color(Color::from_rgb(1.0, 0.3, 0.3)),
-                row![
-                    button(text("Cancel").size(14).center())
-                        .on_press(Message::CloseExportModal)
-                        .padding([8, 24])
-                        .width(Fill),
-                    button(text("Retry").size(14).center().color(Color::WHITE))
-                        .on_press(Message::Export)
-                        .padding([8, 24])
-                        .width(Fill)
-                        .style(primary_button_style),
-                ]
-                .spacing(8),
-            ]
-            .spacing(12)
-            .into(),
+            Err(e) => export_failed(e),
         }
     }
 
     /// Render the result section for a batch export.
-    fn view_batch_result(result: &Result<BatchExportResult, String>) -> Element<'_, Message> {
+    fn view_batch_result(result: &Result<BatchExportResult, String>) -> El {
         match result {
             Ok(info) => {
-                let mut details = Column::new().spacing(4);
-                details = details.push(
-                    text(format!(
+                let mut details = col().gap(4.0).child(txt(
+                    format!(
                         "Exported {} sessions ({} total lines)",
                         info.sessions_exported, info.total_lines
-                    ))
-                    .size(13)
-                    .color(Color::from_rgb(0.3, 0.8, 0.5)),
-                );
+                    ),
+                    13.0,
+                    srgb(0.3, 0.8, 0.5),
+                ));
                 for f in &info.files {
-                    details = details.push(text(f).size(11).color(theme::TEXT_SECONDARY));
+                    details = details.child(txt(f.clone(), 11.0, theme::TEXT_SECONDARY));
                 }
                 if info.zeroed {
-                    details = details.push(
-                        text("Original log file cleared")
-                            .size(11)
-                            .color(Color::from_rgb(1.0, 0.6, 0.2)),
-                    );
+                    details = details.child(txt("Original log file cleared", 11.0, srgb(1.0, 0.6, 0.2)));
                 }
-                column![
-                    details,
-                    button(text("Done").size(14).center().color(Color::WHITE))
-                        .on_press(Message::DismissExportResult)
-                        .padding([8, 24])
-                        .width(Fill)
-                        .style(primary_button_style),
-                ]
-                .spacing(12)
-                .into()
+                col().gap(12.0).child(details).child(done_button())
             }
-            Err(e) => column![
-                text(format!("Export failed: {e}"))
-                    .size(13)
-                    .color(Color::from_rgb(1.0, 0.3, 0.3)),
-                row![
-                    button(text("Cancel").size(14).center())
-                        .on_press(Message::CloseExportModal)
-                        .padding([8, 24])
-                        .width(Fill),
-                    button(text("Retry").size(14).center().color(Color::WHITE))
-                        .on_press(Message::Export)
-                        .padding([8, 24])
-                        .width(Fill)
-                        .style(primary_button_style),
-                ]
-                .spacing(8),
-            ]
-            .spacing(12)
-            .into(),
+            Err(e) => export_failed(e),
         }
     }
 }
 
-// ── Button Styles ───────────────────────────────────────────────────────────
+// ── Shared buttons ──────────────────────────────────────────────────────────
 
-/// Header action button style (subtle background with hover).
-fn header_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.05),
-    };
-    button::Style {
-        background: Some(iced::Background::Color(bg)),
-        text_color: Color::WHITE,
-        border: iced::Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        shadow: iced::Shadow::default(),
-        snap: true,
-    }
+/// Small muted "Quit" button in the header.
+pub fn quit_button() -> El {
+    ui::ghost(txt("Quit", 11.0, theme::TEXT_SECONDARY).px(14.0).py(5.0))
+        .on_press(send(Message::Viewer(viewer::ViewerMessage::Quit)))
 }
 
-/// Download button style for the update banner (green accent).
-fn update_download_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgb(0.20, 0.65, 0.40),
-        _ => Color::from_rgb(0.15, 0.55, 0.35),
-    };
-    button::Style {
-        background: Some(iced::Background::Color(bg)),
-        text_color: Color::WHITE,
-        border: iced::Border {
-            color: Color::from_rgba(0.20, 0.70, 0.45, 0.4),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        shadow: iced::Shadow::default(),
-        snap: true,
-    }
+/// Cancel + primary action, side by side.
+fn action_row(primary: &str) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .child(
+            ui::secondary_button("Cancel", 14.0)
+                .grow(1.0)
+                .on_press(send(Message::CloseExportModal)),
+        )
+        .child(
+            ui::primary_button(primary, 14.0)
+                .grow(1.0)
+                .on_press(send(Message::Export)),
+        )
 }
 
-/// Primary action button style (blue).
-fn primary_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgb(0.30, 0.45, 0.90),
-        _ => Color::from_rgb(0.25, 0.40, 0.85),
-    };
-    button::Style {
-        background: Some(iced::Background::Color(bg)),
-        text_color: Color::WHITE,
-        border: iced::Border {
-            color: Color::from_rgba(0.35, 0.50, 1.0, 0.3),
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        shadow: iced::Shadow::default(),
-        snap: true,
-    }
+fn done_button() -> El {
+    ui::primary_button("Done", 14.0)
+        .w_full()
+        .on_press(send(Message::DismissExportResult))
+}
+
+fn export_failed(e: &str) -> El {
+    col()
+        .gap(12.0)
+        .child(txt(format!("Export failed: {e}"), 13.0, srgb(1.0, 0.3, 0.3)))
+        .child(action_row("Retry"))
 }
