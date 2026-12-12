@@ -281,16 +281,7 @@ pub(super) fn timeline_chart(
         let x = |t: f32| x_at(w, view_lo, view_span, t);
 
         for (vals, color) in &series {
-            let line: Vec<[f32; 2]> = vals
-                .iter()
-                .enumerate()
-                .map(|(i, v)| [x(i as f32), h - v * h])
-                .collect();
-            let mut area = Vec::with_capacity(line.len() + 2);
-            area.push([x(0.0), h]);
-            area.extend_from_slice(&line);
-            area.push([x((vals.len() - 1) as f32), h]);
-            s = s.fill(area, color.alpha(0.2)).stroke(line, 1.5, *color);
+            s = area_series(s, vals, &x, h, 0.2, *color);
         }
 
         for &(t, color) in &markers {
@@ -420,8 +411,8 @@ pub(super) fn timeline_chart(
 
 /// The alive-count sparkline below the main chart.
 pub(super) fn alive_chart(td: &TimelineData, zoom: Option<(f64, f64)>) -> El {
-    let n = td.buckets.len();
-    let (lo, span) = view_range(zoom, n as f64);
+    // Same x scale as `timeline_chart` (the fight's duration), so the two line up.
+    let (lo, span) = view_range(zoom, td.duration);
     let (view_lo, view_span) = (lo as f32, span as f32);
     let y_max = td.raid_count.max(1) as f32;
     let vals: Vec<f32> = td
@@ -437,18 +428,38 @@ pub(super) fn alive_chart(td: &TimelineData, zoom: Option<(f64, f64)>) -> El {
         }
         s = s.rect([0.0, 0.0, w, h], rgba8(0, 0, 0, 0.2));
         let x = |t: f32| x_at(w, view_lo, view_span, t);
-        let line: Vec<[f32; 2]> = vals
-            .iter()
-            .enumerate()
-            .map(|(i, v)| [x(i as f32), h - v * h])
-            .collect();
-        let mut area = vec![[x(0.0), h]];
-        area.extend_from_slice(&line);
-        area.push([x((vals.len() - 1) as f32), h]);
-        s.fill(area, theme::TIMELINE_ALIVE.alpha(0.25))
-            .stroke(line, 1.5, theme::TIMELINE_ALIVE)
+        area_series(s, &vals, &x, h, 0.25, theme::TIMELINE_ALIVE)
     };
     chart_frame("alive-chart", 40.0, shape, Vec::new())
+}
+
+/// A filled area under a line through per-second values (0..=1 of `h`), bucket `i` at
+/// second `i`. A lone bucket spans its second, so a 1-second fight still draws a line.
+fn area_series(
+    s: Shape,
+    vals: &[f32],
+    x: &impl Fn(f32) -> f32,
+    h: f32,
+    fill: f32,
+    color: Color,
+) -> Shape {
+    let mut line: Vec<[f32; 2]> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, v)| [x(i as f32), h - v * h])
+        .collect();
+    let Some(&[_, last_y]) = line.last() else {
+        return s;
+    };
+    if line.len() == 1 {
+        line.push([x(1.0), last_y]);
+    }
+    let end_x = line[line.len() - 1][0];
+    let mut area = Vec::with_capacity(line.len() + 2);
+    area.push([x(0.0), h]);
+    area.extend_from_slice(&line);
+    area.push([end_x, h]);
+    s.fill(area, color.alpha(fill)).stroke(line, 1.5, color)
 }
 
 // ── Dispel Waterfall Chart ──────────────────────────────────────────────────
@@ -1027,5 +1038,12 @@ mod tests {
         // Clamped outside the plot.
         assert!((second_at(0.0, w, 10.0, 100.0) - 10.0).abs() < 1e-9);
         assert!((second_at(999.0, w, 10.0, 100.0) - 110.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn area_series_draws_nothing_for_no_buckets_and_a_line_for_one() {
+        let x = |t: f32| t * 10.0;
+        assert!(area_series(Shape::new(), &[], &x, 40.0, 0.2, Color::WHITE).is_empty());
+        assert!(!area_series(Shape::new(), &[0.5], &x, 40.0, 0.2, Color::WHITE).is_empty());
     }
 }
