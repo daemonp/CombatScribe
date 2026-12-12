@@ -112,6 +112,8 @@ pub(super) struct DamageEvent<'a> {
     pub(super) is_fully_resisted: bool,
     pub(super) is_fully_absorbed: bool,
     pub(super) is_fully_blocked: bool,
+    /// Target's `(current, max)` HP after the hit, when the log carries it.
+    pub(super) target_hp: Option<(u64, u64)>,
 }
 
 /// Record a parsed damage event into stats, entries, and health deficit.
@@ -179,6 +181,7 @@ pub(super) fn record_damage(
         is_fully_resisted: event.is_fully_resisted,
         is_fully_absorbed: event.is_fully_absorbed,
         is_fully_blocked: event.is_fully_blocked,
+        target_hp: event.target_hp,
     });
 }
 
@@ -234,6 +237,7 @@ pub(super) fn parse_damage_events(
                 is_fully_resisted,
                 is_fully_absorbed,
                 is_fully_blocked,
+                target_hp: None,
             },
         );
         return;
@@ -274,6 +278,7 @@ pub(super) fn parse_damage_events(
                 is_fully_resisted,
                 is_fully_absorbed,
                 is_fully_blocked,
+                target_hp: None,
             },
         );
         return;
@@ -319,6 +324,7 @@ pub(super) fn parse_damage_events(
                 is_fully_resisted,
                 is_fully_absorbed,
                 is_fully_blocked,
+                target_hp: None,
             },
         );
     }

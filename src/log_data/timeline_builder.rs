@@ -860,6 +860,7 @@ mod tests {
             attempt: None,
             player_deaths: 0,
             active_players: 1,
+            logged: false,
         }
     }
 

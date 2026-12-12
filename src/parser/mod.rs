@@ -8,13 +8,14 @@
 
 mod boss;
 mod extraction;
+pub(crate) mod modern;
 mod session;
 mod timestamp;
 
 pub use boss::*;
 pub use extraction::*;
 pub use session::*;
-pub(crate) use timestamp::parse_timestamp_fast;
+pub(crate) use timestamp::{is_modern_log, parse_timestamp_fast};
 
 // ── Session Struct ──────────────────────────────────────────────────────────
 

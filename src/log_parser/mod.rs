@@ -8,6 +8,7 @@ mod damage;
 mod events;
 mod healing;
 mod helpers;
+mod modern;
 mod post_process;
 mod regex;
 
@@ -62,6 +63,7 @@ pub(super) struct LastDamageInfo {
 }
 
 /// Mutable state tracked across the main parse loop.
+#[derive(Default)]
 pub(super) struct ParseState {
     pub(super) in_combat: bool,
     pub(super) combat_start: Option<f64>,
@@ -87,6 +89,28 @@ pub(super) struct ParseState {
     /// Used to suffix healing spell names with rank (e.g. "Regrowth (Rank 4)").
     /// Only populated when `CAST:` lines with `(Rank N)` are present (addon format).
     pub(super) spell_ranks: HashMap<String, HashMap<String, u8>>,
+    /// Current combat window came from `ENCOUNTER_START` (modern logs): it is
+    /// a boss fight even when the boss isn't in `raid_data`.
+    pub(super) log_encounter: bool,
+}
+
+/// Track active players for per-encounter scoreboard (wipe detection).
+/// Check the last entry added — if source or target is a known combatant
+/// (player), record them as active in this encounter.
+pub(super) fn track_encounter_active(data: &LogData, state: &mut ParseState) {
+    if state.in_combat
+        && let Some(entry) = data.entries.last()
+    {
+        let src = entry.source();
+        if data.all_combatants.contains_key(src) {
+            state.encounter_active.insert(src.to_string());
+        }
+        if let Some(tgt) = entry.target()
+            && data.all_combatants.contains_key(tgt)
+        {
+            state.encounter_active.insert(tgt.to_string());
+        }
+    }
 }
 
 /// Parse the session lines into a fully populated `LogData`.
@@ -95,19 +119,11 @@ pub(super) struct ParseState {
 /// Most lines are damage/healing events; metadata/loot/buff lines are rare.
 #[allow(clippy::too_many_lines)] // keyword-dispatch loop — linear sequence of checks
 pub fn parse_log(lines: &[String]) -> LogData {
+    if parser::is_modern_log(lines) {
+        return modern::parse_log(lines);
+    }
     let mut data = LogData::default();
-    let mut state = ParseState {
-        in_combat: false,
-        combat_start: None,
-        current_boss: None,
-        current_boss_killed: false,
-        current_zone: None,
-        health_deficit: HashMap::new(),
-        encounter_deaths: HashSet::new(),
-        encounter_active: HashSet::new(),
-        last_damage: HashMap::new(),
-        spell_ranks: HashMap::new(),
-    };
+    let mut state = ParseState::default();
 
     for line in lines {
         let trimmed = line.trim();
@@ -201,22 +217,7 @@ pub fn parse_log(lines: &[String]) -> LogData {
             detect_boss_from_combat(trimmed, &data, &mut state);
         }
 
-        // Track active players for per-encounter scoreboard (wipe detection).
-        // Check the last entry added — if source or target is a known combatant
-        // (player), record them as active in this encounter.
-        if state.in_combat
-            && let Some(entry) = data.entries.last()
-        {
-            let src = entry.source();
-            if data.all_combatants.contains_key(src) {
-                state.encounter_active.insert(src.to_string());
-            }
-            if let Some(tgt) = entry.target()
-                && data.all_combatants.contains_key(tgt)
-            {
-                state.encounter_active.insert(tgt.to_string());
-            }
-        }
+        track_encounter_active(&data, &mut state);
 
         // Avoidance: dodge/parry/miss keywords
         if trimmed.contains(" dodges.")

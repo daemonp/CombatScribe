@@ -960,6 +960,11 @@ impl ViewerState {
             info_parts = info_parts.child(txt(format!("<{guild}>"), 12.0, theme::TEXT_SECONDARY));
         }
 
+        // Average item level (modern logs)
+        if let Some(ilvl) = combatant.item_level {
+            info_parts = info_parts.child(txt(format!("ilvl {ilvl}"), 12.0, theme::TEXT_SECONDARY));
+        }
+
         // Gear count
         let filled_slots = combatant.gear.iter().filter(|g| g.is_some()).count();
         if filled_slots > 0 {
