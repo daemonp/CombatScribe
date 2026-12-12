@@ -762,8 +762,10 @@ pub(super) fn build_timeline_event_log(
     );
     col = col.child(ui::divider());
 
-    // Zero-height markers keyed per second, so a chart click can scroll the log there.
+    // Per-second scroll targets for chart clicks (see `with_markers`); seconds after the last
+    // shown event go on a trailing element, so a click past the end lands at the bottom.
     let mut next_marker: usize = 0;
+    let total_secs = encounters.iter().map(|e| e.duration).sum::<f64>().ceil() as usize;
 
     let mut offset_base: f64 = 0.0;
     let mut row_count: usize = 0;
@@ -851,7 +853,6 @@ pub(super) fn build_timeline_event_log(
             let (color, label) = format_log_entry(entry);
 
             let is_highlighted = clicked_second.is_some_and(|cs| second == cs);
-            let bg_alpha: f32 = if is_highlighted { 0.15 } else { 0.0 };
 
             // In Death Log mode, show time relative to death (e.g. "-8.2s", "0.0s")
             let time_str = if let Some(death_ts) = current_death_ts {
@@ -872,21 +873,21 @@ pub(super) fn build_timeline_event_log(
                 .py(1.0)
                 .child(txt(time_str, 10.0, theme::TEXT_MUTED).w(50.0))
                 .child(txt(label, 10.0, color).shrink());
-            if bg_alpha > 0.0 {
-                event_row = event_row.fill(rgba8(100, 180, 255, bg_alpha));
+            if is_highlighted {
+                event_row = event_row.fill(rgba8(100, 180, 255, 0.15));
             }
 
-            while next_marker <= second {
-                col = col.child(el().key(super::timeline_log_marker_key(next_marker)).h(0.0));
-                next_marker += 1;
-            }
-            col = col.child(event_row);
+            col = col.child(with_markers(event_row, &mut next_marker, second));
             row_count += 1;
             if row_count >= max_rows {
-                col = col.child(txt(
-                    format!("... truncated at {max_rows} events"),
-                    10.0,
-                    theme::TEXT_MUTED,
+                col = col.child(with_markers(
+                    txt(
+                        format!("... truncated at {max_rows} events"),
+                        10.0,
+                        theme::TEXT_MUTED,
+                    ),
+                    &mut next_marker,
+                    total_secs,
                 ));
                 return col;
             }
@@ -899,7 +900,20 @@ pub(super) fn build_timeline_event_log(
         col = col.child(empty_state("No events matching filters"));
     }
 
-    col
+    col.child(with_markers(el(), &mut next_marker, total_secs))
+}
+
+/// Attach the scroll-target markers for seconds `next..=upto` to `row`. They are absolutely
+/// positioned, so they take no space (no list gap) and scroll to the row's top.
+fn with_markers(mut row: El, next: &mut usize, upto: usize) -> El {
+    while *next <= upto {
+        row = row.child(
+            el().key(super::timeline_log_marker_key(*next))
+                .absolute(0.0, 0.0),
+        );
+        *next += 1;
+    }
+    row
 }
 
 /// Build the event log as plain text for clipboard copy.

@@ -520,6 +520,15 @@ impl ViewerState {
         players.into_iter().map(|(name, _)| name).collect()
     }
 
+    /// Highlight `second` in the timeline event log and scroll it into view.
+    fn jump_log_to(&mut self, second: usize, tx: &mut Tx) {
+        self.timeline_clicked_second = Some(second);
+        if self.timeline_data.duration > 0.0 {
+            // The log keys a marker per second (`timeline_log_marker_key`).
+            tx.scroll_center_in(TIMELINE_LOG_KEY, timeline_log_marker_key(second));
+        }
+    }
+
     // ── Update ──────────────────────────────────────────────────────────
 
     #[allow(clippy::too_many_lines)] // message dispatch — one arm per variant
@@ -647,16 +656,7 @@ impl ViewerState {
                 );
                 tx.copy(text);
             }
-            ViewerMessage::TimelineClick(second) => {
-                self.timeline_clicked_second = Some(second);
-                // Snap the event log scrollable to the proportional position
-                // corresponding to the clicked second within the encounter.
-                let duration = self.timeline_data.duration;
-                if duration > 0.0 {
-                    // The log keys a marker per second (`timeline_log_marker_key`).
-                    tx.scroll_center_in(TIMELINE_LOG_KEY, timeline_log_marker_key(second));
-                }
-            }
+            ViewerMessage::TimelineClick(second) => self.jump_log_to(second, tx),
             ViewerMessage::ToggleAura(name) => {
                 if self.tracked_auras.contains(&name) {
                     self.tracked_auras.remove(&name);
@@ -714,9 +714,12 @@ impl ViewerState {
                     let end = second;
                     let lo = start.min(end);
                     let hi = start.max(end);
-                    // Only commit if the selection is at least 2 seconds wide
+                    // Only commit if the selection is at least 2 seconds wide;
+                    // anything narrower is a click, which jumps the event log.
                     if hi - lo >= 2.0 {
                         self.zoom_range = Some((lo, hi));
+                    } else {
+                        self.jump_log_to(end as usize, tx);
                     }
                 }
                 self.zoom_drag_start = None;
