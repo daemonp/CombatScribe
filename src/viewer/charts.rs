@@ -37,6 +37,37 @@ fn x_at(w: f32, lo: f32, span: f32, t: f32) -> f32 {
     CHART_LEFT_MARGIN + ((t - lo) / span) * plot_w(w)
 }
 
+/// The plot area's left and right x. Data outside it is culled or clipped (zoomed views),
+/// so it never paints over the axis labels in the margins.
+fn plot_span(w: f32) -> (f32, f32) {
+    (CHART_LEFT_MARGIN, CHART_LEFT_MARGIN + plot_w(w))
+}
+
+fn in_plot(w: f32, x: f32) -> bool {
+    let (a, b) = plot_span(w);
+    (a..=b).contains(&x)
+}
+
+/// Cut a left-to-right polyline to `a..=b`, interpolating where it crosses either edge.
+fn clip_x(pts: &[[f32; 2]], a: f32, b: f32) -> Vec<[f32; 2]> {
+    let at =
+        |p: [f32; 2], q: [f32; 2], x: f32| [x, p[1] + (q[1] - p[1]) * (x - p[0]) / (q[0] - p[0])];
+    let mut out = Vec::with_capacity(pts.len());
+    for (i, &p) in pts.iter().enumerate() {
+        if (a..=b).contains(&p[0]) {
+            out.push(p);
+        }
+        if let Some(&q) = pts.get(i + 1) {
+            for edge in [a, b] {
+                if p[0] < edge && edge < q[0] {
+                    out.push(at(p, q, edge));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The second under local x `px`, clamped to the view.
 fn second_at(px: f32, w: f32, lo: f64, span: f64) -> f64 {
     lo + f64::from((px - CHART_LEFT_MARGIN) / plot_w(w)).clamp(0.0, 1.0) * span
@@ -281,12 +312,14 @@ pub(super) fn timeline_chart(
         let x = |t: f32| x_at(w, view_lo, view_span, t);
 
         for (vals, color) in &series {
-            s = area_series(s, vals, &x, h, 0.2, *color);
+            s = area_series(s, vals, &x, plot_span(w), h, 0.2, *color);
         }
 
         for &(t, color) in &markers {
-            s = vline(s, x(t), h, color.alpha(0.5));
-            s = dot(s, x(t), 4.0, 3.0, color);
+            if in_plot(w, x(t)) {
+                s = vline(s, x(t), h, color.alpha(0.5));
+                s = dot(s, x(t), 4.0, 3.0, color);
+            }
         }
 
         if let Some(idx) = hover_idx {
@@ -296,11 +329,13 @@ pub(super) fn timeline_chart(
         // Drag selection highlight
         if let Some((d_lo, d_hi)) = drag {
             let (x_lo, x_hi) = (x(d_lo as f32), x(d_hi as f32));
-            let sel_x = x_lo.max(CHART_LEFT_MARGIN);
-            let sel_w = (x_hi - x_lo).abs().min(plot_w(w));
-            s = s.rect([sel_x, 0.0, sel_w, h], rgba8(100, 180, 255, 0.15));
+            let (a, b) = plot_span(w);
+            let (sel_a, sel_b) = (x_lo.min(x_hi).max(a), x_lo.max(x_hi).min(b));
+            if sel_b > sel_a {
+                s = s.rect([sel_a, 0.0, sel_b - sel_a, h], rgba8(100, 180, 255, 0.15));
+            }
             for edge in [x_lo, x_hi] {
-                if (CHART_LEFT_MARGIN..=CHART_LEFT_MARGIN + plot_w(w)).contains(&edge) {
+                if in_plot(w, edge) {
                     s = vline(s, edge, h, rgba8(100, 180, 255, 0.7));
                 }
             }
@@ -428,7 +463,7 @@ pub(super) fn alive_chart(td: &TimelineData, zoom: Option<(f64, f64)>) -> El {
         }
         s = s.rect([0.0, 0.0, w, h], rgba8(0, 0, 0, 0.2));
         let x = |t: f32| x_at(w, view_lo, view_span, t);
-        area_series(s, &vals, &x, h, 0.25, theme::TIMELINE_ALIVE)
+        area_series(s, &vals, &x, plot_span(w), h, 0.25, theme::TIMELINE_ALIVE)
     };
     chart_frame("alive-chart", 40.0, shape, Vec::new())
 }
@@ -439,6 +474,7 @@ fn area_series(
     s: Shape,
     vals: &[f32],
     x: &impl Fn(f32) -> f32,
+    (a, b): (f32, f32),
     h: f32,
     fill: f32,
     color: Color,
@@ -448,17 +484,19 @@ fn area_series(
         .enumerate()
         .map(|(i, v)| [x(i as f32), h - v * h])
         .collect();
-    let Some(&[_, last_y]) = line.last() else {
+    if let Some(&[_, y]) = line.last()
+        && line.len() == 1
+    {
+        line.push([x(1.0), y]);
+    }
+    let line = clip_x(&line, a, b);
+    let (Some(first), Some(last)) = (line.first(), line.last()) else {
         return s;
     };
-    if line.len() == 1 {
-        line.push([x(1.0), last_y]);
-    }
-    let end_x = line[line.len() - 1][0];
     let mut area = Vec::with_capacity(line.len() + 2);
-    area.push([x(0.0), h]);
+    area.push([first[0], h]);
     area.extend_from_slice(&line);
-    area.push([end_x, h]);
+    area.push([last[0], h]);
     s.fill(area, color.alpha(fill)).stroke(line, 1.5, color)
 }
 
@@ -530,7 +568,10 @@ pub(super) fn dispel_chart(
             }
             let cy = lane_y + DISPEL_LANE_HEIGHT / 2.0;
             for &t in marks {
-                s = diamond(s, x_at(w, view_lo, view_span, t), cy, 3.0, *color);
+                let x = x_at(w, view_lo, view_span, t);
+                if in_plot(w, x) {
+                    s = diamond(s, x, cy, 3.0, *color);
+                }
             }
         }
         // Hover line (shared time cursor with aura chart)
@@ -644,16 +685,23 @@ fn paint_waterfall(
             if i % 2 == 0 {
                 s = s.rect([0.0, lane_y, w, AURA_LANE_HEIGHT], white(0.02));
             }
+            let (a, b) = plot_span(w);
             for &(start, end) in bars {
-                let x0 = x_at(w, view_lo, view_span, start);
-                let x1 = x_at(w, view_lo, view_span, end);
+                let x0 = x_at(w, view_lo, view_span, start).max(a);
+                let x1 = x_at(w, view_lo, view_span, end).min(b);
+                if x1 < a || x0 > b {
+                    continue;
+                }
                 let r = [x0, lane_y + 2.0, (x1 - x0).max(2.0), AURA_LANE_HEIGHT - 4.0];
                 s = s.rect(r, g.color.alpha(0.55));
                 s = rect_outline(s, r, g.color.alpha(0.8));
             }
             let cy = lane_y + AURA_LANE_HEIGHT / 2.0;
             for &t in ticks {
-                s = diamond(s, x_at(w, view_lo, view_span, t), cy, g.tick_r, g.color);
+                let x = x_at(w, view_lo, view_span, t);
+                if in_plot(w, x) {
+                    s = diamond(s, x, cy, g.tick_r, g.color);
+                }
             }
         }
         y += g.lanes.len() as f32 * AURA_LANE_HEIGHT;
@@ -1043,7 +1091,23 @@ mod tests {
     #[test]
     fn area_series_draws_nothing_for_no_buckets_and_a_line_for_one() {
         let x = |t: f32| t * 10.0;
-        assert!(area_series(Shape::new(), &[], &x, 40.0, 0.2, Color::WHITE).is_empty());
-        assert!(!area_series(Shape::new(), &[0.5], &x, 40.0, 0.2, Color::WHITE).is_empty());
+        let all = (0.0, 100.0);
+        assert!(area_series(Shape::new(), &[], &x, all, 40.0, 0.2, Color::WHITE).is_empty());
+        assert!(!area_series(Shape::new(), &[0.5], &x, all, 40.0, 0.2, Color::WHITE).is_empty());
+    }
+
+    #[test]
+    fn clip_x_cuts_a_line_at_both_edges() {
+        let pts = [[0.0, 0.0], [10.0, 10.0], [20.0, 0.0], [30.0, 10.0]];
+        assert_eq!(
+            clip_x(&pts, 5.0, 25.0),
+            vec![[5.0, 5.0], [10.0, 10.0], [20.0, 0.0], [25.0, 5.0]]
+        );
+        // One segment spanning the whole range.
+        assert_eq!(
+            clip_x(&[[0.0, 0.0], [10.0, 10.0]], 2.0, 4.0),
+            vec![[2.0, 2.0], [4.0, 4.0]]
+        );
+        assert!(clip_x(&pts, 40.0, 50.0).is_empty());
     }
 }
