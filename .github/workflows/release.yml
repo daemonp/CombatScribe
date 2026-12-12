@@ -134,9 +134,17 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # The annotated tag's message is the release notes; GitHub's generated changelog follows it.
+      - name: Read release notes from the tag
+        run: |
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > release-notes.md
+          cat release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             artifacts/*
