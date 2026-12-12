@@ -274,3 +274,17 @@ pub fn format_duration(seconds: f64) -> String {
         format!("{secs}s")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_srgb_decode_matches_rune() {
+        for v in [0u8, 1, 10, 37, 90, 128, 200, 254, 255] {
+            let ours = rgb8(v, v, v);
+            let rune = Color::srgb_u8(v, v, v);
+            assert!((ours.r - rune.r).abs() < 1e-4, "{v}: {} vs {}", ours.r, rune.r);
+        }
+    }
+}
