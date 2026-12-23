@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use crate::consumable_data::{classify, classify_buff};
 use crate::forever_data::{ItemKind, class_for_spell_id, consumable_kind};
 use crate::log_data::{
-    Combatant, ConsumableCategory, ConsumableUse, DispelEvent, GearSlot, InterruptEvent, LogData,
-    LogEntry, ResurrectEvent,
+    AvoidanceKind, Combatant, ConsumableCategory, ConsumableUse, DispelEvent, GearSlot,
+    InterruptEvent, LogData, LogEntry, ResurrectEvent,
 };
 use crate::parser::modern::{
     ENCOUNTER_IDLE_SECS, FIGHT_GAP_SECS, NULL_GUID, T_PET_OR_GUARDIAN, T_PLAYER, display_name,
@@ -25,6 +25,7 @@ use super::combat::{
 };
 use super::damage::{DamageEvent, record_damage};
 use super::healing::add_healing;
+use super::helpers::ensure_stats;
 use super::post_process::post_process;
 use super::track_encounter_active;
 
@@ -193,11 +194,15 @@ fn push_consumable(
 /// Parse a modern CSV session into `LogData`.
 #[allow(clippy::too_many_lines)] // one linear event dispatch
 pub(super) fn parse_log(lines: &[String]) -> LogData {
-    let mut data = LogData::default();
+    let mut data = LogData {
+        modern: true,
+        ..LogData::default()
+    };
     let mut state = ParseState::default();
     let mut units = Units::default();
     let mut last_combat: Option<f64> = None;
-    let mut in_log_encounter = false;
+    // Open ENCOUNTER_STARTs; ZF's Nekrum + Sezz'ziz overlap (START, START, END, END).
+    let mut open_encounters = 0u32;
     // Player GUID → gear from COMBATANT_INFO (the line has no name; resolved at the end).
     let mut gear_by_guid: HashMap<String, (Vec<Option<GearSlot>>, Option<u32>)> = HashMap::new();
 
@@ -213,7 +218,7 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
         // Close a fight once group-vs-NPC combat has been quiet long enough.
         // Logged encounters get longer (phase lulls), and still close when
         // ENCOUNTER_END never arrives (seen on Forever Onyxia wipes).
-        let idle_limit = if in_log_encounter {
+        let idle_limit = if open_encounters > 0 {
             ENCOUNTER_IDLE_SECS
         } else {
             FIGHT_GAP_SECS
@@ -224,7 +229,7 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
             && ts - last > idle_limit
         {
             end_combat(last, &mut data, &mut state);
-            in_log_encounter = false;
+            open_encounters = 0;
         }
 
         match f[0] {
@@ -236,13 +241,19 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
                 continue;
             }
             "ENCOUNTER_START" if f.len() >= 3 => {
+                // Overlapping encounter: one fight, named for the first boss.
+                if open_encounters > 0 && state.in_combat {
+                    open_encounters += 1;
+                    last_combat = Some(ts);
+                    continue;
+                }
                 if state.in_combat {
                     end_combat(last_combat.unwrap_or(ts), &mut data, &mut state);
                 }
                 start_combat(ts, &mut state);
                 state.current_boss = Some(f[2].to_string());
                 state.log_encounter = true;
-                in_log_encounter = true;
+                open_encounters = 1;
                 last_combat = Some(ts);
                 continue;
             }
@@ -253,10 +264,13 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
                 continue;
             }
             "ENCOUNTER_END" if f.len() >= 6 => {
+                open_encounters = open_encounters.saturating_sub(1);
+                last_combat = Some(ts);
+                if open_encounters > 0 {
+                    continue;
+                }
                 state.current_boss_killed = f[5] == "1";
                 end_combat(ts, &mut data, &mut state);
-                in_log_encounter = false;
-                last_combat = Some(ts);
                 continue;
             }
             _ => {}
@@ -374,6 +388,7 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
                     spell_name.to_string()
                 };
                 let amount = num(rest[0]);
+                let raw_amount = Some(num(rest[1]));
                 let (resisted, blocked, absorbed) = (num(rest[4]), num(rest[5]), num(rest[6]));
                 record_damage(
                     &mut data,
@@ -385,6 +400,7 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
                         target: &target,
                         spell: &spell,
                         amount,
+                        raw_amount,
                         absorbed,
                         resisted,
                         blocked,
@@ -429,6 +445,14 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
                         overheal,
                         is_crit,
                     );
+                    ensure_stats(&mut data, &target).accumulate_healing_taken(
+                        &source,
+                        &spell,
+                        amount,
+                        effective_heal,
+                        overheal,
+                        is_crit,
+                    );
                 }
                 data.entries.push(LogEntry::Healing {
                     timestamp: ts,
@@ -448,19 +472,34 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
                 let defender = units.actor(dst, dname).0;
                 let def_known = data.all_combatants.contains_key(&defender);
                 let att_known = data.all_combatants.contains_key(&attacker);
-                if def_known {
-                    let av = data.avoidance.entry(defender).or_default();
-                    match rest[0] {
-                        "DODGE" => av.dodges += 1,
-                        "PARRY" => av.parries += 1,
-                        "BLOCK" => av.full_blocks += 1,
-                        "RESIST" => av.full_resists += 1,
-                        "ABSORB" => av.full_absorbs += 1,
-                        "MISS" if !att_known => av.missed_by += 1,
-                        _ => {}
-                    }
+                let outcome = if def_known {
+                    let kind = match rest[0] {
+                        "DODGE" => Some(AvoidanceKind::Dodge),
+                        "PARRY" => Some(AvoidanceKind::Parry),
+                        "BLOCK" => Some(AvoidanceKind::FullBlock),
+                        "RESIST" => Some(AvoidanceKind::FullResist),
+                        "ABSORB" => Some(AvoidanceKind::FullAbsorb),
+                        "MISS" if !att_known => Some(AvoidanceKind::Miss),
+                        _ => None,
+                    };
+                    kind.map(|k| (defender.clone(), k))
                 } else if att_known && rest[0] == "MISS" {
-                    data.avoidance.entry(attacker).or_default().misses += 1;
+                    Some((attacker.clone(), AvoidanceKind::OffensiveMiss))
+                } else {
+                    None
+                };
+                if let Some((player, kind)) = outcome {
+                    data.avoidance
+                        .entry(player.clone())
+                        .or_default()
+                        .record(kind);
+                    ensure_stats(&mut data, &player).accumulate_avoidance(kind);
+                    data.entries.push(LogEntry::Avoidance {
+                        timestamp: ts,
+                        attacker,
+                        defender,
+                        kind,
+                    });
                 }
             }
             "AURA_APPLIED" | "AURA_APPLIED_DOSE" | "AURA_REMOVED" => {
@@ -540,6 +579,8 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
                 }
                 if data.all_combatants.contains_key(&target) {
                     add_healing(&mut data, &caster, &spell, amount, amount, 0, false);
+                    ensure_stats(&mut data, &target)
+                        .accumulate_healing_taken(&caster, &spell, amount, amount, 0, false);
                 }
                 data.entries.push(LogEntry::Healing {
                     timestamp: ts,
@@ -644,7 +685,7 @@ pub(super) fn parse_log(lines: &[String]) -> LogData {
 
 #[cfg(test)]
 mod tests {
-    use crate::log_data::{ConsumableCategory, LogEntry};
+    use crate::log_data::{AvoidanceKind, ConsumableCategory, LogEntry};
     use crate::log_parser::parse_log;
 
     const ME: &str = r#"Player-1-0000000A,"Brother-Hymns-Normal-US",0x511,0x80000000"#;
@@ -979,5 +1020,212 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].name, "Hyjal Summit (1/13)");
         assert!(sessions[0].is_raid);
+    }
+
+    #[test]
+    fn overlapping_encounters_are_one_fight() {
+        let l = |t: &str, body: &str| format!("12/12/2026 20:{t}.0000-5  {body}");
+        let hit = format!("SWING_DAMAGE,{MATE},{MOB},{ADV},10,10,-1,1,0,0,0,nil,nil,nil");
+        let lines = vec![
+            l(
+                "00:00",
+                "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18",
+            ),
+            l("00:00", r#"ZONE_CHANGE,209,"Zul'Farrak",1"#),
+            l("01:23", r#"ENCOUNTER_START,598,"Nekrum Gutchewer",1,5,209"#),
+            l("01:24", r#"ENCOUNTER_START,599,"Shadowpriest Sezz'ziz",1,5,209"#),
+            l("01:30", &hit),
+            l("02:08", r#"ENCOUNTER_END,598,"Nekrum Gutchewer",1,5,1,45650"#),
+            l("02:15", &hit),
+            l("02:21", r#"ENCOUNTER_END,599,"Shadowpriest Sezz'ziz",1,5,1,56573"#),
+        ];
+        let data = parse_log(&lines);
+        let bosses: Vec<_> = data.encounters.iter().filter(|e| e.logged).collect();
+        assert_eq!(bosses.len(), 1);
+        assert_eq!(bosses[0].name.as_deref(), Some("Nekrum Gutchewer"));
+        assert!(bosses[0].is_kill);
+        assert!((bosses[0].duration - 58.0).abs() < 0.01, "{}", bosses[0].duration);
+    }
+
+    #[test]
+    fn raw_amount_sets_armor_mitigated_without_underflow() {
+        let lines = vec![
+            line(
+                "20:00",
+                "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18",
+            ),
+            // raw 500 > amount 300 + resisted 20 + blocked 40 + absorbed 10 (370) => 130 armor mitigated
+            line(
+                "20:01",
+                &format!("SWING_DAMAGE,{MOB},{MATE},{ADV},300,500,-1,1,20,40,10,nil,nil,nil"),
+            ),
+            // raw == 0 => no underflow
+            line(
+                "20:02",
+                &format!("SWING_DAMAGE,{MOB},{MATE},{ADV},100,0,-1,1,0,0,0,nil,nil,nil"),
+            ),
+            // raw == -1 => num("-1") == 0, no underflow
+            line(
+                "20:03",
+                &format!("SWING_DAMAGE,{MOB},{MATE},{ADV},100,-1,-1,1,0,0,0,nil,nil,nil"),
+            ),
+            // raw 200 <= amount 100 + resisted 50 + blocked 40 + absorbed 30 (220) => no underflow
+            line(
+                "20:04",
+                &format!("SWING_DAMAGE,{MOB},{MATE},{ADV},100,200,-1,1,50,40,30,nil,nil,nil"),
+            ),
+        ];
+        let data = parse_log(&lines);
+        let mate = &data.player_stats["Tank Guy"];
+        let ab = &mate.damage_taken_breakdown["Black Broodling"]["Auto Attack"];
+        assert_eq!(ab.armor_mitigated, 130);
+        assert_eq!(ab.blocked_hits, 2);
+
+        let raws: Vec<Option<u64>> = data
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                LogEntry::Damage { raw_amount, .. } => Some(*raw_amount),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(raws, vec![Some(500), Some(0), Some(0), Some(200)]);
+    }
+
+    #[test]
+    fn heal_and_absorbed_populate_healing_taken() {
+        let lines = vec![
+            line(
+                "20:00",
+                "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18",
+            ),
+            // Direct crit heal with overheal on Tank Guy
+            line(
+                "20:01",
+                &format!(
+                    r#"SPELL_HEAL,{ME},{MATE},2060,"Greater Heal",0x2,{ADV_ME},500,500,150,0,1"#
+                ),
+            ),
+            // Melee shield absorb (19 fields) on Tank Guy
+            line(
+                "20:02",
+                &format!(
+                    r#"SPELL_ABSORBED,{MOB},{MATE},{ME},17,"Power Word: Shield",0x2,120,400,nil"#
+                ),
+            ),
+            // Spell shield absorb (22 fields) on Tank Guy
+            line(
+                "20:03",
+                &format!(
+                    r#"SPELL_ABSORBED,{MOB},{MATE},13375,"Fireball",0x4,{ME},17,"Power Word: Shield",0x2,80,300,nil"#
+                ),
+            ),
+            // Heal on an unknown NPC target must not populate healing_taken
+            line(
+                "20:04",
+                &format!(r#"SPELL_HEAL,{ME},{MOB},2060,"Greater Heal",0x2,{ADV_ME},100,100,0,0,0"#),
+            ),
+        ];
+        let data = parse_log(&lines);
+        let mate = &data.player_stats["Tank Guy"];
+        assert_eq!(mate.healing_taken, 700);
+        assert_eq!(mate.effective_healing_taken, 550);
+        assert_eq!(mate.overhealing_taken, 150);
+
+        let gh = &mate.healing_taken_breakdown["Brother Hymns"]["Greater Heal"];
+        assert_eq!(
+            (gh.total, gh.effective, gh.overheal, gh.hits, gh.crits),
+            (500, 350, 150, 1, 1)
+        );
+
+        let pws = &mate.healing_taken_breakdown["Brother Hymns"]["Power Word: Shield"];
+        assert_eq!(
+            (pws.total, pws.effective, pws.overheal, pws.hits, pws.crits),
+            (200, 200, 0, 2, 0)
+        );
+
+        assert!(!data.player_stats.contains_key("Black Broodling"));
+    }
+
+    #[test]
+    fn missed_outcomes_emit_avoidance_without_double_counting() {
+        let lines = vec![
+            line(
+                "20:00",
+                "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18",
+            ),
+            line("20:01", &format!("SWING_MISSED,{MOB},{MATE},DODGE,nil")),
+            line("20:02", &format!("SWING_MISSED,{MOB},{MATE},PARRY,nil")),
+            line("20:03", &format!("SWING_MISSED,{MOB},{MATE},BLOCK,nil")),
+            line("20:04", &format!("SWING_MISSED,{MOB},{MATE},RESIST,nil")),
+            line("20:05", &format!("SWING_MISSED,{MOB},{MATE},ABSORB,nil")),
+            line("20:06", &format!("SWING_MISSED,{MOB},{MATE},MISS,nil")),
+            line("20:07", &format!("SWING_MISSED,{MATE},{MOB},MISS,nil")),
+        ];
+        let data = parse_log(&lines);
+
+        let events: Vec<_> = data
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                LogEntry::Avoidance {
+                    attacker,
+                    defender,
+                    kind,
+                    ..
+                } => Some((attacker.as_str(), defender.as_str(), *kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                ("Black Broodling", "Tank Guy", AvoidanceKind::Dodge),
+                ("Black Broodling", "Tank Guy", AvoidanceKind::Parry),
+                ("Black Broodling", "Tank Guy", AvoidanceKind::FullBlock),
+                ("Black Broodling", "Tank Guy", AvoidanceKind::FullResist),
+                ("Black Broodling", "Tank Guy", AvoidanceKind::FullAbsorb),
+                ("Black Broodling", "Tank Guy", AvoidanceKind::Miss),
+                ("Tank Guy", "Black Broodling", AvoidanceKind::OffensiveMiss),
+            ]
+        );
+
+        let av = &data.avoidance["Tank Guy"];
+        assert_eq!(
+            (
+                av.dodges,
+                av.parries,
+                av.full_blocks,
+                av.full_resists,
+                av.full_absorbs,
+                av.missed_by,
+                av.misses,
+            ),
+            (1, 1, 1, 1, 1, 1, 1)
+        );
+
+        let pav = &data.player_stats["Tank Guy"].avoidance;
+        assert_eq!(
+            (
+                pav.dodges,
+                pav.parries,
+                pav.full_blocks,
+                pav.full_resists,
+                pav.full_absorbs,
+                pav.missed_by,
+                pav.misses,
+            ),
+            (1, 1, 1, 1, 1, 1, 1)
+        );
+
+        let summary = data.player_stats["Tank Guy"].mitigation_summary();
+        assert_eq!(summary.landed_hits, 0);
+        assert_eq!(summary.avoided, 3);
+        assert_eq!(summary.full_blocks, 1);
+        assert_eq!(summary.partial_blocks, 0);
+        assert_eq!(summary.total_blocks, 1);
+        assert_eq!(summary.full_resists, 1);
+        assert_eq!(summary.full_absorbs, 1);
+        assert_eq!(summary.total_swings, 6);
     }
 }

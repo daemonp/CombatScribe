@@ -18,6 +18,53 @@ fn pet_display_spell(spell: &str, is_pet: bool, pet_name: Option<&str>) -> Strin
     }
 }
 
+/// Curated defensive buffs, cooldowns, externals, and consumables shown in
+/// the Tank Mitigation breakdown view.
+const DEFENSIVE_BUFFS: &[&str] = &[
+    // Warrior
+    "Shield Block",
+    "Shield Wall",
+    "Last Stand",
+    "Defensive Stance",
+    "Retaliation",
+    "Diamond Flask",
+    // Druid
+    "Dire Bear Form",
+    "Bear Form",
+    "Barkskin",
+    "Frenzied Regeneration",
+    "Survival Instincts",
+    "Savage Defense",
+    // Paladin
+    "Holy Shield",
+    "Redoubt",
+    "Righteous Fury",
+    "Devotion Aura",
+    "Divine Shield",
+    "Divine Protection",
+    "Blessing of Sanctuary",
+    "Blessing of Protection",
+    "Ardent Defender",
+    "Bulwark of the Righteous",
+    // Shaman
+    "Water Shield",
+    "Lightning Shield",
+    "Stoneskin",
+    // External & Consumables/Trinkets
+    "Inspiration",
+    "Ancestral Fortitude",
+    "Power Word: Shield",
+    "Greater Stoneshield",
+    "Stoneshield",
+    "Gift of Arthas",
+    "Lifegiving Gem",
+    "Styleen's Impeding Scarab",
+    "Aegis of Preservation",
+    "Elixir of Superior Defense",
+    "Elixir of Fortitude",
+    "Flask of the Titans",
+];
+
 // ── Row Types for Tables ────────────────────────────────────────────────────
 
 /// Pre-computed row data for the ability breakdown table.
@@ -122,6 +169,12 @@ impl ViewerState {
             DetailType::Healing => {
                 format!("{} - {} Breakdown", detail.player_name, self.healing_type)
             }
+            DetailType::HealingTaken => {
+                format!("{} - Healing Taken Breakdown", detail.player_name)
+            }
+            DetailType::Mitigation => {
+                format!("{} - Tank Mitigation Breakdown", detail.player_name)
+            }
             DetailType::Dispels => format!("{} - Dispel Breakdown", detail.player_name),
             DetailType::Interrupts => format!("{} - Interrupt Breakdown", detail.player_name),
             DetailType::Resurrects => format!("{} - Resurrection Breakdown", detail.player_name),
@@ -147,6 +200,8 @@ impl ViewerState {
                 self.view_ability_breakdown(&detail.player_name, detail.detail_type)
             }
             DetailType::DamageTaken => self.view_damage_taken_breakdown(&detail.player_name),
+            DetailType::HealingTaken => self.view_healing_taken_breakdown(&detail.player_name),
+            DetailType::Mitigation => self.view_mitigation_breakdown(&detail.player_name),
             DetailType::Dispels => self.view_dispel_detail(&detail.player_name),
             DetailType::Interrupts => self.view_interrupt_detail(&detail.player_name),
             DetailType::Resurrects => self.view_resurrect_detail(&detail.player_name),
@@ -185,7 +240,9 @@ impl ViewerState {
             DetailType::Damage => (&ps.abilities, ps.damage),
             DetailType::Healing => {
                 let heal_total = match self.healing_type {
-                    HealingType::Healing | HealingType::Effective => ps.effective_healing,
+                    HealingType::Healing | HealingType::Effective | HealingType::HealingTaken => {
+                        ps.effective_healing
+                    }
                     HealingType::Raw => ps.healing,
                     HealingType::Overhealing => ps.overhealing,
                 };
@@ -227,7 +284,9 @@ impl ViewerState {
             .map_or("-".to_string(), theme::format_number);
 
         let heal_value_label = match self.healing_type {
-            HealingType::Healing | HealingType::Effective => "Effective",
+            HealingType::Healing | HealingType::Effective | HealingType::HealingTaken => {
+                "Effective"
+            }
             HealingType::Raw => "Raw",
             HealingType::Overhealing => "Overheal",
         };
@@ -341,7 +400,9 @@ impl ViewerState {
         let display_value = |ab: &AbilityStats| {
             if is_healing {
                 match self.healing_type {
-                    HealingType::Healing | HealingType::Effective => ab.effective,
+                    HealingType::Healing | HealingType::Effective | HealingType::HealingTaken => {
+                        ab.effective
+                    }
                     HealingType::Raw => ab.total,
                     HealingType::Overhealing => ab.overheal,
                 }
@@ -518,7 +579,6 @@ impl ViewerState {
     /// ability with mitigation columns (absorbed, resisted, blocked, crush,
     /// glancing).  This lets tanks compare incoming damage and their mitigation
     /// against other tanks on the same encounter.
-    #[allow(clippy::too_many_lines)] // UI layout — source-grouped ability table with mitigation columns
     fn view_damage_taken_breakdown(&self, player: &str) -> El {
         let (stats, duration) = self.log_data.filtered_stats(&self.encounter_filter);
         let Some(ps) = stats.get(player) else {
@@ -530,21 +590,7 @@ impl ViewerState {
             return note("No damage taken");
         }
 
-        #[allow(clippy::cast_precision_loss)] // damage values never approach 2^52
-        let dtps = if duration > 0.0 {
-            total as f64 / duration
-        } else {
-            0.0
-        };
-
-        // Aggregate source-level totals for sorting
-        let mut source_totals: Vec<(&String, u64)> = ps
-            .damage_taken_breakdown
-            .iter()
-            .map(|(source, abilities)| (source, abilities.values().map(|a| a.total).sum()))
-            .collect();
-        source_totals.sort_by_key(|s| Reverse(s.1));
-
+        let dtps = per_second(total, duration);
         let summary = txt(
             format!(
                 "Total Taken: {} | Per Second: {}/s | Duration: {}",
@@ -556,115 +602,509 @@ impl ViewerState {
             theme::TEXT_SECONDARY,
         );
 
-        let mut content = col().w_full().gap(12.0).child(summary);
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(summary)
+            .child(render_damage_taken_sources(ps))
+    }
+
+    // ── Healing Taken Breakdown ─────────────────────────────────────────
+
+    /// Render the healing taken detail view: summary line, per-healer overview
+    /// bars, and per-healer spell breakdown tables.
+    #[allow(clippy::too_many_lines)] // UI layout — summary, healer bars, and grouped spell tables
+    fn view_healing_taken_breakdown(&self, player: &str) -> El {
+        let (stats, duration) = self.log_data.filtered_stats(&self.encounter_filter);
+        let Some(ps) = stats.get(player) else {
+            return note("No healing taken");
+        };
+
+        let eff_total = ps.effective_healing_taken;
+        let oh_total = ps.overhealing_taken;
+        if eff_total == 0 && oh_total == 0 {
+            return note("No healing taken");
+        }
+
+        let raw_total = ps.healing_taken;
+        let oh_pct = percent_of(oh_total, raw_total);
+        let hps = per_second(eff_total, duration);
+
+        let summary = txt(
+            format!(
+                "Effective Taken: {} | Overheal: {} ({:.1}%) | Per Second: {}/s | Duration: {}",
+                theme::format_number(eff_total),
+                theme::format_number(oh_total),
+                oh_pct,
+                theme::format_number_f64(hps),
+                theme::format_duration(duration),
+            ),
+            12.0,
+            theme::TEXT_SECONDARY,
+        );
+
+        // Aggregate per-healer totals: (healer, effective, overheal, raw)
+        let mut healers: Vec<(&String, u64, u64, u64)> = ps
+            .healing_taken_breakdown
+            .iter()
+            .map(|(healer, abilities)| {
+                let eff: u64 = abilities.values().map(|a| a.effective).sum();
+                let oh: u64 = abilities.values().map(|a| a.overheal).sum();
+                let raw: u64 = abilities.values().map(|a| a.total).sum();
+                (healer, eff, oh, raw)
+            })
+            .collect();
+        healers.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(b.0))
+        });
+
+        let max_healer = healers.iter().map(|h| h.1).max().unwrap_or(0);
+        let bar_scale = adaptive_scale(max_healer, max_healer);
+
+        let mut healer_bars = col().w_full().gap(2.0);
+        for (rank, (healer, h_eff, h_oh, h_raw)) in healers.iter().enumerate() {
+            let h_oh_pct = percent_of(*h_oh, *h_raw);
+            let h_hps = per_second(*h_eff, duration);
+            let share = percent_of(*h_eff, eff_total);
+            let bar_pct = scaled_percent(*h_eff, bar_scale);
+            let bar_color = theme::class_color(self.log_data.player_class(healer));
+
+            let value_text = format!(
+                "{} eff ({:.1}% oh) - {}/s",
+                theme::format_number(*h_eff),
+                h_oh_pct,
+                theme::format_number_f64(h_hps),
+            );
+            let inner = row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    on_bar(txt(format!("{}. {healer}", rank + 1), 11.0, Color::WHITE))
+                        .shrink()
+                        .truncate(),
+                )
+                .child(ui::fill())
+                .child(on_bar(txt(value_text, 11.0, theme::rgb8(220, 225, 230))));
+
+            let pct_label = row().w(45.0).justify_end().child(txt(
+                format!("{share:.1}%"),
+                11.0,
+                theme::TEXT_MUTED,
+            ));
+
+            healer_bars = healer_bars.child(
+                row()
+                    .w_full()
+                    .gap(4.0)
+                    .center_y()
+                    .child(make_bar(inner, bar_pct, bar_color))
+                    .child(pct_label),
+            );
+        }
+
+        let bars_section = col()
+            .w_full()
+            .gap(4.0)
+            .child(txt("Healers", 13.0, theme::TEXT_MUTED))
+            .child(healer_bars);
 
         let columns = [
             ("Ability", 3.0),
-            ("Total", 2.0),
+            ("Effective", 1.5),
+            ("Overheal", 1.5),
+            ("OH%", 1.0),
             ("Hits", 1.0),
-            ("Avg Hit", 2.0),
-            ("Crit", 1.0),
-            ("Avg Crit", 2.0),
-            ("Absorb", 2.0),
-            ("Resist", 2.0),
-            ("Block", 2.0),
-            ("Crush", 1.0),
-            ("Glance", 1.0),
+            ("Crits", 1.0),
+            ("Crit%", 1.0),
+            ("Avg Hit", 1.5),
+            ("Avg Crit", 1.5),
             ("%", 1.0),
         ];
-        let fmt_or_dash = |val: u64| {
-            if val > 0 {
-                theme::format_number(val)
-            } else {
-                "-".to_string()
-            }
-        };
-        let count_or_dash = |val: u64| {
-            if val > 0 {
-                val.to_string()
-            } else {
-                "-".to_string()
-            }
-        };
         let fmt_avg = |val: Option<u64>| val.map_or("-".to_string(), theme::format_number);
         let cell = |s: String| txt(s, 12.0, Color::WHITE);
         let muted = |s: String| txt(s, 12.0, theme::TEXT_SECONDARY);
 
-        for (source_name, source_total) in &source_totals {
-            let Some(abilities) = ps.damage_taken_breakdown.get(*source_name) else {
+        let mut content = col()
+            .w_full()
+            .gap(12.0)
+            .child(summary)
+            .child(bars_section)
+            .child(ui::divider());
+
+        for (healer_name, h_eff, h_oh, h_raw) in &healers {
+            let Some(abilities) = ps.healing_taken_breakdown.get(*healer_name) else {
                 continue;
             };
 
-            // Source header with total and percentage
-            #[allow(clippy::cast_precision_loss)] // damage values never approach 2^52
-            let src_pct = *source_total as f64 / total as f64 * 100.0;
-            let source_header = row()
+            let healer_color = theme::class_color(self.log_data.player_class(healer_name));
+            let h_oh_pct = percent_of(*h_oh, *h_raw);
+            let share = percent_of(*h_eff, eff_total);
+            let healer_header = row()
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(txt(source_name.as_str(), 14.0, theme::rgb8(200, 160, 100)))
+                .child(txt(healer_name.as_str(), 14.0, healer_color))
                 .child(ui::fill())
                 .child(txt(
-                    format!("{} ({:.1}%)", theme::format_number(*source_total), src_pct),
+                    format!(
+                        "{} eff ({:.1}% oh, {:.1}%)",
+                        theme::format_number(*h_eff),
+                        h_oh_pct,
+                        share,
+                    ),
                     12.0,
                     theme::TEXT_SECONDARY,
                 ));
 
-            // Sort abilities within this source by total descending, pre-compute rows
-            let mut sorted_abilities: Vec<(&String, &log_data::DamageTakenAbilityStats)> =
-                abilities.iter().collect();
-            sorted_abilities.sort_by_key(|(_, a)| Reverse(a.total));
-
-            #[allow(clippy::cast_precision_loss)] // damage values never approach 2^52
-            let rows = sorted_abilities.iter().map(|(spell_name, ab)| {
-                let normal_hits = ab.hits.saturating_sub(ab.crits);
-                let noncrit_amount = ab.total.saturating_sub(ab.crit_total);
-                DamageTakenRow {
-                    spell: (*spell_name).clone(),
-                    total: ab.total,
-                    hits: ab.hits,
-                    avg_hit: noncrit_amount.checked_div(normal_hits),
-                    avg_crit: ab.crit_total.checked_div(ab.crits),
-                    crits: ab.crits,
-                    absorbed: ab.absorbed,
-                    resisted: ab.resisted,
-                    blocked: ab.blocked,
-                    crushing_hits: ab.crushing_hits,
-                    glancing_hits: ab.glancing_hits,
-                    percent: ab.total as f64 / total as f64 * 100.0,
-                }
+            let mut sorted_abilities: Vec<(&String, &AbilityStats)> = abilities.iter().collect();
+            sorted_abilities.sort_by(|a, b| {
+                b.1.effective
+                    .cmp(&a.1.effective)
+                    .then_with(|| b.1.total.cmp(&a.1.total))
             });
 
-            let table_rows = rows
-                .map(|r| {
+            let table_rows = sorted_abilities
+                .iter()
+                .map(|(spell_name, ab)| {
+                    let ab_oh_pct = percent_of(ab.overheal, ab.total);
+                    let crit_pct = percent_of(ab.crits, ab.hits);
+                    let normal_hits = ab.hits.saturating_sub(ab.crits);
+                    let noncrit_total = ab.total.saturating_sub(ab.crit_total);
+                    let avg_hit = noncrit_total.checked_div(normal_hits);
+                    let avg_crit = ab.crit_total.checked_div(ab.crits);
+                    let ab_share = percent_of(ab.effective, eff_total);
+
                     vec![
-                        cell(r.spell),
-                        cell(theme::format_number(r.total)),
-                        cell(r.hits.to_string()),
-                        cell(fmt_avg(r.avg_hit)),
-                        cell(r.crits.to_string()),
-                        cell(fmt_avg(r.avg_crit)),
-                        muted(fmt_or_dash(r.absorbed)),
-                        muted(fmt_or_dash(r.resisted)),
-                        muted(fmt_or_dash(r.blocked)),
-                        txt(
-                            count_or_dash(r.crushing_hits),
-                            12.0,
-                            theme::rgb8(200, 100, 100),
-                        ),
-                        muted(count_or_dash(r.glancing_hits)),
-                        cell(format!("{:.1}%", r.percent)),
+                        cell((*spell_name).clone()),
+                        cell(theme::format_number(ab.effective)),
+                        muted(theme::format_number(ab.overheal)),
+                        muted(format!("{ab_oh_pct:.1}%")),
+                        cell(ab.hits.to_string()),
+                        cell(ab.crits.to_string()),
+                        cell(format!("{crit_pct:.1}%")),
+                        cell(fmt_avg(avg_hit)),
+                        cell(fmt_avg(avg_crit)),
+                        cell(format!("{ab_share:.1}%")),
                     ]
                 })
                 .collect();
 
-            content = content.child(col().w_full().gap(4.0).child(source_header).child(table(
+            content = content.child(col().w_full().gap(4.0).child(healer_header).child(table(
                 &columns,
                 11.0,
                 Color::WHITE,
                 table_rows,
                 2.0,
             )));
+        }
+
+        content
+    }
+
+    // ── Tank Mitigation Breakdown ───────────────────────────────────────
+
+    /// Render the tank mitigation detail view: summary line, side-by-side
+    /// attack table and damage mitigation breakdown, defensive buff/cooldown
+    /// uptimes, and incoming damage grouped by source & ability.
+    #[allow(clippy::too_many_lines)] // UI layout — summary, dual tables, buff uptimes, and damage taken
+    fn view_mitigation_breakdown(&self, player: &str) -> El {
+        let (stats, duration) = self.log_data.filtered_stats(&self.encounter_filter);
+        let Some(ps) = stats.get(player) else {
+            return note("No mitigation data");
+        };
+
+        let summary = ps.mitigation_summary();
+        if summary.total_incoming == 0 && summary.total_swings == 0 {
+            return note("No mitigation data");
+        }
+
+        let dtps = per_second(summary.damage_taken, duration);
+        let summary_line = txt(
+            format!(
+                "Incoming: {} | Mitigated: {} ({:.1}%) | Taken: {} ({}/s) | Avoidance: {:.1}% | Block: {:.1}% | Duration: {}",
+                theme::format_number(summary.total_incoming),
+                theme::format_number(summary.total_mitigated),
+                summary.mitigation_pct,
+                theme::format_number(summary.damage_taken),
+                theme::format_number_f64(dtps),
+                summary.avoidance_pct,
+                summary.block_pct,
+                theme::format_duration(duration),
+            ),
+            12.0,
+            theme::TEXT_SECONDARY,
+        );
+
+        // ── Left: Attack Table ───────────────────────────────────────
+        let attack_row = |label: String, count: u64, pct: f64, color: Color| {
+            vec![
+                txt(label, 12.0, color),
+                txt(count.to_string(), 12.0, color),
+                txt(format!("{pct:.1}%"), 12.0, color),
+            ]
+        };
+
+        let blocked_label = if summary.blocked > 0 && summary.partial_blocks > 0 {
+            if summary.full_blocks > 0 {
+                format!(
+                    "Blocked (avg {} partial)",
+                    theme::format_number(summary.blocked / summary.partial_blocks),
+                )
+            } else {
+                format!(
+                    "Blocked (avg {})",
+                    theme::format_number(summary.blocked / summary.partial_blocks),
+                )
+            }
+        } else if summary.blocked > 0 && summary.total_blocks > 0 {
+            format!(
+                "Blocked (avg {})",
+                theme::format_number(summary.blocked / summary.total_blocks),
+            )
+        } else {
+            "Blocked".to_string()
+        };
+
+        let mut attack_rows = vec![
+            attack_row(
+                "Avoided (Dodge + Parry + Miss)".to_string(),
+                summary.avoided,
+                summary.avoidance_pct,
+                Color::WHITE,
+            ),
+            attack_row(
+                "  Dodge".to_string(),
+                summary.dodges,
+                percent_of(summary.dodges, summary.total_swings),
+                theme::TEXT_SECONDARY,
+            ),
+            attack_row(
+                "  Parry".to_string(),
+                summary.parries,
+                percent_of(summary.parries, summary.total_swings),
+                theme::TEXT_SECONDARY,
+            ),
+            attack_row(
+                "  Miss".to_string(),
+                summary.misses,
+                percent_of(summary.misses, summary.total_swings),
+                theme::TEXT_SECONDARY,
+            ),
+            attack_row(
+                blocked_label,
+                summary.total_blocks,
+                summary.block_pct,
+                Color::WHITE,
+            ),
+        ];
+
+        if summary.full_absorbs > 0 {
+            attack_rows.push(attack_row(
+                "Full Absorb".to_string(),
+                summary.full_absorbs,
+                percent_of(summary.full_absorbs, summary.total_swings),
+                Color::WHITE,
+            ));
+        }
+        if summary.full_resists > 0 {
+            attack_rows.push(attack_row(
+                "Full Resist".to_string(),
+                summary.full_resists,
+                percent_of(summary.full_resists, summary.total_swings),
+                Color::WHITE,
+            ));
+        }
+
+        let crit_color = if summary.crits > 0 {
+            theme::rgb8(230, 180, 70)
+        } else {
+            Color::WHITE
+        };
+        let crush_color = if summary.crushing_hits > 0 {
+            theme::rgb8(220, 90, 90)
+        } else {
+            Color::WHITE
+        };
+
+        attack_rows.push(attack_row(
+            "Hits (Landed)".to_string(),
+            summary.landed_hits,
+            percent_of(summary.landed_hits, summary.total_swings),
+            Color::WHITE,
+        ));
+        attack_rows.push(attack_row(
+            "Crits".to_string(),
+            summary.crits,
+            summary.crit_pct,
+            crit_color,
+        ));
+        attack_rows.push(attack_row(
+            "Crushing Blows".to_string(),
+            summary.crushing_hits,
+            summary.crush_pct,
+            crush_color,
+        ));
+
+        let attack_columns = [("Outcome", 3.0), ("Count", 1.0), ("%", 1.0)];
+        let attack_table = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(txt(
+                format!("Attack Table ({} swings)", summary.total_swings),
+                13.0,
+                theme::TEXT_MUTED,
+            ))
+            .child(table(&attack_columns, 11.0, Color::WHITE, attack_rows, 2.0));
+
+        // ── Right: Damage Mitigation ─────────────────────────────────
+        let mit_row = |label: &str, amount: u64, pct: f64, color: Color| {
+            vec![
+                txt(label, 12.0, color),
+                txt(theme::format_number(amount), 12.0, color),
+                txt(format!("{pct:.1}%"), 12.0, color),
+            ]
+        };
+
+        let mut mit_rows = Vec::new();
+        if summary.armor_mitigated > 0 {
+            mit_rows.push(mit_row(
+                "Armor / DR",
+                summary.armor_mitigated,
+                percent_of(summary.armor_mitigated, summary.total_incoming),
+                theme::TEXT_SECONDARY,
+            ));
+        }
+        if summary.blocked > 0 {
+            mit_rows.push(mit_row(
+                "Blocked",
+                summary.blocked,
+                percent_of(summary.blocked, summary.total_incoming),
+                theme::TEXT_SECONDARY,
+            ));
+        }
+        if summary.absorbed > 0 {
+            mit_rows.push(mit_row(
+                "Absorbed",
+                summary.absorbed,
+                percent_of(summary.absorbed, summary.total_incoming),
+                theme::TEXT_SECONDARY,
+            ));
+        }
+        if summary.resisted > 0 {
+            mit_rows.push(mit_row(
+                "Resisted",
+                summary.resisted,
+                percent_of(summary.resisted, summary.total_incoming),
+                theme::TEXT_SECONDARY,
+            ));
+        }
+        mit_rows.push(mit_row(
+            "Total Mitigated",
+            summary.total_mitigated,
+            summary.mitigation_pct,
+            Color::WHITE,
+        ));
+        mit_rows.push(mit_row(
+            "Damage Taken",
+            summary.damage_taken,
+            percent_of(summary.damage_taken, summary.total_incoming),
+            Color::WHITE,
+        ));
+
+        let mit_columns = [("Source", 3.0), ("Amount", 1.5), ("%", 1.0)];
+        let mit_table = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(txt("Damage Mitigation", 13.0, theme::TEXT_MUTED))
+            .child(table(&mit_columns, 11.0, Color::WHITE, mit_rows, 2.0));
+
+        let dual_tables = row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(attack_table)
+            .child(mit_table);
+
+        // ── Defensive Buff & Cooldown Uptimes ────────────────────────
+        let (uptimes, buff_duration) = self.log_data.compute_buff_uptimes(&self.encounter_filter);
+        let mut def_buffs: Vec<(&String, &log_data::BuffUptime)> = uptimes
+            .get(player)
+            .map(|player_buffs| {
+                player_buffs
+                    .iter()
+                    .filter(|(name, _)| DEFENSIVE_BUFFS.contains(&name.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        def_buffs.sort_by(|a, b| {
+            b.1.fraction
+                .total_cmp(&a.1.fraction)
+                .then_with(|| b.1.gains.cmp(&a.1.gains))
+                .then_with(|| a.0.cmp(b.0))
+        });
+
+        let buff_section = if def_buffs.is_empty() {
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(txt(
+                    "Defensive Buff & Cooldown Uptimes",
+                    13.0,
+                    theme::TEXT_MUTED,
+                ))
+                .child(txt("No defensive buffs logged", 12.0, theme::TEXT_MUTED))
+        } else {
+            let buff_columns = [
+                ("Buff", 3.0),
+                ("Uptime", 1.0),
+                ("Duration", 1.5),
+                ("Gains", 1.0),
+            ];
+            let buff_rows = def_buffs
+                .into_iter()
+                .map(|(name, bu)| {
+                    let dur_str = if bu.fraction > 0.0 && buff_duration > 0.0 {
+                        theme::format_duration(bu.fraction * buff_duration)
+                    } else {
+                        "-".to_string()
+                    };
+                    vec![
+                        txt(name.as_str(), 12.0, Color::WHITE),
+                        txt(format!("{:.1}%", bu.fraction * 100.0), 12.0, Color::WHITE),
+                        txt(dur_str, 12.0, theme::TEXT_SECONDARY),
+                        txt(bu.gains.to_string(), 12.0, Color::WHITE),
+                    ]
+                })
+                .collect();
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(txt(
+                    "Defensive Buff & Cooldown Uptimes",
+                    13.0,
+                    theme::TEXT_MUTED,
+                ))
+                .child(table(&buff_columns, 11.0, Color::WHITE, buff_rows, 2.0))
+        };
+
+        let mut content = col()
+            .w_full()
+            .gap(12.0)
+            .child(summary_line)
+            .child(dual_tables)
+            .child(ui::divider())
+            .child(buff_section);
+
+        if !ps.damage_taken_breakdown.is_empty() {
+            content = content
+                .child(ui::divider())
+                .child(txt("Incoming Damage by Source", 13.0, theme::TEXT_MUTED))
+                .child(render_damage_taken_sources(ps));
         }
 
         content
@@ -722,9 +1162,13 @@ impl ViewerState {
     }
 
     fn view_avoidance_detail(&self, player: &str) -> El {
-        let Some(av) = self.log_data.avoidance.get(player) else {
+        let (stats, _) = self.log_data.filtered_stats(&self.encounter_filter);
+        let Some(av) = stats.get(player).map(|ps| &ps.avoidance) else {
             return note("No avoidance data");
         };
+        if av.total() == 0 && av.misses == 0 && av.total_full_mitigation() == 0 {
+            return note("No avoidance data");
+        }
 
         let summary = txt(
             format!("Total Attacks Avoided: {}", av.total()),
@@ -1043,6 +1487,130 @@ impl ViewerState {
 }
 
 // ── Shared Helpers ─────────────────────────────────────────────────────────
+
+/// Render damage taken grouped by source and ability with mitigation columns.
+fn render_damage_taken_sources(ps: &log_data::PlayerStats) -> El {
+    let total = ps.damage_taken;
+
+    // Aggregate source-level totals for sorting
+    let mut source_totals: Vec<(&String, u64)> = ps
+        .damage_taken_breakdown
+        .iter()
+        .map(|(source, abilities)| (source, abilities.values().map(|a| a.total).sum()))
+        .collect();
+    source_totals.sort_by_key(|s| Reverse(s.1));
+
+    let mut content = col().w_full().gap(12.0);
+
+    let columns = [
+        ("Ability", 3.0),
+        ("Total", 2.0),
+        ("Hits", 1.0),
+        ("Avg Hit", 2.0),
+        ("Crit", 1.0),
+        ("Avg Crit", 2.0),
+        ("Absorb", 2.0),
+        ("Resist", 2.0),
+        ("Block", 2.0),
+        ("Crush", 1.0),
+        ("Glance", 1.0),
+        ("%", 1.0),
+    ];
+    let fmt_or_dash = |val: u64| {
+        if val > 0 {
+            theme::format_number(val)
+        } else {
+            "-".to_string()
+        }
+    };
+    let count_or_dash = |val: u64| {
+        if val > 0 {
+            val.to_string()
+        } else {
+            "-".to_string()
+        }
+    };
+    let fmt_avg = |val: Option<u64>| val.map_or("-".to_string(), theme::format_number);
+    let cell = |s: String| txt(s, 12.0, Color::WHITE);
+    let muted = |s: String| txt(s, 12.0, theme::TEXT_SECONDARY);
+
+    for (source_name, source_total) in &source_totals {
+        let Some(abilities) = ps.damage_taken_breakdown.get(*source_name) else {
+            continue;
+        };
+
+        // Source header with total and percentage
+        let src_pct = percent_of(*source_total, total);
+        let source_header = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(txt(source_name.as_str(), 14.0, theme::rgb8(200, 160, 100)))
+            .child(ui::fill())
+            .child(txt(
+                format!("{} ({:.1}%)", theme::format_number(*source_total), src_pct),
+                12.0,
+                theme::TEXT_SECONDARY,
+            ));
+
+        // Sort abilities within this source by total descending, pre-compute rows
+        let mut sorted_abilities: Vec<(&String, &log_data::DamageTakenAbilityStats)> =
+            abilities.iter().collect();
+        sorted_abilities.sort_by_key(|(_, a)| Reverse(a.total));
+
+        let rows = sorted_abilities.iter().map(|(spell_name, ab)| {
+            let normal_hits = ab.hits.saturating_sub(ab.crits);
+            let noncrit_amount = ab.total.saturating_sub(ab.crit_total);
+            DamageTakenRow {
+                spell: (*spell_name).clone(),
+                total: ab.total,
+                hits: ab.hits,
+                avg_hit: noncrit_amount.checked_div(normal_hits),
+                avg_crit: ab.crit_total.checked_div(ab.crits),
+                crits: ab.crits,
+                absorbed: ab.absorbed,
+                resisted: ab.resisted,
+                blocked: ab.blocked,
+                crushing_hits: ab.crushing_hits,
+                glancing_hits: ab.glancing_hits,
+                percent: percent_of(ab.total, total),
+            }
+        });
+
+        let table_rows = rows
+            .map(|r| {
+                vec![
+                    cell(r.spell),
+                    cell(theme::format_number(r.total)),
+                    cell(r.hits.to_string()),
+                    cell(fmt_avg(r.avg_hit)),
+                    cell(r.crits.to_string()),
+                    cell(fmt_avg(r.avg_crit)),
+                    muted(fmt_or_dash(r.absorbed)),
+                    muted(fmt_or_dash(r.resisted)),
+                    muted(fmt_or_dash(r.blocked)),
+                    txt(
+                        count_or_dash(r.crushing_hits),
+                        12.0,
+                        theme::rgb8(200, 100, 100),
+                    ),
+                    muted(count_or_dash(r.glancing_hits)),
+                    cell(format!("{:.1}%", r.percent)),
+                ]
+            })
+            .collect();
+
+        content = content.child(col().w_full().gap(4.0).child(source_header).child(table(
+            &columns,
+            11.0,
+            Color::WHITE,
+            table_rows,
+            2.0,
+        )));
+    }
+
+    content
+}
 
 /// Unified detail view for spell+target event types (dispels, interrupts).
 ///

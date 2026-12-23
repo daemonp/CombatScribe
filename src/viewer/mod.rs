@@ -194,6 +194,7 @@ pub enum DamageType {
     /// Personal damage only (total minus pet damage).
     DamagePersonal,
     DamageTaken,
+    Mitigation,
 }
 
 impl std::fmt::Display for DamageType {
@@ -202,6 +203,7 @@ impl std::fmt::Display for DamageType {
             Self::Damage => write!(f, "Damage done"),
             Self::DamagePersonal => write!(f, "Personal only"),
             Self::DamageTaken => write!(f, "Damage taken"),
+            Self::Mitigation => write!(f, "Mitigation"),
         }
     }
 }
@@ -213,6 +215,7 @@ impl DamageType {
             Self::Damage => "Damage",
             Self::DamagePersonal => "DamagePersonal",
             Self::DamageTaken => "DamageTaken",
+            Self::Mitigation => "Mitigation",
         }
     }
 
@@ -222,6 +225,7 @@ impl DamageType {
             // Backwards compat: old "DamageWithPets" maps to "Damage" (total)
             "DamageWithPets" | "DamagePersonal" => Self::DamagePersonal,
             "DamageTaken" => Self::DamageTaken,
+            "Mitigation" => Self::Mitigation,
             _ => Self::Damage,
         }
     }
@@ -233,6 +237,7 @@ pub enum HealingType {
     Effective,
     Raw,
     Overhealing,
+    HealingTaken,
 }
 
 impl std::fmt::Display for HealingType {
@@ -242,6 +247,7 @@ impl std::fmt::Display for HealingType {
             Self::Effective => write!(f, "Effective healing"),
             Self::Raw => write!(f, "Raw healing"),
             Self::Overhealing => write!(f, "Overhealing"),
+            Self::HealingTaken => write!(f, "Healing taken"),
         }
     }
 }
@@ -254,6 +260,7 @@ impl HealingType {
             Self::Effective => "Effective",
             Self::Raw => "Raw",
             Self::Overhealing => "Overhealing",
+            Self::HealingTaken => "HealingTaken",
         }
     }
 
@@ -263,6 +270,7 @@ impl HealingType {
             "Effective" => Self::Effective,
             "Raw" => Self::Raw,
             "Overhealing" => Self::Overhealing,
+            "HealingTaken" => Self::HealingTaken,
             _ => Self::Healing,
         }
     }
@@ -338,7 +346,9 @@ pub struct DetailView {
 pub enum DetailType {
     Damage,
     DamageTaken,
+    Mitigation,
     Healing,
+    HealingTaken,
     Dispels,
     Interrupts,
     Resurrects,
@@ -447,6 +457,12 @@ impl ViewerState {
         } else {
             (ViewerTab::Meters, DamageType::Damage, HealingType::Healing)
         };
+        // Modern logs have no Loot tab.
+        let current_tab = if log_data.modern && current_tab == ViewerTab::Loot {
+            ViewerTab::Meters
+        } else {
+            current_tab
+        };
 
         static NEXT_LOG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
@@ -500,31 +516,42 @@ impl ViewerState {
     /// order matching the current meter view.
     fn sorted_player_names(&self, dtype: DetailType) -> Vec<String> {
         let (stats, _) = self.log_data.filtered_stats(&self.encounter_filter);
-        let mut players: Vec<(String, u64)> = stats
+        let mut players: Vec<(String, (u64, u64))> = stats
             .iter()
             .filter_map(|(name, ps)| {
                 // Only include players who are known combatants
                 if !self.log_data.combatants.contains_key(name) {
                     return None;
                 }
-                let value = match dtype {
-                    DetailType::DamageTaken => ps.damage_taken,
-                    DetailType::Healing => match self.healing_type {
-                        HealingType::Healing | HealingType::Effective => ps.effective_healing,
-                        HealingType::Raw => ps.healing,
-                        HealingType::Overhealing => ps.overhealing,
-                    },
+                let key = match dtype {
+                    DetailType::DamageTaken => {
+                        (ps.damage_taken > 0).then_some((ps.damage_taken, 0))
+                    }
+                    DetailType::Healing => {
+                        let value = match self.healing_type {
+                            HealingType::Healing
+                            | HealingType::Effective
+                            | HealingType::HealingTaken => ps.effective_healing,
+                            HealingType::Raw => ps.healing,
+                            HealingType::Overhealing => ps.overhealing,
+                        };
+                        (value > 0).then_some((value, 0))
+                    }
+                    DetailType::HealingTaken => (ps.effective_healing_taken > 0
+                        || ps.overhealing_taken > 0)
+                        .then_some((ps.effective_healing_taken, 0)),
+                    DetailType::Mitigation => {
+                        let summary = ps.mitigation_summary();
+                        (summary.total_incoming > 0 || summary.total_swings > 0)
+                            .then_some((summary.total_incoming, summary.total_swings))
+                    }
                     // Damage and all utility types sort by damage
-                    _ => ps.damage,
+                    _ => (ps.damage > 0).then_some((ps.damage, 0)),
                 };
-                if value > 0 {
-                    Some((name.clone(), value))
-                } else {
-                    None
-                }
+                key.map(|k| (name.clone(), k))
             })
             .collect();
-        players.sort_by_key(|p| Reverse(p.1));
+        players.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         players.into_iter().map(|(name, _)| name).collect()
     }
 
@@ -584,6 +611,7 @@ impl ViewerState {
     #[allow(clippy::too_many_lines)] // message dispatch — one arm per variant
     pub fn update(&mut self, message: ViewerMessage, tx: &mut Tx) {
         match message {
+            ViewerMessage::SwitchTab(ViewerTab::Loot) if self.log_data.modern => {}
             ViewerMessage::SwitchTab(tab) => {
                 self.current_tab = tab;
                 self.detail = None;
@@ -949,6 +977,9 @@ impl ViewerState {
 
         let mut tab_row = row().w_full().gap(4.0).role("tablist");
         for (label, tab) in tabs {
+            if tab == ViewerTab::Loot && self.log_data.modern {
+                continue;
+            }
             let active = self.current_tab == tab;
             tab_row = tab_row.child(
                 ui::chip(label, 13.0, active, ui::ACCENT)
@@ -960,5 +991,26 @@ impl ViewerState {
             );
         }
         tab_row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damage_type_mitigation_config_round_trip() {
+        let key = DamageType::Mitigation.to_config_key();
+        assert_eq!(key, "Mitigation");
+        assert_eq!(DamageType::from_config_key(key), DamageType::Mitigation);
+        assert_eq!(DamageType::Mitigation.to_string(), "Mitigation");
+    }
+
+    #[test]
+    fn healing_type_healing_taken_config_round_trip() {
+        let key = HealingType::HealingTaken.to_config_key();
+        assert_eq!(key, "HealingTaken");
+        assert_eq!(HealingType::from_config_key(key), HealingType::HealingTaken);
+        assert_eq!(HealingType::HealingTaken.to_string(), "Healing taken");
     }
 }

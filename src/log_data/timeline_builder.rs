@@ -185,7 +185,10 @@ impl LogData {
                         });
                     }
                     // Aura events are rendered by AuraChart, not the main timeline.
-                    LogEntry::AuraGain { .. } | LogEntry::AuraFade { .. } => {}
+                    // Avoidance events are aggregated into tank mitigation stats instead.
+                    LogEntry::AuraGain { .. }
+                    | LogEntry::AuraFade { .. }
+                    | LogEntry::Avoidance { .. } => {}
                 }
 
                 buckets[bucket_idx].alive_count = alive;

@@ -219,12 +219,13 @@ pub fn parse_log(lines: &[String]) -> LogData {
 
         track_encounter_active(&data, &mut state);
 
-        // Avoidance: dodge/parry/miss keywords
+        // Avoidance: dodge/parry/block/miss keywords
         if trimmed.contains(" dodges.")
             || trimmed.contains(" parries.")
+            || trimmed.contains(" blocks.")
             || trimmed.contains(" misses ")
         {
-            parse_avoidance(trimmed, &mut data);
+            parse_avoidance(trimmed, timestamp, &mut data);
         }
 
         // Buff/debuff events: "gains " / " fades from " / "is afflicted by "

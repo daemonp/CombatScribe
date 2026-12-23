@@ -357,7 +357,11 @@ pub(super) fn make_bar(content: El, percent: f64, bar_color: Color) -> El {
 /// Returns the scale denominator such that `(value / scale) * 100` gives the bar %.
 pub(super) fn adaptive_scale(max_primary: u64, max_combined: u64) -> f64 {
     if max_primary == 0 {
-        return 1.0;
+        return if max_combined > 0 {
+            max_combined as f64 / 0.75
+        } else {
+            1.0
+        };
     }
     let default_scale = max_primary as f64 / 0.75;
     if max_combined > 0 {
@@ -387,7 +391,11 @@ pub(super) fn make_stacked_bar(
     stacked_percent: f64,
     bar_color: Color,
 ) -> El {
-    let main = main_percent.clamp(1.0, 100.0) as f32 / 100.0;
+    let main = if main_percent > 0.0 {
+        main_percent.clamp(1.0, 100.0) as f32 / 100.0
+    } else {
+        0.0
+    };
     let stacked = (stacked_percent.clamp(0.0, 100.0) as f32 / 100.0).min(1.0 - main);
     bar_with_segments(
         content,
@@ -657,6 +665,200 @@ pub(super) fn build_healing_tooltip(
         .map_or("-".to_string(), theme::format_number);
     col = col.child(txt(
         format!("Avg Hit: {avg_hit_str} | Avg Crit: {avg_crit_str}"),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
+
+    tooltip_body(col)
+}
+
+/// Build healing-taken meter tooltip content.
+///
+/// Shows effective taken + HPS, overheal taken + OH%, raw taken, hit/crit stats,
+/// and the top 3 healers by effective healing.
+pub(super) fn build_healing_taken_tooltip(
+    name: &str,
+    class: &str,
+    ps: &crate::log_data::PlayerStats,
+    duration: f64,
+) -> El {
+    let class_color = theme::class_color(class);
+    let eff = ps.effective_healing_taken;
+    let oh = ps.overhealing_taken;
+    let raw = ps.healing_taken;
+    let eff_ps = per_second(eff, duration);
+    let oh_pct = if eff + oh > 0 {
+        oh as f64 / (eff + oh) as f64 * 100.0
+    } else {
+        0.0
+    };
+
+    let mut total_hits = 0_u64;
+    let mut total_crits = 0_u64;
+    let mut healer_totals: Vec<(&str, u64)> = Vec::new();
+    for (healer, spells) in &ps.healing_taken_breakdown {
+        let mut healer_eff = 0_u64;
+        for ab in spells.values() {
+            total_hits += ab.hits;
+            total_crits += ab.crits;
+            healer_eff += ab.effective;
+        }
+        if healer_eff > 0 {
+            healer_totals.push((healer.as_str(), healer_eff));
+        }
+    }
+    let crit_pct = if total_hits > 0 {
+        total_crits as f64 / total_hits as f64 * 100.0
+    } else {
+        0.0
+    };
+    healer_totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut col = col().gap(3.0);
+
+    col = col.child(txt(name, 12.0, class_color));
+    col = col.child(ui::divider());
+
+    // Effective taken + HPS
+    col = col.child(
+        row()
+            .gap(4.0)
+            .child(txt(
+                format!("{} effective taken", theme::format_number(eff)),
+                11.0,
+                Color::WHITE,
+            ))
+            .child(txt(
+                format!("- {}/s", theme::format_number_f64(eff_ps)),
+                11.0,
+                theme::TEXT_SECONDARY,
+            )),
+    );
+
+    // Overheal taken + OH%
+    col = col.child(txt(
+        format!("{} overheal ({oh_pct:.1}%)", theme::format_number(oh)),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
+
+    // Raw taken
+    col = col.child(txt(
+        format!("{} raw taken", theme::format_number(raw)),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
+
+    // Hits / Crits / Crit%
+    col = col.child(txt(
+        format!("{total_hits} hits | {total_crits} crits ({crit_pct:.1}%)"),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
+
+    // Top 3 healers by effective healing
+    if !healer_totals.is_empty() {
+        let top: Vec<String> = healer_totals
+            .into_iter()
+            .take(3)
+            .map(|(healer, healer_eff)| format!("{healer} ({:.1}%)", percent_of(healer_eff, eff)))
+            .collect();
+        col = col.child(txt(
+            format!("Top: {}", top.join(", ")),
+            11.0,
+            theme::TEXT_SECONDARY,
+        ));
+    }
+
+    tooltip_body(col)
+}
+
+/// Build mitigation meter tooltip content.
+///
+/// Shows incoming/mitigated/taken damage, non-zero mitigation components,
+/// avoidance breakdown, and block/crit/crush rates.
+pub(super) fn build_mitigation_tooltip(
+    name: &str,
+    class: &str,
+    ps: &crate::log_data::PlayerStats,
+    duration: f64,
+) -> El {
+    let class_color = theme::class_color(class);
+    let summary = ps.mitigation_summary();
+    let dtps = per_second(summary.damage_taken, duration);
+
+    let mut col = col().gap(3.0);
+
+    col = col.child(txt(name, 12.0, class_color));
+    col = col.child(ui::divider());
+
+    // Incoming / Mitigated / Taken summary
+    col = col.child(txt(
+        format!(
+            "Incoming: {} | Mitigated: {} ({:.1}%) | Taken: {} ({}/s)",
+            theme::format_number(summary.total_incoming),
+            theme::format_number(summary.total_mitigated),
+            summary.mitigation_pct,
+            theme::format_number(summary.damage_taken),
+            theme::format_number_f64(dtps),
+        ),
+        11.0,
+        Color::WHITE,
+    ));
+
+    // Non-zero mitigation components (omit line if all 0)
+    let mut parts = Vec::new();
+    if summary.armor_mitigated > 0 {
+        parts.push(format!(
+            "Armor/DR: {}",
+            theme::format_number(summary.armor_mitigated)
+        ));
+    }
+    if summary.blocked > 0 {
+        parts.push(format!("Block: {}", theme::format_number(summary.blocked)));
+    }
+    if summary.absorbed > 0 {
+        parts.push(format!(
+            "Absorb: {}",
+            theme::format_number(summary.absorbed)
+        ));
+    }
+    if summary.resisted > 0 {
+        parts.push(format!(
+            "Resist: {}",
+            theme::format_number(summary.resisted)
+        ));
+    }
+    if !parts.is_empty() {
+        col = col.child(txt(parts.join(" | "), 11.0, theme::TEXT_SECONDARY));
+    }
+
+    // Attack table line
+    let (dodge_pct, parry_pct, miss_pct) = if summary.total_swings > 0 {
+        let total = summary.total_swings as f64;
+        (
+            summary.dodges as f64 / total * 100.0,
+            summary.parries as f64 / total * 100.0,
+            summary.misses as f64 / total * 100.0,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    col = col.child(txt(
+        format!(
+            "Avoid: {:.1}% (Dodge {dodge_pct:.1}% \u{00B7} Parry {parry_pct:.1}% \u{00B7} Miss {miss_pct:.1}%)",
+            summary.avoidance_pct,
+        ),
+        11.0,
+        theme::TEXT_SECONDARY,
+    ));
+
+    // Block & spike line
+    col = col.child(txt(
+        format!(
+            "Block: {:.1}% | Crit: {:.1}% | Crush: {:.1}%",
+            summary.block_pct, summary.crit_pct, summary.crush_pct,
+        ),
         11.0,
         theme::TEXT_SECONDARY,
     ));
@@ -1032,6 +1234,8 @@ fn format_log_entry(entry: &LogEntry) -> (Color, String) {
         LogEntry::AuraFade { player, aura, .. } => {
             (rgb8(140, 100, 200), format!("{aura} fades from {player}"))
         }
+        // Filtered out upstream by EventLogTypeFilter::accepts.
+        LogEntry::Avoidance { .. } => (theme::TEXT_MUTED, String::new()),
     }
 }
 
@@ -1046,7 +1250,10 @@ fn is_key_event(entry: &LogEntry, combatants: &HashMap<String, Combatant>) -> bo
             // Big hits on raid members
             *amount >= BIG_HIT_THRESHOLD && combatants.contains_key(target.as_str())
         }
-        LogEntry::Healing { .. } | LogEntry::AuraGain { .. } | LogEntry::AuraFade { .. } => false,
+        LogEntry::Healing { .. }
+        | LogEntry::AuraGain { .. }
+        | LogEntry::AuraFade { .. }
+        | LogEntry::Avoidance { .. } => false,
     }
 }
 
@@ -1132,4 +1339,25 @@ pub(super) fn picker_header(picker: El, summary: impl Into<String>) -> El {
         12.0,
         theme::TEXT_SECONDARY,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_scale_handles_equal_and_zero_primary_cases() {
+        // Equal primary & combined (used by Mitigation meter): top bar fills 75%.
+        let s = adaptive_scale(10_000, 10_000);
+        assert!((scaled_percent(10_000, s) - 75.0).abs() < 1e-6);
+
+        // Zero primary with positive combined (100% overheal): scales proportionally at 75%.
+        let s_oh = adaptive_scale(0, 5_000);
+        assert!((scaled_percent(5_000, s_oh) - 75.0).abs() < 1e-6);
+        assert!((scaled_percent(2_500, s_oh) - 37.5).abs() < 1e-6);
+
+        // All zeros: safe denominator, 0% width, no NaN.
+        let s_zero = adaptive_scale(0, 0);
+        assert!((scaled_percent(0, s_zero) - 0.0).abs() < 1e-6);
+    }
 }

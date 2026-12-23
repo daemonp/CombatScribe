@@ -97,6 +97,9 @@ pub(super) static RE_DODGE: LazyLock<Regex> =
 pub(super) static RE_PARRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([A-Za-z\s']+) attacks\. ([A-Za-z]+) parries\.").unwrap());
 
+pub(super) static RE_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([A-Za-z\s']+) attacks\. ([A-Za-z]+) blocks\.").unwrap());
+
 pub(super) static RE_MISS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([A-Za-z\s']+) misses ([A-Za-z]+)\.").unwrap());
 

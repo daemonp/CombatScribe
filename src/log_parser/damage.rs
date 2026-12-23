@@ -112,6 +112,8 @@ pub(super) struct DamageEvent<'a> {
     pub(super) is_fully_resisted: bool,
     pub(super) is_fully_absorbed: bool,
     pub(super) is_fully_blocked: bool,
+    /// Unmitigated base damage reported by modern CSV logs, or `None` for vanilla logs.
+    pub(super) raw_amount: Option<u64>,
     /// Target's `(current, max)` HP after the hit, when the log carries it.
     pub(super) target_hp: Option<(u64, u64)>,
 }
@@ -181,6 +183,7 @@ pub(super) fn record_damage(
         is_fully_resisted: event.is_fully_resisted,
         is_fully_absorbed: event.is_fully_absorbed,
         is_fully_blocked: event.is_fully_blocked,
+        raw_amount: event.raw_amount,
         target_hp: event.target_hp,
     });
 }
@@ -237,6 +240,7 @@ pub(super) fn parse_damage_events(
                 is_fully_resisted,
                 is_fully_absorbed,
                 is_fully_blocked,
+                raw_amount: None,
                 target_hp: None,
             },
         );
@@ -278,6 +282,7 @@ pub(super) fn parse_damage_events(
                 is_fully_resisted,
                 is_fully_absorbed,
                 is_fully_blocked,
+                raw_amount: None,
                 target_hp: None,
             },
         );
@@ -324,6 +329,7 @@ pub(super) fn parse_damage_events(
                 is_fully_resisted,
                 is_fully_absorbed,
                 is_fully_blocked,
+                raw_amount: None,
                 target_hp: None,
             },
         );
@@ -393,6 +399,10 @@ fn add_damage_taken(data: &mut LogData, event: &DamageEvent<'_>) {
         event.is_crit,
         event.is_crushing,
         event.is_glancing,
+        event.raw_amount,
+        event.is_fully_resisted,
+        event.is_fully_absorbed,
+        event.is_fully_blocked,
     );
 }
 
@@ -971,5 +981,48 @@ mod tests {
         );
         assert_eq!(rake_dot.unwrap().total, 300);
         assert_eq!(rake_dot.unwrap().hits, 3);
+    }
+
+    #[test]
+    fn test_full_mitigation_no_double_count_in_mitigation_summary() {
+        let lines = vec![
+            "1/27 10:00:00.000  COMBATANT_INFO: 27.01.26 10:00:00&Tank&WARRIOR&Human&2&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&0x0000000000000001&nil".to_string(),
+            "1/27 10:00:10.000  Boss hits Tank for 0. (500 absorbed)".to_string(),
+            "1/27 10:00:11.000  Boss 's Shadow Bolt hits Tank for 0 Shadow damage. (400 resisted)".to_string(),
+            "1/27 10:00:12.000  Boss hits Tank for 0. (300 blocked)".to_string(),
+            "1/27 10:00:13.000  Boss hits Tank for 1000. (200 blocked)".to_string(),
+        ];
+        let data = parse_log(&lines);
+
+        let tank = data.player_stats.get("Tank").expect("Tank stats");
+        assert_eq!(tank.avoidance.full_absorbs, 1);
+        assert_eq!(tank.avoidance.full_resists, 1);
+        assert_eq!(tank.avoidance.full_blocks, 1);
+
+        let auto_ab = tank
+            .damage_taken_breakdown
+            .get("Boss")
+            .and_then(|s| s.get("Auto Attack"))
+            .expect("Boss Auto Attack breakdown");
+        assert_eq!(auto_ab.hits, 3);
+        assert_eq!(auto_ab.full_mit_hits, 2);
+        assert_eq!(auto_ab.blocked_hits, 1);
+
+        let sb_ab = tank
+            .damage_taken_breakdown
+            .get("Boss")
+            .and_then(|s| s.get("Shadow Bolt"))
+            .expect("Boss Shadow Bolt breakdown");
+        assert_eq!(sb_ab.hits, 1);
+        assert_eq!(sb_ab.full_mit_hits, 1);
+
+        let summary = tank.mitigation_summary();
+        assert_eq!(summary.landed_hits, 1);
+        assert_eq!(summary.full_absorbs, 1);
+        assert_eq!(summary.full_resists, 1);
+        assert_eq!(summary.full_blocks, 1);
+        assert_eq!(summary.partial_blocks, 1);
+        assert_eq!(summary.total_blocks, 2);
+        assert_eq!(summary.total_swings, 4);
     }
 }

@@ -30,11 +30,30 @@ pub struct LogData {
     pub consumables: Vec<ConsumableUse>,
     /// Last seen `PLAYERS_IN_COMBAT` snapshot: `(in_combat, total)`.
     pub raid_size: Option<(u32, u32)>,
+    /// Modern-client log (WoW Forever): it never records loot.
+    pub modern: bool,
 }
 
 // LogData derives Default — all fields are Vec/HashMap/Option/String which default correctly.
 
 // ── Log Entries ─────────────────────────────────────────────────────────────
+
+/// Defensive or offensive avoidance outcome recorded as a `LogEntry::Avoidance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvoidanceKind {
+    Dodge,
+    Parry,
+    /// Enemy attack missed the player (`missed_by`).
+    Miss,
+    /// Standalone full block (`Boss attacks. Tank blocks.` or modern `*_MISSED, BLOCK`).
+    FullBlock,
+    /// Standalone full resist (modern `*_MISSED, RESIST`).
+    FullResist,
+    /// Standalone full absorb (modern `*_MISSED, ABSORB`).
+    FullAbsorb,
+    /// Player's own attack missed an enemy (`misses`).
+    OffensiveMiss,
+}
 
 #[allow(clippy::struct_excessive_bools)] // Damage variant has many boolean combat outcomes
 #[derive(Debug, Clone)]
@@ -45,6 +64,9 @@ pub enum LogEntry {
         target: String,
         spell: String,
         amount: u64,
+        /// Unmitigated base damage reported by modern CSV logs (`rest[1]`), or `None`
+        /// for vanilla text logs which do not include pre-armor values.
+        raw_amount: Option<u64>,
         absorbed: u64,
         resisted: u64,
         blocked: u64,
@@ -56,13 +78,10 @@ pub enum LogEntry {
         /// with `(pet)`).  Used by `filtered_stats()` to attribute `pet_damage`.
         is_pet_spell: bool,
         /// True if the attack was fully resisted (0 damage dealt, resist detected).
-        #[allow(dead_code)] // Data model — aggregated into AvoidanceStats during parsing
         is_fully_resisted: bool,
         /// True if the attack was fully absorbed (0 damage dealt, absorb detected).
-        #[allow(dead_code)] // Data model — aggregated into AvoidanceStats during parsing
         is_fully_absorbed: bool,
         /// True if the attack was fully blocked (0 damage dealt, block detected).
-        #[allow(dead_code)] // Data model — aggregated into AvoidanceStats during parsing
         is_fully_blocked: bool,
         /// Target's `(current, max)` HP right after the hit (modern logs with
         /// advanced combat logging). Shown in death recaps.
@@ -116,6 +135,13 @@ pub enum LogEntry {
         player: String,
         aura: String,
     },
+    /// Swing-level avoidance outcome (dodge, parry, miss, full block/resist/absorb).
+    Avoidance {
+        timestamp: f64,
+        attacker: String,
+        defender: String,
+        kind: AvoidanceKind,
+    },
 }
 
 impl LogEntry {
@@ -129,7 +155,8 @@ impl LogEntry {
             | Self::Resurrect { timestamp, .. }
             | Self::Interrupt { timestamp, .. }
             | Self::AuraGain { timestamp, .. }
-            | Self::AuraFade { timestamp, .. } => *timestamp,
+            | Self::AuraFade { timestamp, .. }
+            | Self::Avoidance { timestamp, .. } => *timestamp,
         }
     }
 
@@ -143,6 +170,7 @@ impl LogEntry {
             Self::Dispel { caster, .. }
             | Self::Resurrect { caster, .. }
             | Self::Interrupt { caster, .. } => caster,
+            Self::Avoidance { attacker, .. } => attacker,
         }
     }
 
@@ -155,6 +183,7 @@ impl LogEntry {
             | Self::Dispel { target, .. }
             | Self::Resurrect { target, .. }
             | Self::Interrupt { target, .. } => Some(target),
+            Self::Avoidance { defender, .. } => Some(defender),
         }
     }
 }
@@ -298,6 +327,9 @@ pub struct PlayerStats {
     pub healing: u64,
     pub effective_healing: u64,
     pub overhealing: u64,
+    pub healing_taken: u64,
+    pub effective_healing_taken: u64,
+    pub overhealing_taken: u64,
     pub damage_taken: u64,
     /// Subset of `damage` that came from the player's pet.  The UI uses this
     /// to offer a "Personal only" mode: `damage - pet_damage`.
@@ -305,12 +337,16 @@ pub struct PlayerStats {
     /// Per-ability stats.  Pet abilities have `is_pet: true`.
     pub abilities: HashMap<String, AbilityStats>,
     pub healing_abilities: HashMap<String, AbilityStats>,
+    /// Healing taken broken down by healer -> spell -> stats.
+    pub healing_taken_breakdown: HashMap<String, HashMap<String, AbilityStats>>,
     /// Damage taken broken down by source -> ability -> stats.
     ///
     /// Outer key is the source name (e.g. "Patchwerk"), inner key is the ability
     /// name (e.g. "Hateful Strike").  This lets tanks compare exactly which
     /// abilities hit them and how much was mitigated.
     pub damage_taken_breakdown: HashMap<String, HashMap<String, DamageTakenAbilityStats>>,
+    /// Encounter-aware avoidance stats for this player.
+    pub avoidance: AvoidanceStats,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -357,6 +393,10 @@ impl PlayerStats {
         is_crit: bool,
         is_crushing: bool,
         is_glancing: bool,
+        raw_amount: Option<u64>,
+        is_fully_resisted: bool,
+        is_fully_absorbed: bool,
+        is_fully_blocked: bool,
     ) {
         self.damage_taken += amount;
         let dt_ab = self
@@ -370,6 +410,15 @@ impl PlayerStats {
         dt_ab.absorbed += absorbed;
         dt_ab.resisted += resisted;
         dt_ab.blocked += blocked;
+        let explicit_total = amount
+            .saturating_add(absorbed)
+            .saturating_add(resisted)
+            .saturating_add(blocked);
+        let armor_mit = raw_amount.map_or(0, |raw| raw.saturating_sub(explicit_total));
+        dt_ab.armor_mitigated += armor_mit;
+        if blocked > 0 && amount > 0 {
+            dt_ab.blocked_hits += 1;
+        }
         if is_crit {
             dt_ab.crits += 1;
             dt_ab.crit_total += amount;
@@ -379,6 +428,18 @@ impl PlayerStats {
         }
         if is_glancing {
             dt_ab.glancing_hits += 1;
+        }
+        if is_fully_resisted || is_fully_absorbed || is_fully_blocked {
+            dt_ab.full_mit_hits += 1;
+        }
+        if is_fully_resisted {
+            self.avoidance.full_resists += 1;
+        }
+        if is_fully_absorbed {
+            self.avoidance.full_absorbs += 1;
+        }
+        if is_fully_blocked {
+            self.avoidance.full_blocks += 1;
         }
     }
 
@@ -404,6 +465,155 @@ impl PlayerStats {
             ab.crit_total += amount;
         }
     }
+
+    /// Accumulate healing received into this player's stats, grouped by healer and spell.
+    pub fn accumulate_healing_taken(
+        &mut self,
+        source: &str,
+        spell: &str,
+        amount: u64,
+        effective: u64,
+        overheal: u64,
+        is_crit: bool,
+    ) {
+        self.healing_taken += amount;
+        self.effective_healing_taken += effective;
+        self.overhealing_taken += overheal;
+        let ab = self
+            .healing_taken_breakdown
+            .entry(source.to_string())
+            .or_default()
+            .entry(spell.to_string())
+            .or_default();
+        ab.total += amount;
+        ab.effective += effective;
+        ab.overheal += overheal;
+        ab.hits += 1;
+        if is_crit {
+            ab.crits += 1;
+            ab.crit_total += amount;
+        }
+    }
+
+    /// Accumulate a single avoidance outcome into this player's stats.
+    pub fn accumulate_avoidance(&mut self, kind: AvoidanceKind) {
+        self.avoidance.record(kind);
+    }
+
+    /// Compute aggregated mitigation and attack-table metrics from
+    /// `damage_taken_breakdown` and `avoidance`.
+    #[allow(clippy::cast_precision_loss)] // damage/swing counts fit cleanly in f64 for percentage display
+    pub fn mitigation_summary(&self) -> MitigationSummary {
+        let mut armor_mitigated = 0u64;
+        let mut blocked = 0u64;
+        let mut absorbed = 0u64;
+        let mut resisted = 0u64;
+        let mut total_hits = 0u64;
+        let mut full_mit_hits = 0u64;
+        let mut crits = 0u64;
+        let mut crushing_hits = 0u64;
+        let mut partial_blocks = 0u64;
+
+        for abilities in self.damage_taken_breakdown.values() {
+            for ab in abilities.values() {
+                armor_mitigated += ab.armor_mitigated;
+                blocked += ab.blocked;
+                absorbed += ab.absorbed;
+                resisted += ab.resisted;
+                total_hits += ab.hits;
+                full_mit_hits += ab.full_mit_hits;
+                crits += ab.crits;
+                crushing_hits += ab.crushing_hits;
+                partial_blocks += ab.blocked_hits;
+            }
+        }
+
+        let damage_taken = self.damage_taken;
+        let total_mitigated = armor_mitigated + blocked + absorbed + resisted;
+        let total_incoming = damage_taken + total_mitigated;
+        let mitigation_pct = if total_incoming == 0 {
+            0.0
+        } else {
+            total_mitigated as f64 / total_incoming as f64 * 100.0
+        };
+
+        let landed_hits = total_hits.saturating_sub(full_mit_hits);
+        let full_blocks = self.avoidance.full_blocks;
+        let total_blocks = partial_blocks + full_blocks;
+        let dodges = self.avoidance.dodges;
+        let parries = self.avoidance.parries;
+        let misses = self.avoidance.missed_by;
+        let full_absorbs = self.avoidance.full_absorbs;
+        let full_resists = self.avoidance.full_resists;
+        let avoided = dodges + parries + misses;
+        let total_swings = landed_hits + avoided + full_blocks + full_absorbs + full_resists;
+
+        let pct_of_swings = |count: u64| {
+            if total_swings == 0 {
+                0.0
+            } else {
+                count as f64 / total_swings as f64 * 100.0
+            }
+        };
+
+        MitigationSummary {
+            damage_taken,
+            armor_mitigated,
+            blocked,
+            absorbed,
+            resisted,
+            total_mitigated,
+            total_incoming,
+            mitigation_pct,
+            landed_hits,
+            crits,
+            crushing_hits,
+            partial_blocks,
+            full_blocks,
+            total_blocks,
+            dodges,
+            parries,
+            misses,
+            full_absorbs,
+            full_resists,
+            avoided,
+            total_swings,
+            avoidance_pct: pct_of_swings(avoided),
+            block_pct: pct_of_swings(total_blocks),
+            crit_pct: pct_of_swings(crits),
+            crush_pct: pct_of_swings(crushing_hits),
+        }
+    }
+}
+
+/// Aggregated mitigation and attack-table metrics for a player.
+#[derive(Debug, Clone, Default)]
+pub struct MitigationSummary {
+    pub damage_taken: u64,
+    pub armor_mitigated: u64,
+    pub blocked: u64,
+    pub absorbed: u64,
+    pub resisted: u64,
+    pub total_mitigated: u64,
+    pub total_incoming: u64,
+    pub mitigation_pct: f64,
+    pub landed_hits: u64,
+    pub crits: u64,
+    pub crushing_hits: u64,
+    pub partial_blocks: u64,
+    pub full_blocks: u64,
+    pub total_blocks: u64,
+    pub dodges: u64,
+    pub parries: u64,
+    pub misses: u64,
+    pub full_absorbs: u64,
+    pub full_resists: u64,
+    pub avoided: u64,
+    pub total_swings: u64,
+    pub avoidance_pct: f64,
+    pub block_pct: f64,
+    pub crit_pct: f64,
+    pub crush_pct: f64,
 }
 
 /// Per-ability breakdown of damage taken, including mitigation details.
@@ -421,6 +631,15 @@ pub struct DamageTakenAbilityStats {
     pub absorbed: u64,
     pub resisted: u64,
     pub blocked: u64,
+    /// Hits where a partial block occurred (`blocked > 0 && amount > 0`).
+    pub blocked_hits: u64,
+    /// Pre-armor / percentage damage reduction (`raw_amount - (amount + absorbed + resisted + blocked)`),
+    /// populated on modern CSV logs when `raw_amount` exceeds the sum of taken + explicit mitigation.
+    pub armor_mitigated: u64,
+    /// Damage entries that dealt 0 damage due to full resist/absorb/block.
+    /// Subtracted from `hits` when computing total incoming swings so 0-damage
+    /// full-mitigation lines are not double-counted with `AvoidanceStats::full_*`.
+    pub full_mit_hits: u64,
     pub crushing_hits: u64,
     pub glancing_hits: u64,
 }
@@ -441,6 +660,19 @@ pub struct AvoidanceStats {
 }
 
 impl AvoidanceStats {
+    /// Increment the counter matching an avoidance outcome.
+    pub fn record(&mut self, kind: AvoidanceKind) {
+        match kind {
+            AvoidanceKind::Dodge => self.dodges += 1,
+            AvoidanceKind::Parry => self.parries += 1,
+            AvoidanceKind::Miss => self.missed_by += 1,
+            AvoidanceKind::FullBlock => self.full_blocks += 1,
+            AvoidanceKind::FullResist => self.full_resists += 1,
+            AvoidanceKind::FullAbsorb => self.full_absorbs += 1,
+            AvoidanceKind::OffensiveMiss => self.misses += 1,
+        }
+    }
+
     /// Total attacks avoided (dodges + parries + blocks + missed by attacker).
     ///
     /// Note: `misses` (player's own missed attacks) is excluded since it
@@ -575,4 +807,230 @@ pub struct OpenerSpell {
     pub delay: f64,
     pub amount: u64,
     pub is_crit: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_approx(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn test_log_entry_avoidance_accessors() {
+        let entry = LogEntry::Avoidance {
+            timestamp: 42.5,
+            attacker: "Patchwerk".to_string(),
+            defender: "Tank".to_string(),
+            kind: AvoidanceKind::Parry,
+        };
+        assert_approx(entry.timestamp(), 42.5);
+        assert_eq!(entry.source(), "Patchwerk");
+        assert_eq!(entry.target(), Some("Tank"));
+    }
+
+    #[test]
+    fn test_mitigation_summary_zero_input() {
+        let stats = PlayerStats::default();
+        let s = stats.mitigation_summary();
+        assert_eq!(s.damage_taken, 0);
+        assert_eq!(s.armor_mitigated, 0);
+        assert_eq!(s.blocked, 0);
+        assert_eq!(s.absorbed, 0);
+        assert_eq!(s.resisted, 0);
+        assert_eq!(s.total_mitigated, 0);
+        assert_eq!(s.total_incoming, 0);
+        assert_approx(s.mitigation_pct, 0.0);
+        assert_eq!(s.landed_hits, 0);
+        assert_eq!(s.crits, 0);
+        assert_eq!(s.crushing_hits, 0);
+        assert_eq!(s.partial_blocks, 0);
+        assert_eq!(s.full_blocks, 0);
+        assert_eq!(s.total_blocks, 0);
+        assert_eq!(s.dodges, 0);
+        assert_eq!(s.parries, 0);
+        assert_eq!(s.misses, 0);
+        assert_eq!(s.full_absorbs, 0);
+        assert_eq!(s.full_resists, 0);
+        assert_eq!(s.avoided, 0);
+        assert_eq!(s.total_swings, 0);
+        assert_approx(s.avoidance_pct, 0.0);
+        assert_approx(s.block_pct, 0.0);
+        assert_approx(s.crit_pct, 0.0);
+        assert_approx(s.crush_pct, 0.0);
+    }
+
+    #[test]
+    fn test_mitigation_summary_full_attack_table() {
+        let mut stats = PlayerStats::default();
+
+        // 1 normal hit
+        stats.accumulate_damage_taken(
+            "Boss", "Melee", 1000, 0, 0, 0, false, false, false, None, false, false, false,
+        );
+        // 1 partial block hit (amount > 0 && blocked > 0)
+        stats.accumulate_damage_taken(
+            "Boss", "Melee", 700, 100, 50, 150, false, false, false, None, false, false, false,
+        );
+        // 1 crit hit
+        stats.accumulate_damage_taken(
+            "Boss", "Melee", 1500, 0, 0, 0, true, false, false, None, false, false, false,
+        );
+        // 1 crushing hit
+        stats.accumulate_damage_taken(
+            "Boss", "Melee", 1500, 0, 0, 0, false, true, false, None, false, false, false,
+        );
+        // 1 standalone full block, 1 dodge, 1 parry, 1 enemy miss, 1 offensive miss
+        stats.accumulate_avoidance(AvoidanceKind::FullBlock);
+        stats.accumulate_avoidance(AvoidanceKind::Dodge);
+        stats.accumulate_avoidance(AvoidanceKind::Parry);
+        stats.accumulate_avoidance(AvoidanceKind::Miss);
+        stats.accumulate_avoidance(AvoidanceKind::OffensiveMiss);
+        // 1 standalone full resist + 1 vanilla 0-damage full absorb
+        stats.accumulate_avoidance(AvoidanceKind::FullResist);
+        stats.accumulate_damage_taken(
+            "Boss", "Fireball", 0, 500, 0, 0, false, false, false, None, false, true, false,
+        );
+
+        let s = stats.mitigation_summary();
+        assert_eq!(s.damage_taken, 4700);
+        assert_eq!(s.blocked, 150);
+        assert_eq!(s.absorbed, 600);
+        assert_eq!(s.resisted, 50);
+        assert_eq!(s.armor_mitigated, 0);
+        assert_eq!(s.total_mitigated, 800);
+        assert_eq!(s.total_incoming, 5500);
+        assert_approx(s.mitigation_pct, 800.0 / 5500.0 * 100.0);
+
+        // 5 damage entries - 1 full_mit_hit = 4 landed hits
+        assert_eq!(s.landed_hits, 4);
+        assert_eq!(s.crits, 1);
+        assert_eq!(s.crushing_hits, 1);
+        assert_eq!(s.partial_blocks, 1);
+        assert_eq!(s.full_blocks, 1);
+        assert_eq!(s.total_blocks, 2);
+        assert_eq!(s.dodges, 1);
+        assert_eq!(s.parries, 1);
+        assert_eq!(s.misses, 1); // offensive miss excluded
+        assert_eq!(s.avoided, 3);
+        assert_eq!(s.full_absorbs, 1);
+        assert_eq!(s.full_resists, 1);
+        // 4 landed + 3 avoided + 1 full_block + 1 full_absorb + 1 full_resist = 10
+        assert_eq!(s.total_swings, 10);
+        assert_approx(s.avoidance_pct, 30.0);
+        assert_approx(s.block_pct, 20.0);
+        assert_approx(s.crit_pct, 10.0);
+        assert_approx(s.crush_pct, 10.0);
+    }
+
+    #[test]
+    fn test_mitigation_summary_no_double_count_full_mit_damage_entries() {
+        let mut stats = PlayerStats::default();
+        // Vanilla 0-damage full absorb
+        stats.accumulate_damage_taken(
+            "Boss", "Shadow", 0, 500, 0, 0, false, false, false, None, false, true, false,
+        );
+        // Vanilla 0-damage full resist
+        stats.accumulate_damage_taken(
+            "Boss", "Fire", 0, 0, 400, 0, false, false, false, None, true, false, false,
+        );
+        // Vanilla 0-damage full block (blocked > 0 && amount == 0 => NOT partial block)
+        stats.accumulate_damage_taken(
+            "Boss", "Melee", 0, 0, 0, 300, false, false, false, None, false, false, true,
+        );
+        // Modern standalone full absorb
+        stats.accumulate_avoidance(AvoidanceKind::FullAbsorb);
+
+        let s = stats.mitigation_summary();
+        assert_eq!(s.landed_hits, 0);
+        assert_eq!(s.partial_blocks, 0);
+        assert_eq!(s.full_blocks, 1);
+        assert_eq!(s.total_blocks, 1);
+        assert_eq!(s.full_absorbs, 2);
+        assert_eq!(s.full_resists, 1);
+        assert_eq!(s.total_swings, 4);
+        assert_eq!(s.total_mitigated, 1200);
+        assert_eq!(s.total_incoming, 1200);
+        assert_approx(s.mitigation_pct, 100.0);
+    }
+
+    #[test]
+    fn test_armor_mitigated_and_underflow_guard() {
+        let mut stats = PlayerStats::default();
+        // raw 1000 - (500 + 100 + 50 + 50) = 300 armor mitigation
+        stats.accumulate_damage_taken(
+            "Boss",
+            "Melee",
+            500,
+            100,
+            50,
+            50,
+            false,
+            false,
+            false,
+            Some(1000),
+            false,
+            false,
+            false,
+        );
+        // raw < sum must saturate to 0 without underflowing
+        stats.accumulate_damage_taken(
+            "Boss",
+            "Melee",
+            500,
+            100,
+            50,
+            50,
+            false,
+            false,
+            false,
+            Some(600),
+            false,
+            false,
+            false,
+        );
+        // explicit sum overflow guard (use fresh PlayerStats so damage_taken doesn't overflow)
+        let mut overflow_stats = PlayerStats::default();
+        overflow_stats.accumulate_damage_taken(
+            "Boss",
+            "Overflow",
+            u64::MAX,
+            10,
+            0,
+            0,
+            false,
+            false,
+            false,
+            Some(100),
+            false,
+            false,
+            false,
+        );
+
+        let melee = &stats.damage_taken_breakdown["Boss"]["Melee"];
+        assert_eq!(melee.armor_mitigated, 300);
+        let overflow = &overflow_stats.damage_taken_breakdown["Boss"]["Overflow"];
+        assert_eq!(overflow.armor_mitigated, 0);
+    }
+
+    #[test]
+    fn test_accumulate_healing_taken() {
+        let mut stats = PlayerStats::default();
+        stats.accumulate_healing_taken("Priest", "Flash Heal", 800, 600, 200, false);
+        stats.accumulate_healing_taken("Priest", "Flash Heal", 1200, 900, 300, true);
+        assert_eq!(stats.healing_taken, 2000);
+        assert_eq!(stats.effective_healing_taken, 1500);
+        assert_eq!(stats.overhealing_taken, 500);
+        let fh = &stats.healing_taken_breakdown["Priest"]["Flash Heal"];
+        assert_eq!(fh.total, 2000);
+        assert_eq!(fh.effective, 1500);
+        assert_eq!(fh.overheal, 500);
+        assert_eq!(fh.hits, 2);
+        assert_eq!(fh.crits, 1);
+        assert_eq!(fh.crit_total, 1200);
+    }
 }

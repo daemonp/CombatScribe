@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::types::{
-    ConsumableUse, DeathEvent, DispelEvent, Encounter, EncounterFilter, InterruptEvent, LogData,
-    LogEntry, OpenerSpell, PlayerEventType, PlayerStats, ResurrectEvent,
+    AvoidanceKind, ConsumableUse, DeathEvent, DispelEvent, Encounter, EncounterFilter,
+    InterruptEvent, LogData, LogEntry, OpenerSpell, PlayerEventType, PlayerStats, ResurrectEvent,
 };
 
 // ── Filtering Methods ───────────────────────────────────────────────────────
@@ -96,6 +96,7 @@ impl LogData {
                     target,
                     spell,
                     amount,
+                    raw_amount,
                     absorbed,
                     resisted,
                     blocked,
@@ -103,6 +104,9 @@ impl LogData {
                     is_crushing,
                     is_glancing,
                     is_pet_spell,
+                    is_fully_resisted,
+                    is_fully_absorbed,
+                    is_fully_blocked,
                     ..
                 } => {
                     let ps = stats.entry(source.clone()).or_default();
@@ -141,6 +145,10 @@ impl LogData {
                             *is_crit,
                             *is_crushing,
                             *is_glancing,
+                            *raw_amount,
+                            *is_fully_resisted,
+                            *is_fully_absorbed,
+                            *is_fully_blocked,
                         );
                 }
                 LogEntry::Healing {
@@ -167,6 +175,35 @@ impl LogData {
                         *overheal,
                         *is_crit,
                     );
+                    stats
+                        .entry(target.clone())
+                        .or_default()
+                        .accumulate_healing_taken(
+                            source,
+                            spell,
+                            *amount,
+                            *effective_heal,
+                            *overheal,
+                            *is_crit,
+                        );
+                }
+                LogEntry::Avoidance {
+                    attacker,
+                    defender,
+                    kind,
+                    ..
+                } => {
+                    let player = if *kind == AvoidanceKind::OffensiveMiss {
+                        attacker
+                    } else {
+                        defender
+                    };
+                    if self.all_combatants.contains_key(player.as_str()) {
+                        stats
+                            .entry(player.clone())
+                            .or_default()
+                            .accumulate_avoidance(*kind);
+                    }
                 }
                 _ => {}
             }
@@ -349,6 +386,7 @@ mod tests {
             target: target.to_string(),
             spell: spell.to_string(),
             amount,
+            raw_amount: None,
             absorbed: 0,
             resisted: 0,
             blocked: 0,
@@ -608,5 +646,219 @@ mod tests {
         let deaths = data.filtered_deaths(&EncounterFilter::Single(0));
         assert_eq!(deaths.len(), 1);
         assert_eq!(deaths[0].player, "Healer");
+    }
+
+    // ── healing_taken, avoidance, and armor_mitigated ───────────────────
+
+    #[test]
+    fn test_filtered_stats_healing_taken_encounter_scoped() {
+        let mut data = make_log_data(vec![
+            boss_kill("Rag", 100.0, 200.0),
+            boss_kill("Ony", 300.0, 400.0),
+        ]);
+        data.all_combatants
+            .insert("Priest".to_string(), Combatant::default());
+        data.all_combatants
+            .insert("Tank".to_string(), Combatant::default());
+        data.entries = vec![
+            LogEntry::Healing {
+                timestamp: 120.0,
+                source: "Priest".to_string(),
+                target: "Tank".to_string(),
+                spell: "Greater Heal".to_string(),
+                amount: 1000,
+                effective_heal: 700,
+                overheal: 300,
+                is_crit: true,
+                target_hp: None,
+            },
+            LogEntry::Healing {
+                timestamp: 130.0,
+                source: "Priest".to_string(),
+                target: "Rag".to_string(),
+                spell: "Shadow of Ebonroc".to_string(),
+                amount: 500,
+                effective_heal: 500,
+                overheal: 0,
+                is_crit: false,
+                target_hp: None,
+            },
+            LogEntry::Healing {
+                timestamp: 320.0,
+                source: "Priest".to_string(),
+                target: "Tank".to_string(),
+                spell: "Flash Heal".to_string(),
+                amount: 600,
+                effective_heal: 600,
+                overheal: 0,
+                is_crit: false,
+                target_hp: None,
+            },
+        ];
+
+        let (stats, _dur) = data.filtered_stats(&EncounterFilter::Single(0));
+        let tank = stats.get("Tank").expect("tank should have stats");
+        assert_eq!(tank.healing_taken, 1000);
+        assert_eq!(tank.effective_healing_taken, 700);
+        assert_eq!(tank.overhealing_taken, 300);
+        let gh = &tank.healing_taken_breakdown["Priest"]["Greater Heal"];
+        assert_eq!(gh.total, 1000);
+        assert_eq!(gh.effective, 700);
+        assert_eq!(gh.overheal, 300);
+        assert_eq!(gh.hits, 1);
+        assert_eq!(gh.crits, 1);
+        assert_eq!(gh.crit_total, 1000);
+        assert!(!stats.contains_key("Rag"));
+    }
+
+    #[test]
+    fn test_filtered_stats_avoidance_encounter_scoped() {
+        let mut data = make_log_data(vec![
+            boss_kill("Rag", 100.0, 200.0),
+            boss_kill("Ony", 300.0, 400.0),
+        ]);
+        data.all_combatants
+            .insert("Tank".to_string(), Combatant::default());
+        data.entries = vec![
+            LogEntry::Avoidance {
+                timestamp: 110.0,
+                attacker: "Rag".to_string(),
+                defender: "Tank".to_string(),
+                kind: AvoidanceKind::Dodge,
+            },
+            LogEntry::Avoidance {
+                timestamp: 115.0,
+                attacker: "Rag".to_string(),
+                defender: "Tank".to_string(),
+                kind: AvoidanceKind::Parry,
+            },
+            LogEntry::Avoidance {
+                timestamp: 120.0,
+                attacker: "Rag".to_string(),
+                defender: "Tank".to_string(),
+                kind: AvoidanceKind::Miss,
+            },
+            LogEntry::Avoidance {
+                timestamp: 125.0,
+                attacker: "Rag".to_string(),
+                defender: "Tank".to_string(),
+                kind: AvoidanceKind::FullBlock,
+            },
+            LogEntry::Avoidance {
+                timestamp: 130.0,
+                attacker: "Tank".to_string(),
+                defender: "Rag".to_string(),
+                kind: AvoidanceKind::OffensiveMiss,
+            },
+            LogEntry::Avoidance {
+                timestamp: 135.0,
+                attacker: "UnknownMob".to_string(),
+                defender: "OtherMob".to_string(),
+                kind: AvoidanceKind::Dodge,
+            },
+            // Second encounter — must be excluded from Single(0)
+            LogEntry::Avoidance {
+                timestamp: 320.0,
+                attacker: "Ony".to_string(),
+                defender: "Tank".to_string(),
+                kind: AvoidanceKind::Dodge,
+            },
+        ];
+
+        let (stats, _dur) = data.filtered_stats(&EncounterFilter::Single(0));
+        let tank = stats.get("Tank").expect("tank should have stats");
+        assert_eq!(tank.avoidance.dodges, 1);
+        assert_eq!(tank.avoidance.parries, 1);
+        assert_eq!(tank.avoidance.missed_by, 1);
+        assert_eq!(tank.avoidance.full_blocks, 1);
+        assert_eq!(tank.avoidance.misses, 1);
+        assert!(!stats.contains_key("OtherMob"));
+        assert!(!stats.contains_key("Rag"));
+    }
+
+    #[test]
+    fn test_filtered_stats_armor_mitigated_and_full_mit() {
+        let mut data = make_log_data(vec![
+            boss_kill("Rag", 100.0, 200.0),
+            boss_kill("Ony", 300.0, 400.0),
+        ]);
+        data.all_combatants
+            .insert("Tank".to_string(), Combatant::default());
+        data.entries = vec![
+            LogEntry::Damage {
+                timestamp: 120.0,
+                source: "Rag".to_string(),
+                target: "Tank".to_string(),
+                spell: "Melee".to_string(),
+                amount: 600,
+                raw_amount: Some(1000),
+                absorbed: 100,
+                resisted: 50,
+                blocked: 50,
+                is_crit: false,
+                is_glancing: false,
+                is_crushing: false,
+                school: None,
+                is_pet_spell: false,
+                is_fully_resisted: false,
+                is_fully_absorbed: false,
+                is_fully_blocked: false,
+                target_hp: None,
+            },
+            LogEntry::Damage {
+                timestamp: 130.0,
+                source: "Rag".to_string(),
+                target: "Tank".to_string(),
+                spell: "Fireball".to_string(),
+                amount: 0,
+                raw_amount: None,
+                absorbed: 500,
+                resisted: 0,
+                blocked: 0,
+                is_crit: false,
+                is_glancing: false,
+                is_crushing: false,
+                school: None,
+                is_pet_spell: false,
+                is_fully_resisted: false,
+                is_fully_absorbed: true,
+                is_fully_blocked: false,
+                target_hp: None,
+            },
+            // Outside encounter 0
+            LogEntry::Damage {
+                timestamp: 320.0,
+                source: "Ony".to_string(),
+                target: "Tank".to_string(),
+                spell: "Melee".to_string(),
+                amount: 200,
+                raw_amount: Some(1000),
+                absorbed: 0,
+                resisted: 0,
+                blocked: 0,
+                is_crit: false,
+                is_glancing: false,
+                is_crushing: false,
+                school: None,
+                is_pet_spell: false,
+                is_fully_resisted: false,
+                is_fully_absorbed: false,
+                is_fully_blocked: false,
+                target_hp: None,
+            },
+        ];
+
+        let (stats, _dur) = data.filtered_stats(&EncounterFilter::Single(0));
+        let tank = stats.get("Tank").expect("tank should have stats");
+        let summary = tank.mitigation_summary();
+        assert_eq!(summary.damage_taken, 600);
+        assert_eq!(summary.armor_mitigated, 200);
+        assert_eq!(summary.absorbed, 600);
+        assert_eq!(summary.resisted, 50);
+        assert_eq!(summary.blocked, 50);
+        assert_eq!(summary.partial_blocks, 1);
+        assert_eq!(summary.full_absorbs, 1);
+        assert_eq!(summary.landed_hits, 1);
+        assert_eq!(summary.total_swings, 2);
     }
 }

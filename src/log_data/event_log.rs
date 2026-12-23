@@ -101,7 +101,10 @@ impl EventLogTypeFilter {
             LogEntry::Interrupt { .. } => self.show_interrupts,
             // Aura events are not shown in the event log — they are rendered
             // on the dedicated AuraChart canvas as horizontal bars.
-            LogEntry::AuraGain { .. } | LogEntry::AuraFade { .. } => false,
+            // Avoidance events are aggregated into tank mitigation stats instead.
+            LogEntry::AuraGain { .. } | LogEntry::AuraFade { .. } | LogEntry::Avoidance { .. } => {
+                false
+            }
         }
     }
 }

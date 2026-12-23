@@ -11,6 +11,7 @@ mod types;
 
 pub use event_log::*;
 pub use timeline::*;
+pub use timeline_builder::BuffUptime;
 pub use types::*;
 // filtering.rs and timeline_builder.rs add impl blocks to LogData —
-// they compile automatically, no re-export needed.
+// they compile automatically; BuffUptime is re-exported above for callers.

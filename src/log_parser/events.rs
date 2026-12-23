@@ -1,12 +1,13 @@
 //! Discrete event parsing: casts, buffs, dispels, loot, trades, and avoidance.
 
 use crate::log_data::{
-    ConsumableUse, DispelEvent, InterruptEvent, ItemQuality, LogData, LogEntry, LootEvent,
-    ResurrectEvent, TradeEvent,
+    AvoidanceKind, ConsumableUse, DispelEvent, InterruptEvent, ItemQuality, LogData, LogEntry,
+    LootEvent, ResurrectEvent, TradeEvent,
 };
 
+use super::helpers::ensure_stats;
 use super::regex::{
-    DISPEL_SPELLS, INTERRUPT_SPELLS, RE_AFFLICTED, RE_BUFF_FADE, RE_BUFF_GAIN, RE_CAST,
+    DISPEL_SPELLS, INTERRUPT_SPELLS, RE_AFFLICTED, RE_BLOCK, RE_BUFF_FADE, RE_BUFF_GAIN, RE_CAST,
     RE_CONSUMABLE, RE_DODGE, RE_LOOT, RE_MISS, RE_PARRY, RE_PET_OWNER, RE_TRADE, RESURRECT_SPELLS,
 };
 
@@ -139,12 +140,13 @@ pub(super) fn parse_pet_ownership(trimmed: &str, data: &mut LogData) {
     }
 }
 
-/// Parse dodge, parry, and miss events.
+/// Parse dodge, parry, full block, and miss events.
 ///
 /// Uses `all_combatants` (built from `COMBATANT_INFO` during parsing) rather
 /// than `combatants` (which is only populated in post-processing).
-pub(super) fn parse_avoidance(trimmed: &str, data: &mut LogData) {
+pub(super) fn parse_avoidance(trimmed: &str, timestamp: f64, data: &mut LogData) {
     if let Some(caps) = RE_DODGE.captures(trimmed)
+        && let Some(attacker) = caps.get(1).map(|m| m.as_str().trim())
         && let Some(defender) = caps.get(2).map(|m| m.as_str())
         && data.all_combatants.contains_key(defender)
     {
@@ -152,9 +154,17 @@ pub(super) fn parse_avoidance(trimmed: &str, data: &mut LogData) {
             .entry(defender.to_string())
             .or_default()
             .dodges += 1;
+        ensure_stats(data, defender).accumulate_avoidance(AvoidanceKind::Dodge);
+        data.entries.push(LogEntry::Avoidance {
+            timestamp,
+            attacker: attacker.to_string(),
+            defender: defender.to_string(),
+            kind: AvoidanceKind::Dodge,
+        });
     }
 
     if let Some(caps) = RE_PARRY.captures(trimmed)
+        && let Some(attacker) = caps.get(1).map(|m| m.as_str().trim())
         && let Some(defender) = caps.get(2).map(|m| m.as_str())
         && data.all_combatants.contains_key(defender)
     {
@@ -162,6 +172,31 @@ pub(super) fn parse_avoidance(trimmed: &str, data: &mut LogData) {
             .entry(defender.to_string())
             .or_default()
             .parries += 1;
+        ensure_stats(data, defender).accumulate_avoidance(AvoidanceKind::Parry);
+        data.entries.push(LogEntry::Avoidance {
+            timestamp,
+            attacker: attacker.to_string(),
+            defender: defender.to_string(),
+            kind: AvoidanceKind::Parry,
+        });
+    }
+
+    if let Some(caps) = RE_BLOCK.captures(trimmed)
+        && let Some(attacker) = caps.get(1).map(|m| m.as_str().trim())
+        && let Some(defender) = caps.get(2).map(|m| m.as_str())
+        && data.all_combatants.contains_key(defender)
+    {
+        data.avoidance
+            .entry(defender.to_string())
+            .or_default()
+            .full_blocks += 1;
+        ensure_stats(data, defender).accumulate_avoidance(AvoidanceKind::FullBlock);
+        data.entries.push(LogEntry::Avoidance {
+            timestamp,
+            attacker: attacker.to_string(),
+            defender: defender.to_string(),
+            kind: AvoidanceKind::FullBlock,
+        });
     }
 
     if let Some(caps) = RE_MISS.captures(trimmed) {
@@ -178,6 +213,13 @@ pub(super) fn parse_avoidance(trimmed: &str, data: &mut LogData) {
                 .entry(defender.to_string())
                 .or_default()
                 .missed_by += 1;
+            ensure_stats(data, defender).accumulate_avoidance(AvoidanceKind::Miss);
+            data.entries.push(LogEntry::Avoidance {
+                timestamp,
+                attacker: attacker.to_string(),
+                defender: defender.to_string(),
+                kind: AvoidanceKind::Miss,
+            });
         } else if data.all_combatants.contains_key(attacker)
             && !data.all_combatants.contains_key(defender)
         {
@@ -185,6 +227,13 @@ pub(super) fn parse_avoidance(trimmed: &str, data: &mut LogData) {
                 .entry(attacker.to_string())
                 .or_default()
                 .misses += 1;
+            ensure_stats(data, attacker).accumulate_avoidance(AvoidanceKind::OffensiveMiss);
+            data.entries.push(LogEntry::Avoidance {
+                timestamp,
+                attacker: attacker.to_string(),
+                defender: defender.to_string(),
+                kind: AvoidanceKind::OffensiveMiss,
+            });
         }
     }
 }
@@ -570,5 +619,66 @@ mod tests {
 
         assert_eq!(data.consumables.len(), 1);
         assert_eq!(data.consumables[0].player, "Ashbash");
+    }
+
+    #[test]
+    fn test_parse_avoidance_events_and_stats() {
+        let lines: Vec<String> = vec![
+            "1/27 12:23:41.000  COMBATANT_INFO: 27.01.26 12:23:41&Tank&WARRIOR&Human&2&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&0x0000000000000001&nil".to_string(),
+            "1/27 12:24:00.000  PLAYER_REGEN_DISABLED".to_string(),
+            "1/27 12:24:01.000  Ragnaros attacks. Tank dodges.".to_string(),
+            "1/27 12:24:02.000  Ragnaros attacks. Tank parries.".to_string(),
+            "1/27 12:24:03.000  Ragnaros attacks. Tank blocks.".to_string(),
+            "1/27 12:24:04.000  Ragnaros misses Tank.".to_string(),
+            "1/27 12:24:05.000  Tank misses Ragnaros.".to_string(),
+            // Non-combatant events should be ignored.
+            "1/27 12:24:06.000  Ragnaros attacks. Randomnpc dodges.".to_string(),
+            "1/27 12:24:07.000  Ragnaros attacks. Randomnpc blocks.".to_string(),
+            "1/27 12:24:08.000  Randomnpc misses Ragnaros.".to_string(),
+            "1/27 12:35:00.000  PLAYER_REGEN_ENABLED".to_string(),
+        ];
+        let data = parse_log(&lines);
+
+        let av = data.avoidance.get("Tank").expect("Tank legacy avoidance");
+        assert_eq!(av.dodges, 1);
+        assert_eq!(av.parries, 1);
+        assert_eq!(av.full_blocks, 1);
+        assert_eq!(av.missed_by, 1);
+        assert_eq!(av.misses, 1);
+
+        let stats_av = &data.player_stats.get("Tank").expect("Tank stats").avoidance;
+        assert_eq!(stats_av.dodges, 1);
+        assert_eq!(stats_av.parries, 1);
+        assert_eq!(stats_av.full_blocks, 1);
+        assert_eq!(stats_av.missed_by, 1);
+        assert_eq!(stats_av.misses, 1);
+
+        assert!(!data.avoidance.contains_key("Randomnpc"));
+        assert!(!data.player_stats.contains_key("Randomnpc"));
+
+        let entries: Vec<_> = data
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                LogEntry::Avoidance {
+                    attacker,
+                    defender,
+                    kind,
+                    ..
+                } => Some((attacker.as_str(), defender.as_str(), *kind)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            entries,
+            vec![
+                ("Ragnaros", "Tank", AvoidanceKind::Dodge),
+                ("Ragnaros", "Tank", AvoidanceKind::Parry),
+                ("Ragnaros", "Tank", AvoidanceKind::FullBlock),
+                ("Ragnaros", "Tank", AvoidanceKind::Miss),
+                ("Tank", "Ragnaros", AvoidanceKind::OffensiveMiss),
+            ]
+        );
     }
 }

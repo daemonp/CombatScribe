@@ -43,6 +43,7 @@ impl ViewerState {
                 self.log_data
                     .is_in_selection(e.timestamp(), &self.encounter_filter)
             })
+            .filter(|e| !matches!(e, LogEntry::Avoidance { .. }))
             .filter(|e| {
                 if self.event_player_filter == "All Players" {
                     true
@@ -158,6 +159,8 @@ impl ViewerState {
             LogEntry::AuraFade { player, aura, .. } => {
                 (format!("{aura} fades from {player}"), rgb8(140, 100, 200))
             }
+            // Filtered out upstream in view_events_tab.
+            LogEntry::Avoidance { .. } => (String::new(), theme::TEXT_MUTED),
         };
 
         row()

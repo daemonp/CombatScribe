@@ -96,6 +96,14 @@ pub(super) fn parse_healing_events(
                 overheal,
                 is_heal_crit,
             );
+            ensure_stats(data, &target).accumulate_healing_taken(
+                &source,
+                &spell,
+                amount,
+                effective_heal,
+                overheal,
+                is_heal_crit,
+            );
         }
         data.entries.push(LogEntry::Healing {
             timestamp,
@@ -135,6 +143,14 @@ pub(super) fn parse_healing_events(
         if data.all_combatants.contains_key(target.as_str()) {
             add_healing(
                 data,
+                &source,
+                &spell,
+                amount,
+                effective_heal,
+                overheal,
+                false,
+            );
+            ensure_stats(data, &target).accumulate_healing_taken(
                 &source,
                 &spell,
                 amount,
@@ -488,5 +504,53 @@ mod tests {
             plain.is_some(),
             "Without CAST: line, should use plain spell name 'Flash Heal'"
         );
+    }
+
+    #[test]
+    fn test_healing_taken_direct_hot_and_non_player_exclusion() {
+        let lines: Vec<String> = vec![
+            "1/27 12:23:41.000  COMBATANT_INFO: 27.01.26 12:23:41&Priest&PRIEST&Human&2&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&0x0000000000000001&nil".to_string(),
+            "1/27 12:23:41.000  COMBATANT_INFO: 27.01.26 12:23:41&Druid&DRUID&NightElf&2&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&0x0000000000000002&nil".to_string(),
+            "1/27 12:23:41.000  COMBATANT_INFO: 27.01.26 12:23:41&Tank&WARRIOR&Human&2&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&nil&0x0000000000000003&nil".to_string(),
+            "1/27 12:24:00.000  PLAYER_REGEN_DISABLED".to_string(),
+            "1/27 12:24:00.500  Boss hits Tank for 1000.".to_string(),
+            "1/27 12:24:01.000  Priest 's Flash Heal critically heals Tank for 1200.".to_string(),
+            "1/27 12:24:02.000  Boss hits Tank for 100.".to_string(),
+            "1/27 12:24:03.000  Tank gains 150 health from Druid 's Rejuvenation.".to_string(),
+            // Non-player target should not populate healing_taken stats.
+            "1/27 12:24:04.000  Priest 's Flash Heal heals Ebonroc for 5000.".to_string(),
+            "1/27 12:24:05.000  Ebonroc gains 500 health from Druid 's Rejuvenation.".to_string(),
+            "1/27 12:35:00.000  PLAYER_REGEN_ENABLED".to_string(),
+        ];
+        let data = parse_log(&lines);
+
+        let tank = data.player_stats.get("Tank").expect("Tank stats");
+        assert_eq!(tank.healing_taken, 1350);
+        assert_eq!(tank.effective_healing_taken, 1100);
+        assert_eq!(tank.overhealing_taken, 250);
+
+        let fh = tank
+            .healing_taken_breakdown
+            .get("Priest")
+            .and_then(|s| s.get("Flash Heal"))
+            .expect("Priest Flash Heal healing taken");
+        assert_eq!(fh.total, 1200);
+        assert_eq!(fh.effective, 1000);
+        assert_eq!(fh.overheal, 200);
+        assert_eq!(fh.hits, 1);
+        assert_eq!(fh.crits, 1);
+
+        let rejuv = tank
+            .healing_taken_breakdown
+            .get("Druid")
+            .and_then(|s| s.get("Rejuvenation (hot)"))
+            .expect("Druid Rejuvenation (hot) healing taken");
+        assert_eq!(rejuv.total, 150);
+        assert_eq!(rejuv.effective, 100);
+        assert_eq!(rejuv.overheal, 50);
+        assert_eq!(rejuv.hits, 1);
+        assert_eq!(rejuv.crits, 0);
+
+        assert!(!data.player_stats.contains_key("Ebonroc"));
     }
 }
