@@ -55,136 +55,145 @@ pub fn LogData.build_timeline(
         if first_bucket < buckets.len() {
             buckets[first_bucket].alive_count = alive
         }
-        let i: u64 = 0
-        while i < l.entries.len() {
+        let window = timestamp_window(
+            l.entries,
+            l.prefix_max_ts,
+            l.suffix_min_ts,
+            enc_start,
+            enc.end,
+        )
+        let i = window.0
+        while i < window.1 {
             let entry = l.entries[i]
             let ts = entry.timestamp()
-            if ts >= enc_start && ts <= enc.end {
-                let relative = ts - enc_start + offset_base
-                let bucket_idx = std.f64.floor(relative).to_u64()
-                if bucket_idx < buckets.len() {
-                    match entry {
-                        .Damage {
-                            target,
-                            amount,
-                            spell,
-                            source,
-                            ..
-                        } => {
-                            if l.combatants.contains_str(source) {
-                                buckets[bucket_idx].damage += amount
-                            }
-                            if l.combatants.contains_str(target) {
-                                buckets[bucket_idx].damage_taken += amount
-                                if amount >= big_hit_threshold {
-                                    let label = ""
-                                    label.push(target)
-                                    label.push(" takes ")
-                                    label.push_u64(amount)
-                                    label.push(" from ")
-                                    label.push(source)
-                                    label.push("'s ")
-                                    label.push(spell)
-                                    events.push(TimelineEvent {
-                                        offset: relative,
-                                        kind: .BigHit,
-                                        label,
-                                    })
-                                }
-                            }
+            if ts < enc_start || ts > enc.end {
+                i += 1
+                continue
+            }
+            let relative = ts - enc_start + offset_base
+            let bucket_idx = std.f64.floor(relative).to_u64()
+            if bucket_idx < buckets.len() {
+                match entry {
+                    .Damage {
+                        target,
+                        amount,
+                        spell,
+                        source,
+                        ..
+                    } => {
+                        if l.combatants.contains_str(source) {
+                            buckets[bucket_idx].damage += amount
                         }
-                        .Healing {
-                            source,
-                            target,
-                            effective_heal,
-                            ..
-                        } => {
-                            if l.combatants.contains_str(source) {
-                                if l.combatants.contains_str(target) {
-                                    buckets[bucket_idx].healing += effective_heal
-                                } else if !is_pet_target(target, l.combatants) {
-                                    buckets[bucket_idx].boss_healing += effective_heal
-                                }
-                            }
-                        }
-                        .Death { player, .. } => {
-                            if l.combatants.contains_str(player) {
-                                alive = std.u32.saturating_sub(alive, 1)
+                        if l.combatants.contains_str(target) {
+                            buckets[bucket_idx].damage_taken += amount
+                            if amount >= big_hit_threshold {
                                 let label = ""
-                                label.push(player)
-                                label.push(" died")
-                                events.push(TimelineEvent {
-                                    offset: relative,
-                                    kind: .Death,
-                                    label,
-                                })
-                            }
-                        }
-                        .Dispel {
-                            caster,
-                            target,
-                            spell,
-                            ..
-                        } => {
-                            let label = ""
-                            label.push(caster)
-                            label.push(" dispels ")
-                            label.push(spell)
-                            label.push(" on ")
-                            label.push(target)
-                            events.push(TimelineEvent {
-                                offset: relative,
-                                kind: .Dispel,
-                                label,
-                            })
-                            dispel_marks.push(DispelMark {
-                                caster: caster.clone(),
-                                target: target.clone(),
-                                spell: spell.clone(),
-                                offset: relative,
-                            })
-                        }
-                        .Resurrect { caster, target, .. } => {
-                            if l.combatants.contains_str(target) {
-                                let next_alive = std.u32.saturating_add(alive, 1)
-                                alive = if next_alive < raid_count {
-                                    next_alive
-                                } else {
-                                    raid_count
-                                }
-                                let label = ""
-                                label.push(caster)
-                                label.push(" resurrects ")
                                 label.push(target)
+                                label.push(" takes ")
+                                label.push_u64(amount)
+                                label.push(" from ")
+                                label.push(source)
+                                label.push("'s ")
+                                label.push(spell)
                                 events.push(TimelineEvent {
                                     offset: relative,
-                                    kind: .Resurrect,
+                                    kind: .BigHit,
                                     label,
                                 })
                             }
                         }
-                        .Interrupt {
-                            caster,
-                            target,
-                            spell,
-                            ..
-                        } => {
+                    }
+                    .Healing {
+                        source,
+                        target,
+                        effective_heal,
+                        ..
+                    } => {
+                        if l.combatants.contains_str(source) {
+                            if l.combatants.contains_str(target) {
+                                buckets[bucket_idx].healing += effective_heal
+                            } else if !is_pet_target(target, l.combatants) {
+                                buckets[bucket_idx].boss_healing += effective_heal
+                            }
+                        }
+                    }
+                    .Death { player, .. } => {
+                        if l.combatants.contains_str(player) {
+                            alive = std.u32.saturating_sub(alive, 1)
                             let label = ""
-                            label.push(caster)
-                            label.push(" interrupts ")
-                            label.push(target)
-                            label.push(" with ")
-                            label.push(spell)
+                            label.push(player)
+                            label.push(" died")
                             events.push(TimelineEvent {
                                 offset: relative,
-                                kind: .Interrupt,
+                                kind: .Death,
                                 label,
                             })
                         }
-                        .AuraGain { .. } | .AuraFade { .. } | .Avoidance { .. } => {}
                     }
-                    buckets[bucket_idx].alive_count = alive
+                    .Dispel {
+                        caster,
+                        target,
+                        spell,
+                        ..
+                    } => {
+                        let label = ""
+                        label.push(caster)
+                        label.push(" dispels ")
+                        label.push(spell)
+                        label.push(" on ")
+                        label.push(target)
+                        events.push(TimelineEvent {
+                            offset: relative,
+                            kind: .Dispel,
+                            label,
+                        })
+                        dispel_marks.push(DispelMark {
+                            caster: caster.clone(),
+                            target: target.clone(),
+                            spell: spell.clone(),
+                            offset: relative,
+                        })
+                    }
+                    .Resurrect { caster, target, .. } => {
+                        if l.combatants.contains_str(target) {
+                            let next_alive = std.u32.saturating_add(alive, 1)
+                            alive = if next_alive < raid_count {
+                                next_alive
+                            } else {
+                                raid_count
+                            }
+                            let label = ""
+                            label.push(caster)
+                            label.push(" resurrects ")
+                            label.push(target)
+                            events.push(TimelineEvent {
+                                offset: relative,
+                                kind: .Resurrect,
+                                label,
+                            })
+                        }
+                    }
+                    .Interrupt {
+                        caster,
+                        target,
+                        spell,
+                        ..
+                    } => {
+                        let label = ""
+                        label.push(caster)
+                        label.push(" interrupts ")
+                        label.push(target)
+                        label.push(" with ")
+                        label.push(spell)
+                        events.push(TimelineEvent {
+                            offset: relative,
+                            kind: .Interrupt,
+                            label,
+                        })
+                    }
+                    .AuraGain { .. } | .AuraFade { .. } | .Avoidance { .. } => {}
                 }
+                buckets[bucket_idx].alive_count = alive
             }
             i += 1
         }
@@ -319,82 +328,106 @@ priv fn build_aura_intervals(
         let enc = encounters[ei]
         let enc_start = enc.start
         let enc_duration = enc.duration
-        let pre_state: Map<(str, str), bool> = Map.new()
-        let pi: u64 = 0
-        while pi < l.entries.len() {
-            let entry = l.entries[pi]
-            let ts = entry.timestamp()
-            if ts >= enc_start {
+        let cached = false
+        for state in l.aura_start_states {
+            if state.start == enc_start {
+                cached = true
+                for pair in state.active {
+                    aura_names.insert(pair.1.clone())
+                    let oi = open.ensure_default((pair.0.clone(), pair.1.clone()))
+                    let ov = open.values_view_mut()
+                    ov[oi].push(offset_base)
+                }
                 break
             }
-            match entry {
-                .AuraGain { player, aura, .. } => {
-                    if l.all_combatants.contains_str(player) {
-                        pre_state.insert((player.clone(), aura.clone()), true)
-                    }
-                }
-                .AuraFade { player, aura, .. } => {
-                    pre_state.insert((player.clone(), aura.clone()), false)
-                }
-                _ => {}
-            }
-            pi += 1
         }
-        let pre_keys = pre_state.keys_view()
-        let pre_vals = pre_state.values_view()
-        let pj: u64 = 0
-        while pj < pre_keys.len() {
-            if pre_vals[pj] {
-                let player = pre_keys[pj].0
-                let aura = pre_keys[pj].1
-                aura_names.insert(aura.clone())
-                let oi = open.ensure_default((player.clone(), aura.clone()))
-                let ov = open.values_view_mut()
-                ov[oi].push(offset_base)
-            }
-            pj += 1
-        }
-        let deaths: Map<str, f64> = Map.new()
-        let i: u64 = 0
-        while i < l.entries.len() {
-            let entry = l.entries[i]
-            let ts = entry.timestamp()
-            if ts >= enc_start && ts <= enc.end {
-                let relative = ts - enc_start + offset_base
+        if !cached {
+            let pre_state: Map<(str, str), bool> = Map.new()
+            let pi: u64 = 0
+            while pi < l.entries.len() {
+                let entry = l.entries[pi]
+                let ts = entry.timestamp()
+                if ts >= enc_start {
+                    break
+                }
                 match entry {
                     .AuraGain { player, aura, .. } => {
-                        aura_names.insert(aura.clone())
-                        let oi = open.ensure_default((player.clone(), aura.clone()))
-                        let ov = open.values_view_mut()
-                        ov[oi].push(relative)
+                        if l.all_combatants.contains_str(player) {
+                            pre_state.insert((player.clone(), aura.clone()), true)
+                        }
                     }
                     .AuraFade { player, aura, .. } => {
-                        aura_names.insert(aura.clone())
-                        let key = (player.clone(), aura.clone())
-                        if open.index_of_opt(key) is .Some(oi) {
-                            let popped: Option<f64> = .None
-                            {
-                                let ov = open.values_view_mut()
-                                popped = ov[oi].try_pop()
-                            }
-                            if popped is .Some(start) {
-                                let ai = intervals.ensure_default(aura.clone())
-                                let ivs = intervals.values_view_mut()
-                                ivs[ai].push(AuraInterval {
-                                    player: player.clone(),
-                                    start,
-                                    end: relative,
-                                })
-                            }
-                        }
-                    }
-                    .Death { player, .. } => {
-                        if !deaths.contains_str(player) {
-                            deaths.insert(player.clone(), relative)
-                        }
+                        pre_state.insert((player.clone(), aura.clone()), false)
                     }
                     _ => {}
                 }
+                pi += 1
+            }
+            let pre_keys = pre_state.keys_view()
+            let pre_vals = pre_state.values_view()
+            let pj: u64 = 0
+            while pj < pre_keys.len() {
+                if pre_vals[pj] {
+                    let player = pre_keys[pj].0
+                    let aura = pre_keys[pj].1
+                    aura_names.insert(aura.clone())
+                    let oi = open.ensure_default((player.clone(), aura.clone()))
+                    let ov = open.values_view_mut()
+                    ov[oi].push(offset_base)
+                }
+                pj += 1
+            }
+        }
+        let deaths: Map<str, f64> = Map.new()
+        let window = timestamp_window(
+            l.entries,
+            l.prefix_max_ts,
+            l.suffix_min_ts,
+            enc_start,
+            enc.end,
+        )
+        let i = window.0
+        while i < window.1 {
+            let entry = l.entries[i]
+            let ts = entry.timestamp()
+            if ts < enc_start || ts > enc.end {
+                i += 1
+                continue
+            }
+            let relative = ts - enc_start + offset_base
+            match entry {
+                .AuraGain { player, aura, .. } => {
+                    aura_names.insert(aura.clone())
+                    let oi = open.ensure_default((player.clone(), aura.clone()))
+                    let ov = open.values_view_mut()
+                    ov[oi].push(relative)
+                }
+                .AuraFade { player, aura, .. } => {
+                    aura_names.insert(aura.clone())
+                    let key = (player.clone(), aura.clone())
+                    if open.index_of_opt(key) is .Some(oi) {
+                        let popped: Option<f64> = .None
+                        {
+                            let ov = open.values_view_mut()
+                            popped = ov[oi].try_pop()
+                        }
+                        if popped is .Some(start) {
+                            let ai = intervals.ensure_default(aura.clone())
+                            let ivs = intervals.values_view_mut()
+                            ivs[ai].push(AuraInterval {
+                                player: player.clone(),
+                                start,
+                                end: relative,
+                            })
+                        }
+                    }
+                }
+                .Death { player, .. } => {
+                    if !deaths.contains_str(player) {
+                        deaths.insert(player.clone(), relative)
+                    }
+                }
+                _ => {}
             }
             i += 1
         }
@@ -466,26 +499,35 @@ pub fn LogData.compute_buff_uptimes(
     let (aura_intervals, _available) = build_aura_intervals(l, encounters, total_duration)
     let gains_fades: Map<(str, str), (u64, u64)> = Map.new()
     for enc in encounters {
-        let i: u64 = 0
-        while i < l.entries.len() {
+        let window = timestamp_window(
+            l.entries,
+            l.prefix_max_ts,
+            l.suffix_min_ts,
+            enc.start,
+            enc.end,
+        )
+        let i = window.0
+        while i < window.1 {
             let entry = l.entries[i]
             let ts = entry.timestamp()
-            if ts >= enc.start && ts <= enc.end {
-                match entry {
-                    .AuraGain { player, aura, .. } => {
-                        let gi = gains_fades.ensure_default((player.clone(), aura.clone()))
-                        let gv = gains_fades.values_view_mut()
-                        let p = gv[gi]
-                        gv[gi] = (p.0 + 1, p.1)
-                    }
-                    .AuraFade { player, aura, .. } => {
-                        let gi = gains_fades.ensure_default((player.clone(), aura.clone()))
-                        let gv = gains_fades.values_view_mut()
-                        let p = gv[gi]
-                        gv[gi] = (p.0, p.1 + 1)
-                    }
-                    _ => {}
+            if ts < enc.start || ts > enc.end {
+                i += 1
+                continue
+            }
+            match entry {
+                .AuraGain { player, aura, .. } => {
+                    let gi = gains_fades.ensure_default((player.clone(), aura.clone()))
+                    let gv = gains_fades.values_view_mut()
+                    let p = gv[gi]
+                    gv[gi] = (p.0 + 1, p.1)
                 }
+                .AuraFade { player, aura, .. } => {
+                    let gi = gains_fades.ensure_default((player.clone(), aura.clone()))
+                    let gv = gains_fades.values_view_mut()
+                    let p = gv[gi]
+                    gv[gi] = (p.0, p.1 + 1)
+                }
+                _ => {}
             }
             i += 1
         }
@@ -722,4 +764,46 @@ priv fn is_pet_target(target: str, combatants: Map<str, Combatant>) -> bool {
     } else {
         false
     }
+}
+
+priv fn build_aura_start_states(l: LogData) -> Vec<AuraStartState> {
+    let states: Vec<AuraStartState> = []
+    let active: Map<(str, str), bool> = Map.new()
+    let entry_i: u64 = 0
+    let prev_start: f64 = std.f64.NEG_INFINITY
+    for enc in l.encounters {
+        if enc.start < prev_start {
+            return Vec.new()
+        }
+        prev_start = enc.start
+        while entry_i < l.entries.len() {
+            let entry = l.entries[entry_i]
+            let ts = entry.timestamp()
+            if ts >= enc.start {
+                break
+            }
+            match entry {
+                .AuraGain { player, aura, .. } => {
+                    if l.all_combatants.contains_str(player) {
+                        active.insert((player.clone(), aura.clone()), true)
+                    }
+                }
+                .AuraFade { player, aura, .. } => {
+                    active.insert((player.clone(), aura.clone()), false)
+                }
+                _ => {}
+            }
+            entry_i += 1
+        }
+        let snapshot: Vec<(str, str)> = []
+        let keys = active.keys_view()
+        let vals = active.values_view()
+        for k in 0..keys.len() {
+            if vals[k] {
+                snapshot.push((keys[k].0.clone(), keys[k].1.clone()))
+            }
+        }
+        states.push(AuraStartState { start: enc.start, active: snapshot })
+    }
+    states
 }

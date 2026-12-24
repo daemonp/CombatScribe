@@ -1033,5 +1033,9 @@ pub fn parse_log(lines: [str]) -> LogData {
         }
     }
     post_process(mut data)
+    let bounds = build_timestamp_bounds(data.entries)
+    data.prefix_max_ts = bounds.0
+    data.suffix_min_ts = bounds.1
+    data.aura_start_states = build_aura_start_states(data)
     data
 }

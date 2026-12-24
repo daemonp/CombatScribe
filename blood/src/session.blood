@@ -83,8 +83,8 @@ priv fn scan_events_modern(
     let cur_zone: Option<str> = .None
     for i in 0..lines.len() {
         let line = lines[i]
-        let trimmed = line.trim()
-        let .Some(pair) = split_line(trimmed) else {
+        let trimmed: view str = line.trim_view()
+        let .Some(pair) = split_line_views(trimmed) else {
             continue
         }
         let ts = pair.0
@@ -127,7 +127,7 @@ priv fn scan_events_modern(
                         sink.names[slot] = zone.clone()
                     }
                 } else {
-                    last_instance_map = .Some(f[1].clone())
+                    last_instance_map = .Some(f[1].to_owned())
                     last_instance_slots = [sink.names.len()]
                     sink.push(ts, i, .Zone, zone)
                 }
@@ -147,12 +147,12 @@ priv fn scan_events_modern(
             last_combat = .Some(ts)
             fight_end = .Some((ts, i))
             if f[5] == "1" {
-                sink.push(ts, i, .BossKill, f[2].clone())
+                sink.push(ts, i, .BossKill, f[2].to_owned())
             }
         } else if ev == "UNIT_DIED" && f.len() >= 7 {
             let dead = f[6]
             if is_known_boss(dead) {
-                sink.push(ts, i, .BossKill, dead.clone())
+                sink.push(ts, i, .BossKill, dead.to_owned())
             } else {
                 match npc_raid(dead) {
                     .Some(zone) => {
@@ -162,10 +162,10 @@ priv fn scan_events_modern(
                 }
             }
         }
-        if is_unit_event(f) {
+        if is_unit_event_views(f) {
             let sfl = flags(f[3])
             if sfl & MINE != 0 && sfl & T_PLAYER != 0 {
-                you = .Some(display_name(f[1], f[2]))
+                you = .Some(display_name_view(f[1], f[2]))
             }
         }
         if in_encounter && !combat_start {
@@ -178,7 +178,7 @@ priv fn scan_events_modern(
                 .None => {}
             }
         }
-        let combat_event = is_combat_event(f)
+        let combat_event = is_combat_event_views(f)
         if combat_event && !in_encounter {
             match last_combat {
                 .Some(t) => {
@@ -519,12 +519,12 @@ pub fn extract_session_lines(lines: [str], session: Session, all_sessions: [Sess
     extract_session_lines_at(lines, session, all_sessions, idx)
 }
 
-pub fn extract_session_lines_at(
+priv fn session_line_indices_at(
     lines: [str],
     session: Session,
     all_sessions: [Session],
     idx: u64,
-) -> Vec<str> {
+) -> Vec<u64> {
     let start = if session.start_line < lines.len() {
         session.start_line
     } else {
@@ -540,8 +540,9 @@ pub fn extract_session_lines_at(
     } else {
         lines.len()
     }
+    let result: Vec<u64> = []
     if start >= end {
-        return []
+        return result
     }
     let t_start: f64 = if idx > 0 {
         f64_midpoint(all_sessions[idx - 1].end_time, session.start_time)
@@ -553,10 +554,9 @@ pub fn extract_session_lines_at(
     } else {
         std.f64.INFINITY
     }
-    let result: Vec<str> = []
     for i in start..end {
         let line = lines[i]
-        let trimmed = line.trim()
+        let trimmed: view str = line.trim_view()
         if trimmed.is_empty() {
             continue
         }
@@ -564,13 +564,27 @@ pub fn extract_session_lines_at(
         match parse_timestamp_fast(bytes) {
             .Some((ts, _)) => {
                 if ts >= t_start && ts <= t_end {
-                    result.push(line.clone())
+                    result.push(i)
                 }
             }
             .None => {
-                result.push(line.clone())
+                result.push(i)
             }
         }
+    }
+    result
+}
+
+pub fn extract_session_lines_at(
+    lines: [str],
+    session: Session,
+    all_sessions: [Session],
+    idx: u64,
+) -> Vec<str> {
+    let indices = session_line_indices_at(lines, session, all_sessions, idx)
+    let result: Vec<str> = Vec.with_capacity<str>(indices.len())
+    for i in indices {
+        result.push(lines[i].clone())
     }
     result
 }

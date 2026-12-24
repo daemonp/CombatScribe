@@ -227,6 +227,78 @@ priv fn partition_timestamp(entries: [LogEntry], threshold: f64) -> u64 {
     i
 }
 
+priv fn build_timestamp_bounds(entries: [LogEntry]) -> (Vec<f64>, Vec<f64>) {
+    let n = entries.len()
+    let prefix_max: Vec<f64> = Vec.with_capacity<f64>(n)
+    let suffix_min: Vec<f64> = Vec.with_capacity<f64>(n)
+    if n == 0 {
+        return (prefix_max, suffix_min)
+    }
+    let running_max = entries[0].timestamp()
+    prefix_max.push(running_max)
+    let i: u64 = 1
+    while i < n {
+        let ts = entries[i].timestamp()
+        if ts > running_max {
+            running_max = ts
+        }
+        prefix_max.push(running_max)
+        i += 1
+    }
+    let z: u64 = 0
+    while z < n {
+        suffix_min.push(0.0)
+        z += 1
+    }
+    let running_min = entries[n - 1].timestamp()
+    suffix_min[n - 1] = running_min
+    let j = n - 1
+    while j > 0 {
+        j -= 1
+        let ts = entries[j].timestamp()
+        if ts < running_min {
+            running_min = ts
+        }
+        suffix_min[j] = running_min
+    }
+    (prefix_max, suffix_min)
+}
+
+priv fn timestamp_window(
+    entries: [LogEntry],
+    prefix_max: [f64],
+    suffix_min: [f64],
+    start: f64,
+    end: f64,
+) -> (u64, u64) {
+    let n = entries.len()
+    if prefix_max.len() != n || suffix_min.len() != n {
+        return (0, n)
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if prefix_max[mid] < start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let first = lo
+    let lo2: u64 = 0
+    let hi2: u64 = n
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        if suffix_min[mid] <= end {
+            lo2 = mid + 1
+        } else {
+            hi2 = mid
+        }
+    }
+    (first, lo2)
+}
+
 priv fn scan_extend_entries(
     entries: [LogEntry],
     all_combatants: Map<str, Combatant>,

@@ -137,6 +137,31 @@ pub fn create_zip_file(source: str, zip_path: str, content: [u8]) -> () needs { 
     }
 }
 
+priv fn format_session_content(lines: [str], indices: [u64]) -> (str, u64) fails { ScribeError } {
+    let count = indices.len()
+    if count == 0 {
+        return ("", 0)
+    }
+    let first_line = lines[indices[0]]
+    let first_trimmed: view str = first_line.trim_view()
+    if timestamp_year(first_trimmed) is .None {
+        fail ScribeError { message: "only WoW Forever logs are supported" }
+    }
+    let total: u64 = std.u64.saturating_sub(count, 1)
+    for i in indices {
+        total += lines[i].len()
+    }
+    let builder = std.text.Builder.with_capacity(total)
+    for k in 0..count {
+        if k > 0 {
+            builder.push_str("\n")
+        }
+        builder.push_str(lines[indices[k]])
+    }
+    let content = builder.finish()
+    (content, count)
+}
+
 pub fn do_batch_export(
     all_lines: [str],
     sessions: [Session],
@@ -162,10 +187,9 @@ pub fn do_batch_export(
     let files: Vec<str> = []
     let total_lines: u64 = 0
     for idx in raid_indices {
-        let session_lines = extract_session_lines_at(all_lines, sessions[idx], sessions, idx)
-        let (formatted_lines, _player_names) = format_log(move session_lines)?
-        total_lines += formatted_lines.len()
-        let content = std.text.join(formatted_lines, "\n")
+        let session_lines = session_line_indices_at(all_lines, sessions[idx], sessions, idx)
+        let (content, line_count) = format_session_content(all_lines, session_lines)?
+        total_lines += line_count
         let stem = session_filename_stem(sessions[idx])
         let txt_name = collision_safe_name(stem, "txt", mut used)
         let zip_name = ""
@@ -173,7 +197,7 @@ pub fn do_batch_export(
         zip_name.push(".zip")
         let txt_path = std.path.join(output_dir, txt_name)
         let zip_path = std.path.join(output_dir, zip_name)
-        let content_bytes = std.bytes.of_str(content)
+        let content_bytes: [u8] = content
         try {
             create_zip_file(txt_path, zip_path, content_bytes)?
         } catch {
@@ -316,7 +340,7 @@ pub fn do_export(
         } catch {
             std.NotFound { .. } => fail ScribeError { message: "Failed to create zip" },
         }
-        let content_bytes = std.bytes.of_str(content)
+        let content_bytes: [u8] = content
         try {
             create_zip_file(output_path, zip_path, content_bytes)?
         } catch {

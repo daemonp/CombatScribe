@@ -357,6 +357,11 @@ pub struct OpenerSpell {
     pub is_crit: bool
 }
 
+priv struct AuraStartState {
+    start: f64
+    active: Vec<(str, str)>
+}
+
 @derive(Default)
 pub struct LogData {
     pub entries: Vec<LogEntry>
@@ -377,6 +382,9 @@ pub struct LogData {
     pub buffs: Map<str, Map<str, BuffStats>>
     pub consumables: Vec<ConsumableUse>
     pub modern: bool
+    priv aura_start_states: Vec<AuraStartState>
+    priv prefix_max_ts: Vec<f64>
+    priv suffix_min_ts: Vec<f64>
 }
 
 pub fn LogData.new() -> LogData {

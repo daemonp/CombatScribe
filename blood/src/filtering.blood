@@ -88,9 +88,38 @@ pub fn LogData.is_in_selection(l: LogData, timestamp: f64, filter: EncounterFilt
 pub fn LogData.selected_duration(l: LogData, filter: EncounterFilter) -> f64 {
     let duration: f64 = 0.0
     duration = -duration
-    let encounters = l.selected_encounters(filter)
-    for enc in encounters {
-        duration += enc.duration
+    match filter {
+        .All => {
+            for enc in l.encounters {
+                duration += enc.duration
+            }
+        }
+        .AllKills => {
+            for enc in l.encounters {
+                if enc.is_boss && enc.is_kill {
+                    duration += enc.duration
+                }
+            }
+        }
+        .AllWipes => {
+            for enc in l.encounters {
+                if enc.is_boss && !enc.is_kill {
+                    duration += enc.duration
+                }
+            }
+        }
+        .AllTrash => {
+            for enc in l.encounters {
+                if !enc.is_boss {
+                    duration += enc.duration
+                }
+            }
+        }
+        .Single(idx) => {
+            if idx < l.encounters.len() {
+                duration += l.encounters[idx].duration
+            }
+        }
     }
     duration
 }
@@ -132,8 +161,24 @@ pub fn LogData.with_filtered_stats<R>(
 priv fn build_filtered_stats(l: LogData, filter: EncounterFilter) -> Map<str, PlayerStats> {
     let stats: Map<str, PlayerStats> = Map.new()
     let entries = l.entries
-    let i: u64 = 0
-    while i < entries.len() {
+    let (start_i, end_i): (u64, u64) = match filter {
+        .Single(idx) => {
+            if idx >= l.encounters.len() {
+                return stats
+            }
+            let enc = l.encounters[idx]
+            timestamp_window(
+                entries,
+                l.prefix_max_ts,
+                l.suffix_min_ts,
+                enc.start,
+                enc.end,
+            )
+        }
+        _ => (0, entries.len()),
+    }
+    let i = start_i
+    while i < end_i {
         let entry = entries[i]
         let ts = entry.timestamp()
         if l.is_in_selection(ts, filter) {
