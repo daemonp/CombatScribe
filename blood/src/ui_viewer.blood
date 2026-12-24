@@ -1,0 +1,1210 @@
+namespace combat_scribe
+
+@derive(Copy, Eq)
+pub enum ViewerTab {
+    Meters
+    Utility
+    DeathLog
+    Timeline
+    Consumes
+    Events
+}
+
+pub fn viewer_tab_config_key(t: ViewerTab) -> str {
+    match t {
+        .Meters => "Meters",
+        .Utility => "Utility",
+        .DeathLog => "DeathLog",
+        .Timeline => "Timeline",
+        .Consumes => "Consumes",
+        .Events => "Events",
+    }
+}
+
+pub fn viewer_tab_from_config(s: str) -> ViewerTab {
+    match s {
+        "Utility" => .Utility,
+        "DeathLog" => .DeathLog,
+        "Timeline" => .Timeline,
+        "Loot" => .Meters,
+        "Consumes" => .Consumes,
+        "Events" => .Events,
+        _ => .Meters,
+    }
+}
+
+pub fn viewer_tab_labels() -> [str; 6] {
+    let out: [str; 6] = [
+        "Damage/Healing",
+        "Utility",
+        "Death Log",
+        "Timeline",
+        "Consumes",
+        "Events",
+    ]
+    out
+}
+
+pub fn viewer_tab_at(ix: u64) -> ViewerTab {
+    match ix {
+        1u64 => .Utility,
+        2u64 => .DeathLog,
+        3u64 => .Timeline,
+        4u64 => .Consumes,
+        5u64 => .Events,
+        _ => .Meters,
+    }
+}
+
+pub fn viewer_tab_index(t: ViewerTab) -> u64 {
+    match t {
+        .Meters => 0u64,
+        .Utility => 1u64,
+        .DeathLog => 2u64,
+        .Timeline => 3u64,
+        .Consumes => 4u64,
+        .Events => 5u64,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DropdownKind {
+    None
+    Encounter
+    Session
+    DamageType
+    HealingType
+}
+
+@derive(Copy)
+pub struct DropdownAreas {
+    pub encounter: Option<ui.Rect>
+    pub session: Option<ui.Rect>
+    pub damage: Option<ui.Rect>
+    pub healing: Option<ui.Rect>
+}
+
+@derive(Copy)
+pub struct ClassIcons {
+    pub warrior: ui.ImageId
+    pub paladin: ui.ImageId
+    pub hunter: ui.ImageId
+    pub rogue: ui.ImageId
+    pub priest: ui.ImageId
+    pub shaman: ui.ImageId
+    pub mage: ui.ImageId
+    pub warlock: ui.ImageId
+    pub druid: ui.ImageId
+}
+
+pub fn no_class_icons() -> ClassIcons {
+    ClassIcons {
+        warrior: ui.ImageId.none(),
+        paladin: ui.ImageId.none(),
+        hunter: ui.ImageId.none(),
+        rogue: ui.ImageId.none(),
+        priest: ui.ImageId.none(),
+        shaman: ui.ImageId.none(),
+        mage: ui.ImageId.none(),
+        warlock: ui.ImageId.none(),
+        druid: ui.ImageId.none(),
+    }
+}
+
+pub enum ViewerMessage {
+    SwitchTab(ViewerTab)
+    SelectEncounter(str)
+    SetDamageType(DamageType)
+    SetHealingType(HealingType)
+    SaveViewPrefs
+    LoadFile
+    SwitchSession(str)
+    Quit
+    Noop
+    TipEnter(str, ui.Rect)
+    TipLeave(str)
+    AnchorDropdown(DropdownKind, ui.Rect)
+    CloseDropdown
+    PickEncounter(u64)
+    PickSession(u64)
+    PickDamageType(u64)
+    PickHealingType(u64)
+    Lists(ListsMessage)
+    Consume(ConsumeMsg)
+    ShowExport
+    Timeline(TimelineMsg)
+    ShowDetail { player: str, kind: DetailKind }
+    CloseDetail
+    DetailNext
+    DetailPrev
+    DetailScroll { dy: f32, view_h: f32 }
+}
+
+pub struct ViewerState {
+    pub log_data: LogData
+    pub current_tab: ViewerTab
+    pub encounter_filter: EncounterFilter
+    pub encounter_names: Vec<str>
+    pub selected_encounter_name: Option<str>
+    pub session_names: Vec<str>
+    pub selected_session_name: Option<str>
+    pub damage_type: DamageType
+    pub healing_type: HealingType
+    pub view_prefs_dirty: bool
+    pub consumes: ConsumeState
+    pub damage_panel: MeterPanel
+    pub healing_panel: MeterPanel
+    pub open_dropdown: DropdownKind
+    pub dropdown_areas: DropdownAreas
+    pub hover_tip: Option<str>
+    pub hover_tip_anchor: Option<ui.Rect>
+    pub zone_title: str
+    pub player_count: u64
+    pub boss_total: u64
+    pub boss_kills: u64
+    pub boss_wipes: u64
+    pub lists: ListsState
+    pub timeline: TimelineTabState
+    pub detail: DetailState
+}
+
+priv fn vec_has_str(names: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn unique_boss_counts(data: LogData) -> (u64, u64, u64) {
+    let unique_names: Vec<str> = []
+    let kill_names: Vec<str> = []
+    let wipe_count: u64 = 0
+    for enc in data.encounters {
+        if enc.is_boss {
+            if !enc.is_kill {
+                wipe_count += 1
+            }
+            match enc.name {
+                .Some(n) => {
+                    if !vec_has_str(unique_names, n) {
+                        unique_names.push(n.clone())
+                    }
+                    if enc.is_kill && !vec_has_str(kill_names, n) {
+                        kill_names.push(n.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    (unique_names.len(), kill_names.len(), wipe_count)
+}
+
+priv fn viewer_zone_title(data: LogData) -> str {
+    let instance_zone: Option<str> = .None
+    for enc in data.encounters {
+        if enc.is_boss && instance_zone is .None {
+            match enc.zone {
+                .Some(z) => instance_zone = .Some(z.clone()),
+                .None => {}
+            }
+        }
+    }
+    let zone_raw = match instance_zone {
+        .Some(z) => z.clone(),
+        .None => if !data.zone_name.is_empty() {
+            data.zone_name.clone()
+        } else {
+            "Combat Log"
+        },
+    }
+    format_zone_name(zone_raw)
+}
+
+pub fn viewer_rebuild_meters(mut vs: ViewerState) {
+    let ctx = build_meter_context(vs.log_data, vs.encounter_filter)
+    vs.damage_panel = build_damage_panel(ctx, vs.log_data, vs.damage_type)
+    vs.healing_panel = build_healing_panel(ctx, vs.log_data, vs.healing_type)
+    rebuild_consumes_if_shown(mut vs)
+}
+
+pub fn new_viewer(move data: LogData, view_prefs: Option<ViewPrefs>) -> ViewerState {
+    let encounter_names = build_encounter_names(data)
+    let selected: Option<str> = match encounter_names.len() {
+        0u64 => Option.None,
+        _ => Option.Some(encounter_names[0].clone()),
+    }
+    let (tab, dtype, htype): (ViewerTab, DamageType, HealingType) = match view_prefs {
+        .Some(p) => (
+            viewer_tab_from_config(p.default_tab),
+            damage_type_from_config(p.damage_type),
+            healing_type_from_config(p.healing_type),
+        ),
+        .None => (.Meters, .Damage, .Healing),
+    }
+    let (boss_total, boss_kills, boss_wipes) = unique_boss_counts(data)
+    let zone_title = viewer_zone_title(data)
+    let player_count = data.combatants.len()
+    let lists = new_lists_state(data)
+    let vs = ViewerState {
+        log_data: data,
+        current_tab: tab,
+        encounter_filter: .All,
+        encounter_names: encounter_names,
+        selected_encounter_name: selected,
+        session_names: [],
+        selected_session_name: .None,
+        damage_type: dtype,
+        healing_type: htype,
+        view_prefs_dirty: false,
+        consumes: new_consume_state(),
+        damage_panel: MeterPanel { picker_label: "", header_text: "", rows: [], empty_text: "", stacked_names: false },
+        healing_panel: MeterPanel { picker_label: "", header_text: "", rows: [], empty_text: "", stacked_names: false },
+        open_dropdown: .None,
+        dropdown_areas: DropdownAreas {
+            encounter: .None,
+            session: .None,
+            damage: .None,
+            healing: .None,
+        },
+        hover_tip: .None,
+        hover_tip_anchor: .None,
+        zone_title: zone_title,
+        player_count: player_count,
+        boss_total: boss_total,
+        boss_kills: boss_kills,
+        boss_wipes: boss_wipes,
+        lists: lists,
+        timeline: timeline_state_new(),
+        detail: no_detail_state(),
+    }
+    viewer_rebuild_meters(mut vs)
+    lists_sync(mut vs)
+    timeline_ensure_state(mut vs)
+    vs
+}
+
+priv fn recompute_detail(mut vs: ViewerState) {
+    let active: Option<DetailView> = match vs.detail.view {
+        .Some(view) => .Some(DetailView { player: view.player.clone(), kind: view.kind }),
+        .None => .None,
+    }
+    match active {
+        .Some(view) => {
+            let model = build_detail_doc(vs.log_data, vs.encounter_filter, view.player, view.kind, vs.healing_type)
+            vs.detail = make_detail_state(view, model)
+        }
+        .None => {}
+    }
+}
+
+priv fn navigate_detail(mut vs: ViewerState, forward: bool) {
+    let active: Option<DetailView> = match vs.detail.view {
+        .Some(view) => .Some(DetailView { player: view.player.clone(), kind: view.kind }),
+        .None => .None,
+    }
+    match active {
+        .Some(view) => {
+            let players = detail_model_players(vs.log_data, vs.encounter_filter, view.kind, vs.healing_type)
+            let idx: u64 = 0
+            let found = false
+            while idx < players.len() {
+                if players[idx] == view.player {
+                    found = true
+                    break
+                }
+                idx += 1
+            }
+            if !found || players.is_empty() {
+                return
+            }
+            let new_idx: u64 = if forward {
+                if idx + 1u64 < players.len() { idx + 1u64 } else { 0u64 }
+            } else if idx > 0u64 {
+                idx - 1u64
+            } else {
+                players.len() - 1u64
+            }
+            match players.get_view(new_idx) {
+                .Some(name) => {
+                    let next_view = DetailView {
+                        player: name.to_owned(),
+                        kind: view.kind,
+                    }
+                    let model = build_detail_doc(vs.log_data, vs.encounter_filter, next_view.player, next_view.kind, vs.healing_type)
+                    vs.detail = make_detail_state(next_view, model)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn update_viewer_state(mut vs: ViewerState, move msg: ViewerMessage) {
+    match msg {
+        .SwitchTab(tab) => {
+            vs.current_tab = tab
+            vs.open_dropdown = .None
+            vs.hover_tip = .None
+            vs.hover_tip_anchor = .None
+            vs.view_prefs_dirty = true
+            consume_tab_switch(mut vs, tab)
+            timeline_ensure_state(mut vs)
+            vs.detail = no_detail_state()
+        }
+        .SelectEncounter(name) => {
+            vs.open_dropdown = .None
+            if name == encounter_separator() {
+                return
+            }
+            vs.encounter_filter = parse_encounter_filter(name, vs.log_data)
+            vs.selected_encounter_name = .Some(name.clone())
+            vs.hover_tip = .None
+            vs.hover_tip_anchor = .None
+            vs.detail = no_detail_state()
+            viewer_rebuild_meters(mut vs)
+            timeline_on_encounter_change(mut vs)
+        }
+        .SetDamageType(dt) => {
+            vs.damage_type = dt
+            vs.open_dropdown = .None
+            vs.view_prefs_dirty = true
+            viewer_rebuild_meters(mut vs)
+        }
+        .SetHealingType(ht) => {
+            vs.healing_type = ht
+            vs.open_dropdown = .None
+            vs.view_prefs_dirty = true
+            viewer_rebuild_meters(mut vs)
+            recompute_detail(mut vs)
+        }
+        .TipEnter(key, rect) => {
+            vs.hover_tip = .Some(key)
+            vs.hover_tip_anchor = .Some(rect)
+        }
+        .TipLeave(key) => {
+            let clear = match vs.hover_tip {
+                .Some(cur) => cur == key,
+                .None => false,
+            }
+            if clear {
+                vs.hover_tip = .None
+                vs.hover_tip_anchor = .None
+            }
+        }
+        .AnchorDropdown(kind, rect) => {
+            match kind {
+                .Encounter => vs.dropdown_areas.encounter = .Some(rect),
+                .Session => vs.dropdown_areas.session = .Some(rect),
+                .DamageType => vs.dropdown_areas.damage = .Some(rect),
+                .HealingType => vs.dropdown_areas.healing = .Some(rect),
+                .None => {}
+            }
+            let allowed = match kind {
+                .None => false,
+                .Session => vs.session_names.len() > 1u64,
+                _ => true,
+            }
+            if !allowed || vs.open_dropdown == kind {
+                vs.open_dropdown = .None
+            } else {
+                vs.open_dropdown = kind
+                vs.hover_tip = .None
+                vs.hover_tip_anchor = .None
+            }
+        }
+        .CloseDropdown => {
+            vs.open_dropdown = .None
+        }
+        .PickEncounter(i) => {
+            if i < vs.encounter_names.len() {
+                let name = vs.encounter_names[i].clone()
+                update_viewer_state(mut vs, .SelectEncounter(move name))
+            } else {
+                vs.open_dropdown = .None
+            }
+        }
+        .PickSession(i) => {
+            if i < vs.session_names.len() {
+                let name = vs.session_names[i].clone()
+                vs.open_dropdown = .None
+                update_viewer_state(mut vs, .SwitchSession(move name))
+            } else {
+                vs.open_dropdown = .None
+            }
+        }
+        .PickDamageType(i) => {
+            update_viewer_state(mut vs, .SetDamageType(damage_type_at(i)))
+        }
+        .PickHealingType(i) => {
+            update_viewer_state(mut vs, .SetHealingType(healing_type_at(i)))
+        }
+        .Lists(list_msg) => lists_handle(mut vs, move list_msg),
+        .Consume(msg) => {
+            consume_update(mut vs, move msg)
+        }
+        .Timeline(tmsg) => update_timeline_state(mut vs, move tmsg)
+        .ShowDetail { player, kind } => {
+            let view = DetailView { player: player, kind: kind }
+            let model = build_detail_doc(vs.log_data, vs.encounter_filter, view.player, view.kind, vs.healing_type)
+            vs.detail = make_detail_state(view, model)
+            vs.hover_tip = .None
+            vs.hover_tip_anchor = .None
+        }
+        .CloseDetail => {
+            vs.detail = no_detail_state()
+        }
+        .DetailNext => {
+            navigate_detail(mut vs, true)
+        }
+        .DetailPrev => {
+            navigate_detail(mut vs, false)
+        }
+        .DetailScroll { dy, view_h } => {
+            detail_scroll(mut vs.detail, dy, view_h)
+        }
+        .SaveViewPrefs | .LoadFile | .SwitchSession(_) | .Quit | .Noop | .ShowExport => {}
+    }
+    lists_sync(mut vs)
+}
+
+fn selected_name_index(names: Vec<str>, current: Option<str>) -> Option<u64> {
+    match current {
+        .None => Option.None,
+        .Some(cur) => {
+            let i: u64 = 0
+            while i < names.len() {
+                if names[i] == cur {
+                    return Option.Some(i)
+                }
+                i += 1
+            }
+            Option.None
+        }
+    }
+}
+
+fn draw_simple_header(mut v: ui.View<AppMsg>, enabled: bool) {
+    v.row("simple-header", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 34.0 },
+        gap: 8.0,
+        align: .Center,
+    }) { mut v =>
+        if enabled {
+            header_button(mut v, "simple-load", "Load File", AppMsg.Viewer(.LoadFile))
+        } else {
+            header_button_disabled(mut v, "Load File")
+        }
+        v.spacer("simple-header-spacer", .Fill, .Hug)
+        if enabled {
+            ghost_button(mut v, "simple-quit", "Quit", 11.0, color_text_secondary(), AppMsg.Viewer(.Quit))
+        }
+    }
+}
+
+pub fn draw_empty_screen(mut v: ui.View<AppMsg>) {
+    v.col("empty-screen", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 10.0,
+        pad: ui.Insets.all(20.0),
+    }) { mut v =>
+        draw_simple_header(mut v, true)
+        v.col("empty-center", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            v.col("welcome", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 8.0,
+                align: .Center,
+            }) { mut v =>
+                txt(mut v, "welcome-title", "CombatScribe", 32.0, color_white(1.0), ui.FACE_REGULAR)
+                txt(mut v, "welcome-subtitle", "WoW Vanilla Combat Log Viewer", 14.0, color_text_secondary(), ui.FACE_REGULAR)
+                v.col("welcome-button-wrap", ui.Box {
+                    w: .Hug,
+                    h: .Hug,
+                    pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 12.0 },
+                }) { mut v =>
+                    primary_button(mut v, "welcome-load", "Load Combat Log", 16.0, AppMsg.Viewer(.LoadFile))
+                }
+                txt(mut v, "welcome-hint", "Supports WoWCombatLog.txt and .zip files", 12.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+fn draw_spinner(mut v: ui.View<AppMsg>) {
+    v.canvas("loading-spinner", ui.Size { w: 18.0, h: 18.0 }, |mut c, _| {
+        let st = ui.canvas.StrokeStyle {
+            width: 2.0,
+            ink: color_accent(),
+            caps: ui.CAP_ROUND,
+            drift: .Spin { rad_per_s: 3.0 },
+        }
+        c.arc(ui.canvas.Pt.new(9.0, 9.0), 6.5, 0.0, 4.712, st)
+    })
+    v.decorative()
+}
+
+pub fn draw_loading_screen(mut v: ui.View<AppMsg>, phase: str, file_name: str) {
+    v.col("loading-screen", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 10.0,
+        pad: ui.Insets.all(20.0),
+    }) { mut v =>
+        draw_simple_header(mut v, false)
+        v.col("loading-center", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            v.col("loading-box", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 8.0,
+                align: .Center,
+            }) { mut v =>
+                v.row("loading-title-row", ui.Box {
+                    w: .Hug,
+                    h: .Hug,
+                    gap: 10.0,
+                    align: .Center,
+                }) { mut v =>
+                    draw_spinner(mut v)
+                    txt(mut v, "loading-title", "Loading", 20.0, color_white(1.0), ui.FACE_REGULAR)
+                }
+                txt(mut v, "loading-phase", phase, 13.0, color_text_secondary(), ui.FACE_REGULAR)
+                txt(mut v, "loading-file", file_name, 11.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+pub fn draw_error_screen(mut v: ui.View<AppMsg>, err: str) {
+    let err_title = color_srgb(255u8, 77u8, 77u8, 1.0)
+    let err_text = color_srgb(255u8, 128u8, 128u8, 1.0)
+    v.col("error-screen", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 10.0,
+        pad: ui.Insets.all(20.0),
+    }) { mut v =>
+        draw_simple_header(mut v, true)
+        v.col("error-center", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            v.col("error-box", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 12.0,
+                align: .Center,
+            }) { mut v =>
+                txt(mut v, "error-title", "Error", 24.0, err_title, ui.FACE_REGULAR)
+                txt(mut v, "error-message", err, 14.0, err_text, ui.FACE_REGULAR)
+                primary_button(mut v, "error-load", "Load Another File", 14.0, AppMsg.Viewer(.LoadFile))
+            }
+        }
+    }
+}
+
+fn tip_input(key: str, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
+    match e.kind {
+        .Move => .Send(AppMsg.Viewer(.TipEnter(key.clone(), e.rect))),
+        .Leave => .Send(AppMsg.Viewer(.TipLeave(key.clone()))),
+        _ => .Pass,
+    }
+}
+
+priv fn meter_row_input(key: str, player: str, kind: DetailKind, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
+    match e.kind {
+        .Move => .Send(AppMsg.Viewer(.TipEnter(key.clone(), e.rect))),
+        .Leave => .Send(AppMsg.Viewer(.TipLeave(key.clone()))),
+        .Down { button, .. } => if button is .Left { .Take } else { .Pass },
+        .Up { button } => if button is .Left {
+            if e.x >= 0.0 && e.y >= 0.0 && e.x <= e.rect.w && e.y <= e.rect.h {
+                .Send(AppMsg.Viewer(.ShowDetail { player: player.clone(), kind: kind }))
+            } else {
+                .Take
+            }
+        } else {
+            .Pass
+        },
+        _ => .Pass,
+    }
+}
+
+fn draw_viewer_header(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    v.row("viewer-header", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 34.0 },
+        gap: 12.0,
+        align: .Center,
+    }) { mut v =>
+        v.row("header-left", ui.Box {
+            w: .Hug,
+            h: .Hug,
+            gap: 6.0,
+            align: .Center,
+        }) { mut v =>
+            header_button(mut v, "viewer-load", "Load File", AppMsg.Viewer(.LoadFile))
+            header_button(mut v, "viewer-export", "Export", AppMsg.Viewer(.ShowExport))
+            if vs.session_names.len() > 1u64 {
+                let session_label = match vs.selected_session_name {
+                    .Some(name) => name.clone(),
+                    .None => "",
+                }
+                anchored_select_trigger(
+                    mut v,
+                    "session-picker",
+                    session_label,
+                    320.0,
+                    vs.open_dropdown is .Session,
+                    |rect| AppMsg.Viewer(.AnchorDropdown(.Session, rect)),
+                )
+            }
+        }
+        v.spacer("header-spacer", .Fill, .Hug)
+        v.row("header-right", ui.Box {
+            w: .Hug,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+        }) { mut v =>
+            txt(mut v, "zone-title", vs.zone_title, 20.0, color_white(1.0), ui.FACE_REGULAR)
+            if vs.player_count > 0u64 {
+                let players_label = ""
+                players_label.push_u64(vs.player_count)
+                players_label.push(" players")
+                txt(mut v, "player-count", players_label, 12.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+            if vs.boss_total > 0u64 {
+                let boss_label = ""
+                boss_label.push_u64(vs.boss_kills)
+                boss_label.push("/")
+                boss_label.push_u64(vs.boss_total)
+                boss_label.push(" bosses")
+                if vs.boss_wipes > 0u64 {
+                    boss_label.push(" (")
+                    boss_label.push_u64(vs.boss_wipes)
+                    boss_label.push(")")
+                }
+                txt(mut v, "boss-count", boss_label, 12.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+            let save_color = if vs.view_prefs_dirty {
+                color_white(1.0)
+            } else {
+                color_white(0.5)
+            }
+            v.stack("save-view-wrap", ui.Box {
+                w: .Hug,
+                h: .Hug,
+            }) { mut v =>
+                ghost_button(mut v, "save-view", "Save View", 11.0, save_color, AppMsg.Viewer(.SaveViewPrefs))
+            }
+            v.on_input(|move e| tip_input("save-view", move e))
+            ghost_button(mut v, "viewer-quit", "Quit", 11.0, color_text_secondary(), AppMsg.Viewer(.Quit))
+        }
+    }
+}
+
+fn draw_viewer_controls(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    v.row("viewer-controls", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 34.0 },
+        gap: 8.0,
+        align: .Center,
+    }) { mut v =>
+        let enc_label = match vs.selected_encounter_name {
+            .Some(n) => n.clone(),
+            .None => "All Combat",
+        }
+        anchored_select_trigger(
+            mut v,
+            "encounter-picker",
+            enc_label,
+            520.0,
+            vs.open_dropdown is .Encounter,
+            |rect| AppMsg.Viewer(.AnchorDropdown(.Encounter, rect)),
+        )
+    }
+}
+
+fn draw_viewer_tabs(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let labels = viewer_tab_labels()
+    v.row("viewer-tabs", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 4.0,
+        align: .Center,
+    }) { mut v =>
+        let i: u64 = 0
+        while i < labels.len() {
+            let tab = viewer_tab_at(i)
+            let active = vs.current_tab == tab
+            chip(mut v, "tab-${viewer_tab_config_key(tab)}", labels[i], active, AppMsg.Viewer(.SwitchTab(tab)))
+            i += 1
+        }
+    }
+}
+
+fn draw_placeholder_tab(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let label = match vs.current_tab {
+        .Meters => "Damage/Healing",
+        .Utility => "Utility",
+        .DeathLog => "Death Log",
+        .Timeline => "Timeline",
+        .Consumes => "Consumes",
+        .Events => "Events",
+    }
+    v.col("placeholder-tab", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        let msg = "${label} tab content is not implemented in this UI stage."
+        txt(mut v, "placeholder-text", msg, 13.0, color_text_muted(), ui.FACE_REGULAR)
+    }
+}
+
+priv fn upload_class_icon(mut sh: ui.Window, class: str) -> ui.ImageId needs { ui.WindowHost } {
+    let rgba = class_icon_rgba(class)
+    if rgba.len() == 0u64 {
+        return ui.ImageId.none()
+    }
+    sh.upload_image(rgba.view_of(), CLASS_ICON_SIZE, CLASS_ICON_SIZE)
+}
+
+pub fn upload_class_icons(mut sh: ui.Window) -> ClassIcons needs { ui.WindowHost } {
+    ClassIcons {
+        warrior: upload_class_icon(mut sh, "WARRIOR"),
+        paladin: upload_class_icon(mut sh, "PALADIN"),
+        hunter: upload_class_icon(mut sh, "HUNTER"),
+        rogue: upload_class_icon(mut sh, "ROGUE"),
+        priest: upload_class_icon(mut sh, "PRIEST"),
+        shaman: upload_class_icon(mut sh, "SHAMAN"),
+        mage: upload_class_icon(mut sh, "MAGE"),
+        warlock: upload_class_icon(mut sh, "WARLOCK"),
+        druid: upload_class_icon(mut sh, "DRUID"),
+    }
+}
+
+priv fn class_icon_id(icons: ClassIcons, class: str) -> Option<ui.ImageId> {
+    let id: ui.ImageId = match class {
+        "WARRIOR" => icons.warrior,
+        "PALADIN" => icons.paladin,
+        "HUNTER" => icons.hunter,
+        "ROGUE" => icons.rogue,
+        "PRIEST" => icons.priest,
+        "SHAMAN" => icons.shaman,
+        "MAGE" => icons.mage,
+        "WARLOCK" => icons.warlock,
+        "DRUID" => icons.druid,
+        _ => return .None,
+    }
+    if id.is_none() {
+        .None
+    } else {
+        .Some(id)
+    }
+}
+
+fn draw_class_swatch(mut v: ui.View<AppMsg>, key: str, class: str) {
+    let c = class_color(class)
+    let st = v.style(ui.Style {
+        bg: .Some(c.with_alpha(0.9)),
+        radius: 4.0,
+    })
+    v.rect(key, ui.Box {
+        w: .Fixed { pt: 22.0 },
+        h: .Fixed { pt: 22.0 },
+        style: st,
+    })
+}
+
+fn draw_class_icon(mut v: ui.View<AppMsg>, key: str, class: str, icons: ClassIcons) {
+    match class_icon_id(icons, class) {
+        .Some(id) => {
+            let st = v.style(ui.Style {
+                radius: 4.0,
+            })
+            v.image_styled(key, ui.Size { w: 22.0, h: 22.0 }, id, st)
+        }
+        .None => draw_class_swatch(mut v, key, class)
+    }
+}
+
+fn draw_meter_row(mut v: ui.View<AppMsg>, row: MeterRow, bar_width: f32, icons: ClassIcons, detail_kind: DetailKind) {
+    let idx_label = ""
+    idx_label.push_u64(row.rank)
+    idx_label.push(".")
+    let bar_color = row.bar_color
+    let main_frac: f32 = if row.main_pct > 0.0 {
+        let p = row.main_pct
+        let c = if p < 1.0 { 1.0 } else if p > 100.0 { 100.0 } else { p }
+        (c / 100.0).to_f32()
+    } else {
+        0.0
+    }
+    let stacked_frac: f32 = if row.stacked_pct > 0.0 {
+        let p = row.stacked_pct
+        let c = if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+        let sf = (c / 100.0).to_f32()
+        let limit = 1.0 - main_frac
+        if sf > limit { limit } else { sf }
+    } else {
+        0.0
+    }
+    let main_w = bar_width * main_frac
+    let stack_w = bar_width * stacked_frac
+    let main_seg = bar_segment_color(bar_color, 0.45)
+    let stacked_seg = bar_segment_color(bar_color, 0.18)
+    let value_color = color_srgb(220u8, 225u8, 230u8, 1.0)
+    let key = row.key.clone()
+    let wrap_key = "tip-row-${row.key}"
+    v.stack(wrap_key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+    }) { mut v =>
+        v.row("meter-row", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 28.0 },
+            gap: 6.0,
+            align: .Center,
+        }) { mut v =>
+            draw_class_icon(mut v, "icon", row.class, icons)
+            v.stack("meter-bar", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 28.0 },
+            }) { mut v =>
+                v.row("bar-segments", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                }) { mut v =>
+                    if main_w > 0.0 {
+                        let st = v.style(ui.Style {
+                            bg: .Some(main_seg),
+                            radius: 2.0,
+                        })
+                        v.rect("bar-main", ui.Box {
+                            w: .Fixed { pt: main_w },
+                            h: .Fill,
+                            style: st,
+                        })
+                    }
+                    if stack_w > 0.0 {
+                        let st = v.style(ui.Style {
+                            bg: .Some(stacked_seg),
+                            radius: 2.0,
+                        })
+                        v.rect("bar-stacked", ui.Box {
+                            w: .Fixed { pt: stack_w },
+                            h: .Fill,
+                            style: st,
+                        })
+                    }
+                }
+                v.row("bar-text", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: 6.0,
+                    align: .Center,
+                    pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
+                }) { mut v =>
+                    bar_text(mut v, "rank", idx_label, 12.0, color_text_secondary(), ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                    bar_text(mut v, "name", row.name, 12.0, row.name_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                    v.spacer("bar-spacer", .Fill, .Hug)
+                    bar_text(mut v, "value", row.value_text, 12.0, value_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                }
+            }
+            if !row.pct_text.is_empty() {
+                let pct_st = v.style(ui.Style {
+                    font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right),
+                    color: .Some(color_text_muted()),
+                })
+                v.text_box("pct", row.pct_text, .Fixed { pt: 50.0 }, .Hug, pct_st)
+            }
+        }
+    }
+    let click_player = row.name.clone()
+    v.on_input(|move e| meter_row_input(key.clone(), click_player.clone(), detail_kind, move e))
+}
+
+fn draw_meter_panel(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    panel: MeterPanel,
+    open: DropdownKind,
+    kind: DropdownKind,
+    bar_width: f32,
+    icons: ClassIcons,
+    detail_kind: DetailKind,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(color_surface()),
+        border_w: 1.0,
+        border: .Some(color_surface_border()),
+        radius: 6.0,
+        pad: ui.Insets.all(12.0),
+    })
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        min_w: 0.0,
+        gap: 8.0,
+        style: panel_st,
+    }) { mut v =>
+        v.row("panel-header", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+        }) { mut v =>
+            anchored_select_trigger(
+                mut v,
+                "${key}-picker",
+                panel.picker_label,
+                200.0,
+                open == kind,
+                |rect| AppMsg.Viewer(.AnchorDropdown(kind, rect)),
+            )
+            txt(mut v, "panel-summary", panel.header_text, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+        }
+        divider(mut v, "panel-divider")
+        if panel.rows.is_empty() {
+            v.row("empty-panel", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                pad: ui.Insets.all(30.0),
+                justify: .Center,
+            }) { mut v =>
+                txt(mut v, "empty-panel-text", panel.empty_text, 13.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+        } else {
+            let i: u64 = 0
+            while i < panel.rows.len() {
+                let row = panel.rows[i]
+                draw_meter_row(mut v, row, bar_width, icons, detail_kind)
+                i += 1
+            }
+        }
+    }
+}
+
+fn find_and_draw_meter_tip(mut v: ui.View<AppMsg>, panel: MeterPanel, key: str, anchor: ui.Rect) -> bool {
+    let i: u64 = 0
+    while i < panel.rows.len() {
+        if panel.rows[i].key == key {
+            let width = if anchor.w > 1.0 { std.f32.min(400.0, anchor.w) } else { 400.0 }
+            anchored_tooltip(
+                mut v,
+                "tooltip-overlay",
+                anchor,
+                width,
+                .BottomStart,
+                panel.rows[i].name_color,
+                panel.rows[i].tip_lines,
+            )
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn draw_tooltip_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let key = match vs.hover_tip {
+        .Some(k) => k.clone(),
+        .None => return,
+    }
+    let anchor = match vs.hover_tip_anchor {
+        .Some(r) => r,
+        .None => return,
+    }
+    if key == "save-view" {
+        let lines: Vec<TipLine> = []
+        if vs.view_prefs_dirty {
+            lines.push(TipLine { text: "Unsaved changes - click to save", style: 1u8 })
+        } else {
+            lines.push(TipLine { text: "Save current view as default", style: 1u8 })
+        }
+        lines.push(TipLine { text: "", style: 3u8 })
+        lines.push(TipLine { text: "Your damage, healing, and tab preferences", style: 2u8 })
+        lines.push(TipLine { text: "will be restored when opening future logs.", style: 2u8 })
+        anchored_tooltip(mut v, "tooltip-overlay", anchor, 400.0, .BottomEnd, color_white(1.0), lines)
+        return
+    }
+    if find_and_draw_meter_tip(mut v, vs.damage_panel, key, anchor) {
+        return
+    }
+    let _ = find_and_draw_meter_tip(mut v, vs.healing_panel, key, anchor)
+}
+
+fn draw_dropdown_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let kind = vs.open_dropdown
+    if kind is .Encounter {
+        let sel = selected_name_index(vs.encounter_names, vs.selected_encounter_name)
+        viewer_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.dropdown_areas.encounter,
+            520.0,
+            420.0,
+            vs.encounter_names,
+            sel,
+            |i| AppMsg.Viewer(.PickEncounter(i)),
+            AppMsg.Viewer(.CloseDropdown),
+        )
+    } else if kind is .Session {
+        let sel = selected_name_index(vs.session_names, vs.selected_session_name)
+        viewer_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.dropdown_areas.session,
+            320.0,
+            360.0,
+            vs.session_names,
+            sel,
+            |i| AppMsg.Viewer(.PickSession(i)),
+            AppMsg.Viewer(.CloseDropdown),
+        )
+    } else if kind is .DamageType {
+        let labels = damage_type_labels()
+        let sel: Option<u64> = .Some(damage_type_index(vs.damage_type))
+        viewer_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.dropdown_areas.damage,
+            200.0,
+            220.0,
+            labels,
+            sel,
+            |i| AppMsg.Viewer(.PickDamageType(i)),
+            AppMsg.Viewer(.CloseDropdown),
+        )
+    } else if kind is .HealingType {
+        let labels = healing_type_labels()
+        let sel: Option<u64> = .Some(healing_type_index(vs.healing_type))
+        viewer_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.dropdown_areas.healing,
+            200.0,
+            220.0,
+            labels,
+            sel,
+            |i| AppMsg.Viewer(.PickHealingType(i)),
+            AppMsg.Viewer(.CloseDropdown),
+        )
+    }
+}
+
+pub fn draw_viewer(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
+    let vp_w = v.vp().w
+    let content_w = if vp_w > 40.0 { vp_w - 40.0 } else { 0.0 }
+    let panel_w = if content_w > 12.0 { (content_w - 12.0) / 2.0 } else { 0.0 }
+    let panel_inner = if panel_w > 24.0 { panel_w - 24.0 } else { 0.0 }
+    let dmg_bar_w = if panel_inner > 84.0 { panel_inner - 84.0 } else { 1.0 }
+    let heal_has_pct = !(vs.healing_type is .Healing) && !(vs.healing_type is .HealingTaken)
+    let heal_bar_w = if heal_has_pct {
+        if panel_inner > 84.0 { panel_inner - 84.0 } else { 1.0 }
+    } else if panel_inner > 28.0 {
+        panel_inner - 28.0
+    } else {
+        1.0
+    }
+    let root_st = v.style(ui.Style {
+        bg: .Some(color_bg()),
+    })
+    v.stack("viewer-root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: root_st,
+    }) { mut v =>
+        v.col("viewer-content", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 10.0,
+            pad: ui.Insets.all(20.0),
+        }) { mut v =>
+            draw_viewer_header(mut v, vs)
+            draw_viewer_controls(mut v, vs)
+            draw_viewer_tabs(mut v, vs)
+            if vs.detail.view is .Some(_) {
+                draw_detail_overlay(mut v, vs.detail, icons)
+            } else if vs.current_tab is .Timeline {
+                draw_timeline_tab(mut v, vs)
+            } else if vs.current_tab is .Meters {
+                let dmg_kind: DetailKind = match vs.damage_type {
+                    .Damage => .Damage,
+                    .DamagePersonal => .Damage,
+                    .DamageTaken => .DamageTaken,
+                    .Mitigation => .Mitigation,
+                }
+                let heal_kind: DetailKind = if vs.healing_type is .HealingTaken { .HealingTaken } else { .Healing }
+                v.scroll("meters-scroll", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    min_h: 0.0,
+                }) { mut v =>
+                    v.row("meters-panels", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 12.0,
+                        align: .Start,
+                    }) { mut v =>
+                        draw_meter_panel(
+                            mut v,
+                            "damage-panel",
+                            vs.damage_panel,
+                            vs.open_dropdown,
+                            .DamageType,
+                            dmg_bar_w,
+                            icons,
+                            dmg_kind,
+                        )
+                        draw_meter_panel(
+                            mut v,
+                            "healing-panel",
+                            vs.healing_panel,
+                            vs.open_dropdown,
+                            .HealingType,
+                            heal_bar_w,
+                            icons,
+                            heal_kind,
+                        )
+                    }
+                }
+            } else if vs.current_tab is .Utility {
+                draw_utility_tab(mut v, vs, icons)
+            } else if vs.current_tab is .DeathLog {
+                draw_death_log_tab(mut v, vs)
+            } else if vs.current_tab is .Events {
+                draw_events_tab(mut v, vs)
+            } else if vs.current_tab is .Consumes {
+                draw_consumes_tab(mut v, vs, icons)
+            } else {
+                draw_placeholder_tab(mut v, vs)
+            }
+        }
+        draw_dropdown_overlay(mut v, vs)
+        draw_lists_overlay(mut v, vs)
+        draw_consume_mode_menu(mut v, vs)
+        draw_tooltip_overlay(mut v, vs)
+    }
+}

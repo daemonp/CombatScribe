@@ -1,0 +1,944 @@
+namespace combat_scribe
+
+@derive(Copy, Eq)
+pub enum DispelSubType {
+    Dispels
+    Interrupts
+}
+
+pub fn dispel_subtype_label(t: DispelSubType) -> str {
+    match t {
+        .Dispels => "Dispels/Decurses",
+        .Interrupts => "Interrupts",
+    }
+}
+
+pub fn dispel_subtype_labels() -> [str; 2] {
+    let out: [str; 2] = ["Dispels/Decurses", "Interrupts"]
+    out
+}
+
+pub fn dispel_subtype_index(t: DispelSubType) -> u64 {
+    match t {
+        .Dispels => 0u64,
+        .Interrupts => 1u64,
+    }
+}
+
+pub fn dispel_subtype_at(ix: u64) -> DispelSubType {
+    match ix {
+        1u64 => .Interrupts,
+        _ => .Dispels,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DeathSubType {
+    Deaths
+    Resurrects
+    Absorbs
+    Avoidance
+    Buffs
+}
+
+pub fn death_subtype_label(t: DeathSubType) -> str {
+    match t {
+        .Deaths => "Deaths",
+        .Resurrects => "Resurrections",
+        .Absorbs => "Damage Absorbed",
+        .Avoidance => "Avoidance (Dodge/Parry)",
+        .Buffs => "Buff Uptime",
+    }
+}
+
+pub fn death_subtype_labels() -> [str; 5] {
+    let out: [str; 5] = [
+        "Deaths",
+        "Resurrections",
+        "Damage Absorbed",
+        "Avoidance (Dodge/Parry)",
+        "Buff Uptime",
+    ]
+    out
+}
+
+pub fn death_subtype_index(t: DeathSubType) -> u64 {
+    match t {
+        .Deaths => 0u64,
+        .Resurrects => 1u64,
+        .Absorbs => 2u64,
+        .Avoidance => 3u64,
+        .Buffs => 4u64,
+    }
+}
+
+pub fn death_subtype_at(ix: u64) -> DeathSubType {
+    match ix {
+        1u64 => .Resurrects,
+        2u64 => .Absorbs,
+        3u64 => .Avoidance,
+        4u64 => .Buffs,
+        _ => .Deaths,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ListsDetail {
+    None
+    Dispels
+    Interrupts
+    Deaths
+    Resurrects
+    Avoidance
+    Buffs
+}
+
+pub fn lists_detail_name(d: ListsDetail) -> str {
+    match d {
+        .None => "None",
+        .Dispels => "Dispels",
+        .Interrupts => "Interrupts",
+        .Deaths => "Deaths",
+        .Resurrects => "Resurrects",
+        .Avoidance => "Avoidance",
+        .Buffs => "Buffs",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ListsDropdown {
+    None
+    DispelType
+    DeathType
+    DeathLogMode
+    EventPlayer
+}
+
+pub enum ListsMessage {
+    AnchorDropdown(ListsDropdown, ui.Rect)
+    CloseDropdown
+    SetDispelType(DispelSubType)
+    SetDeathType(DeathSubType)
+    SetDeathLogMode(DeathLogMode)
+    SetEventPlayerFilter(str)
+    PickDispelType(u64)
+    PickDeathType(u64)
+    PickDeathLogMode(u64)
+    PickEventPlayer(u64)
+}
+
+pub struct ListsMeterRow {
+    pub rank: u64
+    pub name: str
+    pub class: str
+    pub value_text: str
+    pub pct_text: str
+    pub bar_pct: f64
+    pub bar_color: ui.Color
+    pub name_color: ui.Color
+    pub detail: ListsDetail
+}
+
+pub struct ListsPanel {
+    pub picker_label: str
+    pub header_text: str
+    pub rows: Vec<ListsMeterRow>
+    pub empty_text: str
+}
+
+pub struct ListsState {
+    pub dispel_type: DispelSubType
+    pub death_type: DeathSubType
+    pub death_log_mode: DeathLogMode
+    pub event_player_filter: str
+    pub event_player_names: Vec<str>
+    pub open: ListsDropdown
+    pub anchor: Option<ui.Rect>
+    pub dispel_panel: ListsPanel
+    pub death_panel: ListsPanel
+    pub death_log_summary: str
+    pub death_log_rows: Vec<ListsDeathLogRow>
+    pub event_rows: Vec<ListsEventRow>
+    pub synced_tab: ViewerTab
+    pub synced_filter: EncounterFilter
+    pub dirty: bool
+}
+
+fn empty_lists_panel() -> ListsPanel {
+    ListsPanel {
+        picker_label: "",
+        header_text: "",
+        rows: [],
+        empty_text: "",
+    }
+}
+
+pub fn new_lists_state(l: LogData) -> ListsState {
+    ListsState {
+        dispel_type: .Dispels,
+        death_type: .Deaths,
+        death_log_mode: .PlayerDeaths,
+        event_player_filter: "All Players",
+        event_player_names: build_event_player_names(l),
+        open: .None,
+        anchor: .None,
+        dispel_panel: empty_lists_panel(),
+        death_panel: empty_lists_panel(),
+        death_log_summary: "",
+        death_log_rows: [],
+        event_rows: [],
+        synced_tab: .Meters,
+        synced_filter: .All,
+        dirty: true,
+    }
+}
+
+pub fn lists_escape(mut vs: ViewerState) -> bool {
+    if !(vs.lists.open is .None) {
+        vs.lists.open = .None
+        vs.lists.anchor = .None
+        return true
+    }
+    false
+}
+
+fn close_lists_dropdown(mut vs: ViewerState) {
+    vs.lists.open = .None
+    vs.lists.anchor = .None
+}
+
+pub fn lists_handle(mut vs: ViewerState, move msg: ListsMessage) {
+    match move msg {
+        .AnchorDropdown(kind, rect) => {
+            if vs.lists.open == kind {
+                vs.lists.open = .None
+                vs.lists.anchor = .None
+            } else {
+                vs.lists.open = kind
+                vs.lists.anchor = .Some(rect)
+                vs.open_dropdown = .None
+                vs.hover_tip = .None
+                vs.hover_tip_anchor = .None
+            }
+        }
+        .CloseDropdown => close_lists_dropdown(mut vs),
+        .SetDispelType(t) => {
+            vs.lists.dispel_type = t
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+        .SetDeathType(t) => {
+            vs.lists.death_type = t
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+        .SetDeathLogMode(m) => {
+            vs.lists.death_log_mode = m
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+        .SetEventPlayerFilter(name) => {
+            vs.lists.event_player_filter = name.clone()
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+        .PickDispelType(ix) => {
+            vs.lists.dispel_type = dispel_subtype_at(ix)
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+        .PickDeathType(ix) => {
+            vs.lists.death_type = death_subtype_at(ix)
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+        .PickDeathLogMode(ix) => {
+            vs.lists.death_log_mode = death_log_mode_at(ix)
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+        .PickEventPlayer(ix) => {
+            if ix < vs.lists.event_player_names.len() {
+                vs.lists.event_player_filter = vs.lists.event_player_names[ix].clone()
+            }
+            vs.lists.dirty = true
+            close_lists_dropdown(mut vs)
+        }
+    }
+}
+
+pub fn lists_sync(mut vs: ViewerState) {
+    let tab_changed = vs.lists.synced_tab != vs.current_tab
+    let filter_changed = vs.lists.synced_filter != vs.encounter_filter
+    if tab_changed {
+        vs.lists.open = .None
+        vs.lists.anchor = .None
+    }
+    let need = vs.lists.dirty || tab_changed || filter_changed
+    if need {
+        if vs.current_tab is .Utility {
+            vs.lists.dispel_panel = build_dispel_panel(
+                vs.log_data,
+                vs.encounter_filter,
+                vs.lists.dispel_type,
+            )
+            vs.lists.death_panel = build_death_panel(
+                vs.log_data,
+                vs.encounter_filter,
+                vs.lists.death_type,
+            )
+        } else if vs.current_tab is .DeathLog {
+            let dl = build_death_log_data(
+                vs.log_data,
+                vs.encounter_filter,
+                vs.lists.death_log_mode,
+            )
+            vs.lists.death_log_summary = dl.summary
+            vs.lists.death_log_rows = dl.rows
+        } else if vs.current_tab is .Events {
+            vs.lists.event_rows = build_event_rows(
+                vs.log_data,
+                vs.encounter_filter,
+                vs.lists.event_player_filter,
+            )
+        }
+    }
+    vs.lists.dirty = false
+    vs.lists.synced_tab = vs.current_tab
+    vs.lists.synced_filter = vs.encounter_filter
+}
+
+pub fn lists_timestamp_color() -> ui.Color {
+    color_srgb(102u8, 102u8, 102u8, 1.0)
+}
+
+priv fn lists_bar_dispel() -> ui.Color {
+    ui.Color { r: 0.051277343, g: 0.7445777, b: 0.6313027, a: 1.0 }
+}
+
+priv fn lists_bar_interrupt() -> ui.Color {
+    ui.Color { r: 1.0, g: 0.31854677, b: 0.033104766, a: 1.0 }
+}
+
+priv fn lists_bar_death() -> ui.Color {
+    ui.Color { r: 1.0, g: 0.0579493, b: 0.0579493, a: 1.0 }
+}
+
+priv fn lists_bar_resurrect() -> ui.Color {
+    ui.Color { r: 0.0579493, g: 1.0, b: 0.0579493, a: 1.0 }
+}
+
+priv fn lists_bar_absorb() -> ui.Color {
+    ui.Color { r: 0.40242353, g: 0.24586669, b: 1.0, a: 1.0 }
+}
+
+priv fn sort_count_rows(move players: Vec<(str, str, u64)>) -> Vec<(str, str, u64)> {
+    players.sort_by { a, b =>
+        if a.2 > b.2 {
+            .Less
+        } else if a.2 < b.2 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    players
+}
+
+priv fn count_rows_from_map(l: LogData, counts: Map<str, u64>) -> Vec<(str, str, u64)> {
+    let players: Vec<(str, str, u64)> = []
+    let keys = counts.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i]
+        if l.combatants.contains_str(name) {
+            let count = counts.lookup_str(name) ?? 0u64
+            players.push((name.clone(), l.player_class(name), count))
+        }
+        i += 1
+    }
+    sort_count_rows(move players)
+}
+
+priv fn count_total(players: Vec<(str, str, u64)>) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < players.len() {
+        total += players[i].2
+        i += 1
+    }
+    total
+}
+
+priv fn simple_rows(
+    players: Vec<(str, str, u64)>,
+    bar_color: ui.Color,
+    detail: ListsDetail,
+) -> Vec<ListsMeterRow> {
+    let rows: Vec<ListsMeterRow> = []
+    if players.is_empty() {
+        return rows
+    }
+    let max_val = players[0].2
+    let max_div = if max_val == 0u64 { 1u64 } else { max_val }
+    let rank: u64 = 0
+    for p in players {
+        rank += 1u64
+        let name = p.0.clone()
+        let class = p.1.clone()
+        let value = p.2
+        let percent = percent_of(value, max_div)
+        rows.push(ListsMeterRow {
+            rank: rank,
+            name: name,
+            class: class,
+            value_text: format_number(value),
+            pct_text: "",
+            bar_pct: percent,
+            bar_color: bar_color,
+            name_color: class_color(class),
+            detail: detail,
+        })
+    }
+    rows
+}
+
+pub fn build_dispel_panel(
+    l: LogData,
+    filter: EncounterFilter,
+    kind: DispelSubType,
+) -> ListsPanel {
+    let counts: Map<str, u64> = Map.new()
+    let bar_color: ui.Color = if kind is .Dispels {
+        lists_bar_dispel()
+    } else {
+        lists_bar_interrupt()
+    }
+    let detail: ListsDetail = if kind is .Dispels {
+        .Dispels
+    } else {
+        .Interrupts
+    }
+    if kind is .Dispels {
+        for d in l.filtered_dispels(filter) {
+            let cur = counts.lookup_str(d.caster) ?? 0u64
+            counts.insert(d.caster.clone(), cur + 1u64)
+        }
+    } else {
+        for e in l.filtered_interrupts(filter) {
+            let cur = counts.lookup_str(e.caster) ?? 0u64
+            counts.insert(e.caster.clone(), cur + 1u64)
+        }
+    }
+    let players = count_rows_from_map(l, counts)
+    let total = count_total(players)
+    let empty = if kind is .Dispels {
+        "No dispels recorded"
+    } else {
+        "No interrupts recorded"
+    }
+    ListsPanel {
+        picker_label: dispel_subtype_label(kind),
+        header_text: "${total} total",
+        rows: simple_rows(players, bar_color, detail),
+        empty_text: empty,
+    }
+}
+
+priv fn count_event_rows(l: LogData, filter: EncounterFilter, kind: DeathSubType) -> Vec<(str, str, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    if kind is .Deaths {
+        for d in l.filtered_deaths(filter) {
+            let cur = counts.lookup_str(d.player) ?? 0u64
+            counts.insert(d.player.clone(), cur + 1u64)
+        }
+    } else {
+        for r in l.filtered_resurrects(filter) {
+            let cur = counts.lookup_str(r.caster) ?? 0u64
+            counts.insert(r.caster.clone(), cur + 1u64)
+        }
+    }
+    count_rows_from_map(l, counts)
+}
+
+priv fn append_breakdown(mut out: str, item: str) {
+    if out.len() > 0u64 {
+        out.push(", ")
+    }
+    out.push(item)
+}
+
+priv fn build_avoidance_panel(l: LogData, filter: EncounterFilter, label: str) -> ListsPanel {
+    let (stats, _) = l.filtered_stats(filter)
+    let players: Vec<(str, str, u64, AvoidanceStats)> = []
+    let keys = stats.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i]
+        if l.combatants.contains_str(name) {
+            match stats.get_view_str(name) {
+                .Some(ps) => {
+                    let total = ps.avoidance.total()
+                    if total > 0u64 {
+                        players.push((
+                            name.clone(),
+                            l.player_class(name),
+                            total,
+                            ps.avoidance,
+                        ))
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    players.sort_by { a, b =>
+        if a.2 > b.2 {
+            .Less
+        } else if a.2 < b.2 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let total: u64 = 0
+    let ti: u64 = 0
+    while ti < players.len() {
+        total += players[ti].2
+        ti += 1
+    }
+    let max_val = if players.is_empty() {
+        1u64
+    } else {
+        players[0].2
+    }
+    let max_div = if max_val == 0u64 { 1u64 } else { max_val }
+    let bar_color = class_color("WARRIOR")
+    let rows: Vec<ListsMeterRow> = []
+    let rank: u64 = 0
+    for p in players {
+        rank += 1u64
+        let name = p.0.clone()
+        let class = p.1.clone()
+        let value = p.2
+        let av = p.3
+        let breakdown = ""
+        if av.dodges > 0u64 {
+            append_breakdown(mut breakdown, "${av.dodges} dodge")
+        }
+        if av.parries > 0u64 {
+            append_breakdown(mut breakdown, "${av.parries} parry")
+        }
+        if av.blocks > 0u64 {
+            append_breakdown(mut breakdown, "${av.blocks} block")
+        }
+        if av.missed_by > 0u64 {
+            append_breakdown(mut breakdown, "${av.missed_by} miss")
+        }
+        if av.full_resists > 0u64 {
+            append_breakdown(mut breakdown, "${av.full_resists} full resist")
+        }
+        if av.full_absorbs > 0u64 {
+            append_breakdown(mut breakdown, "${av.full_absorbs} full absorb")
+        }
+        if av.full_blocks > 0u64 {
+            append_breakdown(mut breakdown, "${av.full_blocks} full block")
+        }
+        let detail_str = "${value} (${breakdown})"
+        let percent = percent_of(value, max_div)
+        rows.push(ListsMeterRow {
+            rank: rank,
+            name: name,
+            class: class,
+            value_text: detail_str,
+            pct_text: "",
+            bar_pct: percent,
+            bar_color: bar_color,
+            name_color: class_color(class),
+            detail: .Avoidance,
+        })
+    }
+    ListsPanel {
+        picker_label: label.clone(),
+        header_text: "${total} avoided",
+        rows: rows,
+        empty_text: "No avoidance recorded",
+    }
+}
+
+priv fn build_buffs_panel(l: LogData, label: str) -> ListsPanel {
+    let players: Vec<(str, str, u64)> = []
+    let keys = l.buffs.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i]
+        if l.combatants.contains_str(name) {
+            match l.buffs.get_view_str(name) {
+                .Some(buffs) => {
+                    let count = buffs.len()
+                    if count > 0u64 {
+                        players.push((name.clone(), l.player_class(name), count))
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    let players = sort_count_rows(move players)
+    let unique: Set<str> = Set.new()
+    let buff_lists = l.buffs.values_view()
+    let j: u64 = 0
+    while j < buff_lists.len() {
+        let buffs = buff_lists[j]
+        let bkeys = buffs.keys_view()
+        let k: u64 = 0
+        while k < bkeys.len() {
+            unique.insert_str_view(bkeys[k])
+            k += 1
+        }
+        j += 1
+    }
+    let unique_count = unique.len()
+    ListsPanel {
+        picker_label: label.clone(),
+        header_text: "${unique_count} unique buffs",
+        rows: simple_rows(players, color_white(1.0), .Buffs),
+        empty_text: "No buff data recorded",
+    }
+}
+
+pub fn build_death_panel(
+    l: LogData,
+    filter: EncounterFilter,
+    kind: DeathSubType,
+) -> ListsPanel {
+    let label = death_subtype_label(kind)
+    if kind is .Deaths {
+        let players = count_event_rows(l, filter, .Deaths)
+        let total = count_total(players)
+        return ListsPanel {
+            picker_label: label,
+            header_text: "${total} deaths",
+            rows: simple_rows(players, lists_bar_death(), .Deaths),
+            empty_text: "No deaths recorded",
+        }
+    }
+    if kind is .Resurrects {
+        let players = count_event_rows(l, filter, .Resurrects)
+        let total = count_total(players)
+        return ListsPanel {
+            picker_label: label,
+            header_text: "${total} resurrects",
+            rows: simple_rows(players, lists_bar_resurrect(), .Resurrects),
+            empty_text: "No resurrections recorded",
+        }
+    }
+    if kind is .Absorbs {
+        let players: Vec<(str, str, u64)> = []
+        let keys = l.absorbs.keys_view()
+        let i: u64 = 0
+        while i < keys.len() {
+            let name = keys[i]
+            let amount = l.absorbs.lookup_str(name) ?? 0u64
+            if amount > 0u64 && l.combatants.contains_str(name) {
+                players.push((name.clone(), l.player_class(name), amount))
+            }
+            i += 1
+        }
+        let players = sort_count_rows(move players)
+        let total = count_total(players)
+        return ListsPanel {
+            picker_label: label,
+            header_text: "${format_number(total)} absorbed",
+            rows: simple_rows(players, lists_bar_absorb(), .None),
+            empty_text: "No absorbs recorded",
+        }
+    }
+    if kind is .Avoidance {
+        return build_avoidance_panel(l, filter, label)
+    }
+    build_buffs_panel(l, label)
+}
+
+priv fn utility_row_click(player: str, detail: ListsDetail) -> ViewerMessage {
+    match detail {
+        .None => ViewerMessage.Noop,
+        .Dispels => ViewerMessage.ShowDetail { player: player.clone(), kind: .Dispels },
+        .Interrupts => ViewerMessage.ShowDetail { player: player.clone(), kind: .Interrupts },
+        .Deaths => ViewerMessage.ShowDetail { player: player.clone(), kind: .Deaths },
+        .Resurrects => ViewerMessage.ShowDetail { player: player.clone(), kind: .Resurrects },
+        .Avoidance => ViewerMessage.ShowDetail { player: player.clone(), kind: .Avoidance },
+        .Buffs => ViewerMessage.ShowDetail { player: player.clone(), kind: .Buffs },
+    }
+}
+
+pub fn draw_lists_empty(mut v: ui.View<AppMsg>, key: str, msg: str) {
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        pad: ui.Insets.all(30.0),
+        justify: .Center,
+    }) { mut v =>
+        txt(mut v, "empty-panel-text", msg, 13.0, color_text_muted(), ui.FACE_REGULAR)
+    }
+}
+
+priv fn bar_frac(pct: f64) -> f32 {
+    if pct > 0.0 {
+        let p = pct
+        let c = if p < 1.0 {
+            1.0
+        } else if p > 100.0 {
+            100.0
+        } else {
+            p
+        }
+        (c / 100.0).to_f32()
+    } else {
+        0.0
+    }
+}
+
+fn draw_utility_row(
+    mut v: ui.View<AppMsg>,
+    row: ListsMeterRow,
+    bar_width: f32,
+    icons: ClassIcons,
+) {
+    let clickable = !(row.detail is .None)
+    let row_st = if clickable {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(color_white(0.06)),
+            pressed_bg: .Some(color_white(0.03)),
+            radius: 4.0,
+        })
+    } else {
+        ui.StyleId.none()
+    }
+    let idx_label = "${row.rank}."
+    let frac = bar_frac(row.bar_pct)
+    let main_w = bar_width * frac
+    let main_seg = bar_segment_color(row.bar_color, 0.45)
+    let value_color = color_srgb(220u8, 225u8, 230u8, 1.0)
+    let has_pct = !row.pct_text.is_empty()
+    v.row("meter-row", ui.Box {
+        style: row_st,
+        w: .Fill,
+        h: .Fixed { pt: 28.0 },
+        gap: 6.0,
+        align: .Center,
+    }) { mut v =>
+        if clickable {
+            v.on_click(AppMsg.Viewer(utility_row_click(row.name, row.detail)))
+        }
+        draw_class_icon(mut v, "icon", row.class, icons)
+        v.stack("meter-bar", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 28.0 },
+        }) { mut v =>
+            v.row("bar-segments", ui.Box {
+                w: .Fill,
+                h: .Fill,
+            }) { mut v =>
+                if main_w > 0.0 {
+                    let st = v.style(ui.Style {
+                        bg: .Some(main_seg),
+                        radius: 2.0,
+                    })
+                    v.rect("bar-main", ui.Box {
+                        w: .Fixed { pt: main_w },
+                        h: .Fill,
+                        style: st,
+                    })
+                }
+            }
+            v.row("bar-text", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 6.0,
+                align: .Center,
+                pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
+            }) { mut v =>
+                bar_text(mut v, "rank", idx_label, 12.0, color_text_secondary(), ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                bar_text(mut v, "name", row.name, 12.0, row.name_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                v.spacer("bar-spacer", .Fill, .Hug)
+                bar_text(mut v, "value", row.value_text, 12.0, value_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+            }
+        }
+        if has_pct {
+            let pct_st = v.style(ui.Style {
+                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right),
+                color: .Some(color_text_muted()),
+            })
+            v.text_box("pct", row.pct_text, .Fixed { pt: 50.0 }, .Hug, pct_st)
+        }
+    }
+}
+
+fn draw_utility_panel(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    panel: ListsPanel,
+    picker_open: bool,
+    picker_kind: ListsDropdown,
+    bar_width: f32,
+    icons: ClassIcons,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(color_surface()),
+        border_w: 1.0,
+        border: .Some(color_surface_border()),
+        radius: 6.0,
+        pad: ui.Insets.all(12.0),
+    })
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        min_w: 0.0,
+        gap: 8.0,
+        style: panel_st,
+    }) { mut v =>
+        v.row("panel-header", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+        }) { mut v =>
+            anchored_select_trigger(
+                mut v,
+                "utility-picker",
+                panel.picker_label,
+                200.0,
+                picker_open,
+                |rect| AppMsg.Viewer(.Lists(.AnchorDropdown(picker_kind, rect))),
+            )
+            txt(mut v, "panel-summary", panel.header_text, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+        }
+        divider(mut v, "panel-divider")
+        v.col("panel-rows", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 2.0,
+        }) { mut v =>
+            if panel.rows.is_empty() {
+                draw_lists_empty(mut v, "empty-panel", panel.empty_text)
+            } else {
+                let i: u64 = 0
+                while i < panel.rows.len() {
+                    draw_utility_row(mut v, panel.rows[i], bar_width, icons)
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_utility_tab(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
+    let vp_w = v.vp().w
+    let content_w = if vp_w > 40.0 { vp_w - 40.0 } else { 0.0 }
+    let panel_w = if content_w > 12.0 { (content_w - 12.0) / 2.0 } else { 0.0 }
+    let panel_inner = if panel_w > 24.0 { panel_w - 24.0 } else { 0.0 }
+    let bar_w = if panel_inner > 28.0 { panel_inner - 28.0 } else { 1.0 }
+    v.scroll("utility-scroll", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        min_h: 0.0,
+    }) { mut v =>
+        v.row("utility-panels", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 12.0,
+            align: .Start,
+        }) { mut v =>
+            draw_utility_panel(
+                mut v,
+                "dispel-panel",
+                vs.lists.dispel_panel,
+                vs.lists.open is .DispelType,
+                .DispelType,
+                bar_w,
+                icons,
+            )
+            draw_utility_panel(
+                mut v,
+                "death-panel",
+                vs.lists.death_panel,
+                vs.lists.open is .DeathType,
+                .DeathType,
+                bar_w,
+                icons,
+            )
+        }
+    }
+}
+
+pub fn draw_lists_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let open = vs.lists.open
+    if open is .DispelType {
+        let labels = dispel_subtype_labels()
+        let sel: Option<u64> = .Some(dispel_subtype_index(vs.lists.dispel_type))
+        anchored_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.lists.anchor,
+            200.0,
+            220.0,
+            labels,
+            sel,
+            |i| AppMsg.Viewer(.Lists(.PickDispelType(i))),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
+        )
+    } else if open is .DeathType {
+        let labels = death_subtype_labels()
+        let sel: Option<u64> = .Some(death_subtype_index(vs.lists.death_type))
+        anchored_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.lists.anchor,
+            200.0,
+            220.0,
+            labels,
+            sel,
+            |i| AppMsg.Viewer(.Lists(.PickDeathType(i))),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
+        )
+    } else if open is .DeathLogMode {
+        let labels = death_log_mode_labels()
+        let sel: Option<u64> = .Some(death_log_mode_index(vs.lists.death_log_mode))
+        anchored_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.lists.anchor,
+            180.0,
+            220.0,
+            labels,
+            sel,
+            |i| AppMsg.Viewer(.Lists(.PickDeathLogMode(i))),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
+        )
+    } else if open is .EventPlayer {
+        let sel = event_player_index(vs.lists.event_player_names, vs.lists.event_player_filter)
+        anchored_select_menu(
+            mut v,
+            "dropdown-overlay",
+            vs.lists.anchor,
+            240.0,
+            360.0,
+            vs.lists.event_player_names,
+            sel,
+            |i| AppMsg.Viewer(.Lists(.PickEventPlayer(i))),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
+        )
+    }
+}

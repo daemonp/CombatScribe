@@ -1,0 +1,1030 @@
+namespace combat_scribe
+
+@derive(Copy, Eq)
+pub enum DamageType {
+    Damage
+    DamagePersonal
+    DamageTaken
+    Mitigation
+}
+
+@derive(Copy, Eq)
+pub enum HealingType {
+    Healing
+    Effective
+    Raw
+    Overhealing
+    HealingTaken
+}
+
+pub fn damage_type_labels() -> [str; 4] {
+    let out: [str; 4] = ["Damage done", "Personal only", "Damage taken", "Mitigation"]
+    out
+}
+
+pub fn damage_type_index(t: DamageType) -> u64 {
+    match t {
+        .Damage => 0u64,
+        .DamagePersonal => 1u64,
+        .DamageTaken => 2u64,
+        .Mitigation => 3u64,
+    }
+}
+
+pub fn damage_type_at(ix: u64) -> DamageType {
+    match ix {
+        1u64 => .DamagePersonal,
+        2u64 => .DamageTaken,
+        3u64 => .Mitigation,
+        _ => .Damage,
+    }
+}
+
+pub fn damage_type_label(t: DamageType) -> str {
+    match t {
+        .Damage => "Damage done",
+        .DamagePersonal => "Personal only",
+        .DamageTaken => "Damage taken",
+        .Mitigation => "Mitigation",
+    }
+}
+
+pub fn damage_type_config_key(t: DamageType) -> str {
+    match t {
+        .Damage => "Damage",
+        .DamagePersonal => "DamagePersonal",
+        .DamageTaken => "DamageTaken",
+        .Mitigation => "Mitigation",
+    }
+}
+
+pub fn damage_type_from_config(s: str) -> DamageType {
+    match s {
+        "DamageWithPets" | "DamagePersonal" => .DamagePersonal,
+        "DamageTaken" => .DamageTaken,
+        "Mitigation" => .Mitigation,
+        _ => .Damage,
+    }
+}
+
+pub fn healing_type_labels() -> [str; 5] {
+    let out: [str; 5] = ["Healing", "Effective healing", "Raw healing", "Overhealing", "Healing taken"]
+    out
+}
+
+pub fn healing_type_index(t: HealingType) -> u64 {
+    match t {
+        .Healing => 0u64,
+        .Effective => 1u64,
+        .Raw => 2u64,
+        .Overhealing => 3u64,
+        .HealingTaken => 4u64,
+    }
+}
+
+pub fn healing_type_at(ix: u64) -> HealingType {
+    match ix {
+        1u64 => .Effective,
+        2u64 => .Raw,
+        3u64 => .Overhealing,
+        4u64 => .HealingTaken,
+        _ => .Healing,
+    }
+}
+
+pub fn healing_type_label(t: HealingType) -> str {
+    match t {
+        .Healing => "Healing",
+        .Effective => "Effective healing",
+        .Raw => "Raw healing",
+        .Overhealing => "Overhealing",
+        .HealingTaken => "Healing taken",
+    }
+}
+
+pub fn healing_type_config_key(t: HealingType) -> str {
+    match t {
+        .Healing => "Healing",
+        .Effective => "Effective",
+        .Raw => "Raw",
+        .Overhealing => "Overhealing",
+        .HealingTaken => "HealingTaken",
+    }
+}
+
+pub fn healing_type_from_config(s: str) -> HealingType {
+    match s {
+        "Effective" => .Effective,
+        "Raw" => .Raw,
+        "Overhealing" => .Overhealing,
+        "HealingTaken" => .HealingTaken,
+        _ => .Healing,
+    }
+}
+
+pub struct TipLine {
+    pub text: str
+    pub style: u8
+}
+
+pub struct MeterRow {
+    pub key: str
+    pub rank: u64
+    pub name: str
+    pub class: str
+    pub value_text: str
+    pub pct_text: str
+    pub main_pct: f64
+    pub stacked_pct: f64
+    pub bar_color: ui.Color
+    pub name_color: ui.Color
+    pub tip_lines: Vec<TipLine>
+}
+
+pub struct MeterPanel {
+    pub picker_label: str
+    pub header_text: str
+    pub rows: Vec<MeterRow>
+    pub empty_text: str
+    pub stacked_names: bool
+}
+
+pub struct MeterContext {
+    pub stats: Map<str, PlayerStats>
+    pub duration: f64
+}
+
+pub struct HealingPlayer {
+    name: str
+    class: str
+    effective: u64
+    overheal: u64
+}
+
+pub struct MitigationPlayer {
+    name: str
+    class: str
+    summary: MitigationSummary
+}
+
+pub fn build_meter_context(l: LogData, filter: EncounterFilter) -> MeterContext {
+    let (stats, duration) = l.filtered_stats(filter)
+    MeterContext {
+        stats: stats,
+        duration: duration,
+    }
+}
+
+pub fn per_second(value: u64, duration: f64) -> f64 {
+    if duration > 0.0 {
+        value.to_f64() / duration
+    } else {
+        0.0
+    }
+}
+
+pub fn percent_of(value: u64, total: u64) -> f64 {
+    if total > 0 {
+        (value.to_f64() / total.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+}
+
+pub fn adaptive_scale(max_primary: u64, max_combined: u64) -> f64 {
+    if max_primary == 0 {
+        return if max_combined > 0 {
+            max_combined.to_f64() / 0.75
+        } else {
+            1.0
+        }
+    }
+    let default_scale = max_primary.to_f64() / 0.75
+    if max_combined > 0 {
+        std.f64.max(default_scale, max_combined.to_f64())
+    } else {
+        default_scale
+    }
+}
+
+pub fn scaled_percent(value: u64, scale: f64) -> f64 {
+    if scale <= 0.0 {
+        return 0.0
+    }
+    let p = value.to_f64() / scale * 100.0
+    if p < 0.0 {
+        0.0
+    } else if p > 100.0 {
+        100.0
+    } else {
+        p
+    }
+}
+
+pub fn checked_div_opt(a: u64, b: u64) -> Option<u64> {
+    if b == 0 {
+        .None
+    } else {
+        .Some(a / b)
+    }
+}
+
+pub fn single_encounter_name(enc: Encounter, index: u64) -> str {
+    match enc.name {
+        .Some(boss_name) => {
+            let result = if enc.is_kill { "Kill" } else { "Wipe" }
+            let attempt = match enc.attempt {
+                .Some(a) => {
+                    let s = " "
+                    s.push_u64(a)
+                    s
+                }
+                .None => "",
+            }
+            let dur = ui_format_duration(enc.duration)
+            return "${boss_name} - ${result}${attempt} - ${dur}"
+        }
+        .None => {
+            let dur = ui_format_duration(enc.duration)
+            let num = index + 1
+            return "Encounter ${num} - ${dur}"
+        }
+    }
+}
+
+pub fn build_encounter_names(data: LogData) -> Vec<str> {
+    let names: Vec<str> = []
+    let total_duration = match data.end_time {
+        .Some(e) => match data.start_time {
+            .Some(s) => e - s,
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+    names.push("All Combat (${ui_format_duration(total_duration)})")
+    let kill_count: u64 = 0
+    let kill_duration: f64 = 0.0
+    let wipe_count: u64 = 0
+    let wipe_duration: f64 = 0.0
+    let trash_count: u64 = 0
+    let trash_duration: f64 = 0.0
+    for enc in data.encounters {
+        if enc.is_boss {
+            if enc.is_kill {
+                kill_count += 1
+                kill_duration += enc.duration
+            } else {
+                wipe_count += 1
+                wipe_duration += enc.duration
+            }
+        } else {
+            trash_count += 1
+            trash_duration += enc.duration
+        }
+    }
+    if kill_count > 0 {
+        names.push("All Kills (${kill_count}) - ${ui_format_duration(kill_duration)}")
+    }
+    if wipe_count > 0 {
+        names.push("All Wipes (${wipe_count}) - ${ui_format_duration(wipe_duration)}")
+    }
+    if trash_count > 0 {
+        names.push("All Trash (${trash_count}) - ${ui_format_duration(trash_duration)}")
+    }
+    if kill_count > 0 || wipe_count > 0 {
+        names.push(encounter_separator())
+    }
+    let i: u64 = 0
+    while i < data.encounters.len() {
+        let enc = data.encounters[i]
+        if enc.is_boss {
+            names.push(single_encounter_name(enc, i))
+        }
+        i += 1
+    }
+    names
+}
+
+pub fn parse_encounter_filter(name: str, data: LogData) -> EncounterFilter {
+    if name == encounter_separator() {
+        return .All
+    }
+    if name.starts_with("All Combat") {
+        return .All
+    }
+    if name.starts_with("All Kills") {
+        return .AllKills
+    }
+    if name.starts_with("All Wipes") {
+        return .AllWipes
+    }
+    if name.starts_with("All Trash") {
+        return .AllTrash
+    }
+    let i: u64 = 0
+    while i < data.encounters.len() {
+        let enc = data.encounters[i]
+        let enc_name = single_encounter_name(enc, i)
+        if enc_name == name {
+            return .Single(i)
+        }
+        i += 1
+    }
+    .All
+}
+
+struct AggregateStats {
+    hits: u64
+    crits: u64
+    crit_amount: u64
+    noncrit_amount: u64
+}
+
+fn aggregate_stats(abilities: Map<str, AbilityStats>) -> AggregateStats {
+    let hits: u64 = 0
+    let crits: u64 = 0
+    let crit_amount: u64 = 0
+    let amount: u64 = 0
+    for ab in abilities.values_view() {
+        hits += ab.hits
+        crits += ab.crits
+        crit_amount += ab.crit_total
+        amount += ab.total
+    }
+    AggregateStats {
+        hits: hits,
+        crits: crits,
+        crit_amount: crit_amount,
+        noncrit_amount: std.u64.saturating_sub(amount, crit_amount),
+    }
+}
+
+fn agg_crit_pct(a: AggregateStats) -> f64 {
+    if a.hits > 0 {
+        a.crits.to_f64() / a.hits.to_f64() * 100.0
+    } else {
+        0.0
+    }
+}
+
+fn agg_avg_hit(a: AggregateStats) -> Option<u64> {
+    let normal_hits = std.u64.saturating_sub(a.hits, a.crits)
+    checked_div_opt(a.noncrit_amount, normal_hits)
+}
+
+fn agg_avg_crit(a: AggregateStats) -> Option<u64> {
+    checked_div_opt(a.crit_amount, a.crits)
+}
+
+fn avg_text(opt: Option<u64>) -> str {
+    match opt {
+        .Some(v) => format_number(v),
+        .None => "-",
+    }
+}
+
+fn push_tip(mut lines: Vec<TipLine>, text: str, style: u8) {
+    lines.push(TipLine { text: text.clone(), style: style })
+}
+
+fn push_name_divider(mut lines: Vec<TipLine>, name: str) {
+    lines.push(TipLine { text: name.clone(), style: 0u8 })
+    lines.push(TipLine { text: "", style: 3u8 })
+}
+
+fn build_damage_tooltip_lines(name: str, ps: PlayerStats, value: u64, duration: f64) -> Vec<TipLine> {
+    let lines: Vec<TipLine> = []
+    push_name_divider(mut lines, name)
+    let agg = aggregate_stats(ps.abilities)
+    let pps = per_second(value, duration)
+    let total_text = "${format_number(value)} total - ${format_number_f64(pps)}/s"
+    push_tip(mut lines, total_text, 1u8)
+    let pct = format_fixed1(agg_crit_pct(agg))
+    let hits_text = "${agg.hits} hits | ${agg.crits} crits (${pct}%)"
+    push_tip(mut lines, hits_text, 2u8)
+    let avg_hit = avg_text(agg_avg_hit(agg))
+    let avg_crit = avg_text(agg_avg_crit(agg))
+    let avg_text_line = "Avg Hit: ${avg_hit} | Avg Crit: ${avg_crit}"
+    push_tip(mut lines, avg_text_line, 2u8)
+    lines
+}
+
+fn build_damage_taken_tooltip_lines(name: str, ps: PlayerStats, duration: f64) -> Vec<TipLine> {
+    let lines: Vec<TipLine> = []
+    push_name_divider(mut lines, name)
+    let total = ps.damage_taken
+    let dtps = per_second(total, duration)
+    let total_hits: u64 = 0
+    let total_crits: u64 = 0
+    for source_abilities in ps.damage_taken_breakdown.values_view() {
+        for ab in source_abilities.values_view() {
+            total_hits += ab.hits
+            total_crits += ab.crits
+        }
+    }
+    let crit_pct = if total_hits > 0 {
+        total_crits.to_f64() / total_hits.to_f64() * 100.0
+    } else {
+        0.0
+    }
+    let total_text = "${format_number(total)} total taken - ${format_number_f64(dtps)}/s"
+    push_tip(mut lines, total_text, 1u8)
+    let pct = format_fixed1(crit_pct)
+    let hits_text = "${total_hits} hits | ${total_crits} crits (${pct}%)"
+    push_tip(mut lines, hits_text, 2u8)
+    lines
+}
+
+fn build_healing_tooltip_lines(name: str, ps: PlayerStats, duration: f64) -> Vec<TipLine> {
+    let lines: Vec<TipLine> = []
+    push_name_divider(mut lines, name)
+    let agg = aggregate_stats(ps.healing_abilities)
+    let eff = ps.effective_healing
+    let oh = ps.overhealing
+    let eff_ps = per_second(eff, duration)
+    let oh_pct = if eff + oh > 0 {
+        oh.to_f64() / (eff + oh).to_f64() * 100.0
+    } else {
+        0.0
+    }
+    let eff_text = "${format_number(eff)} effective - ${format_number_f64(eff_ps)}/s"
+    push_tip(mut lines, eff_text, 1u8)
+    let oh_text = "${format_number(oh)} overheal (${format_pct1(oh_pct)})"
+    push_tip(mut lines, oh_text, 2u8)
+    let crit_pct = format_fixed1(agg_crit_pct(agg))
+    let hits_text = "${agg.hits} hits | ${agg.crits} crits (${crit_pct}%)"
+    push_tip(mut lines, hits_text, 2u8)
+    let eff_crit_total: u64 = 0
+    let eff_noncrit_total: u64 = 0
+    let total_crits: u64 = 0
+    let total_normals: u64 = 0
+    for ab in ps.healing_abilities.values_view() {
+        let normal_hits = std.u64.saturating_sub(ab.hits, ab.crits)
+        let crit_share: u64 = if ab.hits > 0 && ab.crits > 0 {
+            let denom = std.f64.max(ab.total.to_f64(), 1.0)
+            (ab.effective.to_f64() * ab.crit_total.to_f64() / denom).to_u64()
+        } else {
+            0
+        }
+        let noncrit_amount = std.u64.saturating_sub(ab.effective, crit_share)
+        let crit_amount = std.u64.saturating_sub(ab.effective, noncrit_amount)
+        eff_crit_total += crit_amount
+        eff_noncrit_total += noncrit_amount
+        total_crits += ab.crits
+        total_normals += normal_hits
+    }
+    let avg_hit = avg_text(checked_div_opt(eff_noncrit_total, total_normals))
+    let avg_crit = avg_text(checked_div_opt(eff_crit_total, total_crits))
+    let avg_text_line = "Avg Hit: ${avg_hit} | Avg Crit: ${avg_crit}"
+    push_tip(mut lines, avg_text_line, 2u8)
+    lines
+}
+
+fn build_healing_taken_tooltip_lines(name: str, ps: PlayerStats, duration: f64) -> Vec<TipLine> {
+    let lines: Vec<TipLine> = []
+    push_name_divider(mut lines, name)
+    let eff = ps.effective_healing_taken
+    let oh = ps.overhealing_taken
+    let raw = ps.healing_taken
+    let eff_ps = per_second(eff, duration)
+    let oh_pct = if eff + oh > 0 {
+        oh.to_f64() / (eff + oh).to_f64() * 100.0
+    } else {
+        0.0
+    }
+    let total_hits: u64 = 0
+    let total_crits: u64 = 0
+    let healer_totals: Vec<(str, u64)> = []
+    for healer in ps.healing_taken_breakdown.keys_view() {
+        let healer_eff: u64 = 0
+        match ps.healing_taken_breakdown.get_view_str(healer) {
+            .Some(spells) => {
+                for ab in spells.values_view() {
+                    total_hits += ab.hits
+                    total_crits += ab.crits
+                    healer_eff += ab.effective
+                }
+            }
+            .None => {}
+        }
+        if healer_eff > 0 {
+            healer_totals.push((healer.clone(), healer_eff))
+        }
+    }
+    let crit_pct = if total_hits > 0 {
+        total_crits.to_f64() / total_hits.to_f64() * 100.0
+    } else {
+        0.0
+    }
+    healer_totals.sort_by { a, b =>
+        if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let eff_text = "${format_number(eff)} effective taken - ${format_number_f64(eff_ps)}/s"
+    push_tip(mut lines, eff_text, 1u8)
+    let oh_text = "${format_number(oh)} overheal (${format_pct1(oh_pct)})"
+    push_tip(mut lines, oh_text, 2u8)
+    let raw_text = "${format_number(raw)} raw taken"
+    push_tip(mut lines, raw_text, 2u8)
+    let crit_pct_text = format_fixed1(crit_pct)
+    let hits_text = "${total_hits} hits | ${total_crits} crits (${crit_pct_text}%)"
+    push_tip(mut lines, hits_text, 2u8)
+    if !healer_totals.is_empty() {
+        let top = ""
+        let n = healer_totals.len()
+        let take = if n < 3 { n } else { 3 }
+        let i: u64 = 0
+        while i < take {
+            if i > 0 {
+                top.push(", ")
+            }
+            let pct = format_pct1(percent_of(healer_totals[i].1, eff))
+            top.push("${healer_totals[i].0} (${pct})")
+            i += 1
+        }
+        let top_line = "Top: ${top}"
+        push_tip(mut lines, top_line, 2u8)
+    }
+    lines
+}
+
+fn build_mitigation_tooltip_lines(name: str, ps: PlayerStats, duration: f64) -> Vec<TipLine> {
+    let lines: Vec<TipLine> = []
+    push_name_divider(mut lines, name)
+    let summary = ps.mitigation_summary()
+    let dtps = per_second(summary.damage_taken, duration)
+    let base = "Incoming: ${format_number(summary.total_incoming)} | Mitigated: ${format_number(summary.total_mitigated)} (${format_pct1(summary.mitigation_pct)}) | Taken: ${format_number(summary.damage_taken)} (${format_number_f64(dtps)}/s)"
+    push_tip(mut lines, base, 1u8)
+    let parts = ""
+    if summary.armor_mitigated > 0 {
+        parts.push("Armor/DR: ${format_number(summary.armor_mitigated)}")
+    }
+    if summary.blocked > 0 {
+        if parts.len() > 0 {
+            parts.push(" | ")
+        }
+        parts.push("Block: ${format_number(summary.blocked)}")
+    }
+    if summary.absorbed > 0 {
+        if parts.len() > 0 {
+            parts.push(" | ")
+        }
+        parts.push("Absorb: ${format_number(summary.absorbed)}")
+    }
+    if summary.resisted > 0 {
+        if parts.len() > 0 {
+            parts.push(" | ")
+        }
+        parts.push("Resist: ${format_number(summary.resisted)}")
+    }
+    if parts.len() > 0 {
+        push_tip(mut lines, parts, 2u8)
+    }
+    let dodge_pct: f64 = 0.0
+    let parry_pct: f64 = 0.0
+    let miss_pct: f64 = 0.0
+    if summary.total_swings > 0 {
+        let total = summary.total_swings.to_f64()
+        dodge_pct = summary.dodges.to_f64() / total * 100.0
+        parry_pct = summary.parries.to_f64() / total * 100.0
+        miss_pct = summary.misses.to_f64() / total * 100.0
+    }
+    let dot = "\u{00B7}"
+    let avoid = "Avoid: ${format_pct1(summary.avoidance_pct)} (Dodge ${format_pct1(dodge_pct)} ${dot} Parry ${format_pct1(parry_pct)} ${dot} Miss ${format_pct1(miss_pct)})"
+    push_tip(mut lines, avoid, 2u8)
+    let block_line = "Block: ${format_pct1(summary.block_pct)} | Crit: ${format_pct1(summary.crit_pct)} | Crush: ${format_pct1(summary.crush_pct)}"
+    push_tip(mut lines, block_line, 2u8)
+    lines
+}
+
+pub fn build_damage_panel(ctx: MeterContext, l: LogData, dtype: DamageType) -> MeterPanel {
+    if dtype is .Mitigation {
+        return build_mitigation_panel(ctx, l)
+    }
+    let players: Vec<(str, str, u64)> = []
+    let names = ctx.stats.keys_view()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i]
+        if l.combatants.contains_str(name) {
+            match ctx.stats.get_view_str(name) {
+                .Some(ps) => {
+                    let value: u64 = match dtype {
+                        .Damage => ps.damage,
+                        .DamagePersonal => std.u64.saturating_sub(ps.damage, ps.pet_damage),
+                        .DamageTaken => ps.damage_taken,
+                        .Mitigation => 0,
+                    }
+                    if value != 0 {
+                        players.push((name.clone(), l.player_class(name), value))
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    players.sort_by { a, b =>
+        if a.2 > b.2 {
+            .Less
+        } else if a.2 < b.2 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let total: u64 = 0
+    for p in players {
+        total += p.2
+    }
+    let max_v: u64 = if players.is_empty() { 0 } else { players[0].2 }
+    let scale = adaptive_scale(max_v, 0)
+    let total_ps = per_second(total, ctx.duration)
+    let header = "${format_number(total)} (${format_number_f64(total_ps)}/s)"
+    let rows: Vec<MeterRow> = []
+    let rank: u64 = 0
+    for p in players {
+        rank += 1
+        let name = p.0
+        let class = p.1
+        let value = p.2
+        let pps = per_second(value, ctx.duration)
+        let percent = percent_of(value, total)
+        let bar_pct = scaled_percent(value, scale)
+        let value_text = "${format_number(value)} - ${format_number_f64(pps)}/s"
+        let pct_text = format_pct1(percent)
+        let tip_lines: Vec<TipLine> = match ctx.stats.get_view_str(name) {
+            .Some(ps) => {
+                if dtype is .DamageTaken {
+                    build_damage_taken_tooltip_lines(name, ps, ctx.duration)
+                } else {
+                    build_damage_tooltip_lines(name, ps, value, ctx.duration)
+                }
+            }
+            .None => []
+        }
+        let class_color = class_color(class)
+        let key = "dmg-tip-${name}"
+        rows.push(MeterRow {
+            key: key,
+            rank: rank,
+            name: name.clone(),
+            class: class.clone(),
+            value_text: value_text,
+            pct_text: pct_text,
+            main_pct: bar_pct,
+            stacked_pct: 0.0,
+            bar_color: class_color,
+            name_color: class_color,
+            tip_lines: tip_lines,
+        })
+    }
+    MeterPanel {
+        picker_label: damage_type_label(dtype),
+        header_text: header,
+        rows: rows,
+        empty_text: "",
+        stacked_names: false,
+    }
+}
+
+fn build_mitigation_panel(ctx: MeterContext, l: LogData) -> MeterPanel {
+    let players: Vec<MitigationPlayer> = []
+    let names = ctx.stats.keys_view()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i]
+        if l.combatants.contains_str(name) {
+            match ctx.stats.get_view_str(name) {
+                .Some(ps) => {
+                    let summary = ps.mitigation_summary()
+                    if summary.total_incoming != 0 || summary.total_swings != 0 {
+                        players.push(MitigationPlayer {
+                            name: name.clone(),
+                            class: l.player_class(name),
+                            summary: summary,
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    players.sort_by { a, b =>
+        if a.summary.total_incoming > b.summary.total_incoming {
+            .Less
+        } else if a.summary.total_incoming < b.summary.total_incoming {
+            .Greater
+        } else if a.summary.total_swings > b.summary.total_swings {
+            .Less
+        } else if a.summary.total_swings < b.summary.total_swings {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let total_mit: u64 = 0
+    let total_incoming: u64 = 0
+    let total_avoided: u64 = 0
+    for p in players {
+        total_mit += p.summary.total_mitigated
+        total_incoming += p.summary.total_incoming
+        total_avoided += p.summary.avoided
+    }
+    let overall_mit_pct = if total_incoming > 0 {
+        total_mit.to_f64() / total_incoming.to_f64() * 100.0
+    } else {
+        0.0
+    }
+    let max_incoming: u64 = if players.is_empty() { 0 } else { players[0].summary.total_incoming }
+    let scale = adaptive_scale(max_incoming, max_incoming)
+    let dot = "\u{00B7}"
+    let header = "${format_number(total_mit)} mitigated (${format_pct1(overall_mit_pct)}) ${dot} ${format_number(total_avoided)} avoided"
+    let rows: Vec<MeterRow> = []
+    let rank: u64 = 0
+    for p in players {
+        rank += 1
+        let summary = p.summary
+        let main_pct = scaled_percent(summary.total_mitigated, scale)
+        let stacked_pct = scaled_percent(summary.damage_taken, scale)
+        let value_text = if summary.total_mitigated > 0 {
+            let mit_pct = format_pct1(summary.mitigation_pct)
+            let av_pct = format_pct1(summary.avoidance_pct)
+            "${format_number(summary.total_mitigated)} mit (${mit_pct}) ${dot} ${av_pct} avoid"
+        } else {
+            let av_pct = format_pct1(summary.avoidance_pct)
+            "${format_number(summary.avoided)} avoided (${av_pct}) ${dot} ${format_number(summary.damage_taken)} taken"
+        }
+        let pct_text = format_pct1(summary.mitigation_pct)
+        let tip_lines: Vec<TipLine> = match ctx.stats.get_view_str(p.name) {
+            .Some(ps) => build_mitigation_tooltip_lines(p.name, ps, ctx.duration),
+            .None => []
+        }
+        let cc = class_color(p.class)
+        let key = "mit-tip-${p.name}"
+        rows.push(MeterRow {
+            key: key,
+            rank: rank,
+            name: p.name.clone(),
+            class: p.class.clone(),
+            value_text: value_text,
+            pct_text: pct_text,
+            main_pct: main_pct,
+            stacked_pct: stacked_pct,
+            bar_color: cc,
+            name_color: cc,
+            tip_lines: tip_lines,
+        })
+    }
+    MeterPanel {
+        picker_label: "Mitigation",
+        header_text: header,
+        rows: rows,
+        empty_text: "No mitigation data recorded",
+        stacked_names: false,
+    }
+}
+
+fn build_stacked_healing_panel(
+    ctx: MeterContext,
+    l: LogData,
+    htype: HealingType,
+    mode_taken: bool,
+) -> MeterPanel {
+    let players: Vec<HealingPlayer> = []
+    let names = ctx.stats.keys_view()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i]
+        if l.combatants.contains_str(name) {
+            match ctx.stats.get_view_str(name) {
+                .Some(ps) => {
+                    let effective = if mode_taken { ps.effective_healing_taken } else { ps.effective_healing }
+                    let overheal = if mode_taken { ps.overhealing_taken } else { ps.overhealing }
+                    if effective != 0 || overheal != 0 {
+                        players.push(HealingPlayer {
+                            name: name.clone(),
+                            class: l.player_class(name),
+                            effective: effective,
+                            overheal: overheal,
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    players.sort_by { a, b =>
+        if a.effective > b.effective {
+            .Less
+        } else if a.effective < b.effective {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let total_effective: u64 = 0
+    let total_overheal: u64 = 0
+    for p in players {
+        total_effective += p.effective
+        total_overheal += p.overheal
+    }
+    let max_effective: u64 = if players.is_empty() { 0 } else { players[0].effective }
+    let max_combined: u64 = 0
+    for p in players {
+        let c = p.effective + p.overheal
+        if c > max_combined {
+            max_combined = c
+        }
+    }
+    let scale = adaptive_scale(max_effective, max_combined)
+    let total_eff_ps = per_second(total_effective, ctx.duration)
+    let oh_pct = if total_effective + total_overheal > 0 {
+        total_overheal.to_f64() / (total_effective + total_overheal).to_f64() * 100.0
+    } else {
+        0.0
+    }
+    let header = "${format_number(total_effective)} eff (${format_number(total_overheal)} overheal, ${format_pct1(oh_pct)}) - ${format_number_f64(total_eff_ps)}/s"
+    let rows: Vec<MeterRow> = []
+    let rank: u64 = 0
+    for p in players {
+        rank += 1
+        let main_pct = scaled_percent(p.effective, scale)
+        let stacked_pct = scaled_percent(p.overheal, scale)
+        let player_oh_pct = if p.effective + p.overheal > 0 {
+            p.overheal.to_f64() / (p.effective + p.overheal).to_f64() * 100.0
+        } else {
+            0.0
+        }
+        let eff_ps = per_second(p.effective, ctx.duration)
+        let value_text = "${format_number(p.effective)} eff (${format_pct1(player_oh_pct)} oh) - ${format_number_f64(eff_ps)}/s"
+        let tip_lines: Vec<TipLine> = match ctx.stats.get_view_str(p.name) {
+            .Some(ps) => {
+                if mode_taken {
+                    build_healing_taken_tooltip_lines(p.name, ps, ctx.duration)
+                } else {
+                    build_healing_tooltip_lines(p.name, ps, ctx.duration)
+                }
+            }
+            .None => []
+        }
+        let cc = class_color(p.class)
+        let key = if mode_taken {
+            "heal-taken-tip-${p.name}"
+        } else {
+            "heal-tip-${p.name}"
+        }
+        rows.push(MeterRow {
+            key: key,
+            rank: rank,
+            name: p.name.clone(),
+            class: p.class.clone(),
+            value_text: value_text,
+            pct_text: "",
+            main_pct: main_pct,
+            stacked_pct: stacked_pct,
+            bar_color: cc,
+            name_color: cc,
+            tip_lines: tip_lines,
+        })
+    }
+    let empty = if mode_taken {
+        "No healing taken recorded"
+    } else {
+        "No healing recorded"
+    }
+    MeterPanel {
+        picker_label: healing_type_label(htype),
+        header_text: header,
+        rows: rows,
+        empty_text: empty,
+        stacked_names: false,
+    }
+}
+
+fn build_simple_healing_panel(ctx: MeterContext, l: LogData, htype: HealingType) -> MeterPanel {
+    let players: Vec<(str, str, u64)> = []
+    let names = ctx.stats.keys_view()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i]
+        if l.combatants.contains_str(name) {
+            match ctx.stats.get_view_str(name) {
+                .Some(ps) => {
+                    let value: u64 = match htype {
+                        .Healing | .Effective => ps.effective_healing,
+                        .Raw => ps.healing,
+                        .Overhealing => ps.overhealing,
+                        .HealingTaken => ps.effective_healing_taken,
+                    }
+                    if value != 0 {
+                        players.push((name.clone(), l.player_class(name), value))
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    players.sort_by { a, b =>
+        if a.2 > b.2 {
+            .Less
+        } else if a.2 < b.2 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let total: u64 = 0
+    for p in players {
+        total += p.2
+    }
+    let max_v: u64 = if players.is_empty() { 0 } else { players[0].2 }
+    let scale = adaptive_scale(max_v, 0)
+    let total_ps = per_second(total, ctx.duration)
+    let header = "${format_number(total)} (${format_number_f64(total_ps)}/s)"
+    let rows: Vec<MeterRow> = []
+    let rank: u64 = 0
+    for p in players {
+        rank += 1
+        let name = p.0
+        let class = p.1
+        let value = p.2
+        let pps = per_second(value, ctx.duration)
+        let percent = percent_of(value, total)
+        let bar_pct = scaled_percent(value, scale)
+        let value_text = "${format_number(value)} - ${format_number_f64(pps)}/s"
+        let pct_text = format_pct1(percent)
+        let tip_lines: Vec<TipLine> = match ctx.stats.get_view_str(name) {
+            .Some(ps) => {
+                if htype is .HealingTaken {
+                    build_healing_taken_tooltip_lines(name, ps, ctx.duration)
+                } else {
+                    build_healing_tooltip_lines(name, ps, ctx.duration)
+                }
+            }
+            .None => []
+        }
+        let cc = class_color(class)
+        let key = if htype is .HealingTaken {
+            "heal-taken-tip-${name}"
+        } else {
+            "heal-tip-${name}"
+        }
+        rows.push(MeterRow {
+            key: key,
+            rank: rank,
+            name: name.clone(),
+            class: class.clone(),
+            value_text: value_text,
+            pct_text: pct_text,
+            main_pct: bar_pct,
+            stacked_pct: 0.0,
+            bar_color: cc,
+            name_color: cc,
+            tip_lines: tip_lines,
+        })
+    }
+    MeterPanel {
+        picker_label: healing_type_label(htype),
+        header_text: header,
+        rows: rows,
+        empty_text: "No healing recorded",
+        stacked_names: false,
+    }
+}
+
+pub fn build_healing_panel(ctx: MeterContext, l: LogData, htype: HealingType) -> MeterPanel {
+    match htype {
+        .Healing => build_stacked_healing_panel(ctx, l, htype, false),
+        .HealingTaken => build_stacked_healing_panel(ctx, l, htype, true),
+        _ => build_simple_healing_panel(ctx, l, htype),
+    }
+}

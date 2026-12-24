@@ -1,0 +1,1092 @@
+namespace combat_scribe
+
+pub const CHART_LEFT_MARGIN: f32 = 80.0
+pub const CHART_RIGHT_MARGIN: f32 = 30.0
+pub const TIMELINE_CHART_HEIGHT: f32 = 220.0
+pub const ALIVE_CHART_HEIGHT: f32 = 40.0
+pub const DISPEL_LANE_HEIGHT: f32 = 18.0
+pub const AURA_HEADER_HEIGHT: f32 = 16.0
+pub const AURA_LANE_HEIGHT: f32 = 18.0
+pub const CHART_PRIMITIVE_BUDGET: u64 = 4000u64
+
+@derive(Copy)
+pub struct ChartPoint {
+    pub x: f32
+    pub y: f32
+}
+
+pub struct TimelineSeries {
+    pub kind: TimelineSeriesKind
+    pub color: ui.Color
+    pub values: Vec<f32>
+}
+
+pub struct ChartMarker {
+    pub offset: f32
+    pub color: ui.Color
+}
+
+pub struct DispelLane {
+    pub caster: str
+    pub color: ui.Color
+    pub marks: Vec<f64>
+}
+
+pub struct AuraLaneGroup {
+    pub aura_name: str
+    pub color: ui.Color
+    pub players: Vec<str>
+}
+
+pub struct WaterfallLane {
+    pub label: str
+    pub bars: Vec<(f32, f32)>
+    pub ticks: Vec<f32>
+    pub count: Option<u64>
+    pub color: Option<ui.Color>
+}
+
+pub struct WaterfallGroup {
+    pub label: str
+    pub color: ui.Color
+    pub tick_r: f32
+    pub lanes: Vec<WaterfallLane>
+}
+
+pub struct SeriesGeometry {
+    pub reduced: bool
+    pub xs: Vec<f32>
+    pub ys: Vec<f32>
+    pub col_peaks: Vec<f32>
+}
+
+pub fn chart_plot_w(w: f32) -> f32 {
+    std.f32.max(w - CHART_LEFT_MARGIN - CHART_RIGHT_MARGIN, 1.0)
+}
+
+pub fn chart_plot_span(w: f32) -> (f32, f32) {
+    (CHART_LEFT_MARGIN, CHART_LEFT_MARGIN + chart_plot_w(w))
+}
+
+pub fn chart_in_plot(w: f32, x: f32) -> bool {
+    let (a, b) = chart_plot_span(w)
+    x >= a && x <= b
+}
+
+pub fn chart_x_at(w: f32, lo: f32, span: f32, t: f32) -> f32 {
+    CHART_LEFT_MARGIN + ((t - lo) / span) * chart_plot_w(w)
+}
+
+pub fn chart_second_at(px: f32, w: f32, lo: f64, span: f64) -> f64 {
+    let frac = (px - CHART_LEFT_MARGIN) / chart_plot_w(w)
+    let clamped = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    lo + clamped.to_f64() * span
+}
+
+pub fn chart_view_range(zoom: Option<(f64, f64)>, full: f64) -> (f64, f64) {
+    let (lo, hi): (f64, f64) = match zoom {
+        .Some(z) => z,
+        .None => (0.0f64, full),
+    }
+    (lo, std.f64.max(hi - lo, 0.001f64))
+}
+
+pub fn chart_clip_x(pts: Vec<ChartPoint>, a: f32, b: f32) -> Vec<ChartPoint> {
+    let out: Vec<ChartPoint> = []
+    let i: u64 = 0
+    while i < pts.len() {
+        let p = pts[i]
+        if p.x >= a && p.x <= b {
+            out.push(p)
+        }
+        if i + 1u64 < pts.len() {
+            let q = pts[i + 1u64]
+            if p.x < a && a < q.x {
+                let y = p.y + (q.y - p.y) * (a - p.x) / (q.x - p.x)
+                out.push(ChartPoint { x: a, y: y })
+            }
+            if p.x < b && b < q.x {
+                let y = p.y + (q.y - p.y) * (b - p.x) / (q.x - p.x)
+                out.push(ChartPoint { x: b, y: y })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn timeline_shared_max(td: TimelineData) -> u64 {
+    let m = std.num.max(std.num.max(td.max_dps, td.max_dtps), std.num.max(td.max_hps, td.max_boss_hps))
+    if m < 1u64 { 1u64 } else { m }
+}
+
+pub fn timeline_series(td: TimelineData, vis: TimelineVisibility, shared_y: bool) -> Vec<TimelineSeries> {
+    let shared_max = timeline_shared_max(td)
+    let out: Vec<TimelineSeries> = []
+    let buckets_len = td.buckets.len()
+    if vis.show_dps {
+        let den = if shared_y { shared_max.to_f32() } else { std.f32.max(td.max_dps.to_f32(), 1.0) }
+        let vals: Vec<f32> = []
+        let i: u64 = 0
+        while i < buckets_len {
+            vals.push(td.buckets[i].damage.to_f32() / den)
+            i += 1u64
+        }
+        out.push(TimelineSeries { kind: .Dps, color: color_timeline_dps(), values: vals })
+    }
+    if vis.show_boss_heals {
+        let den = if shared_y { shared_max.to_f32() } else { std.f32.max(td.max_boss_hps.to_f32(), 1.0) }
+        let vals: Vec<f32> = []
+        let i: u64 = 0
+        while i < buckets_len {
+            vals.push(td.buckets[i].boss_healing.to_f32() / den)
+            i += 1u64
+        }
+        out.push(TimelineSeries { kind: .BossHeal, color: color_timeline_boss_heal(), values: vals })
+    }
+    if vis.show_hps {
+        let den = if shared_y { shared_max.to_f32() } else { std.f32.max(td.max_hps.to_f32(), 1.0) }
+        let vals: Vec<f32> = []
+        let i: u64 = 0
+        while i < buckets_len {
+            vals.push(td.buckets[i].healing.to_f32() / den)
+            i += 1u64
+        }
+        out.push(TimelineSeries { kind: .Hps, color: color_timeline_hps(), values: vals })
+    }
+    if vis.show_dtps {
+        let den = if shared_y { shared_max.to_f32() } else { std.f32.max(td.max_dtps.to_f32(), 1.0) }
+        let vals: Vec<f32> = []
+        let i: u64 = 0
+        while i < buckets_len {
+            vals.push(td.buckets[i].damage_taken.to_f32() / den)
+            i += 1u64
+        }
+        out.push(TimelineSeries { kind: .Dtps, color: color_timeline_dtps(), values: vals })
+    }
+    out
+}
+
+pub fn timeline_series_count(vis: TimelineVisibility, include_alive: bool) -> u64 {
+    let count: u64 = 0u64
+    if vis.show_dps { count += 1u64 }
+    if vis.show_boss_heals { count += 1u64 }
+    if vis.show_hps { count += 1u64 }
+    if vis.show_dtps { count += 1u64 }
+    if include_alive && vis.show_alive { count += 1u64 }
+    count
+}
+
+pub fn timeline_y_max_display(td: TimelineData, vis: TimelineVisibility, shared_y: bool) -> u64 {
+    if shared_y {
+        return timeline_shared_max(td)
+    }
+    let best: u64 = 0u64
+    if vis.show_dps { best = std.num.max(best, td.max_dps) }
+    if vis.show_dtps { best = std.num.max(best, td.max_dtps) }
+    if vis.show_hps { best = std.num.max(best, td.max_hps) }
+    if vis.show_boss_heals { best = std.num.max(best, td.max_boss_hps) }
+    if best < 1u64 { 1u64 } else { best }
+}
+
+pub fn timeline_y_label_texts(td: TimelineData, vis: TimelineVisibility, shared_y: bool) -> Vec<str> {
+    let y_max = timeline_y_max_display(td, vis, shared_y)
+    let out: Vec<str> = []
+    out.push(format_number(y_max))
+    out.push(format_number(y_max / 2u64))
+    out.push("0")
+    out
+}
+
+pub fn timeline_markers(td: TimelineData, vis: TimelineVisibility) -> Vec<ChartMarker> {
+    let out: Vec<ChartMarker> = []
+    let i: u64 = 0
+    while i < td.events.len() {
+        let e = td.events[i]
+        let color: Option<ui.Color> = match e.kind {
+            .Death => if vis.show_deaths { .Some(color_timeline_death()) } else { .None },
+            .Resurrect => if vis.show_deaths { .Some(color_timeline_resurrect()) } else { .None },
+            .BigHit => if vis.show_big_hits { .Some(color_timeline_big_hit()) } else { .None },
+            _ => .None,
+        }
+        match color {
+            .Some(c) => out.push(ChartMarker { offset: e.offset.to_f32(), color: c }),
+            .None => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn timeline_x_label_interval(span: f64) -> f64 {
+    if span > 300.0 { 60.0 } else if span > 120.0 { 30.0 } else if span > 30.0 { 15.0 } else { 5.0 }
+}
+
+pub fn timeline_x_label_entries(lo: f64, span: f64) -> Vec<(f32, str)> {
+    let out: Vec<(f32, str)> = []
+    let interval = timeline_x_label_interval(span)
+    let t = std.f64.ceil(lo / interval) * interval
+    while t < lo + span {
+        let frac = ((t - lo) / span).to_f32()
+        out.push((frac, format_encounter_time(t)))
+        t += interval
+    }
+    out
+}
+
+pub fn timeline_hover_text(td: TimelineData, vis: TimelineVisibility, idx: u64) -> str {
+    if idx >= td.buckets.len() {
+        return ""
+    }
+    let b = td.buckets[idx]
+    let parts: Vec<str> = []
+    parts.push(format_encounter_time(b.offset))
+    if vis.show_dps {
+        parts.push("DPS: ${format_number(b.damage)}")
+    }
+    if vis.show_dtps {
+        parts.push("DTPS: ${format_number(b.damage_taken)}")
+    }
+    if vis.show_hps {
+        parts.push("HPS: ${format_number(b.healing)}")
+    }
+    if vis.show_boss_heals && b.boss_healing > 0u64 {
+        parts.push("Boss HPS: ${format_number(b.boss_healing)}")
+    }
+    if vis.show_alive {
+        parts.push("Alive: ${b.alive_count}")
+    }
+    std.text.join(parts, "  |  ")
+}
+
+pub fn alive_series_values(td: TimelineData) -> Vec<f32> {
+    let y_max = std.f32.max(td.raid_count.to_f32(), 1.0)
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < td.buckets.len() {
+        out.push(td.buckets[i].alive_count.to_f32() / y_max)
+        i += 1u64
+    }
+    out
+}
+
+pub fn build_dispel_lanes(td: TimelineData, combatants: Map<str, Combatant>) -> Vec<DispelLane> {
+    let out: Vec<DispelLane> = []
+    let i: u64 = 0
+    while i < td.dispel_casters.len() {
+        let caster = td.dispel_casters[i]
+        let color = match combatants.get_view_str(caster) {
+            .Some(c) => class_color(c.class),
+            .None => ui.Color.srgb(128u8, 128u8, 128u8, 1.0),
+        }
+        let marks: Vec<f64> = []
+        let j: u64 = 0
+        while j < td.dispel_marks.len() {
+            let m = td.dispel_marks[j]
+            if m.caster == caster {
+                marks.push(m.offset)
+            }
+            j += 1u64
+        }
+        out.push(DispelLane { caster: caster.clone(), color: color, marks: marks })
+        i += 1u64
+    }
+    out
+}
+
+pub fn build_aura_layout(td: TimelineData, tracked: Set<str>) -> Vec<AuraLaneGroup> {
+    let aura_names: Vec<str> = []
+    for name in tracked.items() {
+        if td.aura_intervals.contains_str(name) {
+            aura_names.push(name.clone())
+        }
+    }
+    aura_names.sort_by_key({ n => std.text.lower(n) })
+    let out: Vec<AuraLaneGroup> = []
+    let idx: u64 = 0
+    while idx < aura_names.len() {
+        let aura_name = aura_names[idx]
+        let color = color_aura_at(idx)
+        let intervals: Vec<AuraInterval> = match td.aura_intervals.lookup_str(aura_name) {
+            .Some(v) => v,
+            .None => [],
+        }
+        let players: Vec<str> = []
+        let i: u64 = 0
+        while i < intervals.len() {
+            let p = intervals[i].player
+            let exists = false
+            let j: u64 = 0
+            while j < players.len() {
+                if players[j] == p {
+                    exists = true
+                    break
+                }
+                j += 1u64
+            }
+            if !exists {
+                players.push(p.clone())
+            }
+            i += 1u64
+        }
+        players.sort_by({ a, b => std.text.cmp(a, b) })
+        out.push(AuraLaneGroup { aura_name: aura_name.clone(), color: color, players: players })
+        idx += 1u64
+    }
+    out
+}
+
+pub fn aura_chart_height(layout: Vec<AuraLaneGroup>) -> f32 {
+    let h: f32 = 0.0
+    let i: u64 = 0
+    while i < layout.len() {
+        h += AURA_HEADER_HEIGHT + layout[i].players.len().to_f32() * AURA_LANE_HEIGHT
+        i += 1u64
+    }
+    std.f32.max(h, AURA_LANE_HEIGHT)
+}
+
+pub fn aura_waterfall_groups(td: TimelineData, layout: Vec<AuraLaneGroup>) -> Vec<WaterfallGroup> {
+    let out: Vec<WaterfallGroup> = []
+    let gi: u64 = 0
+    while gi < layout.len() {
+        let g = layout[gi]
+        let intervals: Vec<AuraInterval> = match td.aura_intervals.lookup_str(g.aura_name) {
+            .Some(v) => v,
+            .None => [],
+        }
+        let lanes: Vec<WaterfallLane> = []
+        let pi: u64 = 0
+        while pi < g.players.len() {
+            let player = g.players[pi]
+            let bars: Vec<(f32, f32)> = []
+            let ii: u64 = 0
+            while ii < intervals.len() {
+                let iv = intervals[ii]
+                if iv.player == player {
+                    bars.push((iv.start.to_f32(), iv.end.to_f32()))
+                }
+                ii += 1u64
+            }
+            lanes.push(WaterfallLane {
+                label: player.clone(),
+                bars: bars,
+                ticks: [],
+                count: .None,
+                color: .None,
+            })
+            pi += 1u64
+        }
+        out.push(WaterfallGroup {
+            label: g.aura_name.clone(),
+            color: g.color,
+            tick_r: 3.0,
+            lanes: lanes,
+        })
+        gi += 1u64
+    }
+    out
+}
+
+pub fn waterfall_height(groups: Vec<WaterfallGroup>) -> f32 {
+    let h: f32 = 0.0
+    let i: u64 = 0
+    while i < groups.len() {
+        h += AURA_HEADER_HEIGHT + groups[i].lanes.len().to_f32() * AURA_LANE_HEIGHT
+        i += 1u64
+    }
+    std.f32.max(h, AURA_LANE_HEIGHT)
+}
+
+pub fn aura_hover_text(td: TimelineData, layout: Vec<AuraLaneGroup>, second: f64) -> str {
+    let parts: Vec<str> = []
+    let gi: u64 = 0
+    while gi < layout.len() {
+        let g = layout[gi]
+        let intervals: Vec<AuraInterval> = match td.aura_intervals.lookup_str(g.aura_name) {
+            .Some(v) => v,
+            .None => [],
+        }
+        let active: Vec<str> = []
+        let ii: u64 = 0
+        while ii < intervals.len() {
+            let iv = intervals[ii]
+            if iv.start <= second && second <= iv.end {
+                active.push(iv.player.clone())
+            }
+            ii += 1u64
+        }
+        active.sort_by({ a, b => std.text.cmp(a, b) })
+        let unique: Vec<str> = []
+        let ui: u64 = 0
+        while ui < active.len() {
+            if ui == 0u64 || active[ui] != active[ui - 1u64] {
+                unique.push(active[ui].clone())
+            }
+            ui += 1u64
+        }
+        if !unique.is_empty() {
+            let names = std.text.join(unique, ", ")
+            parts.push("${g.aura_name}: ${names}")
+        }
+        gi += 1u64
+    }
+    std.text.join(parts, "  |  ")
+}
+
+pub fn chart_column_count(plot_w: f32, series_count: u64) -> u64 {
+    let px = std.f32.round(plot_w).to_u64()
+    let base = if px < 1u64 { 1u64 } else { px }
+    if series_count == 0u64 {
+        return base
+    }
+    let cap = std.num.max(CHART_PRIMITIVE_BUDGET / series_count, 1u64)
+    std.num.min(base, cap)
+}
+
+pub fn chart_series_original_points(vals: Vec<f32>, w: f32, lo: f32, span: f32, h: f32) -> Vec<ChartPoint> {
+    let out: Vec<ChartPoint> = []
+    let n = vals.len()
+    if n == 0u64 {
+        return out
+    }
+    let i: u64 = 0
+    while i < n {
+        out.push(ChartPoint {
+            x: chart_x_at(w, lo, span, i.to_f32()),
+            y: h - vals[i] * h,
+        })
+        i += 1u64
+    }
+    if n == 1u64 {
+        let y = h - vals[0] * h
+        out.push(ChartPoint { x: chart_x_at(w, lo, span, 1.0), y: y })
+    }
+    out
+}
+
+pub fn chart_series_clipped_points(vals: Vec<f32>, w: f32, lo: f32, span: f32, h: f32) -> Vec<ChartPoint> {
+    let pts = chart_series_original_points(vals, w, lo, span, h)
+    let (a, b) = chart_plot_span(w)
+    chart_clip_x(pts, a, b)
+}
+
+pub fn chart_series_draw_geometry(vals: Vec<f32>, cols: u64, w: f32, lo: f32, span: f32, h: f32) -> SeriesGeometry {
+    let clipped = chart_series_clipped_points(vals, w, lo, span, h)
+    let (plot_left, plot_right) = chart_plot_span(w)
+    let plot_w = chart_plot_w(w)
+    if clipped.len() <= cols {
+        let xs: Vec<f32> = []
+        let ys: Vec<f32> = []
+        let i: u64 = 0
+        while i < clipped.len() {
+            xs.push(clipped[i].x)
+            ys.push(clipped[i].y)
+            i += 1u64
+        }
+        return SeriesGeometry { reduced: false, xs: xs, ys: ys, col_peaks: [] }
+    }
+    let has: Vec<bool> = []
+    let best_y: Vec<f32> = []
+    let c: u64 = 0
+    while c < cols {
+        has.push(false)
+        best_y.push(h)
+        c += 1u64
+    }
+    let i: u64 = 0
+    while i < clipped.len() {
+        let p = clipped[i]
+        let frac = (p.x - plot_left) / plot_w
+        let raw = std.f64.floor(frac.to_f64() * cols.to_f64()).to_u64()
+        let cidx = if raw >= cols { cols - 1u64 } else { raw }
+        if !has[cidx] || p.y < best_y[cidx] {
+            has[cidx] = true
+            best_y[cidx] = p.y
+        }
+        i += 1u64
+    }
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    let peaks: Vec<f32> = []
+    let c2: u64 = 0
+    while c2 < cols {
+        if has[c2] {
+            xs.push(plot_left + (c2.to_f32() + 0.5) / cols.to_f32() * plot_w)
+            ys.push(best_y[c2])
+            peaks.push((h - best_y[c2]) / h)
+        } else {
+            peaks.push(-1.0)
+        }
+        c2 += 1u64
+    }
+    SeriesGeometry { reduced: true, xs: xs, ys: ys, col_peaks: peaks }
+}
+
+fn draw_text_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, text: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 },
+    })
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: st,
+    }) { mut v =>
+        txt(mut v, "t", text, size, color, ui.FACE_REGULAR)
+    }
+    v.decorative()
+}
+
+fn draw_rect_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, rw: f32, rh: f32, style: ui.StyleId) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 },
+    })
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: st,
+    }) { mut v =>
+        v.rect("r", ui.Box {
+            w: .Fixed { pt: rw },
+            h: .Fixed { pt: rh },
+            style: style,
+        })
+    }
+    v.decorative()
+}
+
+fn push_tri(mut tris: Vec<ui.engine.TriInst>, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, fill: ui.Color) {
+    let cr = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if cr < 0.0 {
+        tris.push(ui.engine.tri_solid(ax, ay, cx, cy, bx, by, fill, 1.0, ui.engine.NO_CLIP, 0u32))
+    } else {
+        tris.push(ui.engine.tri_solid(ax, ay, bx, by, cx, cy, fill, 1.0, ui.engine.NO_CLIP, 0u32))
+    }
+}
+
+fn add_area_tris(mut tris: Vec<ui.engine.TriInst>, xs: Vec<f32>, ys: Vec<f32>, bottom: f32, fill: ui.Color) {
+    let n = xs.len()
+    if n < 2u64 { return }
+    let vx: Vec<f32> = []
+    let vy: Vec<f32> = []
+    let vc: Vec<u8> = []
+    vx.push(xs[0])
+    vy.push(bottom)
+    vc.push(1u8)
+    let i: u64 = 0u64
+    while i < n {
+        vx.push(xs[i])
+        vy.push(ys[i])
+        vc.push(0u8)
+        i += 1u64
+    }
+    vx.push(xs[n - 1u64])
+    vy.push(bottom)
+    vc.push(1u8)
+    let m = vx.len()
+    let st: Vec<u64> = []
+    st.push(0u64)
+    st.push(1u64)
+    let k: u64 = 2u64
+    while k < m - 1u64 {
+        let vci = vc[k]
+        let cur = st[st.len() - 1u64]
+        if vci != vc[cur] {
+            while st.len() > 1u64 {
+                let ui = st[st.len() - 1u64]
+                st.truncate(st.len() - 1u64)
+                let ti = st[st.len() - 1u64]
+                push_tri(mut tris, vx[k], vy[k], vx[ui], vy[ui], vx[ti], vy[ti], fill)
+            }
+            st.push(k)
+        } else {
+            let keep = true
+            while keep && st.len() > 1u64 {
+                let sl = st.len()
+                let bi = st[sl - 2u64]
+                let ai = st[sl - 1u64]
+                let cr = (vx[ai] - vx[bi]) * (vy[k] - vy[bi]) - (vy[ai] - vy[bi]) * (vx[k] - vx[bi])
+                if cr > 0.0 {
+                    st.truncate(sl - 1u64)
+                    push_tri(mut tris, vx[bi], vy[bi], vx[ai], vy[ai], vx[k], vy[k], fill)
+                } else {
+                    keep = false
+                }
+            }
+            st.push(k)
+        }
+        k += 1u64
+    }
+    while st.len() > 1u64 {
+        let ui = st[st.len() - 1u64]
+        st.truncate(st.len() - 1u64)
+        let ti = st[st.len() - 1u64]
+        push_tri(mut tris, vx[m - 1u64], vy[m - 1u64], vx[ui], vy[ui], vx[ti], vy[ti], fill)
+    }
+}
+
+fn draw_strokes<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, xs: Vec<f32>, ys: Vec<f32>, color: ui.Color) {
+    let n = xs.len()
+    if n < 2u64 { return }
+    let stroke_st = ui.canvas.StrokeStyle { width: 1.5, ink: color, caps: ui.CAP_ROUND }
+    let from: u64 = 1u64
+    while from < n {
+        let end = std.num.min(n, from + 255u64)
+        let chunk_key = "${key}-${from}"
+        v.canvas_static(chunk_key, ui.Size { w: w, h: h }, |mut c| {
+            let k = from
+            while k < end {
+                c.line(ui.canvas.Pt.new(xs[k - 1u64], ys[k - 1u64]), ui.canvas.Pt.new(xs[k], ys[k]), stroke_st)
+                k += 1u64
+            }
+        })
+        from = end
+    }
+}
+
+pub fn draw_timeline_chart<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: f32,
+    td: TimelineData,
+    vis: TimelineVisibility,
+    shared_y: bool,
+    hover_idx: Option<u64>,
+    drag: Option<(f64, f64)>,
+    zoom: Option<(f64, f64)>,
+    cols: u64,
+    hover_msg: |Option<u64>| -> Msg,
+    drag_start_msg: |f64| -> Msg,
+    drag_move_msg: |f64, u64| -> Msg,
+    drag_end_msg: |f64| -> Msg,
+) {
+    let h = TIMELINE_CHART_HEIGHT
+    let n = td.buckets.len()
+    let (lo, span) = chart_view_range(zoom, td.duration)
+    let view_lo = lo.to_f32()
+    let view_span = span.to_f32()
+    let plot_w = chart_plot_w(w)
+    let series = timeline_series(td, vis, shared_y)
+    let markers = timeline_markers(td, vis)
+    let y_labels = timeline_y_label_texts(td, vis, shared_y)
+    let x_labels = timeline_x_label_entries(lo, span)
+    let bg_st = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.3 }),
+        radius: 4.0,
+    })
+    let grid_st = v.style(ui.Style {
+        bg: .Some(color_white(0.04)),
+        corners: .Sharp,
+    })
+    let empty_tris: Vec<ui.engine.TriInst> = []
+    v.stack(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: h },
+    }) { mut v =>
+        v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
+        draw_rect_at(mut v, "grid-top", CHART_LEFT_MARGIN, 0.0, plot_w, 1.0, grid_st)
+        draw_rect_at(mut v, "grid-mid", CHART_LEFT_MARGIN, h / 2.0, plot_w, 1.0, grid_st)
+        draw_rect_at(mut v, "grid-bot", CHART_LEFT_MARGIN, h - 1.0, plot_w, 1.0, grid_st)
+        let si: u64 = 0u64
+        while si < series.len() {
+            let s = series[si]
+            let geom = chart_series_draw_geometry(s.values, cols, w, view_lo, view_span, h)
+            if geom.xs.len() >= 2u64 {
+                let tris = empty_tris.clone()
+                add_area_tris(mut tris, geom.xs, geom.ys, h, s.color.with_alpha(0.2))
+                v.stack("fill-${si}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.tris(tris.view_of())
+                }
+                draw_strokes(mut v, "line-${si}", w, h, geom.xs, geom.ys, s.color)
+            }
+            si += 1u64
+        }
+        let mi: u64 = 0u64
+        while mi < markers.len() {
+            let m = markers[mi]
+            let x = chart_x_at(w, view_lo, view_span, m.offset)
+            if chart_in_plot(w, x) {
+                let line_st = v.style(ui.Style {
+                    bg: .Some(m.color.with_alpha(0.5)),
+                    corners: .Sharp,
+                })
+                let dot_st = v.style(ui.Style {
+                    bg: .Some(m.color),
+                    radius: 3.0,
+                })
+                draw_rect_at(mut v, "mk-line-${mi}", x - 0.5, 0.0, 1.0, h, line_st)
+                draw_rect_at(mut v, "mk-dot-${mi}", x - 3.0, 1.0, 6.0, 6.0, dot_st)
+            }
+            mi += 1u64
+        }
+        if y_labels.len() >= 3u64 {
+            draw_text_at(mut v, "yl-top", 4.0, 0.0, y_labels[0], 10.0, color_text_muted())
+            draw_text_at(mut v, "yl-mid", 4.0, h / 2.0 - 6.0, y_labels[1], 10.0, color_text_muted())
+            draw_text_at(mut v, "yl-bot", 4.0, h - 16.0, y_labels[2], 10.0, color_text_muted())
+        }
+        let xi: u64 = 0u64
+        while xi < x_labels.len() {
+            let entry = x_labels[xi]
+            let x = CHART_LEFT_MARGIN + entry.0 * plot_w + 2.0
+            draw_text_at(mut v, "xl-${xi}", x, h - 14.0, entry.1, 9.0, color_white(0.3))
+            xi += 1u64
+        }
+        if drag is .Some(range) {
+            let range_lo = range.0
+            let range_hi = range.1
+            let a = ((range_lo - lo) / span).to_f32()
+            let b = ((range_hi - lo) / span).to_f32()
+            let ca = if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+            let cb = if b < 0.0 { 0.0 } else if b > 1.0 { 1.0 } else { b }
+            if cb > ca {
+                let sel_st = v.style(ui.Style {
+                    bg: .Some(color_zoom_accent().with_alpha(0.15)),
+                    corners: .Sharp,
+                })
+                draw_rect_at(mut v, "drag-sel", CHART_LEFT_MARGIN + ca * plot_w, 0.0, (cb - ca) * plot_w, h, sel_st)
+            }
+        }
+        v.canvas_static("overlay", ui.Size { w: w, h: h }, |mut c| {
+            let hover_st = ui.canvas.StrokeStyle { width: 1.0, ink: color_white(0.6) }
+            match hover_idx {
+                .Some(idx) => {
+                    let hx = chart_x_at(w, view_lo, view_span, idx.to_f32())
+                    if chart_in_plot(w, hx) {
+                        c.line(ui.canvas.Pt.new(hx, 0.0), ui.canvas.Pt.new(hx, h), hover_st)
+                    }
+                }
+                .None => {}
+            }
+            match drag {
+                .Some(range) => {
+                    let edge_st = ui.canvas.StrokeStyle { width: 1.0, ink: color_zoom_accent().with_alpha(0.7) }
+                    let a = ((range.0 - lo) / span).to_f32()
+                    let b = ((range.1 - lo) / span).to_f32()
+                    if a >= 0.0 && a <= 1.0 {
+                        let x = CHART_LEFT_MARGIN + a * plot_w
+                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), edge_st)
+                    }
+                    if b >= 0.0 && b <= 1.0 {
+                        let x = CHART_LEFT_MARGIN + b * plot_w
+                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), edge_st)
+                    }
+                }
+                .None => {}
+            }
+        })
+    }
+    v.on_input(|move e| {
+        match e.kind {
+            .Move => {
+                if n == 0u64 {
+                    .Pass
+                } else {
+                    let sec = chart_second_at(e.x, e.rect.w, lo, span)
+                    let idx = std.f64.floor(sec).to_u64()
+                    if idx >= n { idx = n - 1u64 }
+                    match hover_idx {
+                        .Some(cur) => if cur == idx { .Pass } else { .Send(hover_msg(.Some(idx))) },
+                        .None => .Send(hover_msg(.Some(idx))),
+                    }
+                }
+            }
+            .Leave => .Send(hover_msg(.None)),
+            _ => .Pass,
+        }
+    })
+    v.on_drag(|d| {
+        if n == 0u64 {
+            .None
+        } else {
+            let width = d.rect.w
+            let local_x = d.x - d.rect.x
+            let second = chart_second_at(local_x, width, lo, span)
+            match d.kind {
+                .Start => .Some(drag_start_msg(second)),
+                .Move => {
+                    let idx = std.f64.floor(second).to_u64()
+                    if idx >= n { idx = n - 1u64 }
+                    .Some(drag_move_msg(second, idx))
+                }
+                .End => .Some(drag_end_msg(second)),
+                .Cancel => {
+                    let start_local = d.start_x - d.rect.x
+                    .Some(drag_end_msg(chart_second_at(start_local, width, lo, span)))
+                }
+            }
+        }
+    })
+}
+
+pub fn draw_alive_chart<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: f32,
+    td: TimelineData,
+    zoom: Option<(f64, f64)>,
+    cols: u64,
+) {
+    let h = ALIVE_CHART_HEIGHT
+    let (lo, span) = chart_view_range(zoom, td.duration)
+    let view_lo = lo.to_f32()
+    let view_span = span.to_f32()
+    let vals = alive_series_values(td)
+    let geom = chart_series_draw_geometry(vals, cols, w, view_lo, view_span, h)
+    let bg_st = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 }),
+        radius: 4.0,
+    })
+    let empty_tris: Vec<ui.engine.TriInst> = []
+    v.stack(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: h },
+    }) { mut v =>
+        v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
+        if geom.xs.len() >= 2u64 {
+            let tris = empty_tris.clone()
+            add_area_tris(mut tris, geom.xs, geom.ys, h, color_timeline_alive().with_alpha(0.25))
+            v.stack("fill", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.tris(tris.view_of())
+            }
+            draw_strokes(mut v, "line", w, h, geom.xs, geom.ys, color_timeline_alive())
+        }
+    }
+}
+
+pub fn draw_dispel_chart<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: f32,
+    lanes: Vec<DispelLane>,
+    duration: f64,
+    hover_second: Option<f64>,
+    zoom: Option<(f64, f64)>,
+    hover_msg: |Option<f64>| -> Msg,
+) {
+    let h = lanes.len().to_f32() * DISPEL_LANE_HEIGHT
+    let active = duration > 0.0
+    let (lo, span) = chart_view_range(zoom, duration)
+    let view_lo = lo.to_f32()
+    let view_span = span.to_f32()
+    let bg_st = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.2 }),
+        radius: 4.0,
+    })
+    let stripe_st = v.style(ui.Style {
+        bg: .Some(color_white(0.02)),
+        corners: .Sharp,
+    })
+    let hover_st = v.style(ui.Style {
+        bg: .Some(color_white(0.6)),
+        corners: .Sharp,
+    })
+    v.stack(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: if h > 0.0 { h } else { DISPEL_LANE_HEIGHT } },
+    }) { mut v =>
+        if active && !lanes.is_empty() {
+            v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
+            let li: u64 = 0u64
+            while li < lanes.len() {
+                let lane = lanes[li]
+                let lane_y = li.to_f32() * DISPEL_LANE_HEIGHT
+                if li % 2u64 == 0u64 {
+                    draw_rect_at(mut v, "stripe-${li}", 0.0, lane_y, w, DISPEL_LANE_HEIGHT, stripe_st)
+                }
+                draw_text_at(mut v, "name-${li}", 4.0, lane_y + 2.0, lane.caster, 9.0, lane.color.with_alpha(0.8))
+                let count_text = ""
+                count_text.push_u64(lane.marks.len())
+                draw_text_at(mut v, "count-${li}", w - 28.0, lane_y + 2.0, count_text, 9.0, lane.color.with_alpha(0.6))
+                let dot_st = v.style(ui.Style {
+                    bg: .Some(lane.color.with_alpha(0.8)),
+                    radius: 3.0,
+                })
+                let mj: u64 = 0u64
+                while mj < lane.marks.len() {
+                    let mx = chart_x_at(w, view_lo, view_span, lane.marks[mj].to_f32())
+                    if chart_in_plot(w, mx) {
+                        draw_rect_at(mut v, "mark-${li}-${mj}", mx - 3.0, lane_y + DISPEL_LANE_HEIGHT / 2.0 - 3.0, 6.0, 6.0, dot_st)
+                    }
+                    mj += 1u64
+                }
+                li += 1u64
+            }
+        }
+        match hover_second {
+            .Some(second) => {
+                if active {
+                    let hx = chart_x_at(w, view_lo, view_span, second.to_f32())
+                    if chart_in_plot(w, hx) {
+                        draw_rect_at(mut v, "hover-line", hx - 0.5, 0.0, 1.0, if h > 0.0 { h } else { DISPEL_LANE_HEIGHT }, hover_st)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    v.on_input(|move e| {
+        match e.kind {
+            .Move => {
+                if !active {
+                    .Pass
+                } else {
+                    let sec = std.f64.floor(chart_second_at(e.x, e.rect.w, lo, span))
+                    let same = match hover_second {
+                        .Some(cur) => cur == sec,
+                        .None => false,
+                    }
+                    if same { .Pass } else { .Send(hover_msg(.Some(sec))) }
+                }
+            }
+            .Leave => .Send(hover_msg(.None)),
+            _ => .Pass,
+        }
+    })
+}
+
+pub fn draw_waterfall_chart<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: f32,
+    groups: Vec<WaterfallGroup>,
+    duration: f64,
+    hover_second: Option<f64>,
+    zoom: Option<(f64, f64)>,
+    hover_msg: |Option<f64>| -> Msg,
+    click_msg: |u64| -> Msg,
+) {
+    let h = waterfall_height(groups)
+    let active = duration > 0.0
+    let (lo, span) = chart_view_range(zoom, duration)
+    let view_lo = lo.to_f32()
+    let view_span = span.to_f32()
+    let plot_left = CHART_LEFT_MARGIN
+    let plot_right = CHART_LEFT_MARGIN + chart_plot_w(w)
+    let bg_st = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.2 }),
+        radius: 4.0,
+    })
+    let stripe_st = v.style(ui.Style {
+        bg: .Some(color_white(0.02)),
+        corners: .Sharp,
+    })
+    let hover_st = v.style(ui.Style {
+        bg: .Some(color_white(0.6)),
+        corners: .Sharp,
+    })
+    v.stack(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: h },
+    }) { mut v =>
+        if active {
+            v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
+            let y: f32 = 0.0
+            let gi: u64 = 0u64
+            while gi < groups.len() {
+                let g = groups[gi]
+                let sep_y = y + AURA_HEADER_HEIGHT - 1.0
+                let sep_st = v.style(ui.Style {
+                    bg: .Some(g.color.with_alpha(0.15)),
+                    corners: .Sharp,
+                })
+                draw_rect_at(mut v, "sep-${gi}", 0.0, sep_y, w, 1.0, sep_st)
+                draw_text_at(mut v, "gh-${gi}", 2.0, y + 1.0, g.label, 11.0, g.color.with_alpha(0.7))
+                y += AURA_HEADER_HEIGHT
+                let li: u64 = 0u64
+                while li < g.lanes.len() {
+                    let lane = g.lanes[li]
+                    let lane_y = y + li.to_f32() * AURA_LANE_HEIGHT
+                    if li % 2u64 == 0u64 {
+                        draw_rect_at(mut v, "stripe-${gi}-${li}", 0.0, lane_y, w, AURA_LANE_HEIGHT, stripe_st)
+                    }
+                    let lane_color = match lane.color {
+                        .Some(c) => c,
+                        .None => g.color,
+                    }
+                    draw_text_at(mut v, "pl-${gi}-${li}", 4.0, lane_y + 2.0, lane.label, 9.0, color_text_muted())
+                    match lane.count {
+                        .Some(c) => {
+                            let count_text = ""
+                            count_text.push_u64(c)
+                            draw_text_at(mut v, "pc-${gi}-${li}", w - 28.0, lane_y + 2.0, count_text, 9.0, lane_color.with_alpha(0.6))
+                        }
+                        .None => {}
+                    }
+                    let bar_bg = lane_color.with_alpha(0.55)
+                    let bar_border = lane_color.with_alpha(0.8)
+                    let bar_st = v.style(ui.Style {
+                        bg: .Some(bar_bg),
+                        border_w: 1.0,
+                        border: .Some(bar_border),
+                        radius: 2.0,
+                    })
+                    let bi: u64 = 0u64
+                    while bi < lane.bars.len() {
+                        let bar = lane.bars[bi]
+                        let x0 = chart_x_at(w, view_lo, view_span, bar.0)
+                        let x1 = chart_x_at(w, view_lo, view_span, bar.1)
+                        if x0 < plot_left { x0 = plot_left }
+                        if x1 > plot_right { x1 = plot_right }
+                        if !(x1 < plot_left || x0 > plot_right) {
+                            let bar_w = std.f32.max(x1 - x0, 2.0)
+                            draw_rect_at(mut v, "bar-${gi}-${li}-${bi}", x0, lane_y + 2.0, bar_w, AURA_LANE_HEIGHT - 4.0, bar_st)
+                        }
+                        bi += 1u64
+                    }
+                    let tick_st = v.style(ui.Style {
+                        bg: .Some(lane_color.with_alpha(0.8)),
+                        border_w: 1.0,
+                        border: .Some(lane_color),
+                        radius: g.tick_r,
+                    })
+                    let ti: u64 = 0u64
+                    while ti < lane.ticks.len() {
+                        let tx = chart_x_at(w, view_lo, view_span, lane.ticks[ti])
+                        if chart_in_plot(w, tx) {
+                            let r = g.tick_r
+                            draw_rect_at(mut v, "tick-${gi}-${li}-${ti}", tx - r, lane_y + AURA_LANE_HEIGHT / 2.0 - r, r * 2.0, r * 2.0, tick_st)
+                        }
+                        ti += 1u64
+                    }
+                    li += 1u64
+                }
+                y += g.lanes.len().to_f32() * AURA_LANE_HEIGHT
+                gi += 1u64
+            }
+            match hover_second {
+                .Some(second) => {
+                    let hx = chart_x_at(w, view_lo, view_span, second.to_f32())
+                    if chart_in_plot(w, hx) {
+                        draw_rect_at(mut v, "hover-line", hx - 0.5, 0.0, 1.0, h, hover_st)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    v.on_input(|move e| {
+        match e.kind {
+            .Move => {
+                if !active {
+                    .Pass
+                } else {
+                    let sec = std.f64.floor(chart_second_at(e.x, e.rect.w, lo, span))
+                    let same = match hover_second {
+                        .Some(cur) => cur == sec,
+                        .None => false,
+                    }
+                    if same { .Pass } else { .Send(hover_msg(.Some(sec))) }
+                }
+            }
+            .Leave => .Send(hover_msg(.None)),
+            .Down { button: .Left, .. } => {
+                if active {
+                    .Send(click_msg(chart_second_at(e.x, e.rect.w, lo, span).to_u64()))
+                } else {
+                    .Pass
+                }
+            }
+            _ => .Pass,
+        }
+    })
+}

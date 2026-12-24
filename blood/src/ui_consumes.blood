@@ -1,0 +1,914 @@
+namespace combat_scribe
+
+pub enum ConsumeMsg {
+    SetMode(ConsumesViewMode)
+    PickMode(u64)
+    OpenModeMenu(ui.Rect)
+    CloseModeMenu
+    TogglePlayer(str)
+    ToggleCategory(ConsumableCategory)
+    SelectAll
+    ClearAll
+    SetViewMode(ConsumeViewMode)
+    Hover(Option<f64>)
+}
+
+pub struct ConsumeState {
+    pub mode: ConsumesViewMode
+    pub collapsed: Set<str>
+    pub tracked: Set<ConsumableCategory>
+    pub view_mode: ConsumeViewMode
+    pub hover_second: Option<f64>
+    pub use_count: u64
+    pub overview: Vec<ConsumeOverviewRow>
+    pub breakdown: Vec<ConsumeBreakdownRow>
+    pub matrix: ConsumeMatrix
+    pub timeline: TimelineData
+    pub layout: Vec<ConsumeLaneGroup>
+    pub built_filter: Option<EncounterFilter>
+    pub built_mode: Option<ConsumesViewMode>
+    pub mode_menu_open: bool
+    pub mode_menu_anchor: Option<ui.Rect>
+}
+
+pub fn new_consume_state() -> ConsumeState {
+    ConsumeState {
+        mode: .RaidOverview,
+        collapsed: Set.new(),
+        tracked: Set.new(),
+        view_mode: .Bars,
+        hover_second: .None,
+        use_count: 0u64,
+        overview: [],
+        breakdown: [],
+        matrix: ConsumeMatrix {
+            categories: [],
+            rows: [],
+        },
+        timeline: TimelineData.default(),
+        layout: [],
+        built_filter: .None,
+        built_mode: .None,
+        mode_menu_open: false,
+        mode_menu_anchor: .None,
+    }
+}
+
+fn consume_rebuild_layout(mut vs: ViewerState) {
+    let layout = build_consume_layout(vs.consumes.timeline, vs.consumes.tracked, vs.consumes.view_mode)
+    vs.consumes.layout = layout
+}
+
+pub fn consume_rebuild(mut vs: ViewerState) {
+    if !(vs.current_tab is .Consumes) {
+        return
+    }
+    let filter = vs.encounter_filter
+    let same_filter = match vs.consumes.built_filter {
+        .Some(f) => f == filter,
+        .None => false,
+    }
+    let mode = vs.consumes.mode
+    let same_mode = match vs.consumes.built_mode {
+        .Some(m) => m == mode,
+        .None => false,
+    }
+    if same_filter && same_mode {
+        return
+    }
+    if !same_filter {
+        vs.consumes.overview = []
+        vs.consumes.breakdown = []
+        vs.consumes.matrix = ConsumeMatrix {
+            categories: [],
+            rows: [],
+        }
+        vs.consumes.timeline = TimelineData.default()
+        vs.consumes.layout = []
+    }
+    let uses = vs.log_data.filtered_consumables(filter).len()
+    vs.consumes.use_count = uses
+    vs.consumes.built_filter = .Some(filter)
+    vs.consumes.built_mode = .Some(mode)
+    match mode {
+        .RaidOverview => {
+            let rows = build_consume_overview(vs.log_data, filter)
+            vs.consumes.overview = rows
+            vs.consumes.breakdown = []
+            vs.consumes.matrix = ConsumeMatrix {
+                categories: [],
+                rows: [],
+            }
+        }
+        .PlayerBreakdown => {
+            let rows = build_consume_breakdown(vs.log_data, filter)
+            vs.consumes.breakdown = rows
+            vs.consumes.overview = []
+            vs.consumes.matrix = ConsumeMatrix {
+                categories: [],
+                rows: [],
+            }
+        }
+        .EncounterMatrix => {
+            let matrix = build_consume_matrix(vs.log_data, filter)
+            vs.consumes.matrix = matrix
+            vs.consumes.overview = []
+            vs.consumes.breakdown = []
+        }
+        .Timeline => {
+            let td = vs.log_data.build_timeline(filter, 2000u64)
+            vs.consumes.timeline = td
+            consume_rebuild_layout(mut vs)
+        }
+    }
+}
+
+pub fn consume_tab_switch(mut vs: ViewerState, tab: ViewerTab) {
+    vs.consumes.mode_menu_open = false
+    vs.consumes.mode_menu_anchor = .None
+    if tab is .Consumes {
+        consume_rebuild(mut vs)
+    }
+}
+
+pub fn rebuild_consumes_if_shown(mut vs: ViewerState) {
+    consume_rebuild(mut vs)
+}
+
+pub fn consume_handle_escape(mut vs: ViewerState) -> bool {
+    if vs.consumes.mode_menu_open {
+        vs.consumes.mode_menu_open = false
+        vs.consumes.mode_menu_anchor = .None
+        return true
+    }
+    false
+}
+
+pub fn consume_close_menu(mut vs: ViewerState) {
+    vs.consumes.mode_menu_open = false
+    vs.consumes.mode_menu_anchor = .None
+}
+
+pub fn consume_update(mut vs: ViewerState, move msg: ConsumeMsg) {
+    match move msg {
+        .SetMode(mode) => {
+            vs.consumes.mode = mode
+            vs.consumes.mode_menu_open = false
+            vs.consumes.mode_menu_anchor = .None
+            vs.consumes.built_mode = .None
+            consume_rebuild(mut vs)
+        }
+        .PickMode(ix) => {
+            let mode = consumes_mode_at(ix)
+            vs.consumes.mode = mode
+            vs.consumes.mode_menu_open = false
+            vs.consumes.mode_menu_anchor = .None
+            vs.consumes.built_mode = .None
+            consume_rebuild(mut vs)
+        }
+        .OpenModeMenu(rect) => {
+            if vs.consumes.mode_menu_open {
+                vs.consumes.mode_menu_open = false
+                vs.consumes.mode_menu_anchor = .None
+            } else {
+                vs.consumes.mode_menu_open = true
+                vs.consumes.mode_menu_anchor = .Some(rect)
+                vs.hover_tip = .None
+                vs.hover_tip_anchor = .None
+            }
+        }
+        .CloseModeMenu => {
+            vs.consumes.mode_menu_open = false
+            vs.consumes.mode_menu_anchor = .None
+        }
+        .TogglePlayer(name) => {
+            if vs.consumes.collapsed.contains_str(name) {
+                let _ = vs.consumes.collapsed.remove(name)
+            } else {
+                let _ = vs.consumes.collapsed.insert(name.clone())
+            }
+        }
+        .ToggleCategory(cat) => {
+            if vs.consumes.tracked.contains(cat) {
+                let _ = vs.consumes.tracked.remove(cat)
+            } else {
+                let _ = vs.consumes.tracked.insert(cat)
+            }
+            if vs.consumes.mode is .Timeline {
+                consume_rebuild_layout(mut vs)
+            }
+        }
+        .SelectAll => {
+            let cats = vs.consumes.timeline.available_consume_categories.clone()
+            for cat in cats {
+                let _ = vs.consumes.tracked.insert(cat)
+            }
+            if vs.consumes.mode is .Timeline {
+                consume_rebuild_layout(mut vs)
+            }
+        }
+        .ClearAll => {
+            vs.consumes.tracked = Set.new()
+            if vs.consumes.mode is .Timeline {
+                consume_rebuild_layout(mut vs)
+            }
+        }
+        .SetViewMode(mode) => {
+            vs.consumes.view_mode = mode
+            if vs.consumes.mode is .Timeline {
+                consume_rebuild_layout(mut vs)
+            }
+        }
+        .Hover(second) => {
+            vs.consumes.hover_second = second
+        }
+    }
+}
+
+pub fn draw_consume_mode_menu(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    if !vs.consumes.mode_menu_open {
+        return
+    }
+    let labels = consumes_mode_labels()
+    let sel: Option<u64> = .Some(consumes_mode_index(vs.consumes.mode))
+    anchored_select_menu(
+        mut v,
+        "consumes-mode-overlay",
+        vs.consumes.mode_menu_anchor,
+        240.0,
+        220.0,
+        labels,
+        sel,
+        |i| AppMsg.Viewer(.Consume(.PickMode(i))),
+        AppMsg.Viewer(.Consume(.CloseModeMenu)),
+    )
+}
+
+priv fn consumes_row_click(player: str) -> ViewerMessage {
+    ViewerMessage.ShowDetail { player: player.clone(), kind: .Consumables }
+}
+
+priv fn consume_class_icon_id(icons: ClassIcons, class: str) -> Option<ui.ImageId> {
+    let id: ui.ImageId = match class {
+        "WARRIOR" => icons.warrior,
+        "PALADIN" => icons.paladin,
+        "HUNTER" => icons.hunter,
+        "ROGUE" => icons.rogue,
+        "PRIEST" => icons.priest,
+        "SHAMAN" => icons.shaman,
+        "MAGE" => icons.mage,
+        "WARLOCK" => icons.warlock,
+        "DRUID" => icons.druid,
+        _ => return .None,
+    }
+    if id.is_none() {
+        .None
+    } else {
+        .Some(id)
+    }
+}
+
+priv fn draw_consume_class_icon(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    class: str,
+    icons: ClassIcons,
+    size: f32,
+) {
+    match consume_class_icon_id(icons, class) {
+        .Some(id) => {
+            let st = v.style(ui.Style {
+                radius: 4.0,
+            })
+            v.image_styled(key, ui.Size { w: size, h: size }, id, st)
+        }
+        .None => {
+            let c = class_color(class)
+            let st = v.style(ui.Style {
+                bg: .Some(c.with_alpha(0.9)),
+                radius: 4.0,
+            })
+            v.rect(key, ui.Box {
+                w: .Fixed { pt: size },
+                h: .Fixed { pt: size },
+                style: st,
+            })
+        }
+    }
+}
+
+priv fn draw_empty_consume_state(mut v: ui.View<AppMsg>, msg: str) {
+    v.row("consumes-empty", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        pad: ui.Insets.all(30.0),
+        justify: .Center,
+    }) { mut v =>
+        txt(mut v, "consumes-empty-text", msg, 13.0, color_text_muted(), ui.FACE_REGULAR)
+    }
+}
+
+fn consume_header(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    v.row("consumes-header", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0,
+        align: .Center,
+    }) { mut v =>
+        let label = consumes_mode_label(vs.consumes.mode)
+        let open = vs.consumes.mode_menu_open
+        anchored_select_trigger(
+            mut v,
+            "consumes-mode",
+            label,
+            240.0,
+            open,
+            |rect| AppMsg.Viewer(.Consume(.OpenModeMenu(rect))),
+        )
+        let uses_label = "${vs.consumes.use_count} uses"
+        txt(mut v, "consumes-uses", uses_label, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+    }
+}
+
+priv fn draw_consume_small_button(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    label: str,
+    color: ui.Color,
+    active_fill: Option<ui.Color>,
+    hover_fill: ui.Color,
+    radius: f32,
+    move msg: AppMsg,
+) {
+    let bg = match active_fill {
+        .Some(c) => c,
+        .None => ui.Color.clear(),
+    }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(9.0, ui.FACE_REGULAR),
+        color: .Some(color),
+        bg: .Some(bg),
+        hover_bg: .Some(hover_fill),
+        pressed_bg: .Some(color_white(0.03)),
+        radius: radius,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    v.button_styled(key, label, st, msg)
+}
+
+priv fn draw_consume_category_button(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    label: str,
+    color: ui.Color,
+    tracked: bool,
+    cat_color: ui.Color,
+    category: ConsumableCategory,
+) {
+    let bg = if tracked {
+        cat_color.with_alpha(0.08)
+    } else {
+        ui.Color.clear()
+    }
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left),
+        color: .Some(color),
+        bg: .Some(bg),
+        hover_bg: .Some(color_white(0.08)),
+        pressed_bg: .Some(color_white(0.04)),
+        radius: 2.0,
+        pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 2.0 },
+    })
+    v.button_box(key, label, .Fill, .Hug, st, AppMsg.Viewer(.Consume(.ToggleCategory(category))))
+}
+
+priv fn draw_consume_timeline(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let accent = consume_timeline_accent()
+    let timeline = vs.consumes.timeline
+    let available = timeline.available_consume_categories.clone()
+    let panel_st = v.style(ui.Style {
+        bg: .Some(color_surface()),
+        border_w: 1.0,
+        border: .Some(color_surface_border()),
+        radius: 6.0,
+        pad: ui.Insets.all(12.0),
+    })
+    v.col("consumes-timeline-panel", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        min_h: 0.0,
+        gap: 8.0,
+        style: panel_st,
+    }) { mut v =>
+        consume_header(mut v, vs)
+        divider(mut v, "consumes-timeline-divider")
+        v.row("consumes-timeline-body", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            min_h: 0.0,
+            gap: 12.0,
+            align: .Start,
+        }) { mut v =>
+            let sidebar_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(20u8, 22u8, 28u8, 0.6)),
+                border_w: 1.0,
+                border: .Some(color_surface_border()),
+                radius: 4.0,
+                pad: ui.Insets.all(8.0),
+            })
+            v.col("consumes-sidebar", ui.Box {
+                w: .Fixed { pt: 260.0 },
+                h: .Fill,
+                min_h: 0.0,
+                gap: 6.0,
+                style: sidebar_st,
+            }) { mut v =>
+                v.row("consumes-view-mode-row", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    align: .Center,
+                }) { mut v =>
+                    txt(mut v, "consumes-view-mode-label", "View Mode", 10.0, color_text_muted(), ui.FACE_REGULAR)
+                    v.spacer("consumes-view-mode-spacer", .Fill, .Hug)
+                    v.row("consumes-view-mode-toggle", ui.Box {
+                        w: .Hug,
+                        h: .Hug,
+                        gap: 4.0,
+                    }) { mut v =>
+                        let bars_active = vs.consumes.view_mode is .Bars
+                        let bars_color = if bars_active { color_white(1.0) } else { color_text_muted() }
+                        let bars_bg: Option<ui.Color> = if bars_active {
+                            .Some(accent.with_alpha(0.3))
+                        } else {
+                            .None
+                        }
+                        let bars_hover = if bars_active { accent.with_alpha(0.34) } else { color_white(0.06) }
+                        draw_consume_small_button(
+                            mut v,
+                            "consumes-mode-bars",
+                            "Bars",
+                            bars_color,
+                            bars_bg,
+                            bars_hover,
+                            3.0,
+                            AppMsg.Viewer(.Consume(.SetViewMode(.Bars))),
+                        )
+                        let ticks_active = vs.consumes.view_mode is .Ticks
+                        let ticks_color = if ticks_active { color_white(1.0) } else { color_text_muted() }
+                        let ticks_bg: Option<ui.Color> = if ticks_active {
+                            .Some(accent.with_alpha(0.3))
+                        } else {
+                            .None
+                        }
+                        let ticks_hover = if ticks_active { accent.with_alpha(0.34) } else { color_white(0.06) }
+                        draw_consume_small_button(
+                            mut v,
+                            "consumes-mode-ticks",
+                            "Ticks",
+                            ticks_color,
+                            ticks_bg,
+                            ticks_hover,
+                            3.0,
+                            AppMsg.Viewer(.Consume(.SetViewMode(.Ticks))),
+                        )
+                    }
+                }
+                divider(mut v, "consumes-sidebar-divider")
+                txt(mut v, "consumes-categories-label", "Categories", 10.0, color_text_muted(), ui.FACE_REGULAR)
+                v.scroll("consumes-categories-scroll", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    min_h: 0.0,
+                }) { mut v =>
+                    v.col("consumes-category-list", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 1.0,
+                    }) { mut v =>
+                        let i: u64 = 0
+                        while i < available.len() {
+                            let cat = available[i]
+                            let display = category_display_name(cat)
+                            let cat_color = consumable_category_color(cat)
+                            let is_tracked = vs.consumes.tracked.contains(cat)
+                            let check_label = if is_tracked {
+                                "[x] ${display}"
+                            } else {
+                                "[ ] ${display}"
+                            }
+                            let text_color = if is_tracked {
+                                cat_color
+                            } else {
+                                color_text_secondary()
+                            }
+                            draw_consume_category_button(
+                                mut v,
+                                "consumes-cat-${i}",
+                                check_label,
+                                text_color,
+                                is_tracked,
+                                cat_color,
+                                cat,
+                            )
+                            i += 1u64
+                        }
+                    }
+                }
+                let all_selected = available.len() > 0u64 && vs.consumes.tracked.len() == available.len()
+                v.row("consumes-category-actions", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 4.0,
+                    align: .Center,
+                }) { mut v =>
+                    if !all_selected && available.len() > 0u64 {
+                        draw_consume_small_button(
+                            mut v,
+                            "consumes-select-all",
+                            "Select All",
+                            color_text_secondary(),
+                            .None,
+                            color_white(0.08),
+                            3.0,
+                            AppMsg.Viewer(.Consume(.SelectAll)),
+                        )
+                    }
+                    if vs.consumes.tracked.len() > 0u64 {
+                        draw_consume_small_button(
+                            mut v,
+                            "consumes-clear-all",
+                            "Clear All",
+                            color_text_muted(),
+                            .None,
+                            ui.Color.srgb(255u8, 80u8, 80u8, 0.15),
+                            3.0,
+                            AppMsg.Viewer(.Consume(.ClearAll)),
+                        )
+                    }
+                }
+            }
+            if vs.consumes.layout.is_empty() {
+                v.col("consumes-chart-empty", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    pad: ui.Insets.all(40.0),
+                    align: .Center,
+                    justify: .Center,
+                }) { mut v =>
+                    txt(mut v, "consumes-chart-empty-text", "Select categories from the sidebar to view consumable usage on the timeline", 13.0, color_text_muted(), ui.FACE_REGULAR)
+                }
+            } else {
+                v.col("consumes-chart-area", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    min_h: 0.0,
+                    align: .Center,
+                    justify: .Center,
+                }) { mut v =>
+                    txt(mut v, "consumes-chart-placeholder", "Timeline chart not built yet", 13.0, color_text_muted(), ui.FACE_REGULAR)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_raid_overview(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
+    let rows = vs.consumes.overview.clone()
+    if rows.is_empty() {
+        draw_empty_consume_state(mut v, "No consumable usage recorded")
+        return
+    }
+    v.col("consumes-overview-list", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 4.0,
+    }) { mut v =>
+        let i: u64 = 0
+        while i < rows.len() {
+            let row_data = rows[i].clone()
+            let is_collapsed = vs.consumes.collapsed.contains_str(row_data.player)
+            let arrow = if is_collapsed { ">" } else { "v" }
+            let header_st = v.style(ui.Style {
+                bg: .Some(color_white(0.03)),
+                hover_bg: .Some(color_white(0.08)),
+                border_w: 1.0,
+                border: .Some(color_white(0.05)),
+                radius: 4.0,
+                pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 },
+            })
+            let pname = row_data.player.clone()
+            v.row("consumes-player-header-${i}", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 6.0,
+                align: .Center,
+                style: header_st,
+            }) { mut v =>
+                draw_consume_class_icon(mut v, "icon", row_data.class, icons, 20.0)
+                let name_color = class_color(row_data.class)
+                txt(mut v, "player", row_data.player, 13.0, name_color, ui.FACE_REGULAR)
+                v.spacer("spacer", .Fill, .Hug)
+                let total_label = "${row_data.total} uses"
+                txt(mut v, "total", total_label, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+                txt(mut v, "arrow", arrow, 10.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+            v.on_input(|move e| match e.kind {
+                .Down { button: .Left, .. } => .Send(AppMsg.Viewer(.Consume(.TogglePlayer(pname.clone())))),
+                _ => .Pass,
+            })
+            if !is_collapsed {
+                v.col("consumes-player-items-${i}", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 1.0,
+                }) { mut v =>
+                    let ci: u64 = 0
+                    while ci < row_data.categories.len() {
+                        let cat = row_data.categories[ci].clone()
+                        let dot_st = v.style(ui.Style {
+                            bg: .Some(cat.color),
+                            radius: 3.0,
+                        })
+                        v.row("consumes-cat-head-${ci}", ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 4.0,
+                            align: .Center,
+                        }) { mut v =>
+                            v.spacer("cat-indent", .Fixed { pt: 28.0 }, .Fixed { pt: 0.0 })
+                            v.rect("cat-dot", ui.Box {
+                                w: .Fixed { pt: 6.0 },
+                                h: .Fixed { pt: 6.0 },
+                                style: dot_st,
+                            })
+                            txt(mut v, "cat-name", cat.display_name, 11.0, cat.color, ui.FACE_REGULAR)
+                            let cat_total_label = "(${cat.total})"
+                            txt(mut v, "cat-total", cat_total_label, 10.0, color_text_muted(), ui.FACE_REGULAR)
+                        }
+                        let ii: u64 = 0
+                        while ii < cat.items.len() {
+                            let item = cat.items[ii].clone()
+                            v.row("consumes-item-${ci}-${ii}", ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                gap: 4.0,
+                                align: .Center,
+                            }) { mut v =>
+                                v.spacer("item-indent", .Fixed { pt: 44.0 }, .Fixed { pt: 0.0 })
+                                txt(mut v, "item-name", item.name, 11.0, ui.Color.srgb(200u8, 205u8, 210u8, 1.0), ui.FACE_REGULAR)
+                                v.spacer("item-spacer", .Fill, .Hug)
+                                let count_label = "${item.count}"
+                                txt(mut v, "item-count", count_label, 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                            }
+                            ii += 1u64
+                        }
+                        ci += 1u64
+                    }
+                }
+                v.spacer("consumes-player-gap-${i}", .Fixed { pt: 0.0 }, .Fixed { pt: 4.0 })
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn draw_consume_breakdown_row(
+    mut v: ui.View<AppMsg>,
+    row_data: ConsumeBreakdownRow,
+    rank: u64,
+    icons: ClassIcons,
+) {
+    let bar_color = consume_bar_color()
+    let seg_color = bar_segment_color(bar_color, 0.45)
+    let pct = if row_data.percent < 1.0 {
+        1.0
+    } else if row_data.percent > 100.0 {
+        100.0
+    } else {
+        row_data.percent
+    }
+    let frac = (pct / 100.0).to_f32()
+    let value_color = ui.Color.srgb(220u8, 225u8, 230u8, 1.0)
+    let key = row_data.player.clone()
+    v.row("consume-breakdown-row-${rank}", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 6.0,
+        align: .Center,
+    }) { mut v =>
+        draw_consume_class_icon(mut v, "icon", row_data.class, icons, 22.0)
+        v.stack("consume-meter-bar", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 28.0 },
+        }) { mut v =>
+            v.row("consume-bar-segments", ui.Box {
+                w: .Fill,
+                h: .Fill,
+            }) { mut v =>
+                let seg_st = v.style(ui.Style {
+                    bg: .Some(seg_color),
+                    radius: 2.0,
+                })
+                v.stack("consume-bar-fill", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                }) { mut v =>
+                    v.row("consume-bar-fill-row", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                    }) { mut v =>
+                        let frac_w = v.width() * frac
+                        v.rect("consume-bar-main", ui.Box {
+                            w: .Fixed { pt: frac_w },
+                            h: .Fill,
+                            style: seg_st,
+                        })
+                    }
+                    v.decorative()
+                }
+            }
+            v.row("consume-bar-text", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 6.0,
+                align: .Center,
+                pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
+            }) { mut v =>
+                let rank_label = "${rank}."
+                bar_text(mut v, "rank", rank_label, 12.0, color_text_secondary(), ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                let name_color = class_color(row_data.class)
+                bar_text(mut v, "name", row_data.player, 12.0, name_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                v.spacer("bar-spacer", .Fill, .Hug)
+                let value_text = format_number(row_data.value)
+                bar_text(mut v, "value", value_text, 12.0, value_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+            }
+        }
+    }
+    let clicked = key
+    v.on_input(|move e| match e.kind {
+        .Down { button: .Left, .. } => .Send(AppMsg.Viewer(consumes_row_click(clicked.clone()))),
+        _ => .Pass,
+    })
+}
+
+priv fn draw_player_breakdown(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
+    let rows = vs.consumes.breakdown.clone()
+    if rows.is_empty() {
+        draw_empty_consume_state(mut v, "No consumable usage recorded")
+        return
+    }
+    v.col("consumes-breakdown-list", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 2.0,
+    }) { mut v =>
+        let i: u64 = 0
+        while i < rows.len() {
+            draw_consume_breakdown_row(mut v, rows[i].clone(), i + 1u64, icons)
+            i += 1u64
+        }
+    }
+}
+
+priv fn draw_matrix_cell(mut v: ui.View<AppMsg>, key: str, width: f32, text: str, size: f32, color: ui.Color) {
+    v.row(key, ui.Box {
+        w: .Fixed { pt: width },
+        h: .Hug,
+        justify: .Center,
+    }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.aligned(size, ui.FACE_REGULAR, .Center),
+            color: .Some(color),
+        })
+        v.text_box("text", text, .Hug, .Hug, st)
+    }
+}
+
+priv fn draw_encounter_matrix(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
+    let matrix = vs.consumes.matrix.clone()
+    if matrix.rows.is_empty() {
+        draw_empty_consume_state(mut v, "No consumable usage recorded")
+        return
+    }
+    let vp_w = v.vp().w
+    let usable_w = if vp_w > 80.0 { vp_w - 72.0 } else { 100.0 }
+    let units = 4.0 + matrix.categories.len().to_f32()
+    let unit = usable_w / units
+    let player_w = unit * 3.0
+    let cat_w = unit
+    v.col("consumes-matrix", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 1.0,
+    }) { mut v =>
+        v.row("consumes-matrix-header", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 2.0,
+            align: .Center,
+            pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 },
+        }) { mut v =>
+            v.row("matrix-player-col", ui.Box {
+                w: .Fixed { pt: player_w },
+                h: .Hug,
+                align: .Center,
+            }) { mut v =>
+                txt(mut v, "player-heading", "Player", 11.0, color_text_secondary(), ui.FACE_REGULAR)
+            }
+            let ci: u64 = 0
+            while ci < matrix.categories.len() {
+                let cat = matrix.categories[ci]
+                let label = category_short_label(cat)
+                let color = consumable_category_color(cat)
+                draw_matrix_cell(mut v, "matrix-cat-head-${ci}", cat_w, label, 10.0, color)
+                ci += 1u64
+            }
+            draw_matrix_cell(mut v, "matrix-total-head", cat_w, "Total", 11.0, color_text_secondary())
+        }
+        divider(mut v, "consumes-matrix-divider")
+        let ri: u64 = 0
+        while ri < matrix.rows.len() {
+            let row_data = matrix.rows[ri].clone()
+            let row_st = v.style(ui.Style {
+                hover_bg: .Some(color_white(0.06)),
+                radius: 4.0,
+                pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+            })
+            let pname = row_data.player.clone()
+            v.row("consumes-matrix-row-${ri}", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 2.0,
+                align: .Center,
+                style: row_st,
+            }) { mut v =>
+                v.row("matrix-player-cell", ui.Box {
+                    w: .Fixed { pt: player_w },
+                    h: .Hug,
+                    gap: 4.0,
+                    align: .Center,
+                }) { mut v =>
+                    draw_consume_class_icon(mut v, "icon", row_data.class, icons, 18.0)
+                    let name_color = class_color(row_data.class)
+                    txt(mut v, "player-name", row_data.player, 12.0, name_color, ui.FACE_REGULAR)
+                }
+                let ci: u64 = 0
+                while ci < matrix.categories.len() {
+                    let cat = matrix.categories[ci]
+                    let count = row_data.counts[ci]
+                    if count == 0u64 {
+                        draw_matrix_cell(mut v, "matrix-zero-${ci}", cat_w, "\u{2013}", 11.0, color_text_muted())
+                    } else {
+                        let count_label = "${count}"
+                        let color = consumable_category_color(cat)
+                        draw_matrix_cell(mut v, "matrix-count-${ci}", cat_w, count_label, 11.0, color)
+                    }
+                    ci += 1u64
+                }
+                let total_label = "${row_data.total}"
+                draw_matrix_cell(mut v, "matrix-total", cat_w, total_label, 12.0, ui.Color.srgb(220u8, 225u8, 230u8, 1.0))
+            }
+            v.on_input(|move e| match e.kind {
+                .Down { button: .Left, .. } => .Send(AppMsg.Viewer(consumes_row_click(pname.clone()))),
+                _ => .Pass,
+            })
+            ri += 1u64
+        }
+    }
+}
+
+pub fn draw_consumes_tab(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
+    if vs.consumes.mode is .Timeline {
+        draw_consume_timeline(mut v, vs)
+        return
+    }
+    v.scroll("consumes-scroll", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        min_h: 0.0,
+    }) { mut v =>
+        let panel_st = v.style(ui.Style {
+            bg: .Some(color_surface()),
+            border_w: 1.0,
+            border: .Some(color_surface_border()),
+            radius: 6.0,
+            pad: ui.Insets.all(12.0),
+        })
+        v.col("consumes-panel", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            min_w: 0.0,
+            gap: 8.0,
+            style: panel_st,
+        }) { mut v =>
+            consume_header(mut v, vs)
+            divider(mut v, "consumes-divider")
+            match vs.consumes.mode {
+                .RaidOverview => draw_raid_overview(mut v, vs, icons),
+                .PlayerBreakdown => draw_player_breakdown(mut v, vs, icons),
+                .EncounterMatrix => draw_encounter_matrix(mut v, vs, icons),
+                .Timeline => {}
+            }
+        }
+    }
+}

@@ -1,0 +1,1197 @@
+namespace combat_scribe
+
+const TIMELINE_LOG_VIEW_H: f32 = 112.0
+const TIMELINE_LOG_ROW_H: f32 = 18.0
+const TIMELINE_TRACKER_MAX_H: f32 = 80.0
+
+pub enum TimelineMsg {
+    ToggleSeries(TimelineSeriesKind)
+    ToggleYAxis
+    Hover(Option<u64>)
+    ZoomDragStart(f64)
+    ZoomDragUpdate(f64, u64)
+    ZoomDragEnd(f64)
+    ZoomReset
+    SetLogMode(EventLogMode)
+    SetDeathWindow(DeathLogWindow)
+    ToggleLogType(EventLogTypeKind)
+    TogglePlayerPicker
+    SetPlayer(Option<str>)
+    CopyLog
+    JumpToSecond(u64)
+    ToggleAura(str)
+    ToggleAuraPicker
+    SetAuraSearch(str)
+    ApplyAuraPreset(u64)
+    ClearAuras
+    AuraHover(Option<f64>)
+    LogScroll(f32)
+}
+
+pub struct TimelineTabState {
+    pub data: TimelineData
+    pub data_ready: bool
+    pub data_filter: EncounterFilter
+    pub rows: Vec<LogRow>
+    pub rows_ready: bool
+    pub rows_filter: EncounterFilter
+    pub rows_types: EventLogTypeFilter
+    pub rows_mode: EventLogMode
+    pub rows_player: Option<str>
+    pub rows_window: f64
+    pub log_list: ui.VList
+    pub visibility: TimelineVisibility
+    pub shared_y: bool
+    pub hover: Option<u64>
+    pub clicked_second: Option<u64>
+    pub event_log_mode: EventLogMode
+    pub event_log_types: EventLogTypeFilter
+    pub event_log_player: Option<str>
+    pub event_log_player_open: bool
+    pub death_log_window: DeathLogWindow
+    pub tracked_auras: Set<str>
+    pub aura_picker_open: bool
+    pub aura_search: str
+    pub aura_hover_second: Option<f64>
+    pub zoom_range: Option<(f64, f64)>
+    pub zoom_drag_start: Option<f64>
+    pub zoom_drag_end: Option<f64>
+    pub copy_pending: Option<str>
+    pub auras_dirty: bool
+}
+
+pub fn timeline_state_new() -> TimelineTabState {
+    let hs: Vec<i64> = []
+    let heads: Vec<bool> = []
+    TimelineTabState {
+        data: TimelineData.default(),
+        data_ready: false,
+        data_filter: .All,
+        rows: [],
+        rows_ready: false,
+        rows_filter: .All,
+        rows_types: EventLogTypeFilter.default(),
+        rows_mode: .AllEvents,
+        rows_player: .None,
+        rows_window: 0.0,
+        log_list: ui.VList.from(1u64, 0u64, hs, heads, TIMELINE_LOG_VIEW_H, 0.0),
+        visibility: TimelineVisibility.default(),
+        shared_y: true,
+        hover: .None,
+        clicked_second: .None,
+        event_log_mode: .AllEvents,
+        event_log_types: EventLogTypeFilter.default(),
+        event_log_player: .None,
+        event_log_player_open: false,
+        death_log_window: .Seconds10,
+        tracked_auras: Set.new(),
+        aura_picker_open: false,
+        aura_search: "",
+        aura_hover_second: .None,
+        zoom_range: .None,
+        zoom_drag_start: .None,
+        zoom_drag_end: .None,
+        copy_pending: .None,
+        auras_dirty: false,
+    }
+}
+
+priv fn same_type_filter(a: EventLogTypeFilter, b: EventLogTypeFilter) -> bool {
+    a.show_damage == b.show_damage
+        && a.show_healing == b.show_healing
+        && a.show_deaths == b.show_deaths
+        && a.show_dispels == b.show_dispels
+        && a.show_interrupts == b.show_interrupts
+}
+
+priv fn same_optional_str(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .None => true,
+            .Some(_) => false,
+        },
+    }
+}
+
+pub fn timeline_rebuild_rows(mut vs: ViewerState) {
+    let t = vs.timeline
+    let rows = timeline_log_rows(
+        vs.log_data,
+        vs.encounter_filter,
+        t.event_log_types,
+        t.event_log_mode,
+        t.event_log_player,
+        t.death_log_window.as_secs(),
+    )
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        heights.push(ui.engine.units(TIMELINE_LOG_ROW_H))
+        heads.push(false)
+        i += 1u64
+    }
+    let cap = rows.len() + 1u64
+    let list = ui.VList.from(cap, 0u64, heights, heads, TIMELINE_LOG_VIEW_H, 0.0)
+    vs.timeline.rows = rows
+    vs.timeline.log_list = list
+    vs.timeline.rows_ready = true
+    vs.timeline.rows_filter = vs.encounter_filter
+    vs.timeline.rows_types = vs.timeline.event_log_types
+    vs.timeline.rows_mode = vs.timeline.event_log_mode
+    vs.timeline.rows_player = vs.timeline.event_log_player.clone()
+    vs.timeline.rows_window = vs.timeline.death_log_window.as_secs()
+}
+
+pub fn timeline_rebuild_data(mut vs: ViewerState) {
+    vs.timeline.data = vs.log_data.build_timeline(vs.encounter_filter, BIG_HIT_THRESHOLD)
+    vs.timeline.data_ready = true
+    vs.timeline.data_filter = vs.encounter_filter
+    vs.timeline.rows_ready = false
+}
+
+pub fn timeline_ensure_state(mut vs: ViewerState) {
+    if !(vs.current_tab is .Timeline) {
+        return
+    }
+    let rebuilt = false
+    if !vs.timeline.data_ready || vs.timeline.data_filter != vs.encounter_filter {
+        timeline_rebuild_data(mut vs)
+        rebuilt = true
+    }
+    let rows_stale = !vs.timeline.rows_ready
+        || vs.timeline.rows_filter != vs.encounter_filter
+        || !same_type_filter(vs.timeline.rows_types, vs.timeline.event_log_types)
+        || vs.timeline.rows_mode != vs.timeline.event_log_mode
+        || !same_optional_str(vs.timeline.rows_player, vs.timeline.event_log_player)
+        || vs.timeline.rows_window != vs.timeline.death_log_window.as_secs()
+    if rebuilt || rows_stale {
+        timeline_rebuild_rows(mut vs)
+    }
+}
+
+pub fn timeline_on_encounter_change(mut vs: ViewerState) {
+    vs.timeline.hover = .None
+    vs.timeline.clicked_second = .None
+    vs.timeline.zoom_range = .None
+    vs.timeline.zoom_drag_start = .None
+    vs.timeline.zoom_drag_end = .None
+    vs.timeline.rows_ready = false
+    timeline_ensure_state(mut vs)
+}
+
+pub fn timeline_escape(mut vs: ViewerState) -> bool {
+    if vs.timeline.aura_picker_open {
+        vs.timeline.aura_picker_open = false
+        vs.timeline.aura_search = ""
+        return true
+    }
+    if vs.timeline.event_log_player_open {
+        vs.timeline.event_log_player_open = false
+        return true
+    }
+    if vs.timeline.zoom_drag_start is .Some(_) || vs.timeline.zoom_drag_end is .Some(_) {
+        vs.timeline.zoom_drag_start = .None
+        vs.timeline.zoom_drag_end = .None
+        return true
+    }
+    false
+}
+
+priv fn timeline_jump_to_second(mut vs: ViewerState, second: u64) {
+    vs.timeline.clicked_second = .Some(second)
+    let rows = vs.timeline.rows
+    let target: Option<u64> = .None
+    let i: u64 = 0
+    while i < rows.len() {
+        match rows[i].second {
+            .Some(s) => {
+                if s >= second {
+                    target = .Some(i)
+                    break
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    if target is .None && rows.len() > 0u64 {
+        target = .Some(rows.len() - 1u64)
+    }
+    match target {
+        .Some(idx) => {
+            let y = ui.engine.units(idx.to_f32() * TIMELINE_LOG_ROW_H)
+            let _ = vs.timeline.log_list.scroll_to(y)
+        }
+        .None => {}
+    }
+}
+
+pub fn update_timeline_state(mut vs: ViewerState, move msg: TimelineMsg) {
+    match move msg {
+        .ToggleSeries(kind) => vs.timeline.visibility.toggle(kind),
+        .ToggleYAxis => vs.timeline.shared_y = !vs.timeline.shared_y,
+        .Hover(idx) => vs.timeline.hover = idx,
+        .ZoomDragStart(second) => {
+            vs.timeline.zoom_drag_start = .Some(second)
+            vs.timeline.zoom_drag_end = .Some(second)
+        }
+        .ZoomDragUpdate(second, idx) => {
+            if vs.timeline.zoom_drag_start is .Some(_) {
+                vs.timeline.zoom_drag_end = .Some(second)
+            }
+            vs.timeline.hover = .Some(idx)
+        }
+        .ZoomDragEnd(second) => {
+            match vs.timeline.zoom_drag_start {
+                .Some(start) => {
+                    let lo = std.f64.min(start, second)
+                    let hi = std.f64.max(start, second)
+                    if hi - lo >= 2.0 {
+                        vs.timeline.zoom_range = .Some((lo, hi))
+                    } else {
+                        timeline_jump_to_second(mut vs, second.to_u64())
+                    }
+                }
+                .None => {}
+            }
+            vs.timeline.zoom_drag_start = .None
+            vs.timeline.zoom_drag_end = .None
+        }
+        .ZoomReset => {
+            vs.timeline.zoom_range = .None
+            vs.timeline.zoom_drag_start = .None
+            vs.timeline.zoom_drag_end = .None
+        }
+        .SetLogMode(mode) => {
+            vs.timeline.event_log_mode = mode
+            vs.timeline.rows_ready = false
+        }
+        .SetDeathWindow(w) => {
+            vs.timeline.death_log_window = w
+            vs.timeline.rows_ready = false
+        }
+        .ToggleLogType(kind) => {
+            let t = vs.timeline.event_log_types
+            match kind {
+                .Damage => t.show_damage = !t.show_damage,
+                .Healing => t.show_healing = !t.show_healing,
+                .Deaths => t.show_deaths = !t.show_deaths,
+                .Dispels => t.show_dispels = !t.show_dispels,
+                .Interrupts => t.show_interrupts = !t.show_interrupts,
+            }
+            vs.timeline.event_log_types = t
+            vs.timeline.rows_ready = false
+        }
+        .TogglePlayerPicker => {
+            vs.timeline.event_log_player_open = !vs.timeline.event_log_player_open
+        }
+        .SetPlayer(player) => {
+            vs.timeline.event_log_player = player
+            vs.timeline.event_log_player_open = false
+            vs.timeline.rows_ready = false
+        }
+        .CopyLog => {
+            timeline_ensure_state(mut vs)
+            vs.timeline.copy_pending = .Some(timeline_log_text(vs.timeline.rows))
+        }
+        .JumpToSecond(second) => timeline_jump_to_second(mut vs, second),
+        .ToggleAura(name) => {
+            if vs.timeline.tracked_auras.contains_str(name) {
+                let _ = vs.timeline.tracked_auras.remove(name)
+            } else {
+                let _ = vs.timeline.tracked_auras.insert(name)
+            }
+            vs.timeline.auras_dirty = true
+        }
+        .ToggleAuraPicker => {
+            vs.timeline.aura_picker_open = !vs.timeline.aura_picker_open
+            if !vs.timeline.aura_picker_open {
+                vs.timeline.aura_search = ""
+            }
+        }
+        .SetAuraSearch(text) => vs.timeline.aura_search = text,
+        .ApplyAuraPreset(idx) => {
+            if idx < AURA_PRESETS.len() {
+                let preset = AURA_PRESETS[idx]
+                let i: u64 = 0
+                while i < 7u64 {
+                    let _ = vs.timeline.tracked_auras.insert(preset.auras[i].clone())
+                    i += 1u64
+                }
+                vs.timeline.auras_dirty = true
+            }
+        }
+        .ClearAuras => {
+            vs.timeline.tracked_auras = Set.new()
+            vs.timeline.auras_dirty = true
+        }
+        .AuraHover(second) => vs.timeline.aura_hover_second = second,
+        .LogScroll(dy) => {
+            let _ = vs.timeline.log_list.scroll_by(dy)
+        }
+    }
+    timeline_ensure_state(mut vs)
+}
+
+fn tl_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    size: f32,
+    color: ui.Color,
+    px: f32,
+    py: f32,
+    radius: f32,
+    bg: ui.Color,
+    border: Option<ui.Color>,
+    move msg: Msg,
+) {
+    let bw = match border {
+        .Some(_) => 1.0,
+        .None => 0.0,
+    }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(size, ui.FACE_REGULAR),
+        color: .Some(color),
+        bg: .Some(bg),
+        hover_bg: .Some(color_white(0.06)),
+        pressed_bg: .Some(color_white(0.03)),
+        border_w: bw,
+        border: border,
+        radius: radius,
+        pad: ui.Insets.xy(px, py),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+fn tl_legend_toggle<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    color: ui.Color,
+    active: bool,
+    move msg: Msg,
+) {
+    let ink = if active { color } else { color_text_muted() }
+    let bg = if active { color.with_alpha(0.12) } else { ui.Color.clear() }
+    tl_button(mut v, key, label, 10.0, ink, 7.0, 3.0, 4.0, bg, .None, move msg)
+}
+
+fn tl_info_strip<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, border: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(30u8, 30u8, 40u8, 0.9)),
+        border_w: 1.0,
+        border: .Some(border),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 3.0),
+    })
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 22.0 },
+        align: .Center,
+        style: st,
+    }) { mut v =>
+        txt(mut v, "text", content, size, color_white(1.0), ui.FACE_REGULAR)
+    }
+}
+
+fn tl_log_row<Msg>(mut v: ui.View<Msg>, idx: u64, row: LogRow, clicked: Option<u64>) {
+    match row.kind {
+        .DeathHeader => {
+            let st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(255u8, 50u8, 50u8, 0.08)),
+                radius: 3.0,
+                pad: ui.Insets.xy(8.0, 2.0),
+                clip_children: true,
+            })
+            v.row("row-${idx}", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: TIMELINE_LOG_ROW_H },
+                align: .Center,
+                style: st,
+            }) { mut v =>
+                txt(mut v, "label", row.label, 11.0, color_timeline_death(), ui.FACE_REGULAR)
+            }
+        }
+        .Spacer => {
+            v.spacer("row-${idx}", .Fixed { pt: 1.0 }, .Fixed { pt: TIMELINE_LOG_ROW_H })
+        }
+        .Truncated => {
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(4.0, 2.0),
+            })
+            let text = "... truncated at ${row.max} events"
+            v.row("row-${idx}", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: TIMELINE_LOG_ROW_H },
+                align: .Center,
+                style: st,
+            }) { mut v =>
+                txt(mut v, "label", text, 10.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+        }
+        .Event => {
+            let highlighted = match clicked {
+                .Some(sec) => match row.second {
+                    .Some(s) => s == sec,
+                    .None => false,
+                },
+                .None => false,
+            }
+            let bg = if highlighted {
+                color_zoom_accent().with_alpha(0.15)
+            } else {
+                ui.Color.clear()
+            }
+            let st = v.style(ui.Style {
+                bg: .Some(bg),
+                radius: 2.0,
+                pad: ui.Insets.xy(4.0, 1.0),
+                clip_children: true,
+            })
+            let time_st = v.style(ui.Style {
+                font: ui.Font.sized(10.0, ui.FACE_REGULAR),
+                color: .Some(color_text_muted()),
+            })
+            let label_st = v.style(ui.Style {
+                font: ui.Font.sized(10.0, ui.FACE_REGULAR),
+                color: .Some(row.color),
+            })
+            v.row("row-${idx}", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: TIMELINE_LOG_ROW_H },
+                gap: 6.0,
+                align: .Center,
+                style: st,
+            }) { mut v =>
+                v.text_box("time", row.time, .Fixed { pt: 50.0 }, .Hug, time_st)
+                v.text_box("label", row.label, .Fill, .Hug, label_st)
+            }
+        }
+    }
+}
+
+fn tl_draw_filter_bar(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(20u8, 22u8, 28u8, 0.8)),
+        border_w: 1.0,
+        border: .Some(color_surface_border()),
+        radius: 4.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    v.col("timeline-filter-wrap", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 2.0,
+    }) { mut v =>
+        v.row("timeline-filter-bar", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+            pad: ui.Insets.xy(10.0, 5.0),
+            style: bar_st,
+        }) { mut v =>
+            let modes = [EventLogMode.AllEvents, EventLogMode.KeyEvents, EventLogMode.DeathLog]
+            let mi: u64 = 0
+            while mi < 3u64 {
+                let mode = modes[mi]
+                let active = vs.timeline.event_log_mode == mode
+                let ink = if active { color_white(1.0) } else { color_text_muted() }
+                let bg = if active {
+                    ui.Color.srgb(80u8, 140u8, 220u8, 0.4)
+                } else {
+                    ui.Color.clear()
+                }
+                let border: Option<ui.Color> = if active {
+                    .Some(ui.Color.srgb(80u8, 140u8, 220u8, 0.6))
+                } else {
+                    .None
+                }
+                tl_button(
+                    mut v,
+                    "log-mode-${mi}",
+                    mode.display(),
+                    10.0,
+                    ink,
+                    8.0,
+                    3.0,
+                    4.0,
+                    bg,
+                    border,
+                    AppMsg.Viewer(.Timeline(.SetLogMode(mode))),
+                )
+                mi += 1u64
+            }
+            if vs.timeline.event_log_mode is .DeathLog {
+                let windows = DeathLogWindow.all()
+                let wi: u64 = 0
+                while wi < 4u64 {
+                    let w = windows[wi]
+                    let active = vs.timeline.death_log_window == w
+                    let ink = if active { color_white(1.0) } else { color_text_muted() }
+                    let bg = if active { color_white(0.12) } else { ui.Color.clear() }
+                    tl_button(
+                        mut v,
+                        "death-window-${wi}",
+                        w.display(),
+                        10.0,
+                        ink,
+                        7.0,
+                        3.0,
+                        4.0,
+                        bg,
+                        .None,
+                        AppMsg.Viewer(.Timeline(.SetDeathWindow(w))),
+                    )
+                    wi += 1u64
+                }
+            }
+            let types = [
+                ("Dmg", vs.timeline.event_log_types.show_damage, EventLogTypeKind.Damage, ui.Color.srgb(200u8, 200u8, 200u8, 1.0)),
+                ("Heal", vs.timeline.event_log_types.show_healing, EventLogTypeKind.Healing, color_timeline_hps()),
+                ("Death", vs.timeline.event_log_types.show_deaths, EventLogTypeKind.Deaths, color_timeline_death()),
+                ("Dispel", vs.timeline.event_log_types.show_dispels, EventLogTypeKind.Dispels, color_timeline_dispel()),
+                ("Intr", vs.timeline.event_log_types.show_interrupts, EventLogTypeKind.Interrupts, color_timeline_interrupt()),
+            ]
+            let ti: u64 = 0
+            while ti < 5u64 {
+                let label = types[ti].0
+                let active = types[ti].1
+                let kind = types[ti].2
+                let color = types[ti].3
+                let ink = if active { color } else { color_text_muted() }
+                let bg = if active { color.with_alpha(0.08) } else { ui.Color.clear() }
+                tl_button(
+                    mut v,
+                    "log-type-${ti}",
+                    label,
+                    10.0,
+                    ink,
+                    6.0,
+                    2.0,
+                    3.0,
+                    bg,
+                    .None,
+                    AppMsg.Viewer(.Timeline(.ToggleLogType(kind))),
+                )
+                ti += 1u64
+            }
+            v.spacer("filter-spacer", .Fill, .Hug)
+            let player_label = match vs.timeline.event_log_player {
+                .Some(name) => name.clone(),
+                .None => "All Players",
+            }
+            tl_button(
+                mut v,
+                "log-player-picker",
+                "${player_label} v",
+                10.0,
+                color_text_secondary(),
+                8.0,
+                3.0,
+                4.0,
+                color_white(0.05),
+                .None,
+                AppMsg.Viewer(.Timeline(.TogglePlayerPicker)),
+            )
+            tl_button(
+                mut v,
+                "log-copy",
+                "Copy",
+                10.0,
+                color_text_secondary(),
+                10.0,
+                3.0,
+                4.0,
+                ui.Color.clear(),
+                .None,
+                AppMsg.Viewer(.Timeline(.CopyLog)),
+            )
+        }
+        if vs.timeline.event_log_player_open {
+            let names: Vec<str> = []
+            names.push("All Players")
+            let keys = vs.log_data.combatants.keys_view()
+            let player_keys: Vec<str> = []
+            let ki: u64 = 0
+            while ki < keys.len() {
+                player_keys.push(keys[ki].clone())
+                ki += 1u64
+            }
+            player_keys.sort_by({ a, b => std.text.cmp(a, b) })
+            let pk: u64 = 0
+            while pk < player_keys.len() {
+                names.push(player_keys[pk].clone())
+                pk += 1u64
+            }
+            let menu_st = v.style(ui.Style {
+                bg: .Some(color_surface()),
+                border_w: 1.0,
+                border: .Some(color_surface_border()),
+                radius: 4.0,
+                pad: ui.Insets.all(4.0),
+                clip_children: true,
+            })
+            v.col("log-player-menu", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 124.0 },
+                style: menu_st,
+            }) { mut v =>
+                v.scroll("log-player-scroll", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                }) { mut v =>
+                    v.col("log-player-items", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 2.0,
+                    }) { mut v =>
+                        let ni: u64 = 0
+                        while ni < names.len() {
+                            let name = names[ni]
+                            let is_all = name == "All Players"
+                            let selected = if is_all {
+                                vs.timeline.event_log_player is .None
+                            } else {
+                                match vs.timeline.event_log_player {
+                                    .Some(cur) => cur == name,
+                                    .None => false,
+                                }
+                            }
+                            let ink = if selected { color_white(1.0) } else { color_text_secondary() }
+                            let bg = if selected { color_white(0.1) } else { ui.Color.clear() }
+                            let st = v.style(ui.Style {
+                                font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left),
+                                color: .Some(ink),
+                                bg: .Some(bg),
+                                hover_bg: .Some(color_white(0.06)),
+                                radius: 3.0,
+                                pad: ui.Insets.xy(8.0, 4.0),
+                            })
+                            let msg = if is_all {
+                                AppMsg.Viewer(.Timeline(.SetPlayer(.None)))
+                            } else {
+                                AppMsg.Viewer(.Timeline(.SetPlayer(.Some(name.clone()))))
+                            }
+                            v.button_box("log-player-${ni}", name, .Fill, .Fixed { pt: 22.0 }, st, msg)
+                            ni += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tl_aura_picker_inner(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(25u8, 27u8, 35u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(color_aura_accent().with_alpha(0.3)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+        clip_children: true,
+    })
+    v.col("aura-picker", ui.Box {
+        w: .Fixed { pt: 300.0 },
+        h: .Fixed { pt: 300.0 },
+        gap: 4.0,
+        style: panel_st,
+    }) { mut v =>
+        txt(mut v, "presets-label", "Presets", 10.0, color_text_muted(), ui.FACE_REGULAR)
+        v.row("preset-row", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 4.0,
+            align: .Center,
+        }) { mut v =>
+            let pi: u64 = 0
+            while pi < AURA_PRESETS.len() {
+                let label = AURA_PRESETS[pi].label
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(9.0, ui.FACE_REGULAR),
+                    color: .Some(color_text_secondary()),
+                    bg: .Some(color_white(0.04)),
+                    hover_bg: .Some(color_aura_accent().with_alpha(0.15)),
+                    border_w: 1.0,
+                    border: .Some(color_aura_accent().with_alpha(0.2)),
+                    radius: 3.0,
+                    pad: ui.Insets.xy(6.0, 2.0),
+                })
+                v.button_styled("preset-${pi}", label, st, AppMsg.Viewer(.Timeline(.ApplyAuraPreset(pi))))
+                pi += 1u64
+            }
+        }
+        divider(mut v, "picker-divider")
+        let field_st = v.style(ui.Style {
+            bg: .Some(color_white(0.05)),
+            border_w: 1.0,
+            border: .Some(color_surface_border()),
+            radius: 3.0,
+            pad: ui.Insets.xy(6.0, 3.0),
+            color: .Some(color_white(1.0)),
+        })
+        v.field(
+            "aura-search",
+            "Search auras",
+            vs.timeline.aura_search,
+            ui.FieldSpec {
+                w: .Fill,
+                h: .Fixed { pt: 24.0 },
+                font: .Some(ui.Font.sized(11.0, ui.FACE_REGULAR)),
+                style: field_st,
+            },
+            { move next => AppMsg.Viewer(.Timeline(.SetAuraSearch(next))) },
+        )
+        let search_lower = std.text.lower(vs.timeline.aura_search)
+        v.scroll("aura-picker-scroll", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            min_h: 0.0,
+        }) { mut v =>
+            v.col("aura-picker-list", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 1.0,
+            }) { mut v =>
+                let names = vs.timeline.data.available_auras
+                let ni: u64 = 0
+                while ni < names.len() {
+                    let name = names[ni]
+                    let lower = std.text.lower(name)
+                    let matches = search_lower.is_empty() || std.text.find_sub_in(lower, 0, lower.len(), search_lower) is .Some(_)
+                    if matches {
+                        let tracked = vs.timeline.tracked_auras.contains_str(name)
+                        let check_label = if tracked { "[x] ${name}" } else { "[ ] ${name}" }
+                        let ink = if tracked { color_white(1.0) } else { color_text_secondary() }
+                        let bg = if tracked { color_aura_accent().with_alpha(0.08) } else { ui.Color.clear() }
+                        let st = v.style(ui.Style {
+                            font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Left),
+                            color: .Some(ink),
+                            bg: .Some(bg),
+                            hover_bg: .Some(color_white(0.08)),
+                            radius: 2.0,
+                            pad: ui.Insets.xy(6.0, 2.0),
+                        })
+                        let name_copy = name.clone()
+                        v.button_box(
+                            "aura-item-${ni}",
+                            check_label,
+                            .Fill,
+                            .Fixed { pt: 20.0 },
+                            st,
+                            AppMsg.Viewer(.Timeline(.ToggleAura(name_copy))),
+                        )
+                    }
+                    ni += 1u64
+                }
+            }
+        }
+        if vs.timeline.tracked_auras.len() > 0u64 {
+            let clear_st = v.style(ui.Style {
+                font: ui.Font.sized(9.0, ui.FACE_REGULAR),
+                color: .Some(color_text_muted()),
+                hover_bg: .Some(ui.Color.srgb(255u8, 80u8, 80u8, 0.15)),
+                radius: 3.0,
+                pad: ui.Insets.xy(6.0, 2.0),
+            })
+            v.button_styled("aura-clear", "Clear All", clear_st, AppMsg.Viewer(.Timeline(.ClearAuras)))
+        }
+    }
+}
+
+pub fn draw_timeline_tab(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let td = vs.timeline.data
+    let vis = vs.timeline.visibility
+    if td.buckets.is_empty() {
+        let st = v.style(ui.Style {
+            pad: ui.Insets.all(40.0),
+        })
+        v.row("timeline-empty", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            justify: .Center,
+            style: st,
+        }) { mut v =>
+            txt(mut v, "timeline-empty-text", "Select a boss encounter to view its timeline", 14.0, color_text_muted(), ui.FACE_REGULAR)
+        }
+        return
+    }
+    let vp_w = v.vp().w
+    let content_w = if vp_w > 40.0 { vp_w - 40.0 } else { 0.0 }
+    let chart_w = if content_w > 24.0 { content_w - 24.0 } else { 1.0 }
+    let cols = chart_column_count(chart_plot_w(chart_w), timeline_series_count(vis, true))
+    v.stack("timeline-root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+    }) { mut v =>
+        let main_st = v.style(ui.Style {
+            clip_children: true,
+        })
+        v.col("timeline-main", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 4.0,
+            style: main_st,
+        }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                bg: .Some(color_surface()),
+                border_w: 1.0,
+                border: .Some(color_surface_border()),
+                radius: 6.0,
+                pad: ui.Insets.all(12.0),
+            })
+            v.col("timeline-charts-panel", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                min_w: 0.0,
+                gap: 5.0,
+                style: panel_st,
+            }) { mut v =>
+                v.row("timeline-header", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 8.0,
+                    align: .Center,
+                }) { mut v =>
+                    txt(mut v, "timeline-title", "Encounter Timeline", 16.0, color_white(1.0), ui.FACE_REGULAR)
+                    v.spacer("timeline-header-spacer", .Fill, .Hug)
+                    let dur = "Duration: ${ui_format_duration(td.duration)} | Raid: ${td.raid_count} players"
+                    txt(mut v, "timeline-summary", dur, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+                }
+                v.row("timeline-legend", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 6.0,
+                    align: .Center,
+                }) { mut v =>
+                    tl_legend_toggle(mut v, "legend-dps", "Raid DPS", color_timeline_dps(), vis.show_dps, AppMsg.Viewer(.Timeline(.ToggleSeries(.Dps))))
+                    tl_legend_toggle(mut v, "legend-dtps", "Raid DTPS", color_timeline_dtps(), vis.show_dtps, AppMsg.Viewer(.Timeline(.ToggleSeries(.Dtps))))
+                    tl_legend_toggle(mut v, "legend-hps", "Raid HPS", color_timeline_hps(), vis.show_hps, AppMsg.Viewer(.Timeline(.ToggleSeries(.Hps))))
+                    tl_legend_toggle(mut v, "legend-boss", "Boss Heals", color_timeline_boss_heal(), vis.show_boss_heals, AppMsg.Viewer(.Timeline(.ToggleSeries(.BossHeal))))
+                    tl_legend_toggle(mut v, "legend-death", "Death", color_timeline_death(), vis.show_deaths, AppMsg.Viewer(.Timeline(.ToggleSeries(.Death))))
+                    tl_legend_toggle(mut v, "legend-bighit", "Big Hit", color_timeline_big_hit(), vis.show_big_hits, AppMsg.Viewer(.Timeline(.ToggleSeries(.BigHit))))
+                    tl_legend_toggle(mut v, "legend-alive", "Alive", color_timeline_alive(), vis.show_alive, AppMsg.Viewer(.Timeline(.ToggleSeries(.Alive))))
+                    tl_legend_toggle(mut v, "legend-dispel", "Dispels", color_timeline_dispel(), vis.show_dispels, AppMsg.Viewer(.Timeline(.ToggleSeries(.Dispel))))
+                    let aura_count = vs.timeline.tracked_auras.len()
+                    let aura_label = if aura_count > 0u64 {
+                        let s = "Auras ("
+                        s.push_u64(aura_count)
+                        s.push(")")
+                        s
+                    } else {
+                        "Auras"
+                    }
+                    let aura_ink = if vs.timeline.aura_picker_open || aura_count > 0u64 {
+                        color_aura_accent()
+                    } else {
+                        color_text_muted()
+                    }
+                    let aura_bg = if aura_count > 0u64 {
+                        color_aura_accent().with_alpha(0.1)
+                    } else {
+                        ui.Color.clear()
+                    }
+                    let aura_border: Option<ui.Color> = if aura_count > 0u64 {
+                        .Some(color_aura_accent().with_alpha(0.4))
+                    } else {
+                        .None
+                    }
+                    tl_button(
+                        mut v,
+                        "aura-picker-toggle",
+                        aura_label,
+                        10.0,
+                        aura_ink,
+                        8.0,
+                        3.0,
+                        4.0,
+                        aura_bg,
+                        aura_border,
+                        AppMsg.Viewer(.Timeline(.ToggleAuraPicker)),
+                    )
+                    v.spacer("legend-spacer", .Fill, .Hug)
+                    let y_label = if vs.timeline.shared_y { "Y: Shared" } else { "Y: Independent" }
+                    tl_button(
+                        mut v,
+                        "timeline-y-axis",
+                        y_label,
+                        10.0,
+                        color_text_secondary(),
+                        8.0,
+                        3.0,
+                        4.0,
+                        ui.Color.clear(),
+                        .None,
+                        AppMsg.Viewer(.Timeline(.ToggleYAxis)),
+                    )
+                }
+                match vs.timeline.zoom_range {
+                    .Some(range) => {
+                        v.row("timeline-zoom-bar", ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 8.0,
+                            align: .Center,
+                        }) { mut v =>
+                            let dash = std.text.from_scalar(0x2013u32)
+                            let text = "Zoomed: ${format_encounter_time(range.0)} ${dash} ${format_encounter_time(range.1)} (${std.f64.round(range.1 - range.0).to_u64()}s)"
+                            txt(mut v, "zoom-text", text, 11.0, color_zoom_accent(), ui.FACE_REGULAR)
+                            v.spacer("zoom-spacer", .Fill, .Hug)
+                            tl_button(
+                                mut v,
+                                "zoom-reset",
+                                "Reset Zoom",
+                                10.0,
+                                color_zoom_accent(),
+                                8.0,
+                                3.0,
+                                4.0,
+                                color_zoom_accent().with_alpha(0.08),
+                                .Some(color_zoom_accent().with_alpha(0.4)),
+                                AppMsg.Viewer(.Timeline(.ZoomReset)),
+                            )
+                        }
+                    }
+                    .None => {}
+                }
+                divider(mut v, "timeline-chart-divider")
+                let drag: Option<(f64, f64)> = match (vs.timeline.zoom_drag_start, vs.timeline.zoom_drag_end) {
+                    (.Some(a), .Some(b)) => .Some((std.f64.min(a, b), std.f64.max(a, b))),
+                    _ => .None,
+                }
+                draw_timeline_chart(
+                    mut v,
+                    "timeline-main-chart",
+                    chart_w,
+                    td,
+                    vis,
+                    vs.timeline.shared_y,
+                    vs.timeline.hover,
+                    drag,
+                    vs.timeline.zoom_range,
+                    cols,
+                    |o| AppMsg.Viewer(.Timeline(.Hover(o))),
+                    |sec| AppMsg.Viewer(.Timeline(.ZoomDragStart(sec))),
+                    |sec, idx| AppMsg.Viewer(.Timeline(.ZoomDragUpdate(sec, idx))),
+                    |sec| AppMsg.Viewer(.Timeline(.ZoomDragEnd(sec))),
+                )
+                match vs.timeline.hover {
+                    .Some(idx) => {
+                        let text = timeline_hover_text(td, vis, idx)
+                        tl_info_strip(mut v, "timeline-hover-strip", text, 12.0, color_surface_border())
+                    }
+                    .None => {
+                        v.spacer("timeline-hover-placeholder", .Fill, .Fixed { pt: 22.0 })
+                    }
+                }
+                divider(mut v, "timeline-tracker-divider")
+                let tracker_st = v.style(ui.Style {
+                    clip_children: true,
+                })
+                v.stack("timeline-trackers", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: TIMELINE_TRACKER_MAX_H },
+                    style: tracker_st,
+                }) { mut v =>
+                    v.scroll("timeline-tracker-scroll", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                    }) { mut v =>
+                        v.col("timeline-tracker-content", ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 6.0,
+                        }) { mut v =>
+                            let layout = build_aura_layout(td, vs.timeline.tracked_auras)
+                            if layout.len() > 0u64 {
+                                let groups = aura_waterfall_groups(td, layout)
+                                draw_waterfall_chart(
+                                    mut v,
+                                    "timeline-aura-chart",
+                                    chart_w,
+                                    groups,
+                                    td.duration,
+                                    vs.timeline.aura_hover_second,
+                                    vs.timeline.zoom_range,
+                                    |o| AppMsg.Viewer(.Timeline(.AuraHover(o))),
+                                    |sec| AppMsg.Viewer(.Timeline(.JumpToSecond(sec))),
+                                )
+                                match vs.timeline.aura_hover_second {
+                                    .Some(sec) => {
+                                        let text = aura_hover_text(td, layout, sec)
+                                        if !text.is_empty() {
+                                            tl_info_strip(mut v, "timeline-aura-hover", text, 11.0, color_aura_accent().with_alpha(0.3))
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            if vis.show_dispels && td.dispel_casters.len() > 0u64 {
+                                v.row("dispel-header", ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 8.0,
+                                    align: .Center,
+                                }) { mut v =>
+                                    txt(mut v, "dispel-title", "Dispel Activity", 11.0, color_timeline_dispel(), ui.FACE_REGULAR)
+                                    v.spacer("dispel-spacer", .Fill, .Hug)
+                                    let total_label = "${td.dispel_marks.len()} total"
+                                    txt(mut v, "dispel-total", total_label, 10.0, color_text_muted(), ui.FACE_REGULAR)
+                                }
+                                let lanes = build_dispel_lanes(td, vs.log_data.combatants)
+                                draw_dispel_chart(
+                                    mut v,
+                                    "timeline-dispel-chart",
+                                    chart_w,
+                                    lanes,
+                                    td.duration,
+                                    vs.timeline.aura_hover_second,
+                                    vs.timeline.zoom_range,
+                                    |o| AppMsg.Viewer(.Timeline(.AuraHover(o))),
+                                )
+                            }
+                            if vis.show_alive {
+                                v.row("alive-header", ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 8.0,
+                                    align: .Center,
+                                }) { mut v =>
+                                    txt(mut v, "alive-title", "Alive", 11.0, color_timeline_alive(), ui.FACE_REGULAR)
+                                    v.spacer("alive-spacer", .Fill, .Hug)
+                                    let alive_label = "${td.raid_count} max"
+                                    txt(mut v, "alive-max", alive_label, 10.0, color_text_muted(), ui.FACE_REGULAR)
+                                }
+                                draw_alive_chart(
+                                    mut v,
+                                    "timeline-alive-chart",
+                                    chart_w,
+                                    td,
+                                    vs.timeline.zoom_range,
+                                    cols,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            tl_draw_filter_bar(mut v, vs)
+            let header_text = timeline_log_header_text(vs.timeline.event_log_mode, vs.timeline.death_log_window.as_secs())
+            let hdr_st = v.style(ui.Style {
+                pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 0.0 },
+            })
+            v.col("timeline-log-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 1.0,
+                style: hdr_st,
+            }) { mut v =>
+                v.row("timeline-log-header-row", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 6.0,
+                    align: .Center,
+                }) { mut v =>
+                    let time_h_st = v.style(ui.Style {
+                        font: ui.Font.sized(10.0, ui.FACE_REGULAR),
+                        color: .Some(color_text_muted()),
+                    })
+                    v.text_box("time-heading", "Time", .Fixed { pt: 44.0 }, .Hug, time_h_st)
+                    txt(mut v, "log-header-text", header_text, 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                }
+                divider(mut v, "log-header-divider")
+            }
+            let no_encounters = vs.log_data.selected_encounters(vs.encounter_filter).is_empty()
+            let view_st = v.style(ui.Style {
+                clip_children: true,
+            })
+            let rows = vs.timeline.rows
+            if no_encounters {
+                v.row("timeline-log-empty", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: TIMELINE_LOG_VIEW_H },
+                    pad: ui.Insets.all(20.0),
+                    justify: .Center,
+                }) { mut v =>
+                    txt(mut v, "empty-text", "No encounter selected", 13.0, color_text_muted(), ui.FACE_REGULAR)
+                }
+            } else if rows.len() == 0u64 {
+                v.row("timeline-log-empty", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: TIMELINE_LOG_VIEW_H },
+                    pad: ui.Insets.all(20.0),
+                    justify: .Center,
+                }) { mut v =>
+                    txt(mut v, "empty-text", "No events matching filters", 13.0, color_text_muted(), ui.FACE_REGULAR)
+                }
+            } else {
+                let at = vs.timeline.log_list.shown()
+                v.col("timeline-log-viewport", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: TIMELINE_LOG_VIEW_H },
+                    style: view_st,
+                }) { mut v =>
+                    v.list("timeline-log-list", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                    }, at, |mut v| {
+                        let i: u64 = at.first
+                        while i < at.end {
+                            if i < rows.len() {
+                                tl_log_row(mut v, i, rows[i], vs.timeline.clicked_second)
+                            }
+                            i += 1u64
+                        }
+                    })
+                }
+                v.on_input(|move e| {
+                    match e.kind {
+                        .Wheel { dy, .. } => .Send(AppMsg.Viewer(.Timeline(.LogScroll(dy)))),
+                        _ => .Pass,
+                    }
+                })
+            }
+        }
+        if vs.timeline.aura_picker_open {
+            let overlay_bg = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()),
+                blocks_input: true,
+            })
+            v.stack("timeline-picker-overlay", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                style: overlay_bg,
+            }) { mut v =>
+                let backdrop_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()),
+                })
+                v.rect("timeline-picker-backdrop", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    style: backdrop_st,
+                })
+                v.on_input(|move e| match e.kind {
+                    .Down { button: .Left, .. } => .Send(AppMsg.Viewer(.Timeline(.ToggleAuraPicker))),
+                    _ => .Pass,
+                })
+                let pos_st = v.style(ui.Style {
+                    pad: ui.Insets { left: 12.0, top: 67.0, right: 0.0, bottom: 0.0 },
+                })
+                v.col("timeline-picker-pos", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    style: pos_st,
+                }) { mut v =>
+                    tl_aura_picker_inner(mut v, vs)
+                }
+            }
+        }
+    }
+}

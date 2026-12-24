@@ -1,0 +1,787 @@
+namespace combat_scribe
+
+@derive(Copy, Eq)
+pub enum ConsumesViewMode {
+    RaidOverview
+    PlayerBreakdown
+    EncounterMatrix
+    Timeline
+}
+
+pub fn consumes_mode_labels() -> [str; 4] {
+    let out: [str; 4] = ["Raid Overview", "Player Breakdown", "Encounter Matrix", "Timeline"]
+    out
+}
+
+pub fn consumes_mode_label(mode: ConsumesViewMode) -> str {
+    match mode {
+        .RaidOverview => "Raid Overview",
+        .PlayerBreakdown => "Player Breakdown",
+        .EncounterMatrix => "Encounter Matrix",
+        .Timeline => "Timeline",
+    }
+}
+
+pub fn consumes_mode_index(mode: ConsumesViewMode) -> u64 {
+    match mode {
+        .RaidOverview => 0u64,
+        .PlayerBreakdown => 1u64,
+        .EncounterMatrix => 2u64,
+        .Timeline => 3u64,
+    }
+}
+
+pub fn consumes_mode_at(ix: u64) -> ConsumesViewMode {
+    match ix {
+        1u64 => .PlayerBreakdown,
+        2u64 => .EncounterMatrix,
+        3u64 => .Timeline,
+        _ => .RaidOverview,
+    }
+}
+
+pub fn consume_bar_color() -> ui.Color {
+    ui.Color.srgb(255u8, 214u8, 0u8, 1.0)
+}
+
+pub fn consume_timeline_accent() -> ui.Color {
+    ui.Color.srgb(220u8, 180u8, 80u8, 1.0)
+}
+
+pub fn consume_palette_color(ix: u64) -> ui.Color {
+    let i = ix % 6u64
+    if i == 0u64 {
+        ui.Color.srgb(255u8, 209u8, 89u8, 1.0)
+    } else if i == 1u64 {
+        ui.Color.srgb(140u8, 230u8, 255u8, 1.0)
+    } else if i == 2u64 {
+        ui.Color.srgb(255u8, 140u8, 140u8, 1.0)
+    } else if i == 3u64 {
+        ui.Color.srgb(140u8, 255u8, 166u8, 1.0)
+    } else if i == 4u64 {
+        ui.Color.srgb(181u8, 140u8, 255u8, 1.0)
+    } else {
+        ui.Color.srgb(255u8, 140u8, 209u8, 1.0)
+    }
+}
+
+pub fn consumable_category_color(cat: ConsumableCategory) -> ui.Color {
+    match cat {
+        .Flask => ui.Color.srgb(163u8, 53u8, 238u8, 1.0),
+        .Elixir => ui.Color.srgb(30u8, 200u8, 30u8, 1.0),
+        .Potion => ui.Color.srgb(255u8, 80u8, 80u8, 1.0),
+        .Food => ui.Color.srgb(210u8, 165u8, 90u8, 1.0),
+        .WeaponBuff => ui.Color.srgb(180u8, 180u8, 180u8, 1.0),
+        .Juju => ui.Color.srgb(0u8, 200u8, 200u8, 1.0),
+        .BlastedLands => ui.Color.srgb(200u8, 140u8, 50u8, 1.0),
+        .Zanza => ui.Color.srgb(255u8, 180u8, 0u8, 1.0),
+        .Scroll => ui.Color.srgb(180u8, 200u8, 255u8, 1.0),
+        .Engineering => ui.Color.srgb(255u8, 120u8, 0u8, 1.0),
+        .Bandage => ui.Color.srgb(255u8, 200u8, 200u8, 1.0),
+        .Utility => ui.Color.srgb(200u8, 200u8, 200u8, 1.0),
+        .Other => ui.Color.srgb(140u8, 140u8, 140u8, 1.0),
+    }
+}
+
+pub fn category_short_label(cat: ConsumableCategory) -> str {
+    match cat {
+        .Flask => "Flask",
+        .Elixir => "Elixir",
+        .Potion => "Potion",
+        .Food => "Food",
+        .WeaponBuff => "Weap.",
+        .Juju => "Juju",
+        .BlastedLands => "BL",
+        .Zanza => "Zanza",
+        .Scroll => "Scroll",
+        .Engineering => "Eng.",
+        .Bandage => "Band.",
+        .Utility => "Util.",
+        .Other => "Other",
+    }
+}
+
+pub struct ConsumeItemCount {
+    pub name: str
+    pub count: u64
+}
+
+pub struct ConsumeCategoryRow {
+    pub category: ConsumableCategory
+    pub display_name: str
+    pub color: ui.Color
+    pub total: u64
+    pub items: Vec<ConsumeItemCount>
+}
+
+pub struct ConsumeOverviewRow {
+    pub player: str
+    pub class: str
+    pub total: u64
+    pub categories: Vec<ConsumeCategoryRow>
+}
+
+priv struct OverviewCategoryBuild {
+    category: ConsumableCategory
+    items: Vec<ConsumeItemCount>
+}
+
+priv struct OverviewPlayerBuild {
+    player: str
+    class: str
+    total: u64
+    categories: Vec<OverviewCategoryBuild>
+}
+
+pub fn build_consume_overview(l: LogData, filter: EncounterFilter) -> Vec<ConsumeOverviewRow> {
+    let consumables = l.filtered_consumables(filter)
+    let builders: Vec<OverviewPlayerBuild> = []
+    let player_index: Map<str, u64> = Map.new()
+    for c in consumables {
+        if !l.combatants.contains_str(c.player) {
+            continue
+        }
+        let pidx = match player_index.lookup_str(c.player) {
+            .Some(v) => v,
+            .None => {
+                let idx = builders.len()
+                player_index.insert(c.player.clone(), idx)
+                builders.push(OverviewPlayerBuild {
+                    player: c.player.clone(),
+                    class: l.player_class(c.player),
+                    total: 0,
+                    categories: [],
+                })
+                idx
+            }
+        }
+        builders[pidx].total += 1
+        let cat_count = builders[pidx].categories.len()
+        let found_cat: Option<u64> = .None
+        let ci: u64 = 0
+        while ci < cat_count {
+            if builders[pidx].categories[ci].category == c.category {
+                found_cat = .Some(ci)
+                break
+            }
+            ci += 1
+        }
+        let cidx = match found_cat {
+            .Some(v) => v,
+            .None => {
+                let idx = builders[pidx].categories.len()
+                builders[pidx].categories.push(OverviewCategoryBuild {
+                    category: c.category,
+                    items: [],
+                })
+                idx
+            }
+        }
+        let item_count = builders[pidx].categories[cidx].items.len()
+        let found_item: Option<u64> = .None
+        let ii: u64 = 0
+        while ii < item_count {
+            if builders[pidx].categories[cidx].items[ii].name == c.consumable {
+                found_item = .Some(ii)
+                break
+            }
+            ii += 1
+        }
+        match found_item {
+            .Some(v) => {
+                builders[pidx].categories[cidx].items[v].count += 1
+            }
+            .None => {
+                builders[pidx].categories[cidx].items.push(ConsumeItemCount {
+                    name: c.consumable.clone(),
+                    count: 1,
+                })
+            }
+        }
+    }
+    builders.sort_by { a, b =>
+        if a.total != b.total {
+            if a.total > b.total {
+                .Less
+            } else {
+                .Greater
+            }
+        } else if a.player < b.player {
+            .Less
+        } else if a.player > b.player {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<ConsumeOverviewRow> = []
+    for b in builders {
+        let cats_sorted = b.categories.clone()
+        cats_sorted.sort_by { a, b =>
+            let ai = consumable_category_index(a.category)
+            let bi = consumable_category_index(b.category)
+            if ai < bi {
+                .Less
+            } else if ai > bi {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let cat_rows: Vec<ConsumeCategoryRow> = []
+        for cat_b in cats_sorted {
+            let items = cat_b.items.clone()
+            items.sort_by { a, b =>
+                if a.count != b.count {
+                    if a.count > b.count {
+                        .Less
+                    } else {
+                        .Greater
+                    }
+                } else if a.name < b.name {
+                    .Less
+                } else if a.name > b.name {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+            let total: u64 = 0
+            for it in items {
+                total += it.count
+            }
+            cat_rows.push(ConsumeCategoryRow {
+                category: cat_b.category,
+                display_name: category_display_name(cat_b.category),
+                color: consumable_category_color(cat_b.category),
+                total: total,
+                items: items,
+            })
+        }
+        out.push(ConsumeOverviewRow {
+            player: b.player.clone(),
+            class: b.class.clone(),
+            total: b.total,
+            categories: cat_rows,
+        })
+    }
+    out
+}
+
+pub struct ConsumeBreakdownRow {
+    pub player: str
+    pub class: str
+    pub value: u64
+    pub percent: f64
+}
+
+pub fn build_consume_breakdown(l: LogData, filter: EncounterFilter) -> Vec<ConsumeBreakdownRow> {
+    let consumables = l.filtered_consumables(filter)
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let index: Map<str, u64> = Map.new()
+    for c in consumables {
+        if !l.combatants.contains_str(c.player) {
+            continue
+        }
+        match index.lookup_str(c.player) {
+            .Some(i) => {
+                counts[i] += 1
+            }
+            .None => {
+                let i = names.len()
+                index.insert(c.player.clone(), i)
+                names.push(c.player.clone())
+                counts.push(1)
+            }
+        }
+    }
+    let rows: Vec<ConsumeBreakdownRow> = []
+    let max_val: u64 = if counts.len() > 0u64 { counts[0] } else { 1 }
+    let i: u64 = 0
+    while i < names.len() {
+        rows.push(ConsumeBreakdownRow {
+            player: names[i].clone(),
+            class: l.player_class(names[i]),
+            value: counts[i],
+            percent: 0.0,
+        })
+        i += 1
+    }
+    rows.sort_by { a, b =>
+        if a.value != b.value {
+            if a.value > b.value {
+                .Less
+            } else {
+                .Greater
+            }
+        } else if a.player < b.player {
+            .Less
+        } else if a.player > b.player {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let top: u64 = if rows.len() > 0u64 { rows[0].value } else { max_val }
+    let divisor: u64 = if top > 0u64 { top } else { 1 }
+    let j: u64 = 0
+    while j < rows.len() {
+        rows[j].percent = rows[j].value.to_f64() / divisor.to_f64() * 100.0
+        j += 1
+    }
+    rows
+}
+
+pub struct ConsumeMatrixRow {
+    pub player: str
+    pub class: str
+    pub counts: Vec<u64>
+    pub total: u64
+}
+
+pub struct ConsumeMatrix {
+    pub categories: Vec<ConsumableCategory>
+    pub rows: Vec<ConsumeMatrixRow>
+}
+
+priv struct MatrixPlayerBuild {
+    player: str
+    class: str
+    cats: Vec<ConsumableCategory>
+    counts: Vec<u64>
+}
+
+pub fn build_consume_matrix(l: LogData, filter: EncounterFilter) -> ConsumeMatrix {
+    let consumables = l.filtered_consumables(filter)
+    let builders: Vec<MatrixPlayerBuild> = []
+    let player_index: Map<str, u64> = Map.new()
+    let used_cats: Set<ConsumableCategory> = Set.new()
+    for c in consumables {
+        if !l.combatants.contains_str(c.player) {
+            continue
+        }
+        let _ = used_cats.insert(c.category)
+        let pidx = match player_index.lookup_str(c.player) {
+            .Some(v) => v,
+            .None => {
+                let idx = builders.len()
+                player_index.insert(c.player.clone(), idx)
+                builders.push(MatrixPlayerBuild {
+                    player: c.player.clone(),
+                    class: l.player_class(c.player),
+                    cats: [],
+                    counts: [],
+                })
+                idx
+            }
+        }
+        let cat_count = builders[pidx].cats.len()
+        let found: Option<u64> = .None
+        let i: u64 = 0
+        while i < cat_count {
+            if builders[pidx].cats[i] == c.category {
+                found = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match found {
+            .Some(v) => {
+                builders[pidx].counts[v] += 1
+            }
+            .None => {
+                builders[pidx].cats.push(c.category)
+                builders[pidx].counts.push(1)
+            }
+        }
+    }
+    let categories: Vec<ConsumableCategory> = []
+    for cat in ConsumableCategory.all() {
+        if used_cats.contains(cat) {
+            categories.push(cat)
+        }
+    }
+    let rows: Vec<ConsumeMatrixRow> = []
+    for b in builders {
+        let aligned: Vec<u64> = []
+        let total: u64 = 0
+        for cat in categories {
+            let count: u64 = 0
+            let i: u64 = 0
+            while i < b.cats.len() {
+                if b.cats[i] == cat {
+                    count = b.counts[i]
+                    break
+                }
+                i += 1
+            }
+            total += count
+            aligned.push(count)
+        }
+        rows.push(ConsumeMatrixRow {
+            player: b.player.clone(),
+            class: b.class.clone(),
+            counts: aligned,
+            total: total,
+        })
+    }
+    rows.sort_by { a, b =>
+        if a.total != b.total {
+            if a.total > b.total {
+                .Less
+            } else {
+                .Greater
+            }
+        } else if a.player < b.player {
+            .Less
+        } else if a.player > b.player {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    ConsumeMatrix {
+        categories: categories,
+        rows: rows,
+    }
+}
+
+pub const CONSUME_HEADER_HEIGHT: f32 = 16.0
+pub const CONSUME_LANE_HEIGHT: f32 = 18.0
+
+pub struct ConsumeLaneGroup {
+    pub category: ConsumableCategory
+    pub display_name: str
+    pub color: ui.Color
+    pub players: Vec<str>
+    pub has_intervals: bool
+}
+
+pub struct ConsumeLane {
+    pub bars: Vec<(f32, f32)>
+    pub ticks: Vec<f32>
+}
+
+pub struct ConsumeChartLane {
+    pub player: str
+    pub bars: Vec<(f32, f32)>
+    pub ticks: Vec<f32>
+}
+
+pub struct ConsumeChartGroup {
+    pub category: ConsumableCategory
+    pub label: str
+    pub color: ui.Color
+    pub tick_radius: f32
+    pub lanes: Vec<ConsumeChartLane>
+}
+
+pub fn translate_aura_to_consume(offset: f64, segments: Vec<(f64, f64, f64)>) -> f64 {
+    for seg in segments {
+        if offset >= seg.0 && offset <= seg.1 {
+            return offset - seg.0 + seg.2
+        }
+    }
+    offset
+}
+
+pub fn build_consume_layout(
+    td: TimelineData,
+    tracked: Set<ConsumableCategory>,
+    mode: ConsumeViewMode,
+) -> Vec<ConsumeLaneGroup> {
+    let groups: Vec<ConsumeLaneGroup> = []
+    let idx: u64 = 0
+    for category in ConsumableCategory.all() {
+        if !tracked.contains(category) || !td.available_consume_categories.contains(category) {
+            continue
+        }
+        let color = consume_palette_color(idx)
+        idx += 1
+        let display_name = category_display_name(category)
+        let aura_names: Vec<str> = []
+        for aura_name in td.consume_aura_categories.keys_view() {
+            match td.consume_aura_categories.lookup_str(aura_name) {
+                .Some(cat) => {
+                    if cat == category {
+                        aura_names.push(aura_name.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        let has_intervals: bool = false
+        if mode == ConsumeViewMode.Bars {
+            for aura_name in aura_names {
+                if td.aura_intervals.contains_str(aura_name) {
+                    has_intervals = true
+                    break
+                }
+            }
+        }
+        let players: Vec<str> = []
+        let player_seen: Set<str> = Set.new()
+        if has_intervals {
+            for aura_name in aura_names {
+                match td.aura_intervals.get_view_str(aura_name) {
+                    .Some(intervals) => {
+                        for iv in intervals.view_of() {
+                            if !player_seen.contains_str(iv.player) {
+                                let _ = player_seen.insert(iv.player.clone())
+                                players.push(iv.player.clone())
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        for mark in td.consume_marks {
+            if mark.category == category && !player_seen.contains_str(mark.player) {
+                let _ = player_seen.insert(mark.player.clone())
+                players.push(mark.player.clone())
+            }
+        }
+        if players.is_empty() {
+            continue
+        }
+        players.sort()
+        groups.push(ConsumeLaneGroup {
+            category: category,
+            display_name: display_name,
+            color: color,
+            players: players,
+            has_intervals: has_intervals,
+        })
+    }
+    groups
+}
+
+pub fn consume_chart_height(layout: Vec<ConsumeLaneGroup>) -> f32 {
+    let total: f32 = 0.0
+    for g in layout {
+        total += CONSUME_HEADER_HEIGHT + g.players.len().to_f32() * CONSUME_LANE_HEIGHT
+    }
+    if total > CONSUME_LANE_HEIGHT {
+        total
+    } else {
+        CONSUME_LANE_HEIGHT
+    }
+}
+
+pub fn consume_lane(
+    td: TimelineData,
+    group: ConsumeLaneGroup,
+    player: str,
+    use_bars: bool,
+) -> ConsumeLane {
+    if !use_bars {
+        let ticks: Vec<f32> = []
+        for m in td.consume_marks {
+            if m.category == group.category && m.player == player {
+                ticks.push(m.offset.to_f32())
+            }
+        }
+        return ConsumeLane {
+            bars: [],
+            ticks: ticks,
+        }
+    }
+    let segments = td.consume_aura_offset_segments
+    let bars: Vec<(f32, f32)> = []
+    let aura_names: Vec<str> = []
+    for aura_name in td.consume_aura_categories.keys_view() {
+        match td.consume_aura_categories.lookup_str(aura_name) {
+            .Some(cat) => {
+                if cat == group.category {
+                    aura_names.push(aura_name.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    aura_names.sort()
+    for aura_name in aura_names {
+        match td.aura_intervals.get_view_str(aura_name) {
+            .Some(intervals) => {
+                for iv in intervals.view_of() {
+                    if iv.player == player {
+                        let start = translate_aura_to_consume(iv.start, segments)
+                        let end = translate_aura_to_consume(iv.end, segments)
+                        bars.push((start.to_f32(), end.to_f32()))
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let ticks: Vec<f32> = []
+    for m in td.consume_marks {
+        if m.category == group.category
+            && m.player == player
+            && !td.aura_intervals.contains_str(m.consumable)
+        {
+            ticks.push(m.offset.to_f32())
+        }
+    }
+    ConsumeLane {
+        bars: bars,
+        ticks: ticks,
+    }
+}
+
+pub fn build_consume_chart_groups(
+    td: TimelineData,
+    layout: Vec<ConsumeLaneGroup>,
+    mode: ConsumeViewMode,
+) -> Vec<ConsumeChartGroup> {
+    let groups: Vec<ConsumeChartGroup> = []
+    for g in layout {
+        let use_bars = g.has_intervals && mode == ConsumeViewMode.Bars
+        let tick_radius: f32 = if use_bars { 3.5 } else { 4.0 }
+        let lanes: Vec<ConsumeChartLane> = []
+        for player in g.players {
+            let lane = consume_lane(td, g, player, use_bars)
+            lanes.push(ConsumeChartLane {
+                player: player.clone(),
+                bars: lane.bars,
+                ticks: lane.ticks,
+            })
+        }
+        groups.push(ConsumeChartGroup {
+            category: g.category,
+            label: g.display_name.clone(),
+            color: g.color,
+            tick_radius: tick_radius,
+            lanes: lanes,
+        })
+    }
+    groups
+}
+
+priv fn join_sorted_unique(mut players: Vec<str>) -> str {
+    players.sort()
+    let unique: Vec<str> = []
+    for p in players {
+        let dup = false
+        if unique.len() > 0u64 && unique[unique.len() - 1u64] == p {
+            dup = true
+        }
+        if !dup {
+            unique.push(p.clone())
+        }
+    }
+    std.text.join(unique, ", ")
+}
+
+pub fn build_consume_tooltip_parts(
+    td: TimelineData,
+    tracked: Set<ConsumableCategory>,
+    view_mode: ConsumeViewMode,
+    second: f64,
+) -> Vec<str> {
+    let parts: Vec<str> = []
+    let segments = td.consume_aura_offset_segments
+    let aura_names: Vec<str> = []
+    for aura_name in td.consume_aura_categories.keys_view() {
+        let cat = match td.consume_aura_categories.lookup_str(aura_name) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        if tracked.contains(cat) {
+            aura_names.push(aura_name.clone())
+        }
+    }
+    aura_names.sort()
+    for aura_name in aura_names {
+        match td.aura_intervals.get_view_str(aura_name) {
+            .Some(intervals) => {
+                let active: Vec<str> = []
+                for iv in intervals.view_of() {
+                    let start = translate_aura_to_consume(iv.start, segments)
+                    let end = translate_aura_to_consume(iv.end, segments)
+                    if start <= second && second <= end {
+                        active.push(iv.player.clone())
+                    }
+                }
+                if active.len() > 0u64 {
+                    parts.push("${aura_name}: ${join_sorted_unique(mut active)}")
+                }
+            }
+            .None => {}
+        }
+    }
+    let hover_radius_raw = td.consume_duration * 0.005
+    let hover_radius: f64 = if hover_radius_raw < 5.0 {
+        5.0
+    } else if hover_radius_raw > 30.0 {
+        30.0
+    } else {
+        hover_radius_raw
+    }
+    let tick_names: Vec<str> = []
+    let tick_players: Vec<Vec<str>> = []
+    let tick_index: Map<str, u64> = Map.new()
+    for mark in td.consume_marks {
+        if !tracked.contains(mark.category) {
+            continue
+        }
+        if td.aura_intervals.contains_str(mark.consumable) && view_mode == ConsumeViewMode.Bars {
+            continue
+        }
+        if std.f64.abs(mark.offset - second) <= hover_radius {
+            match tick_index.lookup_str(mark.consumable) {
+                .Some(i) => {
+                    tick_players[i].push(mark.player.clone())
+                }
+                .None => {
+                    let i = tick_names.len()
+                    tick_index.insert(mark.consumable.clone(), i)
+                    tick_names.push(mark.consumable.clone())
+                    tick_players.push([mark.player.clone()])
+                }
+            }
+        }
+    }
+    let tick_sorted: Vec<(str, Vec<str>)> = []
+    let ti: u64 = 0
+    while ti < tick_names.len() {
+        tick_sorted.push((tick_names[ti].clone(), tick_players[ti].clone()))
+        ti += 1
+    }
+    tick_sorted.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let si: u64 = 0
+    while si < tick_sorted.len() {
+        let name = tick_sorted[si].0.clone()
+        let players = tick_sorted[si].1.clone()
+        parts.push("${name}: ${join_sorted_unique(mut players)}")
+        si += 1
+    }
+    parts
+}
+
+pub fn build_consume_tooltip(
+    td: TimelineData,
+    tracked: Set<ConsumableCategory>,
+    view_mode: ConsumeViewMode,
+    hover_second: Option<f64>,
+) -> Option<str> {
+    let second = match hover_second {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let parts = build_consume_tooltip_parts(td, tracked, view_mode, second)
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(parts, "  |  "))
+}

@@ -33,8 +33,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         return run_export(args[1], output_dir, zero)
     }
-    std.sys.Stdio.eprintln("Usage: combat-scribe --export <file> [output_dir] [--zero]")
-    1
+    let initial_file: Option<str> = if args.len() >= 1 && !args[0].starts_with("-") {
+        .Some(args[0].clone())
+    } else {
+        .None
+    }
+    provide { ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_ui(initial_file)
+    }
 }
 
 priv fn run_export(path: str, output_dir: Option<str>, zero: bool) -> u8 needs { std.sys.Host } {

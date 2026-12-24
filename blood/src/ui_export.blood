@@ -1,0 +1,641 @@
+namespace combat_scribe
+
+pub enum ExportMsg {
+    CloseModal
+    ToggleZip
+    ToggleZeroLog
+    ToggleRename
+    ToggleExportAll
+    Start
+    DismissResult
+}
+
+pub enum ExportSingleResult {
+    Done(DoneInfo)
+    Failed(str)
+}
+
+pub enum ExportBatchResult {
+    Done(BatchExportResult)
+    Failed(str)
+}
+
+pub enum ExportCompletion {
+    Single(ExportSingleResult)
+    Batch(ExportBatchResult)
+}
+
+pub struct ExportSessionPreview {
+    pub display: str
+    pub rename_preview: str
+}
+
+pub struct ExportJob {
+    pub batch: bool
+    pub file_path: str
+    pub selected: Option<str>
+    pub create_zip: bool
+    pub zero_log: bool
+    pub rename_output: bool
+}
+
+pub struct ExportState {
+    pub show_modal: bool
+    pub create_zip: bool
+    pub zero_log: bool
+    pub rename_output: bool
+    pub export_all: bool
+    pub exporting: bool
+    pub single_result: Option<ExportSingleResult>
+    pub batch_result: Option<ExportBatchResult>
+    pub previews: Vec<ExportSessionPreview>
+}
+
+pub fn new_export_state() -> ExportState {
+    ExportState {
+        show_modal: false,
+        create_zip: true,
+        zero_log: false,
+        rename_output: true,
+        export_all: false,
+        exporting: false,
+        single_result: .None,
+        batch_result: .None,
+        previews: [],
+    }
+}
+
+pub fn export_preview_for_session(s: Session) -> str needs { std.sys.Clock } {
+    let player_part: str = if s.you_players.is_empty() {
+        "Unknown"
+    } else {
+        std.text.join(s.you_players, "-")
+    }
+    let raid_raw = sanitize_zone_for_filename(s.name)
+    let raid_part: str = if raid_raw.is_empty() {
+        "Export"
+    } else {
+        raid_raw
+    }
+    let date_part = date_from_session_timestamp(s.start_time, s.start_year)
+    "Rename to ${player_part}-${raid_part}-${date_part}-export.txt"
+}
+
+pub fn export_build_previews(sessions: Vec<Session>) -> Vec<ExportSessionPreview> needs { std.sys.Clock } {
+    let out: Vec<ExportSessionPreview> = []
+    for s in sessions {
+        out.push(ExportSessionPreview {
+            display: session_display(s),
+            rename_preview: export_preview_for_session(s),
+        })
+    }
+    out
+}
+
+pub fn export_filename_preview(selected: Option<str>, previews: Vec<ExportSessionPreview>) -> str {
+    match selected {
+        .Some(sel) => {
+            let i: u64 = 0
+            while i < previews.len() {
+                if previews[i].display == sel {
+                    return previews[i].rename_preview.clone()
+                }
+                i += 1u64
+            }
+            "Rename output to Player-Raid-Date-export.txt"
+        }
+        .None => "Rename output to Player-Raid-Date-export.txt",
+    }
+}
+
+pub fn export_make_options(
+    sessions: Vec<Session>,
+    selected: Option<str>,
+    file_path: str,
+    create_zip: bool,
+    zero_log: bool,
+    rename_output: bool,
+) -> ExportOptions needs { std.sys.Clock } {
+    let players: Vec<str> = []
+    let zone: str = ""
+    let start_time: f64 = 0.0
+    let start_year: Option<i32> = .None
+    match selected {
+        .Some(sel) => {
+            let i: u64 = 0
+            while i < sessions.len() {
+                if session_display(sessions[i]) == sel {
+                    players = sessions[i].you_players.clone()
+                    zone = sessions[i].name.clone()
+                    start_time = sessions[i].start_time
+                    start_year = sessions[i].start_year
+                    break
+                }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    ExportOptions {
+        file_path: file_path.clone(),
+        create_zip: create_zip,
+        zero_log: zero_log,
+        rename_output: rename_output,
+        session_player_names: players,
+        session_zone_name: zone,
+        session_start_time: start_time,
+        session_start_year: start_year,
+    }
+}
+
+pub fn export_run_job(
+    job: ExportJob,
+    lines: Vec<str>,
+    sessions: Vec<Session>,
+) -> ExportCompletion needs { std.sys.Fs, std.sys.Clock } {
+    if job.batch {
+        let output_dir: str = match std.path.parent_view(job.file_path) {
+            .Some(p) => {
+                if p.is_empty() {
+                    "."
+                } else {
+                    p.to_owned()
+                }
+            }
+            .None => ".",
+        }
+        let result: BatchExportResult = try {
+            do_batch_export(lines, sessions, output_dir, job.zero_log, .Some(job.file_path.clone()))?
+        } catch {
+            e => {
+                return ExportCompletion.Batch(ExportBatchResult.Failed(e.message))
+            }
+        }
+        return ExportCompletion.Batch(ExportBatchResult.Done(result))
+    }
+    let opts = export_make_options(
+        sessions,
+        job.selected.clone(),
+        job.file_path.clone(),
+        job.create_zip,
+        job.zero_log,
+        job.rename_output,
+    )
+    let result: DoneInfo = try {
+        do_export(lines, sessions, job.selected, opts)?
+    } catch {
+        e => {
+            return ExportCompletion.Single(ExportSingleResult.Failed(e.message))
+        }
+    }
+    ExportCompletion.Single(ExportSingleResult.Done(result))
+}
+
+pub fn export_open_from_key(mut st: AppState) {
+    if st.export.show_modal || !(st.screen is .Viewing) {
+        return
+    }
+    export_open(mut st)
+}
+
+pub fn export_open(mut st: AppState) {
+    st.export.show_modal = true
+    st.export.single_result = .None
+    st.export.batch_result = .None
+    if st.screen is .Viewing {
+        st.viewer.open_dropdown = .None
+        st.viewer.hover_tip = .None
+        st.viewer.hover_tip_anchor = .None
+        consume_close_menu(mut st.viewer)
+    }
+}
+
+pub fn export_close_modal(mut st: AppState) {
+    st.export.show_modal = false
+    st.export.single_result = .None
+    st.export.batch_result = .None
+    st.export.export_all = false
+}
+
+pub fn export_handle_escape(mut st: AppState) -> bool {
+    if st.export.show_modal {
+        export_close_modal(mut st)
+        return true
+    }
+    false
+}
+
+pub fn export_on_loaded(mut st: AppState, move previews: Vec<ExportSessionPreview>) {
+    st.export.previews = move previews
+}
+
+pub fn export_apply_completion(mut st: AppState, move completion: ExportCompletion) {
+    st.export.exporting = false
+    match move completion {
+        .Single(result) => {
+            st.export.single_result = .Some(result)
+        }
+        .Batch(result) => {
+            st.export.batch_result = .Some(result)
+        }
+    }
+}
+
+pub fn export_start(mut st: AppState) {
+    if st.export.exporting {
+        return
+    }
+    if st.file_path.is_empty() {
+        st.export.single_result = .Some(ExportSingleResult.Failed("No file selected"))
+        return
+    }
+    let batch = st.export.export_all
+    let selected: Option<str> = if batch {
+        .None
+    } else {
+        st.selected_session.clone()
+    }
+    let job = ExportJob {
+        batch: batch,
+        file_path: st.file_path.clone(),
+        selected: selected,
+        create_zip: st.export.create_zip,
+        zero_log: st.export.zero_log,
+        rename_output: st.export.rename_output,
+    }
+    st.export.exporting = true
+    st.pending_jobs += 1u64
+    st.outbox.push(WorkerJob.Export { job: job })
+}
+
+pub fn export_update(mut st: AppState, move msg: ExportMsg) {
+    match move msg {
+        .CloseModal => export_close_modal(mut st),
+        .DismissResult => export_close_modal(mut st),
+        .ToggleZip => st.export.create_zip = !st.export.create_zip,
+        .ToggleZeroLog => st.export.zero_log = !st.export.zero_log,
+        .ToggleRename => st.export.rename_output = !st.export.rename_output,
+        .ToggleExportAll => st.export.export_all = !st.export.export_all,
+        .Start => export_start(mut st),
+    }
+}
+
+priv fn export_wrap_label(mut v: ui.View<AppMsg>, key: str, text: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(size, ui.FACE_REGULAR),
+        color: .Some(color),
+    })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn export_checkbox(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: AppMsg,
+) {
+    let accent = color_accent()
+    let box_st = v.style(ui.Style {
+        bg: .Some(if checked {
+            accent.with_alpha(0.3)
+        } else {
+            ui.Color.clear()
+        }),
+        border_w: 1.0,
+        border: .Some(if checked {
+            accent
+        } else {
+            color_surface_border()
+        }),
+        radius: 3.0,
+    })
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0,
+        align: .Center,
+    }) { mut v =>
+        v.row("check-box", ui.Box {
+            w: .Fixed { pt: 16.0 },
+            h: .Fixed { pt: 16.0 },
+            align: .Center,
+            justify: .Center,
+            style: box_st,
+        }) { mut v =>
+            if checked {
+                txt(mut v, "check-mark", "x", 10.0, color_white(1.0), ui.FACE_REGULAR)
+            }
+        }
+        export_wrap_label(mut v, "check-label", label, 12.0, color_white(1.0))
+    }
+    v.on_input(|move e| match e.kind {
+        .Down { button: .Left, .. } => .Send(msg.clone()),
+        _ => .Pass,
+    })
+}
+
+priv fn export_primary_style(mut v: ui.View<AppMsg>, opacity: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
+        color: .Some(color_white(1.0)),
+        bg: .Some(ui.Color.srgb(64u8, 102u8, 217u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(77u8, 115u8, 230u8, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(52u8, 88u8, 196u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.srgb(89u8, 128u8, 255u8, 0.3)),
+        radius: 6.0,
+        pad: ui.Insets.xy(24.0, 8.0),
+        opacity: opacity,
+    })
+}
+
+priv fn export_secondary_style(mut v: ui.View<AppMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
+        color: .Some(color_white(1.0)),
+        bg: .Some(color_white(0.08)),
+        hover_bg: .Some(color_white(0.14)),
+        pressed_bg: .Some(color_white(0.05)),
+        radius: 6.0,
+        pad: ui.Insets.xy(24.0, 8.0),
+    })
+}
+
+priv fn export_action_row(mut v: ui.View<AppMsg>, primary: str, busy: bool) {
+    v.row("export-actions", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0,
+        align: .Center,
+    }) { mut v =>
+        let cancel_st = export_secondary_style(mut v)
+        v.button_box("export-cancel", "Cancel", .Fill, .Hug, cancel_st, AppMsg.Export(.CloseModal))
+        if busy {
+            let busy_st = v.style(ui.Style {
+                font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
+                color: .Some(color_white(1.0)),
+                bg: .Some(ui.Color.srgb(64u8, 102u8, 217u8, 1.0)),
+                border_w: 1.0,
+                border: .Some(ui.Color.srgb(89u8, 128u8, 255u8, 0.3)),
+                radius: 6.0,
+                pad: ui.Insets.xy(24.0, 8.0),
+                opacity: 0.6,
+            })
+            v.row("export-busy", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                align: .Center,
+                justify: .Center,
+                style: busy_st,
+            }) { mut v =>
+                txt(mut v, "export-busy-label", "Exporting\u{2026}", 14.0, color_white(1.0), ui.FACE_REGULAR)
+            }
+        } else {
+            let action_st = export_primary_style(mut v, 1.0)
+            v.button_box("export-action", primary, .Fill, .Hug, action_st, AppMsg.Export(.Start))
+        }
+    }
+}
+
+priv fn export_done_button(mut v: ui.View<AppMsg>) {
+    let st = export_primary_style(mut v, 1.0)
+    v.button_box("export-done", "Done", .Fill, .Hug, st, AppMsg.Export(.DismissResult))
+}
+
+priv fn export_failed(mut v: ui.View<AppMsg>, err: str) {
+    v.col("export-failed", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 12.0,
+    }) { mut v =>
+        let msg = "Export failed: ${err}"
+        txt(mut v, "export-failed-text", msg, 13.0, ui.Color.srgb(255u8, 77u8, 77u8, 1.0), ui.FACE_REGULAR)
+        export_action_row(mut v, "Retry", false)
+    }
+}
+
+priv fn draw_single_result(mut v: ui.View<AppMsg>, result: ExportSingleResult) {
+    match result {
+        .Done(info) => {
+            let info_path = info.output_path.clone()
+            let info_players = info.player_names.clone()
+            let info_lines = info.line_count
+            let info_zipped = info.zipped
+            let info_zeroed = info.zeroed
+            v.col("export-single-done", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 12.0,
+            }) { mut v =>
+                v.col("export-single-details", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 4.0,
+                }) { mut v =>
+                    let lines_label = "Exported ${info_lines} lines"
+                    txt(mut v, "export-lines", lines_label, 13.0, ui.Color.srgb(77u8, 204u8, 128u8, 1.0), ui.FACE_REGULAR)
+                    txt(mut v, "export-path", info_path, 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                    if info_players.len() > 0u64 {
+                        let joined = std.text.join(info_players, ", ")
+                        let players_label = "Players: ${joined}"
+                        txt(mut v, "export-players", players_label, 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                    }
+                    if info_zipped {
+                        txt(mut v, "export-zipped", "ZIP archive created", 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                    }
+                    if info_zeroed {
+                        txt(mut v, "export-zeroed", "Original log file cleared", 11.0, ui.Color.srgb(255u8, 153u8, 51u8, 1.0), ui.FACE_REGULAR)
+                    }
+                }
+                export_done_button(mut v)
+            }
+        }
+        .Failed(err) => export_failed(mut v, err),
+    }
+}
+
+priv fn draw_batch_result(mut v: ui.View<AppMsg>, result: ExportBatchResult) {
+    match result {
+        .Done(info) => {
+            let exported = info.sessions_exported
+            let total_lines = info.total_lines
+            let files = info.files.clone()
+            let zeroed = info.zeroed
+            v.col("export-batch-done", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 12.0,
+            }) { mut v =>
+                v.col("export-batch-details", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 4.0,
+                }) { mut v =>
+                    let summary = "Exported ${exported} sessions (${total_lines} total lines)"
+                    txt(mut v, "export-batch-summary", summary, 13.0, ui.Color.srgb(77u8, 204u8, 128u8, 1.0), ui.FACE_REGULAR)
+                    let i: u64 = 0
+                    while i < files.len() {
+                        txt(mut v, "export-batch-file-${i}", files[i], 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                        i += 1u64
+                    }
+                    if zeroed {
+                        txt(mut v, "export-batch-zeroed", "Original log file cleared", 11.0, ui.Color.srgb(255u8, 153u8, 51u8, 1.0), ui.FACE_REGULAR)
+                    }
+                }
+                export_done_button(mut v)
+            }
+        }
+        .Failed(err) => export_failed(mut v, err),
+    }
+}
+
+pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
+    let raid_count = st.session_names.len()
+    let export_all = st.export.export_all
+    let create_zip = st.export.create_zip
+    let zero_log = st.export.zero_log
+    let rename_output = st.export.rename_output
+    let exporting = st.export.exporting
+    let title = if export_all {
+        "Export All Sessions"
+    } else {
+        "Export Session"
+    }
+    let session_label: str = if export_all {
+        "${raid_count} raid sessions will be exported as individual zip files"
+    } else {
+        match st.selected_session {
+            .Some(sel) => sel.clone(),
+            .None => "No session selected",
+        }
+    }
+    let preview_label = export_filename_preview(st.selected_session.clone(), st.export.previews.clone())
+    let single_result = st.export.single_result.clone()
+    let batch_result = st.export.batch_result.clone()
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+    })
+    let backdrop_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(color_black(0.6)),
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.srgb(31u8, 33u8, 38u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(color_surface_border()),
+        radius: 8.0,
+        pad: ui.Insets.all(24.0),
+    })
+    v.stack("export-modal", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: overlay_st,
+    }) { mut v =>
+        v.rect("export-backdrop", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: backdrop_st,
+        })
+        v.on_input(|move e| match e.kind {
+            .Down { .. } => .Send(AppMsg.Export(.CloseModal)),
+            _ => .Pass,
+        })
+        v.col("export-center", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            v.col("export-card", ui.Box {
+                w: .Fixed { pt: 420.0 },
+                h: .Hug,
+                gap: 12.0,
+                style: card_st,
+            }) { mut v =>
+                v.on_input(|move e| match e.kind {
+                    .Down { .. } => .Take,
+                    _ => .Pass,
+                })
+                txt(mut v, "export-title", title, 18.0, color_white(1.0), ui.FACE_BOLD)
+                txt(mut v, "export-session", session_label, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+                divider(mut v, "export-divider-1")
+                v.col("export-options", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 10.0,
+                }) { mut v =>
+                    if raid_count > 1u64 {
+                        let all_label = "Export all raid sessions (${raid_count} sessions)"
+                        export_checkbox(
+                            mut v,
+                            "export-opt-all",
+                            all_label,
+                            export_all,
+                            AppMsg.Export(.ToggleExportAll),
+                        )
+                    }
+                    if !export_all {
+                        export_checkbox(
+                            mut v,
+                            "export-opt-zip",
+                            "Create ZIP archive",
+                            create_zip,
+                            AppMsg.Export(.ToggleZip),
+                        )
+                        export_checkbox(
+                            mut v,
+                            "export-opt-rename",
+                            preview_label,
+                            rename_output,
+                            AppMsg.Export(.ToggleRename),
+                        )
+                    }
+                    export_checkbox(
+                        mut v,
+                        "export-opt-zero",
+                        "Zero (clear) original log file after export",
+                        zero_log,
+                        AppMsg.Export(.ToggleZeroLog),
+                    )
+                }
+                if zero_log {
+                    v.col("export-zero-warning", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 2.0,
+                    }) { mut v =>
+                        txt(
+                            mut v,
+                            "export-zero-warning-1",
+                            "The original log file will be emptied after export.",
+                            12.0,
+                            ui.Color.srgb(255u8, 153u8, 51u8, 1.0),
+                            ui.FACE_REGULAR,
+                        )
+                        txt(
+                            mut v,
+                            "export-zero-warning-2",
+                            "Only use this for the live WoWCombatLog.txt so WoW starts a fresh log.",
+                            11.0,
+                            color_text_muted(),
+                            ui.FACE_REGULAR,
+                        )
+                    }
+                }
+                divider(mut v, "export-divider-2")
+                match batch_result {
+                    .Some(result) => draw_batch_result(mut v, result),
+                    .None => match single_result {
+                        .Some(result) => draw_single_result(mut v, result),
+                        .None => export_action_row(mut v, "Export", exporting),
+                    },
+                }
+            }
+        }
+    }
+}

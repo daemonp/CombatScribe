@@ -183,6 +183,12 @@ pub fn do_batch_export(
     } catch {
         std.sys.IoError { .. } => fail ScribeError { message: "Failed to create output directory" },
     }
+    if zero_log {
+        match source_path {
+            .Some(path) => backup_before_zero(path)?,
+            .None => {}
+        }
+    }
     let used: Map<str, u64> = Map.new()
     let files: Vec<str> = []
     let total_lines: u64 = 0
@@ -256,6 +262,34 @@ priv fn path_parent_or_dot(path: str) -> str {
             s
         }
         .None => "."
+    }
+}
+
+priv fn backup_before_zero(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
+    let stem = path_file_stem(path)
+    let parent = path_parent_or_dot(path)
+    let epoch_ns = std.time.wall_ns()
+    let timestamp = ""
+    timestamp.push_i64(epoch_ns / 1_000_000_000)
+    let backup_name = "$stem.original.$timestamp.txt"
+    let backup_path = std.path.join(parent, backup_name)
+    let source_len: u64 = try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create backup" },
+    }
+    try {
+        std.sys.Fs.copy_file(path, backup_path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create backup" },
+    }
+    let copied_len: u64 = try {
+        std.sys.Fs.stat(backup_path)?.len
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create backup" },
+    }
+    if copied_len < source_len {
+        fail ScribeError { message: "Failed to create backup" }
     }
 }
 

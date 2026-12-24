@@ -1,0 +1,293 @@
+namespace combat_scribe
+
+@derive(Copy, Eq)
+pub enum DeathLogMode {
+    PlayerDeaths
+    AllDeaths
+}
+
+pub fn death_log_mode_label(m: DeathLogMode) -> str {
+    match m {
+        .PlayerDeaths => "Player Deaths",
+        .AllDeaths => "All Deaths",
+    }
+}
+
+pub fn death_log_mode_labels() -> [str; 2] {
+    let out: [str; 2] = ["Player Deaths", "All Deaths"]
+    out
+}
+
+pub fn death_log_mode_index(m: DeathLogMode) -> u64 {
+    match m {
+        .PlayerDeaths => 0u64,
+        .AllDeaths => 1u64,
+    }
+}
+
+pub fn death_log_mode_at(ix: u64) -> DeathLogMode {
+    match ix {
+        1u64 => .AllDeaths,
+        _ => .PlayerDeaths,
+    }
+}
+
+pub struct ListsDeathLogRow {
+    pub time: str
+    pub encounter: str
+    pub player: str
+    pub class: str
+    pub killer: str
+    pub ability: str
+    pub damage: str
+}
+
+pub struct ListsDeathLogData {
+    pub picker_label: str
+    pub summary: str
+    pub rows: Vec<ListsDeathLogRow>
+}
+
+pub fn lists_format_timestamp(ts: f64) -> str {
+    let day_secs = ts - std.f64.floor(ts / 86400.0) * 86400.0
+    let hour = (day_secs / 3600.0).to_u64()
+    let min = ((day_secs - hour.to_f64() * 3600.0) / 60.0).to_u64()
+    let sec = (day_secs - hour.to_f64() * 3600.0 - min.to_f64() * 60.0).to_u64()
+    "${two_digits(hour)}:${two_digits(min)}:${two_digits(sec)}"
+}
+
+priv fn two_digits(v: u64) -> str {
+    let s = ""
+    if v < 10u64 {
+        s.push("0")
+    }
+    s.push_u64(v)
+    s
+}
+
+priv fn format_encounter_label(enc: Encounter) -> str {
+    let name = match enc.name {
+        .Some(n) => n.clone(),
+        .None => "Trash",
+    }
+    let result = if enc.is_kill { "Kill" } else { "Wipe" }
+    let attempt = match enc.attempt {
+        .Some(a) => {
+            let s = " "
+            s.push_u64(a)
+            s
+        }
+        .None => "",
+    }
+    "${name} - ${result}${attempt}"
+}
+
+priv fn encounter_for_death(death: DeathEvent, encounters: Vec<Encounter>) -> str {
+    let i: u64 = 0
+    while i < encounters.len() {
+        let enc = encounters[i]
+        if death.timestamp >= enc.start && death.timestamp <= enc.end {
+            return format_encounter_label(enc)
+        }
+        i += 1u64
+    }
+    "Unknown"
+}
+
+pub fn build_death_log_data(
+    l: LogData,
+    filter: EncounterFilter,
+    mode: DeathLogMode,
+) -> ListsDeathLogData {
+    let deaths = l.filtered_deaths(filter)
+    let encounters = l.selected_encounters(filter)
+    let rows: Vec<ListsDeathLogRow> = []
+    let count: u64 = 0
+    for death in deaths {
+        let player = death.player.clone()
+        if mode is .AllDeaths || l.combatants.contains_str(player) {
+            count += 1u64
+            let enc_name = encounter_for_death(death, encounters)
+            let killer = match death.killer {
+                .Some(k) => k.clone(),
+                .None => "Unknown",
+            }
+            let ability = match death.killing_blow {
+                .Some(a) => a.clone(),
+                .None => "",
+            }
+            let damage = match death.damage_amount {
+                .Some(d) => format_number(d),
+                .None => "",
+            }
+            rows.push(ListsDeathLogRow {
+                time: lists_format_timestamp(death.timestamp),
+                encounter: enc_name,
+                player: player.clone(),
+                class: l.player_class(player),
+                killer: killer,
+                ability: ability,
+                damage: damage,
+            })
+        }
+    }
+    let summary = "${count} deaths across ${encounters.len()} encounters"
+    ListsDeathLogData {
+        picker_label: death_log_mode_label(mode),
+        summary: summary,
+        rows: rows,
+    }
+}
+
+priv fn death_log_row_click(player: str) -> ViewerMessage {
+    ViewerMessage.ShowDetail { player: player.clone(), kind: .Deaths }
+}
+
+@derive(Copy)
+pub struct DeathLogCols {
+    pub time: f32
+    pub encounter: f32
+    pub player: f32
+    pub killer: f32
+    pub ability: f32
+    pub damage: f32
+}
+
+fn death_log_cols(vp_w: f32) -> DeathLogCols {
+    let content_w = if vp_w > 40.0 { vp_w - 40.0 } else { 0.0 }
+    let panel_inner = if content_w > 24.0 { content_w - 24.0 } else { 0.0 }
+    let usable = if panel_inner > 32.0 { panel_inner - 32.0 } else { 1.0 }
+    DeathLogCols {
+        time: usable * 2.0 / 12.0,
+        encounter: usable * 3.0 / 12.0,
+        player: usable * 2.0 / 12.0,
+        killer: usable * 2.0 / 12.0,
+        ability: usable * 2.0 / 12.0,
+        damage: usable * 1.0 / 12.0,
+    }
+}
+
+fn death_log_cell(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    text: str,
+    size: f32,
+    color: ui.Color,
+    width: f32,
+) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(size, ui.FACE_REGULAR),
+        color: .Some(color),
+        text_trim: .Cap,
+    })
+    v.text_box(key, text, .Fixed { pt: width }, .Hug, st)
+}
+
+fn death_log_killer_color() -> ui.Color {
+    ui.Color { r: 0.7874123, g: 0.07323895, b: 0.07323895, a: 1.0 }
+}
+
+fn draw_death_log_headers(mut v: ui.View<AppMsg>, cols: DeathLogCols) {
+    v.row("death-log-cols", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 4.0,
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 },
+    }) { mut v =>
+        let c = color_text_muted()
+        death_log_cell(mut v, "col-time", "Time", 11.0, c, cols.time)
+        death_log_cell(mut v, "col-encounter", "Encounter", 11.0, c, cols.encounter)
+        death_log_cell(mut v, "col-player", "Player", 11.0, c, cols.player)
+        death_log_cell(mut v, "col-killer", "Killed By", 11.0, c, cols.killer)
+        death_log_cell(mut v, "col-ability", "Ability", 11.0, c, cols.ability)
+        death_log_cell(mut v, "col-damage", "Damage", 11.0, c, cols.damage)
+    }
+}
+
+fn draw_death_log_row(
+    mut v: ui.View<AppMsg>,
+    row: ListsDeathLogRow,
+    ix: u64,
+    cols: DeathLogCols,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(color_white(0.06)),
+        pressed_bg: .Some(color_white(0.03)),
+        radius: 4.0,
+    })
+    v.row("death-log-row-${ix}", ui.Box {
+        style: row_st,
+        w: .Fill,
+        h: .Hug,
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0 },
+    }) { mut v =>
+        v.on_click(AppMsg.Viewer(death_log_row_click(row.player)))
+        death_log_cell(mut v, "time", row.time, 12.0, color_text_muted(), cols.time)
+        death_log_cell(mut v, "encounter", row.encounter, 12.0, color_text_secondary(), cols.encounter)
+        death_log_cell(mut v, "player", row.player, 12.0, class_color(row.class), cols.player)
+        death_log_cell(mut v, "killer", row.killer, 12.0, death_log_killer_color(), cols.killer)
+        death_log_cell(mut v, "ability", row.ability, 12.0, color_srgb(220u8, 225u8, 230u8, 1.0), cols.ability)
+        death_log_cell(mut v, "damage", row.damage, 12.0, color_srgb(200u8, 200u8, 200u8, 1.0), cols.damage)
+    }
+}
+
+pub fn draw_death_log_tab(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    let cols = death_log_cols(v.vp().w)
+    v.scroll("death-log-scroll", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        min_h: 0.0,
+    }) { mut v =>
+        let panel_st = v.style(ui.Style {
+            bg: .Some(color_surface()),
+            border_w: 1.0,
+            border: .Some(color_surface_border()),
+            radius: 6.0,
+            pad: ui.Insets.all(12.0),
+        })
+        v.col("death-log-panel", ui.Box {
+            style: panel_st,
+            w: .Fill,
+            h: .Hug,
+            gap: 6.0,
+        }) { mut v =>
+            v.row("death-log-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0,
+                align: .Center,
+            }) { mut v =>
+                anchored_select_trigger(
+                    mut v,
+                    "death-log-mode-picker",
+                    death_log_mode_label(vs.lists.death_log_mode),
+                    180.0,
+                    vs.lists.open is .DeathLogMode,
+                    |rect| AppMsg.Viewer(.Lists(.AnchorDropdown(.DeathLogMode, rect))),
+                )
+                txt(mut v, "death-log-summary", vs.lists.death_log_summary, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+            }
+            divider(mut v, "death-log-divider-top")
+            draw_death_log_headers(mut v, cols)
+            divider(mut v, "death-log-divider-mid")
+            v.col("death-log-rows", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 1.0,
+            }) { mut v =>
+                if vs.lists.death_log_rows.is_empty() {
+                    draw_lists_empty(mut v, "death-log-empty", "No deaths recorded")
+                } else {
+                    let i: u64 = 0
+                    while i < vs.lists.death_log_rows.len() {
+                        draw_death_log_row(mut v, vs.lists.death_log_rows[i], i, cols)
+                        i += 1u64
+                    }
+                }
+            }
+        }
+    }
+}

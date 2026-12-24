@@ -1,0 +1,283 @@
+namespace combat_scribe
+
+pub struct ListsEventText {
+    pub text: str
+    pub color: ui.Color
+}
+
+pub struct ListsEventRow {
+    pub time: str
+    pub text: str
+    pub color: ui.Color
+}
+
+pub fn events_format_entry(entry: LogEntry) -> ListsEventText {
+    match entry {
+        .Damage {
+            source,
+            target,
+            spell,
+            amount,
+            absorbed,
+            resisted,
+            blocked,
+            is_glancing,
+            is_crushing,
+            school,
+            ..
+        } => {
+            let school_str = match school {
+                .Some(v) => v.clone(),
+                .None => "",
+            }
+            let s = if school_str.is_empty() {
+                "${source}'s ${spell} hits ${target} for ${amount}"
+            } else {
+                "${source}'s ${spell} hits ${target} for ${amount} ${school_str}"
+            }
+            if resisted > 0u64 {
+                s.push(" (${resisted} resisted)")
+            }
+            if blocked > 0u64 {
+                s.push(" (${blocked} blocked)")
+            }
+            if absorbed > 0u64 {
+                s.push(" (${absorbed} absorbed)")
+            }
+            if is_glancing {
+                s.push(" (glancing)")
+            }
+            if is_crushing {
+                s.push(" (crushing)")
+            }
+            ListsEventText {
+                text: s,
+                color: color_srgb(200u8, 200u8, 200u8, 1.0),
+            }
+        }
+        .Healing {
+            source,
+            target,
+            spell,
+            effective_heal,
+            overheal,
+            ..
+        } => {
+            let s = "${source}'s ${spell} heals ${target} for ${effective_heal}"
+            if overheal > 0u64 {
+                s.push(" (${overheal} overheal)")
+            }
+            ListsEventText {
+                text: s,
+                color: color_srgb(100u8, 255u8, 100u8, 1.0),
+            }
+        }
+        .Death { player, .. } => ListsEventText {
+            text: "${player} has died",
+            color: color_srgb(255u8, 68u8, 68u8, 1.0),
+        },
+        .Dispel {
+            caster,
+            target,
+            spell,
+            ..
+        } => ListsEventText {
+            text: "${caster} casts ${spell} on ${target}",
+            color: color_srgb(64u8, 224u8, 208u8, 1.0),
+        },
+        .Resurrect { caster, target, .. } => ListsEventText {
+            text: "${caster} resurrects ${target}",
+            color: color_srgb(68u8, 255u8, 68u8, 1.0),
+        },
+        .Interrupt {
+            caster,
+            target,
+            spell,
+            ..
+        } => ListsEventText {
+            text: "${caster} interrupts ${target} with ${spell}",
+            color: color_srgb(255u8, 153u8, 51u8, 1.0),
+        },
+        .AuraGain {
+            player,
+            aura,
+            stacks,
+            ..
+        } => ListsEventText {
+            text: "${player} gains ${aura} (${stacks})",
+            color: color_srgb(180u8, 140u8, 255u8, 1.0),
+        },
+        .AuraFade { player, aura, .. } => ListsEventText {
+            text: "${aura} fades from ${player}",
+            color: color_srgb(140u8, 100u8, 200u8, 1.0),
+        },
+        .Avoidance { .. } => ListsEventText {
+            text: "",
+            color: color_text_muted(),
+        },
+    }
+}
+
+pub fn build_event_player_names(l: LogData) -> Vec<str> {
+    let players: Vec<str> = []
+    let keys = l.combatants.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        players.push(keys[i].clone())
+        i += 1u64
+    }
+    players.sort_by { a, b =>
+        let al = std.text.lower(a)
+        let bl = std.text.lower(b)
+        if al < bl {
+            .Less
+        } else if al > bl {
+            .Greater
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let names: Vec<str> = []
+    names.push("All Players")
+    for p in players {
+        names.push(p.clone())
+    }
+    names
+}
+
+pub fn event_player_index(names: Vec<str>, current: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == current {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn event_is_avoidance(entry: LogEntry) -> bool {
+    match entry {
+        .Avoidance { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn event_matches(
+    l: LogData,
+    entry: LogEntry,
+    filter: EncounterFilter,
+    player_filter: str,
+) -> bool {
+    if event_is_avoidance(entry) {
+        return false
+    }
+    if !l.is_in_selection(entry.timestamp(), filter) {
+        return false
+    }
+    if player_filter == "All Players" {
+        return true
+    }
+    if entry.source() == player_filter {
+        return true
+    }
+    match entry.target() {
+        .Some(t) => t == player_filter,
+        .None => false,
+    }
+}
+
+pub fn build_event_rows(
+    l: LogData,
+    filter: EncounterFilter,
+    player_filter: str,
+) -> Vec<ListsEventRow> {
+    let total: u64 = 0
+    for entry in l.entries {
+        if event_matches(l, entry, filter, player_filter) {
+            total += 1u64
+        }
+    }
+    let limit: u64 = 500
+    let skip = if total > limit { total - limit } else { 0u64 }
+    let rows: Vec<ListsEventRow> = []
+    let seen: u64 = 0
+    for entry in l.entries {
+        if event_matches(l, entry, filter, player_filter) {
+            if seen >= skip {
+                let display = events_format_entry(entry)
+                rows.push(ListsEventRow {
+                    time: lists_format_timestamp(entry.timestamp()),
+                    text: display.text,
+                    color: display.color,
+                })
+            }
+            seen += 1u64
+        }
+    }
+    rows
+}
+
+pub fn draw_events_tab(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    v.scroll("events-scroll", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        min_h: 0.0,
+    }) { mut v =>
+        let panel_st = v.style(ui.Style {
+            bg: .Some(color_surface()),
+            border_w: 1.0,
+            border: .Some(color_surface_border()),
+            radius: 6.0,
+            pad: ui.Insets.all(12.0),
+        })
+        v.col("events-panel", ui.Box {
+            style: panel_st,
+            w: .Fill,
+            h: .Hug,
+            gap: 4.0,
+        }) { mut v =>
+            v.row("events-header", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 8.0,
+                align: .Center,
+            }) { mut v =>
+                txt(mut v, "events-title", "Events", 14.0, color_white(1.0), ui.FACE_REGULAR)
+                v.spacer("events-spacer", .Fill, .Hug)
+                anchored_select_trigger(
+                    mut v,
+                    "event-player-picker",
+                    vs.lists.event_player_filter,
+                    240.0,
+                    vs.lists.open is .EventPlayer,
+                    |rect| AppMsg.Viewer(.Lists(.AnchorDropdown(.EventPlayer, rect))),
+                )
+            }
+            divider(mut v, "events-divider")
+            v.col("events-entries", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 1.0,
+            }) { mut v =>
+                let i: u64 = 0
+                while i < vs.lists.event_rows.len() {
+                    let row = vs.lists.event_rows[i]
+                    v.row("event-row-${i}", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 8.0,
+                    }) { mut v =>
+                        txt(mut v, "event-time", row.time, 11.0, lists_timestamp_color(), ui.FACE_REGULAR)
+                        txt(mut v, "event-text", row.text, 12.0, row.color, ui.FACE_REGULAR)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+}

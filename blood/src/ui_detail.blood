@@ -1,0 +1,1039 @@
+namespace combat_scribe
+
+priv fn detail_category_color(cat: ConsumableCategory) -> ui.Color {
+    match cat {
+        .Flask => ui.Color.srgb(163u8, 53u8, 238u8, 1.0),
+        .Elixir => ui.Color.srgb(30u8, 200u8, 30u8, 1.0),
+        .Potion => ui.Color.srgb(255u8, 80u8, 80u8, 1.0),
+        .Food => ui.Color.srgb(210u8, 165u8, 90u8, 1.0),
+        .WeaponBuff => ui.Color.srgb(180u8, 180u8, 180u8, 1.0),
+        .Juju => ui.Color.srgb(0u8, 200u8, 200u8, 1.0),
+        .BlastedLands => ui.Color.srgb(200u8, 140u8, 50u8, 1.0),
+        .Zanza => ui.Color.srgb(255u8, 180u8, 0u8, 1.0),
+        .Scroll => ui.Color.srgb(180u8, 200u8, 255u8, 1.0),
+        .Engineering => ui.Color.srgb(255u8, 120u8, 0u8, 1.0),
+        .Bandage => ui.Color.srgb(255u8, 200u8, 200u8, 1.0),
+        .Utility => ui.Color.srgb(200u8, 200u8, 200u8, 1.0),
+        .Other => ui.Color.srgb(140u8, 140u8, 140u8, 1.0),
+    }
+}
+
+priv fn detail_ink_color(ink: DetailInk) -> ui.Color {
+    match ink {
+        .White => color_white(1.0),
+        .Secondary => color_text_secondary(),
+        .Muted => color_text_muted(),
+        .Class(c) => class_color(c),
+        .ClassPet(c) => {
+            let cc = class_color(c)
+            ui.Color { r: cc.r * 0.2176, g: cc.g * 0.2176, b: cc.b * 0.2176, a: 1.0 }
+        }
+        .Source => ui.Color.srgb(200u8, 160u8, 100u8, 1.0),
+        .Crimson => ui.Color.srgb(200u8, 100u8, 100u8, 1.0),
+        .Crit => ui.Color.srgb(230u8, 180u8, 70u8, 1.0),
+        .Crush => ui.Color.srgb(220u8, 90u8, 90u8, 1.0),
+        .Death => ui.Color.srgb(230u8, 77u8, 77u8, 1.0),
+        .Dispel => ui.Color.srgb(64u8, 224u8, 208u8, 1.0),
+        .Interrupt => ui.Color.srgb(255u8, 153u8, 51u8, 1.0),
+        .BarValue => ui.Color.srgb(220u8, 225u8, 230u8, 1.0),
+        .BuffMuted => ui.Color.srgb(102u8, 102u8, 102u8, 1.0),
+        .Category(c) => detail_category_color(c),
+    }
+}
+
+pub enum DetailUiRowKind {
+    Spacer
+    Text {
+        text: str
+        size: f32
+        ink: DetailInk
+    }
+    Divider
+    Bar(DetailBar)
+    Opener {
+        chips: Vec<OpenerChip>
+    }
+    LabelCount {
+        label: str
+        count: str
+        size: f32
+        ink: DetailInk
+    }
+    HeaderRow {
+        left: str
+        left_size: f32
+        left_ink: DetailInk
+        right: str
+        right_ink: DetailInk
+    }
+    SideBySide {
+        left: Vec<DetailUiRow>
+        right: Vec<DetailUiRow>
+    }
+    CategoryHeader {
+        category: ConsumableCategory
+        label: str
+        count: str
+    }
+    ConsumableItem {
+        category: ConsumableCategory
+        name: str
+        count: str
+    }
+    TableHeader {
+        table: u64
+    }
+    TableRow {
+        table: u64
+        row: u64
+    }
+}
+
+pub struct DetailUiRow {
+    pub height: f32
+    pub pad_left: f32
+    pub kind: DetailUiRowKind
+}
+
+pub struct DetailUiTable {
+    pub columns: Vec<DetailColumn>
+    pub rows: Vec<DetailRow>
+    pub header_size: f32
+    pub pad_y: f32
+    pub header_ink: DetailInk
+}
+
+pub struct DetailUiModel {
+    pub title: str
+    pub player_info: Option<PlayerInfo>
+    pub rows: Vec<DetailUiRow>
+    pub tables: Vec<DetailUiTable>
+    pub tops: Vec<f32>
+    pub total_h: f32
+}
+
+pub struct DetailState {
+    pub view: Option<DetailView>
+    pub model: Option<DetailUiModel>
+    pub scroll_y: f64
+    pub view_h: f32
+}
+
+pub fn no_detail_state() -> DetailState {
+    DetailState {
+        view: .None,
+        model: .None,
+        scroll_y: 0.0,
+        view_h: 0.0,
+    }
+}
+
+pub fn make_detail_state(view: DetailView, doc: DetailDoc) -> DetailState {
+    DetailState {
+        view: .Some(DetailView { player: view.player.clone(), kind: view.kind }),
+        model: .Some(build_detail_ui(doc)),
+        scroll_y: 0.0,
+        view_h: 0.0,
+    }
+}
+
+priv fn text_row_height(size: f32) -> f32 {
+    if size >= 16.0 {
+        30.0
+    } else if size >= 14.0 {
+        26.0
+    } else if size >= 13.0 {
+        24.0
+    } else if size >= 12.0 {
+        22.0
+    } else {
+        20.0
+    }
+}
+
+priv fn rows_total_height(rows: Vec<DetailUiRow>) -> f32 {
+    let sum: f32 = 0.0
+    let i: u64 = 0
+    while i < rows.len() {
+        sum += rows[i].height
+        i += 1
+    }
+    sum
+}
+
+priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable>, blocks: Vec<DetailBlock>, gap: f32, pad_left: f32) {
+    let i: u64 = 0
+    while i < blocks.len() {
+        if i > 0u64 && gap > 0.0 {
+            rows.push(DetailUiRow { height: gap, pad_left: 0.0, kind: DetailUiRowKind.Spacer })
+        }
+        let block = blocks[i]
+        match block {
+            .Text { text, size, ink } => {
+                rows.push(DetailUiRow {
+                    height: text_row_height(size),
+                    pad_left: pad_left,
+                    kind: DetailUiRowKind.Text { text: text.clone(), size: size, ink: ink.clone() },
+                })
+            }
+            .Divider => {
+                rows.push(DetailUiRow { height: 13.0, pad_left: pad_left, kind: DetailUiRowKind.Divider })
+            }
+            .Col { gap: inner_gap, blocks: inner, pad_left: inner_pad } => {
+                flatten_blocks(mut rows, mut tables, inner, inner_gap, pad_left + inner_pad)
+            }
+            .Table(table) => {
+                let tix = tables.len()
+                let row_count = table.rows.len()
+                tables.push(DetailUiTable {
+                    columns: table.columns.clone(),
+                    rows: table.rows.clone(),
+                    header_size: table.header_size,
+                    pad_y: table.pad_y,
+                    header_ink: table.header_ink.clone(),
+                })
+                rows.push(DetailUiRow { height: 24.0, pad_left: pad_left, kind: DetailUiRowKind.TableHeader { table: tix } })
+                let ri: u64 = 0
+                while ri < row_count {
+                    rows.push(DetailUiRow { height: 24.0, pad_left: pad_left, kind: DetailUiRowKind.TableRow { table: tix, row: ri } })
+                    ri += 1
+                }
+            }
+            .Bar(bar) => {
+                rows.push(DetailUiRow { height: 28.0, pad_left: pad_left, kind: DetailUiRowKind.Bar(bar.clone()) })
+            }
+            .Opener { chips } => {
+                rows.push(DetailUiRow { height: 40.0, pad_left: pad_left, kind: DetailUiRowKind.Opener { chips: chips.clone() } })
+            }
+            .LabelCount { label, count, size, ink } => {
+                let h = if count.is_empty() { 56.0 } else { 26.0 }
+                rows.push(DetailUiRow {
+                    height: h,
+                    pad_left: pad_left,
+                    kind: DetailUiRowKind.LabelCount { label: label.clone(), count: count.clone(), size: size, ink: ink.clone() },
+                })
+            }
+            .HeaderRow { left, left_size, left_ink, right, right_ink } => {
+                rows.push(DetailUiRow {
+                    height: 28.0,
+                    pad_left: pad_left,
+                    kind: DetailUiRowKind.HeaderRow {
+                        left: left.clone(),
+                        left_size: left_size,
+                        left_ink: left_ink.clone(),
+                        right: right.clone(),
+                        right_ink: right_ink.clone(),
+                    },
+                })
+            }
+            .SideBySide { left, right } => {
+                let left_rows: Vec<DetailUiRow> = []
+                let right_rows: Vec<DetailUiRow> = []
+                flatten_blocks(mut left_rows, mut tables, left, 4.0, 0.0)
+                flatten_blocks(mut right_rows, mut tables, right, 4.0, 0.0)
+                let lh = rows_total_height(left_rows)
+                let rh = rows_total_height(right_rows)
+                let h = if lh > rh { lh } else { rh }
+                rows.push(DetailUiRow {
+                    height: h,
+                    pad_left: pad_left,
+                    kind: DetailUiRowKind.SideBySide { left: left_rows, right: right_rows },
+                })
+            }
+            .CategoryHeader { category, label, count } => {
+                rows.push(DetailUiRow {
+                    height: 26.0,
+                    pad_left: pad_left,
+                    kind: DetailUiRowKind.CategoryHeader { category: category, label: label.clone(), count: count.clone() },
+                })
+            }
+            .ConsumableItem { category, name, count } => {
+                rows.push(DetailUiRow {
+                    height: 22.0,
+                    pad_left: pad_left,
+                    kind: DetailUiRowKind.ConsumableItem { category: category, name: name.clone(), count: count.clone() },
+                })
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn build_detail_ui(doc: DetailDoc) -> DetailUiModel {
+    let rows: Vec<DetailUiRow> = []
+    let tables: Vec<DetailUiTable> = []
+    flatten_blocks(mut rows, mut tables, doc.blocks, 10.0, 0.0)
+    let tops: Vec<f32> = Vec.with_capacity<f32>(rows.len())
+    let y: f32 = 0.0
+    let i: u64 = 0
+    while i < rows.len() {
+        tops.push(y)
+        y += rows[i].height
+        i += 1
+    }
+    DetailUiModel {
+        title: doc.title.clone(),
+        player_info: doc.player_info.clone(),
+        rows: rows,
+        tables: tables,
+        tops: tops,
+        total_h: y,
+    }
+}
+
+pub fn detail_scroll(mut st: DetailState, dy: f32, view_h: f32) {
+    if std.f32.is_finite(view_h) && view_h > 1.0 {
+        st.view_h = view_h
+    }
+    if !std.f32.is_finite(dy) || dy == 0.0 {
+        return
+    }
+    let total = match st.model {
+        .Some(m) => m.total_h.to_f64(),
+        .None => return,
+    }
+    let vh = if st.view_h > 0.0 { st.view_h.to_f64() } else { 0.0 }
+    let max_y = total - vh
+    let max_scroll = if max_y > 0.0 { max_y } else { 0.0 }
+    let next = st.scroll_y + dy.to_f64()
+    st.scroll_y = if next < 0.0 {
+        0.0
+    } else if next > max_scroll {
+        max_scroll
+    } else {
+        next
+    }
+}
+
+priv fn detail_list_at(model: DetailUiModel, scroll_y: f64, view_h: f32, range_h: f32) -> ui.ListAt {
+    let count = model.rows.len()
+    if count == 0u64 {
+        return ui.ListAt.none()
+    }
+    let total = model.total_h.to_f64()
+    let clamp_v = if view_h > 1.0 {
+        view_h.to_f64()
+    } else {
+        let rh = range_h.to_f64()
+        if rh > 1.0 { rh } else { 1.0 }
+    }
+    let max_scroll = {
+        let m = total - clamp_v
+        if m > 0.0 { m } else { 0.0 }
+    }
+    let raw_y = if scroll_y < 0.0 { 0.0 } else { scroll_y }
+    let y = if raw_y > max_scroll { max_scroll } else { raw_y }
+    let lo0: u64 = 0
+    let hi0 = count
+    let lo = lo0
+    let hi = hi0
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if model.tops[mid].to_f64() <= y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let anchor = if lo > 0u64 { lo - 1u64 } else { 0u64 }
+    let span = if range_h > view_h { range_h } else { view_h }
+    let limit = y + (if span > 1.0 { span.to_f64() } else { 1.0 }) + 64.0
+    let elo: u64 = 0
+    let ehi = count
+    let el = elo
+    let eh = ehi
+    while el < eh {
+        let mid = el + (eh - el) / 2u64
+        if model.tops[mid].to_f64() < limit {
+            el = mid + 1u64
+        } else {
+            eh = mid
+        }
+    }
+    let mut_end = el
+    if mut_end <= anchor {
+        mut_end = anchor + 1u64
+    }
+    if mut_end > count {
+        mut_end = count
+    }
+    let top = (model.tops[anchor].to_f64() - y).to_f32()
+    ui.ListAt {
+        first: anchor,
+        end: mut_end,
+        anchor: anchor,
+        top: top,
+        sticky: .None,
+        count: count,
+    }
+}
+
+priv fn detail_class_icon_id(icons: ClassIcons, class: str) -> Option<ui.ImageId> {
+    let id: ui.ImageId = match class {
+        "WARRIOR" => icons.warrior,
+        "PALADIN" => icons.paladin,
+        "HUNTER" => icons.hunter,
+        "ROGUE" => icons.rogue,
+        "PRIEST" => icons.priest,
+        "SHAMAN" => icons.shaman,
+        "MAGE" => icons.mage,
+        "WARLOCK" => icons.warlock,
+        "DRUID" => icons.druid,
+        _ => return .None,
+    }
+    if id.is_none() {
+        .None
+    } else {
+        .Some(id)
+    }
+}
+
+priv fn draw_detail_class_icon(mut v: ui.View<AppMsg>, key: str, class: str, size: f32, icons: ClassIcons) {
+    match detail_class_icon_id(icons, class) {
+        .Some(id) => {
+            v.image_styled(key, ui.Size { w: size, h: size }, id, v.style(ui.Style { radius: 4.0 }))
+        }
+        .None => {
+            let c = class_color(class)
+            let st = v.style(ui.Style { bg: .Some(c.with_alpha(0.9)), radius: 4.0 })
+            v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st })
+        }
+    }
+}
+
+priv fn draw_player_info(mut v: ui.View<AppMsg>, info: PlayerInfo, icons: ClassIcons) {
+    let class_c = class_color(info.class)
+    v.row("detail-player-info", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 12.0,
+        align: .Center,
+    }) { mut v =>
+        draw_detail_class_icon(mut v, "detail-class-icon", info.class, 18.0, icons)
+        txt(mut v, "detail-player-name", info.name, 13.0, class_c, ui.FACE_REGULAR)
+        match info.spec {
+            .Some(s) => txt(mut v, "detail-spec", s, 12.0, color_text_secondary(), ui.FACE_REGULAR),
+            .None => {}
+        }
+        match info.race {
+            .Some(r) => txt(mut v, "detail-race", r, 12.0, color_text_secondary(), ui.FACE_REGULAR),
+            .None => {}
+        }
+        match info.guild {
+            .Some(g) => {
+                let text = "<${g}>"
+                txt(mut v, "detail-guild", text, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+            }
+            .None => {}
+        }
+        match info.item_level {
+            .Some(ilvl) => {
+                let text = "ilvl ${ilvl}"
+                txt(mut v, "detail-ilvl", text, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+            }
+            .None => {}
+        }
+        match info.gear_text {
+            .Some(t) => txt(mut v, "detail-gear", t, 11.0, color_text_muted(), ui.FACE_REGULAR),
+            .None => {}
+        }
+    }
+}
+
+priv fn draw_detail_close_button(mut v: ui.View<AppMsg>) {
+    primary_button(mut v, "detail-close", "X", 14.0, AppMsg.Viewer(.CloseDetail))
+}
+
+priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, height: f32, inner_w: f32, pad_left: f32) {
+    let bar_color = detail_ink_color(bar.bar_ink)
+    let seg_color = bar_segment_color(bar_color, 0.45)
+    let pct = if bar.bar_pct < 1.0 {
+        1.0
+    } else if bar.bar_pct > 100.0 {
+        100.0
+    } else {
+        bar.bar_pct
+    }
+    let frac = (pct / 100.0).to_f32()
+    let bar_w = if inner_w > 49.0 { inner_w - 49.0 } else { 1.0 }
+    let fill_w = if bar_w * frac > 0.0 { bar_w * frac } else { 1.0 }
+    let label_color = detail_ink_color(bar.label_ink)
+    let value_color = detail_ink_color(bar.value_ink)
+    let pct_color = detail_ink_color(bar.pct_ink)
+    let seg_st = v.style(ui.Style {
+        bg: .Some(seg_color),
+        radius: 2.0,
+    })
+    let pct_st = v.style(ui.Style {
+        font: ui.Font.aligned(bar.pct_size, ui.FACE_REGULAR, .Right),
+        color: .Some(pct_color),
+    })
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+    }) { mut v =>
+        v.stack("bar", ui.Box {
+            w: .Fill,
+            h: .Fill,
+        }) { mut v =>
+            v.row("bar-segments", ui.Box {
+                w: .Fill,
+                h: .Fill,
+            }) { mut v =>
+                v.rect("bar-main", ui.Box {
+                    w: .Fixed { pt: fill_w },
+                    h: .Fill,
+                    style: seg_st,
+                })
+            }
+            v.row("bar-content", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                gap: 6.0,
+                align: .Center,
+                pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
+            }) { mut v =>
+                bar_text(mut v, "bar-label", bar.label, bar.label_size, label_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                v.spacer("bar-spacer", .Fill, .Hug)
+                bar_text(mut v, "bar-value", bar.value, bar.value_size, value_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+            }
+        }
+        v.text_box("bar-pct", bar.pct_label, .Fixed { pt: 45.0 }, .Hug, pct_st)
+    }
+}
+
+priv fn draw_opener_row(mut v: ui.View<AppMsg>, key: str, chips: Vec<OpenerChip>, height: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let chip_st = v.style(ui.Style {
+        bg: .Some(color_white(0.05)),
+        radius: 3.0,
+        pad: ui.Insets.all(4.0),
+    })
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        let i: u64 = 0
+        while i < chips.len() {
+            if i > 0u64 {
+                txt(mut v, "arrow-${i}", "->", 11.0, color_text_muted(), ui.FACE_REGULAR)
+            }
+            let chip = chips[i]
+            v.col("chip-${i}", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 2.0,
+                style: chip_st,
+            }) { mut v =>
+                txt(mut v, "chip-title", chip.title, 11.0, color_white(1.0), ui.FACE_REGULAR)
+                txt(mut v, "chip-sub", chip.sub, 10.0, color_text_secondary(), ui.FACE_REGULAR)
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn draw_label_count_row(mut v: ui.View<AppMsg>, key: str, label: str, count: str, size: f32, ink: DetailInk, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let color = detail_ink_color(ink)
+    if count.is_empty() {
+        v.row(key, ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: height },
+            justify: .Center,
+            align: .Center,
+            style: clip_st,
+        }) { mut v =>
+            txt(mut v, "empty-text", label, size, color, ui.FACE_REGULAR)
+        }
+        return
+    }
+    let usable = if inner_w > 4.0 { inner_w - 4.0 } else { 1.0 }
+    let lw = usable * 0.75
+    let cw = usable * 0.25
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        txt_box(mut v, "label", label, .Fixed { pt: lw }, .Hug, size, color, ui.FACE_REGULAR)
+        txt_box(mut v, "count", count, .Fixed { pt: cw }, .Hug, size, color_white(1.0), ui.FACE_REGULAR)
+    }
+}
+
+priv fn draw_header_row(mut v: ui.View<AppMsg>, key: str, left: str, left_size: f32, left_ink: DetailInk, right: str, right_ink: DetailInk, height: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let left_c = detail_ink_color(left_ink)
+    let right_c = detail_ink_color(right_ink)
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 8.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        txt_box(mut v, "left", left, .Fill, .Hug, left_size, left_c, ui.FACE_REGULAR)
+        txt_box(mut v, "right", right, .Hug, .Hug, 12.0, right_c, ui.FACE_REGULAR)
+    }
+}
+
+priv fn table_share_total(columns: Vec<DetailColumn>) -> f32 {
+    let s: f32 = 0.0
+    let i: u64 = 0
+    while i < columns.len() {
+        s += columns[i].share
+        i += 1
+    }
+    s
+}
+
+priv fn table_cell_width(share: f32, total_share: f32, usable: f32, count: u64) -> f32 {
+    if count == 0u64 {
+        return 1.0
+    }
+    let raw = if total_share > 0.0 {
+        usable * (share / total_share)
+    } else {
+        usable / count.to_f32()
+    }
+    if raw > 1.0 { raw } else { 1.0 }
+}
+
+priv fn draw_table_header_row(mut v: ui.View<AppMsg>, key: str, table: DetailUiTable, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let n = table.columns.len()
+    let total_share = table_share_total(table.columns)
+    let gaps = if n > 1u64 { (n - 1u64).to_f32() * 4.0 } else { 0.0 }
+    let usable = if inner_w > gaps + 4.0 { inner_w - gaps - 4.0 } else { 1.0 }
+    let header_color = detail_ink_color(table.header_ink)
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        let i: u64 = 0
+        while i < n {
+            let cw = table_cell_width(table.columns[i].share, total_share, usable, n)
+            txt_box(mut v, "c-${i}", table.columns[i].label, .Fixed { pt: cw }, .Hug, table.header_size, header_color, ui.FACE_MEDIUM)
+            i += 1
+        }
+    }
+}
+
+priv fn draw_table_row(mut v: ui.View<AppMsg>, key: str, table: DetailUiTable, ri: u64, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
+    if ri >= table.rows.len() {
+        return
+    }
+    let n = table.columns.len()
+    let total_share = table_share_total(table.columns)
+    let gaps = if n > 1u64 { (n - 1u64).to_f32() * 4.0 } else { 0.0 }
+    let usable = if inner_w > gaps + 4.0 { inner_w - gaps - 4.0 } else { 1.0 }
+    let cells = table.rows[ri].cells
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        let i: u64 = 0
+        while i < n {
+            let cw = table_cell_width(table.columns[i].share, total_share, usable, n)
+            if i < cells.len() {
+                let cell = cells[i]
+                txt_box(mut v, "c-${i}", cell.text, .Fixed { pt: cw }, .Hug, cell.size, detail_ink_color(cell.ink), ui.FACE_REGULAR)
+            } else {
+                v.spacer("c-${i}", .Fixed { pt: cw }, .Hug)
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn draw_side_by_side_row(mut v: ui.View<AppMsg>, key: str, left: Vec<DetailUiRow>, right: Vec<DetailUiRow>, tables: Vec<DetailUiTable>, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let usable = if inner_w > 12.0 { inner_w - 12.0 } else { 1.0 }
+    let half = if usable > 2.0 { usable / 2.0 } else { 1.0 }
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 12.0,
+        align: .Start,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+    }) { mut v =>
+        v.col("left", ui.Box {
+            w: .Fixed { pt: half },
+            h: .Hug,
+        }) { mut v =>
+            let i: u64 = 0
+            while i < left.len() {
+                draw_detail_row(mut v, "l-${i}", left[i], tables, half, clip_st)
+                i += 1
+            }
+        }
+        v.col("right", ui.Box {
+            w: .Fixed { pt: half },
+            h: .Hug,
+        }) { mut v =>
+            let i: u64 = 0
+            while i < right.len() {
+                draw_detail_row(mut v, "r-${i}", right[i], tables, half, clip_st)
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_category_header_row(mut v: ui.View<AppMsg>, key: str, category: ConsumableCategory, label: str, count: str, height: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let cat_color = detail_category_color(category)
+    let dot_st = v.style(ui.Style {
+        bg: .Some(cat_color),
+        radius: 4.0,
+    })
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 6.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        v.rect("dot", ui.Box {
+            w: .Fixed { pt: 8.0 },
+            h: .Fixed { pt: 8.0 },
+            style: dot_st,
+        })
+        txt(mut v, "cat-label", label, 13.0, cat_color, ui.FACE_REGULAR)
+        txt(mut v, "cat-count", count, 11.0, color_text_muted(), ui.FACE_REGULAR)
+    }
+}
+
+priv fn draw_consumable_item_row(mut v: ui.View<AppMsg>, key: str, category: ConsumableCategory, name: str, count: str, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let cat_color = detail_category_color(category)
+    let usable = if inner_w > 4.0 { inner_w - 4.0 } else { 1.0 }
+    let lw = usable * 0.75
+    let cw = usable * 0.25
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        txt_box(mut v, "item-name", name, .Fixed { pt: lw }, .Hug, 12.0, cat_color, ui.FACE_REGULAR)
+        txt_box(mut v, "item-count", count, .Fixed { pt: cw }, .Hug, 12.0, color_white(1.0), ui.FACE_REGULAR)
+    }
+}
+
+priv fn draw_detail_row(mut v: ui.View<AppMsg>, key: str, item: DetailUiRow, tables: Vec<DetailUiTable>, avail_w: f32, clip_st: ui.StyleId) {
+    let inner_w = if avail_w > item.pad_left + 2.0 { avail_w - item.pad_left } else { 1.0 }
+    let pad_left = item.pad_left
+    match item.kind {
+        .Spacer => {
+            v.spacer(key, .Fill, .Fixed { pt: item.height })
+        }
+        .Text { text, size, ink } => {
+            v.row(key, ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: item.height },
+                align: .Center,
+                pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+                style: clip_st,
+            }) { mut v =>
+                txt_box(mut v, "text", text, .Fill, .Hug, size, detail_ink_color(ink), ui.FACE_REGULAR)
+            }
+        }
+        .Divider => {
+            v.row(key, ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: item.height },
+                align: .Center,
+                pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+            }) { mut v =>
+                divider(mut v, "line")
+            }
+        }
+        .Bar(bar) => {
+            draw_detail_bar_row(mut v, key, bar, item.height, inner_w, pad_left)
+        }
+        .Opener { chips } => {
+            draw_opener_row(mut v, key, chips, item.height, pad_left, clip_st)
+        }
+        .LabelCount { label, count, size, ink } => {
+            draw_label_count_row(mut v, key, label, count, size, ink, item.height, inner_w, pad_left, clip_st)
+        }
+        .HeaderRow { left, left_size, left_ink, right, right_ink } => {
+            draw_header_row(mut v, key, left, left_size, left_ink, right, right_ink, item.height, pad_left, clip_st)
+        }
+        .SideBySide { left, right } => {
+            draw_side_by_side_row(mut v, key, left, right, tables, item.height, inner_w, pad_left, clip_st)
+        }
+        .CategoryHeader { category, label, count } => {
+            draw_category_header_row(mut v, key, category, label, count, item.height, pad_left, clip_st)
+        }
+        .ConsumableItem { category, name, count } => {
+            draw_consumable_item_row(mut v, key, category, name, count, item.height, inner_w, pad_left, clip_st)
+        }
+        .TableHeader { table } => {
+            if table < tables.len() {
+                draw_table_header_row(mut v, key, tables[table], item.height, inner_w, pad_left, clip_st)
+            }
+        }
+        .TableRow { table, row } => {
+            if table < tables.len() {
+                draw_table_row(mut v, key, tables[table], row, item.height, inner_w, pad_left, clip_st)
+            }
+        }
+    }
+}
+
+pub fn draw_detail_overlay(mut v: ui.View<AppMsg>, state: DetailState, icons: ClassIcons) {
+    let model = match state.model {
+        .Some(d) => d,
+        .None => return,
+    }
+    let vp = v.vp()
+    let avail_w = if vp.w > 68.0 { vp.w - 68.0 } else { 100.0 }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(color_surface()),
+        border_w: 1.0,
+        border: .Some(color_surface_border()),
+        radius: 8.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let clip_st = v.style(ui.Style { clip_children: true })
+    v.col("detail-panel", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        min_h: 0.0,
+        gap: 10.0,
+        style: panel_st,
+    }) { mut v =>
+        v.row("detail-header", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+        }) { mut v =>
+            txt_box(mut v, "detail-title", model.title, .Fill, .Hug, 18.0, color_white(1.0), ui.FACE_REGULAR)
+            draw_detail_close_button(mut v)
+        }
+        match model.player_info {
+            .Some(info) => draw_player_info(mut v, info, icons),
+            .None => {}
+        }
+        divider(mut v, "detail-divider")
+        let range_h = if vp.h > state.view_h { vp.h } else { state.view_h }
+        let list_at = detail_list_at(model, state.scroll_y, state.view_h, range_h)
+        v.list("detail-rows", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            min_h: 0.0,
+        }, list_at) { mut v =>
+            let i = list_at.first
+            while i < list_at.end {
+                draw_detail_row(mut v, "${i}", model.rows[i], model.tables, avail_w, clip_st)
+                i += 1
+            }
+        }
+        v.on_input(|move e| match e.kind {
+            .Wheel { dy, .. } => .Send(AppMsg.Viewer(.DetailScroll { dy: dy, view_h: e.rect.h })),
+            _ => .Pass,
+        })
+    }
+}
+
+
+priv fn select_clamp_pt(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo {
+        return lo
+    }
+    if !std.f32.is_finite(v) {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn select_pt_from_f32(value: f32) -> i64 {
+    let v = if std.f32.is_finite(value) { value } else { 0.0 }
+    (v * 64.0).to_i64()
+}
+
+priv fn select_f32_from_pt(value: i64) -> f32 {
+    (value.to_f64() / 64.0).to_f32()
+}
+
+priv fn select_anchor_rect_pt(r: ui.Rect) -> ui.PtRect {
+    ui.PtRect.new(select_pt_from_f32(r.x), select_pt_from_f32(r.y), select_pt_from_f32(r.w), select_pt_from_f32(r.h))
+}
+
+pub fn viewer_select_menu<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    anchor: Option<ui.Rect>,
+    fallback_width: f32,
+    max_height: f32,
+    labels: [str],
+    selected: Option<u64>,
+    pick: |u64| -> Msg,
+    move close: Msg,
+) {
+    let raw_anchor = match anchor {
+        .Some(r) => r,
+        .None => return,
+    }
+    let vp_w = v.vp().w
+    let vp_h = v.vp().h
+    let margin: f32 = 8.0
+    let offset: f32 = 4.0
+    let row_h: f32 = 30.0
+    let row_gap: f32 = 2.0
+    let pad: f32 = 4.0
+    let max_win_w = if vp_w > margin * 2.0 { vp_w - margin * 2.0 } else { 1.0 }
+    let max_win_h = if vp_h > margin * 2.0 { vp_h - margin * 2.0 } else { 1.0 }
+    let anchor_rect = clamp_rect_viewport(raw_anchor, vp_w, vp_h)
+    let desired_w = if anchor_rect.w > 1.0 {
+        anchor_rect.w
+    } else if fallback_width > 1.0 {
+        fallback_width
+    } else {
+        200.0
+    }
+    let menu_w = select_clamp_pt(std.f32.min(desired_w, max_win_w), 1.0, max_win_w)
+    let count = labels.len()
+    let content_h = if count > 0u64 {
+        row_h * count.to_f32() + row_gap * (count - 1u64).to_f32()
+    } else {
+        0.0
+    }
+    let total_h = content_h + pad * 2.0
+    let height_cap = if max_height > 1.0 {
+        std.f32.min(total_h, max_height)
+    } else {
+        total_h
+    }
+    let want_h = select_clamp_pt(std.f32.min(height_cap, max_win_h), 1.0, max_win_h)
+    let vp_rect = ui.PtRect.new(0i64, 0i64, select_pt_from_f32(vp_w), select_pt_from_f32(vp_h))
+    let spec = ui.AnchorSpec {
+        anchor: select_anchor_rect_pt(anchor_rect),
+        offset_main: select_pt_from_f32(offset),
+        offset_cross: 0i64,
+        margin: select_pt_from_f32(margin),
+        placement: .BottomStart,
+        flip: true,
+        shift: true,
+    }
+    let first = ui.resolve_anchor(spec, select_pt_from_f32(menu_w), select_pt_from_f32(want_h), vp_rect)
+    let avail_h = if first.available_h > 0i64 {
+        select_f32_from_pt(first.available_h)
+    } else {
+        want_h
+    }
+    let menu_h = select_clamp_pt(std.f32.min(want_h, avail_h), 1.0, max_win_h)
+    let resolved = ui.resolve_anchor(spec, select_pt_from_f32(menu_w), select_pt_from_f32(menu_h), vp_rect)
+    let max_x = if vp_w - margin - menu_w > margin { vp_w - margin - menu_w } else { margin }
+    let max_y = if vp_h - margin - menu_h > margin { vp_h - margin - menu_h } else { margin }
+    let x = select_clamp_pt(select_f32_from_pt(resolved.x), margin, max_x)
+    let y = select_clamp_pt(select_f32_from_pt(resolved.y), margin, max_y)
+    let list_h = if menu_h > pad * 2.0 { menu_h - pad * 2.0 } else { 1.0 }
+    let overlay_bg = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        overlay: true
+        blocks_input: true
+    })
+    let menu_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(color_surface())
+        border_w: 1.0
+        border: .Some(color_surface_border())
+        radius: 6.0
+        pad: ui.Insets.all(pad)
+        shadow_blur: 10.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.22
+        clip_children: true
+    })
+    let pos_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    })
+    v.stack(key, ui.Box {
+        style: overlay_bg,
+        w: .Fill,
+        h: .Fill,
+    }) { mut v =>
+        let close_key = close.clone()
+        v.rect("backdrop", ui.Box {
+            style: backdrop_st,
+            w: .Fill,
+            h: .Fill,
+        })
+        v.on_input(|move e| match e.kind {
+            .Down { .. } => .Send(move close),
+            _ => .Pass,
+        })
+        v.col("pos", ui.Box {
+            style: pos_st,
+            w: .Fill,
+            h: .Fill,
+        }) { mut v =>
+            v.col("menu", ui.Box {
+                style: menu_st,
+                w: .Fixed { pt: menu_w },
+                h: .Fixed { pt: menu_h },
+                gap: 0.0,
+            }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, move close_key)
+                v.scroll("list", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: list_h },
+                }) { mut v =>
+                    v.col("list-content", ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: content_h },
+                        gap: row_gap,
+                    }) { mut v =>
+                        for i in 0..count {
+                            let is_sel = selected is .Some(ix) && ix == i
+                            let label = labels[i]
+                            let item_st = v.style(ui.Style {
+                                font: ui.Font.aligned(13.0, if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left),
+                                color: .Some(color_white(1.0)),
+                                bg: .Some(if is_sel { color_surface_border().with_alpha(1.0) } else { ui.Color.clear() }),
+                                hover_bg: .Some(color_white(0.06)),
+                                pressed_bg: .Some(color_white(0.03)),
+                                radius: 4.0,
+                                pad: ui.Insets.xy(8.0, 5.0),
+                            })
+                            v.button_box("item-${i}", label, .Fill, .Fixed { pt: row_h }, item_st, pick(i))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
