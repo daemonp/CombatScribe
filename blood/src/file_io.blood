@@ -1,0 +1,92 @@
+namespace combat_scribe
+
+pub fn is_zip_file(path: str) -> bool {
+    match std.path.extension_view(path) {
+        .Some(ext) => std.text.eq_ignore_ascii_case(ext, "zip"),
+        .None => false,
+    }
+}
+
+priv const ZIP_READ_MAX_ENTRIES: u64 = 65_536u64
+priv const ZIP_READ_MAX_ARCHIVE_BYTES: u64 = 8_589_934_592u64
+priv const ZIP_READ_MAX_ENTRY_BYTES: u64 = 4_294_967_296u64
+priv const ZIP_READ_MAX_INFLATED_BYTES: u64 = 4_294_967_296u64
+priv const ZIP_READ_MAX_INFLATE_BYTES: u64 = 4_294_967_296u64
+
+priv fn zip_read_options() -> zip.Options {
+    zip.Options {
+        max_entries: ZIP_READ_MAX_ENTRIES,
+        max_archive_bytes: ZIP_READ_MAX_ARCHIVE_BYTES,
+        max_entry_bytes: ZIP_READ_MAX_ENTRY_BYTES,
+        max_inflated_bytes: ZIP_READ_MAX_INFLATED_BYTES,
+        max_inflate_bytes: ZIP_READ_MAX_INFLATE_BYTES,
+    }
+}
+
+priv fn zip_error_detail(err: zip.Error) -> str {
+    match err {
+        .ArchiveTooLarge { size, limit } => "archive size $size exceeds limit $limit",
+        .TooManyEntries { count, limit } => "entry count $count exceeds limit $limit",
+        .EntryTooLarge { size, limit } => "entry size $size exceeds limit $limit",
+        .AggregateTooLarge { used, size, limit } => "aggregate size $used + $size exceeds limit $limit",
+        .InflatedTooLarge { limit } => "inflated size exceeds limit $limit",
+        .Truncated => "truncated archive",
+        .Malformed => "malformed archive",
+        .InvalidName { len } => "invalid entry name of length $len",
+        .DuplicateEntry => "duplicate entry",
+        .Overlap => "overlapping entries",
+        .Unsupported { .. } => "unsupported archive feature",
+        .SizeMismatch => "entry size mismatch",
+        .CrcMismatch => "entry CRC mismatch",
+        .Missing => "missing entry",
+    }
+}
+
+pub fn read_text_from_zip_bytes(bytes: [u8]) -> str fails { ScribeError } {
+    let opts = zip_read_options()
+    let archive = try {
+        zip.Archive.from_bytes_with(bytes, opts)?
+    } catch {
+        e => fail ScribeError { message: "Failed to open zip archive: ${zip_error_detail(e)}" },
+    }
+    let entries = archive.entries()
+    let found: Option<u64> = .None
+    for i in 0..entries.len() {
+        let name_lower = std.text.lower(entries[i].path)
+        if name_lower.ends_with(".txt") {
+            found = .Some(i)
+            break
+        }
+    }
+    let idx = found ?? fail ScribeError { message: "No .txt file found inside zip archive" }
+    let entry_name = entries[idx].path.clone()
+    let data = try {
+        archive.bytes_at(idx, opts)?
+    } catch {
+        e => fail ScribeError { message: "Failed to read file from zip: ${zip_error_detail(e)}" },
+    }
+    try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => fail ScribeError { message: "Failed to read text from zip entry '$entry_name'" },
+    }
+}
+
+pub fn load_file(path: str) -> Vec<str> needs { std.sys.Fs } fails { ScribeError } {
+    let content = if is_zip_file(path) {
+        let bytes = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => fail ScribeError { message: "Failed to read zip file" },
+        }
+        read_text_from_zip_bytes(bytes)?
+    } else {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail ScribeError { message: "Failed to read file" },
+            std.Malformed { .. } => fail ScribeError { message: "Failed to read file" },
+        }
+    }
+    content.lines()
+}

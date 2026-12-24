@@ -1,0 +1,122 @@
+namespace combat_scribe
+
+priv const GITHUB_API_URL: str = "https://api.github.com/repos/daemonp/CombatScribe/releases/latest"
+priv const RELEASE_PAGE_URL: str = "https://github.com/daemonp/CombatScribe/releases/latest"
+priv const UPDATE_TIMEOUT_MS: u64 = 10_000
+
+pub const CURRENT_VERSION: str = "0.13.0"
+
+pub struct NewRelease {
+    pub version: str
+    pub url: str
+}
+
+priv fn check_for_update_with_client() -> Option<NewRelease> needs { http.Client } {
+    check_for_update_url(GITHUB_API_URL)
+}
+
+priv fn check_for_update_url(api_url: str) -> Option<NewRelease> needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.get(api_url)
+    let req: http.ClientRequest = try {
+        req.with_header("Accept", "application/vnd.github.v3+json")?
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let ua = "CombatScribe/"
+    ua.push(CURRENT_VERSION)
+    let req: http.ClientRequest = try {
+        req.with_header("User-Agent", ua)?
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let req: http.ClientRequest = req.with_timeout(http.ClientTimeout {
+        connect_ms: UPDATE_TIMEOUT_MS,
+        headers_ms: UPDATE_TIMEOUT_MS,
+        total_ms: UPDATE_TIMEOUT_MS,
+        idle_ms: UPDATE_TIMEOUT_MS,
+    })
+    let resp: http.ClientResponse = try {
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    let text: str = try {
+        resp.text()?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None,
+    }
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let root = doc.root()
+    let tag_node = match root.get("tag_name") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let tag = match tag_node.as_str() {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let version_str = if tag.starts_with("v") {
+        let rest: view str = tag[1..]
+        rest.to_owned()
+    } else {
+        tag.clone()
+    }
+    let remote = try {
+        semver.Version.parse(version_str)?
+    } catch {
+        semver.Error { .. } => return .None,
+    }
+    let current = try {
+        semver.Version.parse(CURRENT_VERSION)?
+    } catch {
+        semver.Error { .. } => return .None,
+    }
+    if remote > current {
+        let url = match root.get("html_url") {
+            .Some(n) => match n.as_str() {
+                .Some(s) => s,
+                .None => RELEASE_PAGE_URL.clone(),
+            },
+            .None => RELEASE_PAGE_URL.clone(),
+        }
+        .Some(NewRelease {
+            version: version_str,
+            url,
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn check_for_update() -> Option<NewRelease> needs { std.sys.Host } {
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        check_for_update_with_client()
+    }
+}
+
+pub fn open_release_page() needs { std.sys.Host } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, RELEASE_PAGE_URL)
+    let _ = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

@@ -1,0 +1,591 @@
+namespace combat_scribe
+
+priv const SESSION_GAP_SECS: f64 = 30.0 * 60.0
+
+pub struct Session {
+    pub name: str
+    pub start_line: u64
+    pub end_line: u64
+    pub start_time: f64
+    pub end_time: f64
+    pub combat_count: u64
+    pub duration_secs: f64
+    pub is_raid: bool
+    pub start_year: Option<i32>
+    pub you_players: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum EventType {
+    Zone
+    FullPlayer
+    CombatStart
+    CombatEnd
+    BossKill
+    NpcZone
+}
+
+@derive(Copy)
+priv struct ScanEvent {
+    timestamp_secs: f64
+    line_index: u64
+    event_type: EventType
+    name_idx: u64
+}
+
+priv struct EventSink {
+    names: Vec<str>
+    events: Vec<ScanEvent>
+}
+
+priv fn EventSink.push(mut s: EventSink, ts: f64, line_index: u64, ty: EventType, move name: str) -> u64 {
+    let idx = s.names.len()
+    s.names.push(name)
+    s.events.push(ScanEvent {
+        timestamp_secs: ts,
+        line_index,
+        event_type: ty,
+        name_idx: idx,
+    })
+    idx
+}
+
+priv fn zone_is_instance(zone: str, instances: Set<str>) -> bool {
+    is_raid_zone(zone) || instances.contains_str(zone)
+}
+
+pub fn detect_sessions(lines: [str]) -> Vec<Session> {
+    if !is_modern_log(lines) {
+        return []
+    }
+    let (names, events, log_year, instances) = scan_events_modern(lines)
+    if events.is_empty() {
+        return []
+    }
+    build_sessions(names, mut events, lines.len(), log_year, instances)
+}
+
+priv fn scan_events_modern(
+    lines: [str],
+) -> (Vec<str>, Vec<ScanEvent>, Option<i32>, Set<str>) {
+    let sink = EventSink {
+        names: Vec.new<str>(),
+        events: Vec.with_capacity<ScanEvent>(lines.len() / 50),
+    }
+    let log_year: Option<i32> = .None
+    let last_combat: Option<f64> = .None
+    let fight_end: Option<(f64, u64)> = .None
+    let in_encounter: bool = false
+    let you: Option<str> = .None
+    let instances: Set<str> = Set.new()
+    let last_instance_map: Option<str> = .None
+    let last_instance_slots: Vec<u64> = []
+    let cur_zone: Option<str> = .None
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        let .Some(pair) = split_line(trimmed) else {
+            continue
+        }
+        let ts = pair.0
+        let f = pair.1
+        if log_year is .None {
+            log_year = timestamp_year(trimmed)
+        }
+        let combat_start: bool = false
+        let ev = f[0]
+        if ev == "ZONE_CHANGE" && f.len() >= 4 {
+            let zone = std.text.lower(f[2])
+            cur_zone = .Some(zone.clone())
+            let inst_here = f[3] != "0"
+            if !inst_here {
+                inst_here = try {
+                    let id = std.num.parse_u32(f[1])?
+                    is_instance_map(id)
+                } catch {
+                    std.Malformed { .. } => false,
+                    std.Overflow { .. } => false,
+                }
+            }
+            if !inst_here {
+                last_instance_map = .None
+                last_instance_slots = []
+                sink.push(ts, i, .Zone, zone)
+            } else {
+                instances.insert(zone.clone())
+                let same_map = false
+                match last_instance_map {
+                    .Some(map) => {
+                        if map == f[1] {
+                            same_map = true
+                        }
+                    }
+                    .None => {}
+                }
+                if same_map {
+                    for slot in last_instance_slots {
+                        sink.names[slot] = zone.clone()
+                    }
+                } else {
+                    last_instance_map = .Some(f[1].clone())
+                    last_instance_slots = [sink.names.len()]
+                    sink.push(ts, i, .Zone, zone)
+                }
+            }
+        } else if ev == "ENCOUNTER_START" {
+            in_encounter = true
+            combat_start = true
+            last_combat = .Some(ts)
+            match cur_zone {
+                .Some(zone) => {
+                    instances.insert(zone.clone())
+                }
+                .None => {}
+            }
+        } else if ev == "ENCOUNTER_END" && f.len() >= 6 {
+            in_encounter = false
+            last_combat = .Some(ts)
+            fight_end = .Some((ts, i))
+            if f[5] == "1" {
+                sink.push(ts, i, .BossKill, f[2].clone())
+            }
+        } else if ev == "UNIT_DIED" && f.len() >= 7 {
+            let dead = f[6]
+            if is_known_boss(dead) {
+                sink.push(ts, i, .BossKill, dead.clone())
+            } else {
+                match npc_raid(dead) {
+                    .Some(zone) => {
+                        sink.push(ts, i, .NpcZone, zone)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if is_unit_event(f) {
+            let sfl = flags(f[3])
+            if sfl & MINE != 0 && sfl & T_PLAYER != 0 {
+                you = .Some(display_name(f[1], f[2]))
+            }
+        }
+        if in_encounter && !combat_start {
+            match last_combat {
+                .Some(t) => {
+                    if ts - t > ENCOUNTER_IDLE_SECS {
+                        in_encounter = false
+                    }
+                }
+                .None => {}
+            }
+        }
+        let combat_event = is_combat_event(f)
+        if combat_event && !in_encounter {
+            match last_combat {
+                .Some(t) => {
+                    combat_start = ts - t > FIGHT_GAP_SECS
+                }
+                .None => {
+                    combat_start = true
+                }
+            }
+        }
+        if combat_event {
+            last_combat = .Some(ts)
+        }
+        if combat_start {
+            match fight_end {
+                .Some((t, l)) => {
+                    fight_end = .None
+                    sink.push(t, l, .CombatEnd, "")
+                }
+                .None => {}
+            }
+            match cur_zone {
+                .Some(zone) => {
+                    if last_instance_map is .Some(_) {
+                        last_instance_slots.push(sink.names.len())
+                    }
+                    sink.push(ts, i, .Zone, zone.clone())
+                }
+                .None => {}
+            }
+            sink.push(ts, i, .CombatStart, "")
+            match you {
+                .Some(y) => {
+                    sink.push(ts, i, .FullPlayer, y.clone())
+                }
+                .None => {}
+            }
+        }
+        if combat_event {
+            fight_end = .Some((ts, i))
+        }
+    }
+    match fight_end {
+        .Some((t, l)) => {
+            sink.push(t, l, .CombatEnd, "")
+        }
+        .None => {}
+    }
+    (sink.names, sink.events, log_year, instances)
+}
+
+priv struct SessionBuilder {
+    start_time_secs: f64
+    end_time_secs: f64
+    start_line: u64
+    end_line: u64
+    primary_zone: Option<str>
+    you_players: Set<str>
+    combat_count: u64
+    boss_kills: Vec<str>
+    start_year: Option<i32>
+    npc_raid_zones: Set<str>
+}
+
+priv fn build_sessions(
+    names: [str],
+    mut events: Vec<ScanEvent>,
+    total_lines: u64,
+    log_year: Option<i32>,
+    instances: Set<str>,
+) -> Vec<Session> {
+    events.sort_by { a, b =>
+        if a.timestamp_secs < b.timestamp_secs {
+            .Less
+        } else if a.timestamp_secs > b.timestamp_secs {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let session_tags: Vec<u64> = []
+    let builders: Vec<SessionBuilder> = []
+    let cur_idx: u64 = 0
+    let has_current: bool = false
+    for ev in events {
+        let ev_is_boss = ev.event_type is .BossKill
+        let ev_is_zone = ev.event_type is .Zone
+        let boss_splits = false
+        if ev_is_boss && has_current {
+            let boss = names[ev.name_idx]
+            match boss_raid(boss) {
+                .Some(boss_inst) => {
+                    let cur = builders[cur_idx]
+                    match instance_from_bosses(cur.boss_kills) {
+                        .Some(cur_inst) => {
+                            if cur_inst != boss_inst {
+                                boss_splits = true
+                            }
+                        }
+                        .None => {
+                            match cur.primary_zone {
+                                .Some(pz) => {
+                                    if zone_is_instance(pz, instances) && pz != boss_inst {
+                                        boss_splits = true
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let should_start = boss_splits
+        if !should_start && has_current {
+            let cur = builders[cur_idx]
+            if ev.timestamp_secs - cur.end_time_secs > SESSION_GAP_SECS {
+                should_start = true
+            } else if ev_is_zone {
+                let zone = names[ev.name_idx]
+                if zone_is_instance(zone, instances) {
+                    let cur_is_raid = match cur.primary_zone {
+                        .Some(pz) => zone_is_instance(pz, instances),
+                        .None => false,
+                    }
+                    if !cur_is_raid {
+                        should_start = true
+                    } else {
+                        let same_raid = match cur.primary_zone {
+                            .Some(pz) => pz == zone,
+                            .None => false,
+                        }
+                        if !same_raid {
+                            should_start = true
+                        }
+                    }
+                }
+            }
+        } else if !has_current {
+            should_start = true
+        }
+        if should_start {
+            cur_idx = builders.len()
+            builders.push(SessionBuilder {
+                start_time_secs: ev.timestamp_secs,
+                end_time_secs: ev.timestamp_secs,
+                start_line: 0,
+                end_line: 0,
+                primary_zone: .None,
+                you_players: Set.new(),
+                combat_count: 0,
+                boss_kills: [],
+                start_year: log_year,
+                npc_raid_zones: Set.new(),
+            })
+            has_current = true
+        }
+        session_tags.push(cur_idx)
+        builders[cur_idx].end_time_secs = ev.timestamp_secs
+        match ev.event_type {
+            .Zone => {
+                let zone = names[ev.name_idx]
+                let cur_is_raid = match builders[cur_idx].primary_zone {
+                    .Some(pz) => zone_is_instance(pz, instances),
+                    .None => false,
+                }
+                if zone_is_instance(zone, instances) || !cur_is_raid {
+                    builders[cur_idx].primary_zone = .Some(zone.clone())
+                }
+            }
+            .FullPlayer => {
+                builders[cur_idx].you_players.insert(names[ev.name_idx].clone())
+            }
+            .CombatStart => {
+                builders[cur_idx].combat_count += 1
+            }
+            .CombatEnd => {}
+            .BossKill => {
+                builders[cur_idx].boss_kills.push(names[ev.name_idx].clone())
+            }
+            .NpcZone => {
+                builders[cur_idx].npc_raid_zones.insert(names[ev.name_idx].clone())
+            }
+        }
+    }
+    compute_session_line_ranges(events, session_tags, mut builders, total_lines)
+    finalize_sessions(builders, instances)
+}
+
+priv fn compute_session_line_ranges(
+    events: [ScanEvent],
+    session_tags: [u64],
+    mut sessions: Vec<SessionBuilder>,
+    total_lines: u64,
+) {
+    if sessions.is_empty() {
+        return
+    }
+    let num_sessions = sessions.len()
+    let min_line: Vec<u64> = Vec.new<u64>()
+    let max_line: Vec<u64> = Vec.new<u64>()
+    for _i in 0..num_sessions {
+        min_line.push(u64.MAX)
+        max_line.push(0)
+    }
+    for i in 0..events.len() {
+        let sid = session_tags[i]
+        if sid < num_sessions {
+            let li = events[i].line_index
+            if li < min_line[sid] {
+                min_line[sid] = li
+            }
+            if li > max_line[sid] {
+                max_line[sid] = li
+            }
+        }
+    }
+    let by_time: Vec<u64> = []
+    for i in 0..num_sessions {
+        if min_line[i] != u64.MAX {
+            by_time.push(i)
+        }
+    }
+    by_time.sort_by { a, b =>
+        let sa = sessions[a].start_time_secs
+        let sb = sessions[b].start_time_secs
+        if sa < sb {
+            .Less
+        } else if sa > sb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for pos in 0..by_time.len() {
+        let sid = by_time[pos]
+        sessions[sid].start_line = min_line[sid]
+        let next_boundary: u64 = if pos + 1 < by_time.len() {
+            let next_sid = by_time[pos + 1]
+            if max_line[sid] > min_line[next_sid] {
+                max_line[sid]
+            } else {
+                min_line[next_sid]
+            }
+        } else if total_lines == 0 {
+            0
+        } else {
+            total_lines - 1
+        }
+        sessions[sid].end_line = next_boundary
+    }
+}
+
+priv fn finalize_sessions(
+    builders: Vec<SessionBuilder>,
+    instances: Set<str>,
+) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for s in builders {
+        if s.combat_count == 0 {
+            continue
+        }
+        let duration = s.end_time_secs - s.start_time_secs
+        let boss_zone = instance_from_bosses(s.boss_kills)
+        let zone_info = match s.primary_zone {
+            .Some(pz) => pz.clone(),
+            .None => "unknown",
+        }
+        let zone: str = match boss_zone {
+            .Some(bz) => bz.clone(),
+            .None => zone_info,
+        }
+        let boss_none = boss_zone is .None
+        if (zone == "lower karazhan" || zone == "upper karazhan") && boss_none {
+            if s.npc_raid_zones.contains_str("lower karazhan") {
+                zone = "lower karazhan"
+            } else if s.npc_raid_zones.contains_str("upper karazhan") {
+                zone = "upper karazhan"
+            }
+        }
+        let zone_display = format_zone_name(zone)
+        let is_dungeon = is_dungeon_zone(zone)
+        let name: str = if zone_is_instance(zone, instances) {
+            let total_bosses = encounter_count(zone) ?? 0
+            let kill_count = s.boss_kills.len()
+            if total_bosses > 0 && kill_count > 0 {
+                if kill_count >= total_bosses {
+                    "$zone_display Full Clear".clone()
+                } else {
+                    "$zone_display ($kill_count/$total_bosses)".clone()
+                }
+            } else if s.combat_count > 0 && kill_count == 0 && !is_dungeon && total_bosses > 0 {
+                "$zone_display (wipes)".clone()
+            } else {
+                zone_display.clone()
+            }
+        } else {
+            zone_display.clone()
+        }
+        let you_players: Vec<str> = s.you_players.items()
+        you_players.sort()
+        out.push(Session {
+            name,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            start_time: s.start_time_secs,
+            end_time: s.end_time_secs,
+            combat_count: s.combat_count,
+            duration_secs: duration,
+            is_raid: zone_is_instance(zone, instances),
+            start_year: s.start_year,
+            you_players,
+        })
+    }
+    out
+}
+
+priv fn session_matches(a: Session, b: Session) -> bool {
+    a.name == b.name
+        && a.start_line == b.start_line
+        && a.end_line == b.end_line
+        && a.start_time == b.start_time
+        && a.end_time == b.end_time
+        && a.combat_count == b.combat_count
+        && a.is_raid == b.is_raid
+        && a.start_year == b.start_year
+}
+
+pub fn extract_session_lines(lines: [str], session: Session, all_sessions: [Session]) -> Vec<str> {
+    let idx: u64 = 0
+    for i in 0..all_sessions.len() {
+        if session_matches(all_sessions[i], session) {
+            idx = i
+            break
+        }
+    }
+    extract_session_lines_at(lines, session, all_sessions, idx)
+}
+
+pub fn extract_session_lines_at(
+    lines: [str],
+    session: Session,
+    all_sessions: [Session],
+    idx: u64,
+) -> Vec<str> {
+    let start = if session.start_line < lines.len() {
+        session.start_line
+    } else {
+        lines.len()
+    }
+    let end_line_plus = if session.end_line >= lines.len() {
+        lines.len()
+    } else {
+        session.end_line + 1
+    }
+    let end = if end_line_plus < lines.len() {
+        end_line_plus
+    } else {
+        lines.len()
+    }
+    if start >= end {
+        return []
+    }
+    let t_start: f64 = if idx > 0 {
+        f64_midpoint(all_sessions[idx - 1].end_time, session.start_time)
+    } else {
+        std.f64.NEG_INFINITY
+    }
+    let t_end: f64 = if idx + 1 < all_sessions.len() {
+        f64_midpoint(session.end_time, all_sessions[idx + 1].start_time)
+    } else {
+        std.f64.INFINITY
+    }
+    let result: Vec<str> = []
+    for i in start..end {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let bytes: [u8] = trimmed
+        match parse_timestamp_fast(bytes) {
+            .Some((ts, _)) => {
+                if ts >= t_start && ts <= t_end {
+                    result.push(line.clone())
+                }
+            }
+            .None => {
+                result.push(line.clone())
+            }
+        }
+    }
+    result
+}
+
+priv fn f64_midpoint(a: f64, b: f64) -> f64 {
+    (a + b) / 2.0
+}
+
+pub fn session_display(s: Session) -> str needs { std.sys.Clock } {
+    let duration = format_duration(s.duration_secs)
+    let date = date_display_from_timestamp(s.start_time, s.start_year)
+    if s.you_players.is_empty() {
+        "$date - ${s.name} - ${s.combat_count} encounters, $duration"
+    } else {
+        let players = std.text.join(s.you_players, ", ")
+        "$date - ${s.name} - ${s.combat_count} encounters, $duration [You: $players]"
+    }
+}

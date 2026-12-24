@@ -1,0 +1,303 @@
+namespace combat_scribe
+
+priv const APP_DIR: str = "combatscribe"
+priv const CONFIG_FILE: str = "config.toml"
+
+@derive(Default)
+pub struct AppConfig {
+    pub last_directory: Option<str>
+    pub tracked_auras: Set<str>
+    pub dismissed_version: Option<str>
+    pub view: Option<ViewPrefs>
+}
+
+@derive(Eq)
+pub struct ViewPrefs {
+    pub damage_type: str
+    pub healing_type: str
+    pub damage_per_second: bool
+    pub healing_per_second: bool
+    pub default_tab: str
+}
+
+priv fn config_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.config_dir() {
+        .Some(d) => .Some(std.path.join(std.path.join(d, APP_DIR), CONFIG_FILE)),
+        .None => .None,
+    }
+}
+
+priv fn toml_get_str(v: toml.Value, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(tv) => match tv {
+            .Str { v: s } => .Some(s),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn toml_get_bool(v: toml.Value, key: str) -> Option<bool> {
+    match v.get(key) {
+        .Some(tv) => match tv {
+            .Bool { v: b } => .Some(b),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_config(root: toml.Value) -> Option<AppConfig> {
+    let last_directory: Option<str> = .None
+    match root.get("last_directory") {
+        .None => {}
+        .Some(v) => match v {
+            .Str { v: s } => last_directory = .Some(s),
+            _ => return .None,
+        }
+    }
+    let tracked_auras: Set<str> = Set.new()
+    match root.get("tracked_auras") {
+        .None => {}
+        .Some(v) => match v {
+            .Array { items } => {
+                for item in move items {
+                    match item {
+                        .Str { v: s } => {
+                            let _ = tracked_auras.insert(s)
+                        }
+                        _ => return .None,
+                    }
+                }
+            }
+            _ => return .None,
+        }
+    }
+    let dismissed_version: Option<str> = .None
+    match root.get("dismissed_version") {
+        .None => {}
+        .Some(v) => match v {
+            .Str { v: s } => dismissed_version = .Some(s),
+            _ => return .None,
+        }
+    }
+    let view: Option<ViewPrefs> = .None
+    match root.get("view") {
+        .None => {}
+        .Some(v) => {
+            let damage_type: str = ""
+            let healing_type: str = ""
+            let damage_per_second: bool = false
+            let healing_per_second: bool = false
+            let default_tab: str = ""
+            match toml_get_str(v, "damage_type") {
+                .Some(s) => damage_type = s,
+                .None => return .None,
+            }
+            match toml_get_str(v, "healing_type") {
+                .Some(s) => healing_type = s,
+                .None => return .None,
+            }
+            match toml_get_bool(v, "damage_per_second") {
+                .Some(b) => damage_per_second = b,
+                .None => return .None,
+            }
+            match toml_get_bool(v, "healing_per_second") {
+                .Some(b) => healing_per_second = b,
+                .None => return .None,
+            }
+            match toml_get_str(v, "default_tab") {
+                .Some(s) => default_tab = s,
+                .None => return .None,
+            }
+            view = .Some(ViewPrefs {
+                damage_type,
+                healing_type,
+                damage_per_second,
+                healing_per_second,
+                default_tab,
+            })
+        }
+    }
+    .Some(AppConfig {
+        last_directory,
+        tracked_auras,
+        dismissed_version,
+        view,
+    })
+}
+
+pub fn AppConfig.load() -> AppConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = match config_path() {
+        .Some(p) => p,
+        .None => return AppConfig.default(),
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return AppConfig.default(),
+        std.Malformed { .. } => return AppConfig.default(),
+    }
+    let text_bytes: [u8] = text
+    if text_bytes.len() >= 3 && text_bytes[0] == 0xef && text_bytes[1] == 0xbb && text_bytes[2] == 0xbf {
+        let rest: view str = text[3..]
+        let stripped: str = rest.to_owned()
+        let root = try {
+            toml.parse_with(stripped, .V1_0)?
+        } catch {
+            toml.Error { .. } => return AppConfig.default(),
+        }
+        return match parse_config(root) {
+            .Some(c) => c,
+            .None => AppConfig.default(),
+        }
+    }
+    let root = try {
+        toml.parse_with(text, .V1_0)?
+    } catch {
+        toml.Error { .. } => return AppConfig.default(),
+    }
+    match parse_config(root) {
+        .Some(c) => c,
+        .None => AppConfig.default(),
+    }
+}
+
+priv fn push_hex2(mut out: str, b: u8) {
+    let hi = std.enc.hex_digit_upper((b >> 4).to_u64()) & 127
+    let lo = std.enc.hex_digit_upper(b.to_u64()) & 127
+    out.push_byte(hi)
+    out.push_byte(lo)
+}
+
+priv fn push_toml_string(mut out: str, text: str) {
+    out.push("\"")
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '"' || b == '\\' || b < 0x20 || b == 0x7f {
+            if i > start {
+                let chunk: view str = text[start..i]
+                out.push(chunk)
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == 8 {
+                out.push("\\b")
+            } else if b == 9 {
+                out.push("\\t")
+            } else if b == 10 {
+                out.push("\\n")
+            } else if b == 12 {
+                out.push("\\f")
+            } else if b == 13 {
+                out.push("\\r")
+            } else {
+                out.push("\\u00")
+                push_hex2(mut out, b)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < bytes.len() {
+        let chunk: view str = text[start..]
+        out.push(chunk)
+    }
+    out.push("\"")
+}
+
+priv fn serialize_config(a: AppConfig) -> str {
+    let out = ""
+    match a.last_directory {
+        .Some(d) => {
+            out.push("last_directory = ")
+            push_toml_string(mut out, d)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    out.push("tracked_auras = [")
+    let first: bool = true
+    for aura in a.tracked_auras.items() {
+        if !first {
+            out.push(", ")
+        }
+        push_toml_string(mut out, aura)
+        first = false
+    }
+    out.push("]\n")
+    match a.dismissed_version {
+        .Some(v) => {
+            out.push("dismissed_version = ")
+            push_toml_string(mut out, v)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    match a.view {
+        .Some(v) => {
+            out.push("\n[view]\n")
+            out.push("damage_type = ")
+            push_toml_string(mut out, v.damage_type)
+            out.push("\n")
+            out.push("healing_type = ")
+            push_toml_string(mut out, v.healing_type)
+            out.push("\n")
+            out.push("damage_per_second = ")
+            if v.damage_per_second {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+            out.push("\n")
+            out.push("healing_per_second = ")
+            if v.healing_per_second {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+            out.push("\n")
+            out.push("default_tab = ")
+            push_toml_string(mut out, v.default_tab)
+            out.push("\n")
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn AppConfig.save(a: AppConfig) needs { std.sys.Env, std.sys.Fs } {
+    let path = match config_path() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let dir = match std.path.parent_view(path) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let contents = serialize_config(a)
+    let _ = try {
+        std.sys.write_text(path, contents)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn AppConfig.set_last_directory_from_file(mut a: AppConfig, file_path: str) {
+    match std.path.parent_view(file_path) {
+        .Some(p) => a.last_directory = .Some(p.to_owned()),
+        .None => {}
+    }
+}

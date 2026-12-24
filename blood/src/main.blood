@@ -1,0 +1,122 @@
+namespace combat_scribe
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() >= 2 && args[0] == "--bench" {
+        return run_bench(args[1])
+    }
+    if args.len() >= 2 && args[0] == "--debug-sessions" {
+        return run_debug_sessions(args[1])
+    }
+    if args.len() >= 2 && args[0] == "--debug-wipes" {
+        let session_num: Option<u64> = .None
+        if args.len() >= 3 {
+            session_num = try {
+                .Some(std.num.parse_u64(args[2])?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+        }
+        return run_debug_wipes(args[1], session_num)
+    }
+    if args.len() >= 2 && args[0] == "--export" {
+        let zero: bool = false
+        for a in args {
+            if a == "--zero" {
+                zero = true
+            }
+        }
+        let output_dir: Option<str> = .None
+        if args.len() > 2 && !args[2].starts_with("-") {
+            output_dir = .Some(args[2].clone())
+        }
+        return run_export(args[1], output_dir, zero)
+    }
+    std.sys.Stdio.eprintln("Usage: combat-scribe --export <file> [output_dir] [--zero]")
+    1
+}
+
+priv fn run_export(path: str, output_dir: Option<str>, zero: bool) -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("Reading file...")
+    let lines = try {
+        load_file(path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Export failed: ${e.message}")
+            return 1
+        }
+    }
+    let has_content = for line in lines {
+        if !line.trim().is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_content && !is_modern_log(lines) {
+        std.sys.Stdio.eprintln("Unsupported log format: only WoW Forever logs are supported.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("  ${lines.len()} total lines")
+    std.sys.Stdio.eprintln("")
+    let sessions = detect_sessions(lines)
+    let raid_count: u64 = 0
+    for s in sessions {
+        if s.is_raid {
+            raid_count += 1
+        }
+    }
+    std.sys.Stdio.eprintln("Detected ${sessions.len()} sessions ($raid_count raid)")
+    std.sys.Stdio.eprintln("")
+    if raid_count == 0 {
+        std.sys.Stdio.eprintln("No raid sessions found. Nothing to export.")
+        return 0
+    }
+    let list_num: u64 = 0
+    for s in sessions {
+        if s.is_raid {
+            list_num += 1
+            let num = ""
+            num.push_u64(list_num)
+            let padded = ""
+            if num.len() < 2 {
+                padded.push(" ")
+            }
+            padded.push(num)
+            std.sys.Stdio.eprintln("  $padded. ${session_display(s)}")
+        }
+    }
+    std.sys.Stdio.eprintln("")
+    let out_dir: str = match output_dir {
+        .Some(d) => d.clone(),
+        .None => {
+            try {
+                std.path.resolve(".")?
+            } catch {
+                std.sys.IoError { .. } => ".",
+            }
+        }
+    }
+    let start_ns = std.time.wall_ns()
+    let result = try {
+        do_batch_export(lines, sessions, out_dir, zero, .Some(path.clone()))?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Export failed: ${e.message}")
+            return 1
+        }
+    }
+    let elapsed_ns = std.time.wall_ns() - start_ns
+    let elapsed = format_elapsed(elapsed_ns)
+    std.sys.Stdio.eprintln("Exported ${result.sessions_exported} sessions (${result.total_lines} total lines) in $elapsed:")
+    for f in result.files {
+        let shown = std.path.join(out_dir, f)
+        std.sys.Stdio.eprintln("  $shown")
+    }
+    if result.zeroed {
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.eprintln("Original log file has been zeroed: $path")
+    }
+    0
+}

@@ -1,0 +1,79 @@
+namespace combat_scribe
+
+pub fn is_known_boss(name: str) -> bool {
+    is_boss(name)
+}
+
+pub fn known_boss_names() -> Vec<str> {
+    all_boss_names()
+}
+
+pub fn date_from_session_timestamp(ts: f64, year: Option<i32>) -> str needs { std.sys.Clock } {
+    let (y, month, day) = decode_session_date(ts, year)
+    let out = ""
+    push_padded_i64(mut out, y.to_i64(), 4)
+    out.push("-")
+    push_padded_u64(mut out, month.to_u64(), 2)
+    out.push("-")
+    push_padded_u64(mut out, day.to_u64(), 2)
+    out
+}
+
+pub fn date_display_from_timestamp(ts: f64, year: Option<i32>) -> str needs { std.sys.Clock } {
+    let (y, month, day) = decode_session_date(ts, year)
+    let out = ""
+    push_padded_u64(mut out, day.to_u64(), 2)
+    out.push("/")
+    push_padded_u64(mut out, month.to_u64(), 2)
+    out.push("/")
+    push_padded_i64(mut out, y.to_i64(), 4)
+    out
+}
+
+priv fn push_padded_u64(mut out: str, value: u64, width: u64) {
+    let temp = ""
+    temp.push_u64(value)
+    let pad = if temp.len() < width { width - temp.len() } else { 0 }
+    for _i in 0..pad {
+        out.push("0")
+    }
+    out.push(temp)
+}
+
+priv fn push_padded_i64(mut out: str, value: i64, width: u64) {
+    let temp = ""
+    temp.push_i64(value)
+    let digits_len = if value < 0 { temp.len() - 1 } else { temp.len() }
+    let pad = if digits_len < width { width - digits_len } else { 0 }
+    if value < 0 {
+        out.push("-")
+    }
+    for _i in 0..pad {
+        out.push("0")
+    }
+    if value < 0 {
+        out.push(temp[1..])
+    } else {
+        out.push(temp)
+    }
+}
+
+pub fn decode_session_date(ts: f64, year: Option<i32>) -> (i32, u32, u32) needs { std.sys.Clock } {
+    let total_days = (ts / 86400.0).floor().to_u32()
+    let month = total_days / 31
+    let day = total_days % 31
+    let y = match year {
+        .Some(y) => y,
+        .None => current_local_year(),
+    }
+    (y, month, day)
+}
+
+pub fn current_local_year() -> i32 needs { std.sys.Clock } {
+    try {
+        let dt = std.time.local(std.sys.Clock.wall())?
+        dt.date.year
+    } catch {
+        std.sys.IoError { .. } => 1970,
+    }
+}

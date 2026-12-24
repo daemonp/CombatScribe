@@ -1,0 +1,343 @@
+namespace combat_scribe
+
+pub struct ExportOptions {
+    pub file_path: str
+    pub create_zip: bool
+    pub zero_log: bool
+    pub rename_output: bool
+    pub session_player_names: Vec<str>
+    pub session_zone_name: str
+    pub session_start_time: f64
+    pub session_start_year: Option<i32>
+}
+
+pub struct DoneInfo {
+    pub output_path: str
+    pub player_names: Vec<str>
+    pub line_count: u64
+    pub zipped: bool
+    pub zeroed: bool
+}
+
+pub struct BatchExportResult {
+    pub sessions_exported: u64
+    pub files: Vec<str>
+    pub total_lines: u64
+    pub zeroed: bool
+}
+
+pub fn sanitize_zone_for_filename(session_name: str) -> str {
+    let base: str = session_name.clone()
+    while base.ends_with(" Full Clear") {
+        let shortened = ""
+        shortened.push(base[..base.len() - 11])
+        base = shortened
+    }
+    match std.text.find_sub_in(base, 0, base.len(), " (") {
+        .Some(pos) => {
+            let trimmed = ""
+            trimmed.push(base[..pos])
+            base = trimmed
+        }
+        .None => {}
+    }
+    let trimmed_base = base.trim()
+    let out = ""
+    let at: u64 = 0
+    while at < trimmed_base.len() {
+        let dec = std.text.decode_char(trimmed_base, at)
+        if std.text.is_alphanumeric(dec.c) || dec.c == '-' || dec.c == '_' {
+            out.push(trimmed_base[at..at + dec.len])
+        }
+        at += dec.len
+    }
+    out
+}
+
+priv fn collision_safe_name(base_stem: str, ext: str, mut used: Map<str, u64>) -> str {
+    let key = std.text.lower(base_stem)
+    let count = match used.lookup_str(key) {
+        .Some(c) => c + 1,
+        .None => 1,
+    }
+    used.insert(key, count)
+    let out = ""
+    out.push(base_stem)
+    if count == 1 {
+        out.push(".")
+        out.push(ext)
+    } else {
+        out.push("-")
+        out.push_u64(count)
+        out.push(".")
+        out.push(ext)
+    }
+    out
+}
+
+priv fn session_filename_stem(session: Session) -> str needs { std.sys.Clock } {
+    let player_part: str = if session.you_players.is_empty() {
+        "Unknown"
+    } else {
+        std.text.join(session.you_players, "-")
+    }
+    let raid_part = sanitize_zone_for_filename(session.name)
+    let raid_part_final: str = if raid_part.is_empty() {
+        "Export"
+    } else {
+        raid_part
+    }
+    let date_part = date_from_session_timestamp(session.start_time, session.start_year)
+    let out = ""
+    out.push(player_part)
+    out.push("-")
+    out.push(raid_part_final)
+    out.push("-")
+    out.push(date_part)
+    out.push("-export")
+    out
+}
+
+priv fn write_output_bytes(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .Truncate, 0o666)?
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match result {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn create_zip_file(source: str, zip_path: str, content: [u8]) -> () needs { std.sys.Fs } fails { ScribeError } {
+    let source_name = match std.path.file_name_view(source) {
+        .Some(n) => {
+            let s = ""
+            s.push(n)
+            s
+        }
+        .None => "log.txt",
+    }
+    let archive = zip.Archive.new()
+    try {
+        archive.put(source_name, content, .Deflated)?
+    } catch {
+        e => fail ScribeError { message: "Failed to create zip" },
+    }
+    let bytes = archive.to_bytes()
+    try {
+        write_output_bytes(zip_path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create zip" },
+    }
+}
+
+pub fn do_batch_export(
+    all_lines: [str],
+    sessions: [Session],
+    output_dir: str,
+    zero_log: bool,
+    source_path: Option<str>,
+) -> BatchExportResult needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
+    let raid_indices: Vec<u64> = []
+    for i in 0..sessions.len() {
+        if sessions[i].is_raid {
+            raid_indices.push(i)
+        }
+    }
+    if raid_indices.is_empty() {
+        fail ScribeError { message: "No raid sessions found in this log." }
+    }
+    try {
+        std.sys.Fs.make_dir_all(output_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create output directory" },
+    }
+    let used: Map<str, u64> = Map.new()
+    let files: Vec<str> = []
+    let total_lines: u64 = 0
+    for idx in raid_indices {
+        let session_lines = extract_session_lines_at(all_lines, sessions[idx], sessions, idx)
+        let (formatted_lines, _player_names) = format_log(move session_lines)?
+        total_lines += formatted_lines.len()
+        let content = std.text.join(formatted_lines, "\n")
+        let stem = session_filename_stem(sessions[idx])
+        let txt_name = collision_safe_name(stem, "txt", mut used)
+        let zip_name = ""
+        zip_name.push(txt_name)
+        zip_name.push(".zip")
+        let txt_path = std.path.join(output_dir, txt_name)
+        let zip_path = std.path.join(output_dir, zip_name)
+        let content_bytes = std.bytes.of_str(content)
+        try {
+            create_zip_file(txt_path, zip_path, content_bytes)?
+        } catch {
+            e => fail ScribeError { message: "Failed to create zip for session '${sessions[idx].name}': ${e.message}" },
+        }
+        files.push(zip_name)
+    }
+    let zeroed: bool = false
+    if zero_log {
+        match source_path {
+            .Some(path) => {
+                try {
+                    write_output_bytes(path, b"")?
+                } catch {
+                    std.sys.IoError { .. } => fail ScribeError { message: "Failed to zero log" },
+                }
+                zeroed = true
+            }
+            .None => {}
+        }
+    }
+    BatchExportResult {
+        sessions_exported: raid_indices.len(),
+        files,
+        total_lines,
+        zeroed,
+    }
+}
+
+priv fn path_file_stem(path: str) -> str {
+    match std.path.file_name_view(path) {
+        .Some(name) => {
+            match std.path.extension_view(path) {
+                .Some(ext) => {
+                    let cut = name.len() - ext.len() - 1
+                    let s = ""
+                    s.push(name[..cut])
+                    s
+                }
+                .None => {
+                    let s = ""
+                    s.push(name)
+                    s
+                }
+            }
+        }
+        .None => "log",
+    }
+}
+
+priv fn path_parent_or_dot(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(p) => {
+            let s = ""
+            s.push(p)
+            s
+        }
+        .None => "."
+    }
+}
+
+pub fn do_export(
+    all_lines: [str],
+    sessions: [Session],
+    selected: Option<str>,
+    opts: ExportOptions,
+) -> DoneInfo needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
+    let selected_idx: Option<u64> = .None
+    match selected {
+        .Some(sel) => {
+            for i in 0..sessions.len() {
+                if session_display(sessions[i]) == sel {
+                    selected_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+    let lines_to_process: Vec<str> = if selected_idx is .Some(_) {
+        match selected_idx {
+            .Some(i) => extract_session_lines_at(all_lines, sessions[i], sessions, i),
+            .None => [],
+        }
+    } else {
+        let copied: Vec<str> = Vec.with_capacity<str>(all_lines.len())
+        for line in all_lines {
+            copied.push(line.clone())
+        }
+        copied
+    }
+    let (formatted_lines, player_names) = format_log(move lines_to_process)?
+    let line_count = formatted_lines.len()
+    let file_stem = path_file_stem(opts.file_path)
+    let parent = path_parent_or_dot(opts.file_path)
+    let epoch_ns = std.time.wall_ns()
+    let timestamp = ""
+    timestamp.push_i64(epoch_ns / 1_000_000_000)
+    let backup_name = "$file_stem.original.$timestamp.txt"
+    let backup_path = std.path.join(parent, backup_name)
+    try {
+        std.sys.Fs.copy_file(opts.file_path, backup_path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create backup" },
+    }
+    let output_path: str = if opts.rename_output {
+        let player_part: str = if opts.session_player_names.is_empty() {
+            "Unknown"
+        } else {
+            std.text.join(opts.session_player_names, "-")
+        }
+        let raid_part_raw = sanitize_zone_for_filename(opts.session_zone_name)
+        let raid_part: str = if raid_part_raw.is_empty() {
+            "Export"
+        } else {
+            raid_part_raw
+        }
+        let date_part = date_from_session_timestamp(opts.session_start_time, opts.session_start_year)
+        let name = ""
+        name.push(player_part)
+        name.push("-")
+        name.push(raid_part)
+        name.push("-")
+        name.push(date_part)
+        name.push("-export.txt")
+        std.path.join(parent, name)
+    } else {
+        opts.file_path.clone()
+    }
+    let content = std.text.join(formatted_lines, "\n")
+    try {
+        write_output_bytes(output_path, content)?
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to write output" },
+    }
+    let zipped: bool = false
+    if opts.create_zip {
+        let zip_path = try {
+            std.path.with_extension(output_path, "txt.zip")?
+        } catch {
+            std.NotFound { .. } => fail ScribeError { message: "Failed to create zip" },
+        }
+        let content_bytes = std.bytes.of_str(content)
+        try {
+            create_zip_file(output_path, zip_path, content_bytes)?
+        } catch {
+            e => fail ScribeError { message: "Failed to create zip: ${e.message}" },
+        }
+        zipped = true
+    }
+    let zeroed: bool = false
+    if opts.zero_log {
+        try {
+            write_output_bytes(opts.file_path, b"")?
+        } catch {
+            std.sys.IoError { .. } => fail ScribeError { message: "Failed to zero log" },
+        }
+        zeroed = true
+    }
+    DoneInfo {
+        output_path,
+        player_names,
+        line_count,
+        zipped,
+        zeroed,
+    }
+}

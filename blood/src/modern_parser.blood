@@ -1,0 +1,1037 @@
+namespace combat_scribe
+
+pub const ADVANCED_SUFFIXES: [str; 7] = [
+    "DAMAGE",
+    "DAMAGE_LANDED",
+    "HEAL",
+    "CAST_SUCCESS",
+    "ENERGIZE",
+    "DRAIN",
+    "LEECH",
+]
+pub const ADVANCED_LEN: u64 = 19
+pub const HOSTILE: u32 = 0x40
+pub const CONTROL_PLAYER: u32 = 0x100
+
+@derive(Default)
+priv struct Units {
+    names: Map<str, str>
+    pet_owner: Map<str, str>
+}
+
+priv fn copy_str(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+priv fn display_name_view(guid: str, name: str) -> str {
+    if !guid.starts_with("Player-") {
+        return copy_str(name)
+    }
+    let len = name.len()
+    let hyphens: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if name.byte(i) == '-' {
+            hyphens += 1
+        }
+        i += 1
+    }
+    if hyphens <= 1 {
+        return copy_str(name)
+    }
+    if hyphens == 2 {
+        let j: u64 = 0
+        while j < len {
+            if name.byte(j) == '-' {
+                break
+            }
+            j += 1
+        }
+        let out = ""
+        out.push(name[..j])
+        return out
+    }
+    let out = ""
+    let cut = hyphens - 2
+    let seen: u64 = 0
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < len {
+        if name.byte(k) == '-' {
+            if seen == cut {
+                break
+            }
+            if seen > 0 {
+                out.push(" ")
+            }
+            out.push(name[start..k])
+            seen += 1
+            start = k + 1
+        }
+        k += 1
+    }
+    if seen > 0 {
+        out.push(" ")
+    }
+    out.push(name[start..k])
+    out
+}
+
+priv fn split_line_views(line: view str) -> Option<(f64, Vec<view str>)> {
+    let bytes: [u8] = line
+    let pair = parse_timestamp_fast(bytes) ?? return .None
+    let ts = pair.0
+    let end = pair.1
+    let tail: view str = line[end..]
+    let sep = std.text.find_sub_in(tail, 0, tail.len(), "  ") ?? return .None
+    .Some((ts, split_csv_views(line[end + sep + 2..])))
+}
+
+priv fn split_csv_views(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity<view str>(32)
+    let start: u64 = 0
+    let depth: i32 = 0
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if (b == '[' || b == '(') && !quoted {
+            depth += 1
+        } else if (b == ']' || b == ')') && !quoted {
+            depth -= 1
+        } else if b == ',' && !quoted && depth <= 0 {
+            let part: view str = s[start..i]
+            let u: view str = unquote_view(part)
+            out.push(move u)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last: view str = s[start..]
+    let v: view str = unquote_view(last)
+    out.push(move v)
+    out
+}
+
+priv fn unquote_view(f: view str) -> view str from { f } {
+    if f.starts_with("\"") {
+        let inner: view str = f[1..]
+        if inner.len() > 0 && inner.ends_with("\"") {
+            let cut: view str = inner[..inner.len() - 1]
+            return cut
+        }
+    }
+    f
+}
+
+priv fn Units.actor(u: Units, guid: str, name: str) -> (str, bool) {
+    match u.pet_owner.get_view_str(guid) {
+        .Some(owner) => {
+            match u.names.get_view_str(owner) {
+                .Some(owner_name) => {
+                    return (owner_name.to_owned(), true)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    (display_name_view(guid, name), false)
+}
+
+priv fn is_guid(s: str) -> bool {
+    if s == NULL_GUID {
+        return true
+    }
+    if s.len() == 0 || !s.contains("-") {
+        return false
+    }
+    std.text.is_ascii_alpha(s.byte(0))
+}
+
+priv fn num(s: str) -> u64 {
+    let v: i64 = std.num.parse_i64(s) ?? 0
+    if v > 0 {
+        v.to_u64()
+    } else {
+        0
+    }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    try {
+        .Some(std.num.parse_u32(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn school_name(mask: str) -> Option<str> {
+    match mask {
+        "1" => .Some("Physical"),
+        "2" => .Some("Holy"),
+        "4" => .Some("Fire"),
+        "8" => .Some("Nature"),
+        "16" => .Some("Frost"),
+        "32" => .Some("Shadow"),
+        "64" => .Some("Arcane"),
+        _ => .None,
+    }
+}
+
+priv fn split_event(ev: str) -> Option<(u64, view str)> {
+    if ev.starts_with("SWING_") {
+        return .Some((0, ev[6..]))
+    }
+    if ev.starts_with("ENVIRONMENTAL_") {
+        return .Some((0, ev[14..]))
+    }
+    if ev.starts_with("SPELL_PERIODIC_") {
+        return .Some((3, ev[15..]))
+    }
+    if ev.starts_with("SPELL_BUILDING_") {
+        return .Some((3, ev[15..]))
+    }
+    if ev.starts_with("SPELL_") {
+        return .Some((3, ev[6..]))
+    }
+    if ev.starts_with("RANGE_") {
+        return .Some((3, ev[6..]))
+    }
+    if ev == "DAMAGE_SHIELD" || ev == "DAMAGE_SPLIT" {
+        return .Some((3, "DAMAGE"))
+    }
+    if ev == "DAMAGE_SHIELD_MISSED" {
+        return .Some((3, "MISSED"))
+    }
+    .None
+}
+
+priv fn is_advanced_suffix(suffix: str) -> bool {
+    for s in ADVANCED_SUFFIXES {
+        if s == suffix {
+            return true
+        }
+    }
+    false
+}
+
+priv fn combatant_gear(f: [view str]) -> Option<(Vec<Option<GearSlot>>, Option<u32>)> {
+    let upper = std.u64.saturating_sub(f.len(), 2)
+    let t_opt: Option<u64> = .None
+    if upper > 22 {
+        for k in 22..upper {
+            if f[k].starts_with("[") && f[k + 1].starts_with("(") && f[k + 2].starts_with("[")
+            {
+                t_opt = .Some(k)
+                break
+            }
+        }
+    }
+    let t = match t_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let list_raw = f[t + 2]
+    if !list_raw.starts_with("[") || !list_raw.ends_with("]") || list_raw.len() < 2 {
+        return .None
+    }
+    let list: view str = list_raw[1..list_raw.len() - 1]
+    let entries = split_csv(list)
+    let gear: Vec<Option<GearSlot>> = Vec.with_capacity<Option<GearSlot>>(entries.len())
+    let ilvls: Vec<u32> = Vec.new()
+    for slot in 0..entries.len() {
+        let entry: view str = entries[slot]
+        let inner_opt: Option<view str> = if entry.starts_with("(")
+            && entry.ends_with(")")
+            && entry.len() >= 2
+        {
+            .Some(entry[1..entry.len() - 1])
+        } else {
+            .None
+        }
+        let fields: Vec<str> = match inner_opt {
+            .Some(inner) => split_csv(inner),
+            .None => Vec.new(),
+        }
+        let item_id: u32 = if fields.len() > 0 {
+            std.num.parse_u32(fields[0]) ?? 0
+        } else {
+            0
+        }
+        if item_id == 0 {
+            gear.push(.None)
+            continue
+        }
+        let ilvl: u32 = if fields.len() > 1 {
+            std.num.parse_u32(fields[1]) ?? 0
+        } else {
+            0
+        }
+        if ilvl > 0 && slot != 3 && slot != 18 {
+            ilvls.push(ilvl)
+        }
+        let enchant_id: u32 = if fields.len() > 2 {
+            let e = fields[2]
+            let trimmed = std.text.trim_matches(e, "()")
+            let parts = trimmed.split(",")
+            let first = parts[0]
+            std.num.parse_u32(first) ?? 0
+        } else {
+            0
+        }
+        gear.push(.Some(GearSlot {
+            item_id,
+            enchant_id,
+            suffix_id: 0,
+            raw: entry.to_owned(),
+        }))
+    }
+    let avg: Option<u32> = if ilvls.len() > 0 {
+        let sum: u32 = 0
+        for v in ilvls {
+            sum += v
+        }
+        .Some(sum / ilvls.len().to_u32())
+    } else {
+        .None
+    }
+    .Some((gear, avg))
+}
+
+priv fn is_unit_event_views(f: [view str]) -> bool {
+    f.len() >= 9 && f[3].starts_with("0x") && f[7].starts_with("0x")
+}
+
+priv fn is_combat_event_views(f: [view str]) -> bool {
+    if !is_unit_event_views(f) {
+        return false
+    }
+    let ev = f[0]
+    let hostile_kind = ev.ends_with("_DAMAGE")
+        || ev.ends_with("_MISSED")
+        || ev == "DAMAGE_SHIELD"
+        || ev == "SPELL_CAST_SUCCESS"
+    if !hostile_kind || ev == "ENVIRONMENTAL_DAMAGE" {
+        return false
+    }
+    let sfl = flags(f[3])
+    let dfl = flags(f[7])
+    (is_affiliated(sfl) && is_foe_npc(dfl)) || (is_foe_npc(sfl) && is_affiliated(dfl))
+}
+
+priv fn consumable_category(spell_id: u32, spell: str) -> Option<ConsumableCategory> {
+    match classify(spell) {
+        .Some(c) => {
+            if c != .Other {
+                return .Some(c)
+            }
+        }
+        .None => {}
+    }
+    let kind = match consumable_kind(spell_id) {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    match classify_buff(spell) {
+        .Some(c) => .Some(c),
+        .None => match kind {
+            .Potion => .Some(.Potion),
+            .FlaskOrElixir => {
+                if spell.starts_with("Flask") {
+                    .Some(.Flask)
+                } else {
+                    .Some(.Elixir)
+                }
+            }
+            .Food => .Some(.Food),
+        },
+    }
+}
+
+priv fn push_consumable(
+    mut data: LogData,
+    ts: f64,
+    player: view str,
+    spell: view str,
+    category: ConsumableCategory,
+) {
+    let total = data.consumables.len()
+    let idx = total
+    let checked: u64 = 0
+    let duplicate = false
+    while idx > 0 && checked < 8 {
+        idx -= 1
+        let c = data.consumables[idx]
+        if c.player == player && c.consumable == spell && ts - c.timestamp < 2.0 {
+            duplicate = true
+            break
+        }
+        checked += 1
+    }
+    if !duplicate {
+        data.consumables.push(ConsumableUse {
+            timestamp: ts,
+            player: player.to_owned(),
+            consumable: spell.to_owned(),
+            category,
+        })
+    }
+}
+
+priv fn register_unit(
+    guid: view str,
+    name: view str,
+    fl: u32,
+    mut data: LogData,
+    mut units: Units,
+) {
+    if fl & T_PLAYER != 0 && !units.names.contains_str(guid) {
+        units.names.insert(guid.to_owned(), display_name_view(guid, name))
+    }
+    if fl & T_PLAYER != 0 && is_affiliated(fl) {
+        match units.names.get_view_str(guid) {
+            .Some(display) => {
+                if !data.all_combatants.contains_str(display) {
+                    data.all_combatants.insert_str_view(
+                        display,
+                        Combatant {
+                            class: "",
+                            race: "",
+                            guild: .None,
+                            gear: Vec.new(),
+                            talent_summary: .None,
+                            guid: .Some(guid.to_owned()),
+                            pet_name: .None,
+                            item_level: .None,
+                        },
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn update_buff_stats(
+    mut data: LogData,
+    player: str,
+    spell: view str,
+    removed: bool,
+    ts: f64,
+) {
+    let oi = data.buffs.ensure_str(player, Map.new())
+    let outer = data.buffs.values_view_mut()
+    let ii = outer[oi].ensure_str(spell, BuffStats.default())
+    let inner = outer[oi].values_view_mut()
+    if removed {
+        inner[ii].fades += 1
+        inner[ii].last_fade = .Some(ts)
+    } else {
+        inner[ii].gains += 1
+        if inner[ii].first_gain.is_none() {
+            inner[ii].first_gain = .Some(ts)
+        }
+    }
+}
+
+pub fn parse_log(lines: [str]) -> LogData {
+    let data = LogData.default()
+    data.modern = is_modern_log(lines)
+    let state = ParseState.default()
+    let units = Units.default()
+    let last_combat: Option<f64> = .None
+    let open_encounters: u32 = 0
+    let gear_by_guid: Map<str, (Vec<Option<GearSlot>>, Option<u32>)> = Map.new()
+
+    for line in lines {
+        let trimmed: view str = line.trim_view()
+        let .Some(pair) = split_line_views(trimmed) else {
+            continue
+        }
+        let ts = pair.0
+        let f = pair.1
+        if data.start_time.is_none() {
+            data.start_time = .Some(ts)
+        }
+        data.end_time = .Some(ts)
+
+        let idle_limit = if open_encounters > 0 {
+            ENCOUNTER_IDLE_SECS
+        } else {
+            FIGHT_GAP_SECS
+        }
+        if state.in_combat && f[0] != "ENCOUNTER_END" {
+            match last_combat {
+                .Some(last) => {
+                    if ts - last > idle_limit {
+                        end_combat(last, mut data, mut state)
+                        open_encounters = 0
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        let ev_meta: view str = f[0]
+        match ev_meta {
+            "ZONE_CHANGE" if f.len() >= 3 => {
+                let zone = std.text.lower(f[2])
+                data.zone_name = zone.clone()
+                state.current_zone = .Some(zone)
+                continue
+            }
+            "ENCOUNTER_START" if f.len() >= 3 => {
+                if open_encounters > 0 && state.in_combat {
+                    open_encounters += 1
+                    last_combat = .Some(ts)
+                    continue
+                }
+                if state.in_combat {
+                    let last = last_combat ?? ts
+                    end_combat(last, mut data, mut state)
+                }
+                start_combat(ts, mut state)
+                state.current_boss = .Some(f[2].to_owned())
+                state.log_encounter = true
+                open_encounters = 1
+                last_combat = .Some(ts)
+                continue
+            }
+            "COMBATANT_INFO" if f.len() > 2 => {
+                match combatant_gear(f) {
+                    .Some(gear) => {
+                        gear_by_guid.insert(f[1].to_owned(), gear)
+                    }
+                    .None => {}
+                }
+                continue
+            }
+            "ENCOUNTER_END" if f.len() >= 6 => {
+                open_encounters = std.u32.saturating_sub(open_encounters, 1)
+                last_combat = .Some(ts)
+                if open_encounters > 0 {
+                    continue
+                }
+                state.current_boss_killed = f[5] == "1"
+                end_combat(ts, mut data, mut state)
+                continue
+            }
+            _ => {}
+        }
+
+        if !is_unit_event_views(f) {
+            continue
+        }
+
+        let src: view str = f[1]
+        let sname: view str = f[2]
+        let sfl = flags(f[3])
+        let dst: view str = f[5]
+        let dname: view str = f[6]
+        let dfl = flags(f[7])
+
+        register_unit(src, sname, sfl, mut data, mut units)
+        register_unit(dst, dname, dfl, mut data, mut units)
+
+        if is_combat_event_views(f) {
+            if !state.in_combat {
+                start_combat(ts, mut state)
+            }
+            last_combat = .Some(ts)
+        }
+
+        let ev: view str = f[0]
+        if ev == "UNIT_DIED" {
+            let is_player = dfl & T_PLAYER != 0
+            if dfl & T_PET_OR_GUARDIAN == 0 && (!is_player || is_affiliated(dfl)) {
+                handle_unit_died(
+                    display_name_view(dst, dname),
+                    is_player,
+                    ts,
+                    mut data,
+                    mut state,
+                )
+            }
+            continue
+        }
+        if ev == "SPELL_SUMMON" {
+            let owner: str = match units.pet_owner.get_view_str(src) {
+                .Some(o) => o.to_owned(),
+                .None => src.to_owned(),
+            }
+            match units.names.get_view_str(owner) {
+                .Some(owner_name) => {
+                    data.pet_owners.insert(dname.to_owned(), owner_name.to_owned())
+                }
+                .None => {}
+            }
+            units.pet_owner.insert(dst.to_owned(), owner)
+            continue
+        }
+
+        let .Some(se) = split_event(ev) else {
+            continue
+        }
+        let plen = se.0
+        let suffix = se.1
+        let base_spell: view str = if plen == 3 && f.len() >= 12 {
+            f[10]
+        } else {
+            "Auto Attack"
+        }
+        let i: u64 = 9 + plen
+        let target_hp: Option<(u64, u64)> = .None
+        if is_advanced_suffix(suffix) && f.len() >= i + ADVANCED_LEN && is_guid(f[i]) {
+            if f[i] == dst {
+                target_hp = .Some((num(f[i + 2]), num(f[i + 3])))
+            }
+            if sfl & T_PET_OR_GUARDIAN != 0 && f[i] == src && f[i + 1] != NULL_GUID {
+                if !units.pet_owner.contains_str(src) {
+                    units.pet_owner.insert(src.to_owned(), f[i + 1].to_owned())
+                }
+            }
+            i += ADVANCED_LEN
+        }
+        let env_mode = ev.starts_with("ENVIRONMENTAL_") && f.len() > i
+        let env_spell: str = if env_mode {
+            let s = format_zone_name(std.text.lower(f[i]))
+            i += 1
+            s
+        } else {
+            ""
+        }
+        let spell_name: view str = if env_mode {
+            let v: view str = env_spell
+            v
+        } else {
+            base_spell
+        }
+        let rest: [view str] = f[i..]
+        let pvp = sfl & CONTROL_PLAYER != 0
+            && dfl & CONTROL_PLAYER != 0
+            && ((sfl | dfl) & HOSTILE != 0)
+
+        match suffix {
+            "DAMAGE" if rest.len() >= 10 && !pvp => {
+                let actor_pair: (str, bool) = if ev.starts_with("ENVIRONMENTAL_") {
+                    ("Environment", false)
+                } else {
+                    units.actor(src, sname)
+                }
+                let source = actor_pair.0
+                let is_pet = actor_pair.1
+                let target = units.actor(dst, dname).0
+                let spell: str = if ev.starts_with("SPELL_PERIODIC_") {
+                    "${spell_name} (dot)"
+                } else {
+                    spell_name.to_owned()
+                }
+                let amount = num(rest[0])
+                let raw_amount: Option<u64> = .Some(num(rest[1]))
+                let resisted = num(rest[4])
+                let blocked = num(rest[5])
+                let absorbed = num(rest[6])
+                record_damage(
+                    mut data,
+                    mut state.health_deficit,
+                    mut state.last_damage,
+                    DamageEvent {
+                        timestamp: ts,
+                        source,
+                        target,
+                        spell,
+                        amount,
+                        raw_amount,
+                        absorbed,
+                        resisted,
+                        blocked,
+                        is_crit: rest[7] == "1",
+                        is_glancing: rest[8] == "1",
+                        is_crushing: rest[9] == "1",
+                        school: school_name(rest[3]),
+                        is_pet_spell: is_pet,
+                        is_fully_resisted: amount == 0 && resisted > 0,
+                        is_fully_absorbed: amount == 0 && absorbed > 0,
+                        is_fully_blocked: amount == 0 && blocked > 0,
+                        target_hp,
+                    },
+                )
+                if state.in_combat
+                    && !state.log_encounter
+                    && !has_known_boss(state.current_boss)
+                {
+                    detect_boss_from_combat("", data, mut state)
+                }
+                track_encounter_active(data, mut state)
+            }
+            "HEAL" if rest.len() >= 5 => {
+                let source = units.actor(src, sname).0
+                let target = units.actor(dst, dname).0
+                let spell: str = if ev.starts_with("SPELL_PERIODIC_") {
+                    "${spell_name} (hot)"
+                } else {
+                    spell_name.to_owned()
+                }
+                let amount = num(rest[0])
+                let overheal = std.num.min(num(rest[2]), amount)
+                let effective_heal = amount - overheal
+                let is_crit = rest[4] == "1"
+                if data.all_combatants.contains_str(target) {
+                    add_healing(
+                        mut data,
+                        source,
+                        spell,
+                        amount,
+                        effective_heal,
+                        overheal,
+                        is_crit,
+                    )
+                    let ti = ensure_stats(mut data, target)
+                    let stats = data.player_stats.values_view_mut()
+                    stats[ti].accumulate_healing_taken(
+                        source,
+                        spell,
+                        amount,
+                        effective_heal,
+                        overheal,
+                        is_crit,
+                    )
+                }
+                data.entries.push(LogEntry.Healing {
+                    timestamp: ts,
+                    source,
+                    target,
+                    spell,
+                    amount,
+                    effective_heal,
+                    overheal,
+                    is_crit,
+                    target_hp,
+                })
+                track_encounter_active(data, mut state)
+            }
+            "MISSED" if rest.len() > 0 && !pvp => {
+                let attacker = units.actor(src, sname).0
+                let defender = units.actor(dst, dname).0
+                let def_known = data.all_combatants.contains_str(defender)
+                let att_known = data.all_combatants.contains_str(attacker)
+                let player_opt: Option<str> = .None
+                let kind_opt: Option<AvoidanceKind> = .None
+                if def_known {
+                    let kind: Option<AvoidanceKind> = match rest[0] {
+                        "DODGE" => .Some(.Dodge),
+                        "PARRY" => .Some(.Parry),
+                        "BLOCK" => .Some(.FullBlock),
+                        "RESIST" => .Some(.FullResist),
+                        "ABSORB" => .Some(.FullAbsorb),
+                        "MISS" => {
+                            if !att_known {
+                                .Some(.Miss)
+                            } else {
+                                .None
+                            }
+                        }
+                        _ => .None,
+                    }
+                    match kind {
+                        .Some(k) => {
+                            player_opt = .Some(defender.clone())
+                            kind_opt = .Some(k)
+                        }
+                        .None => {}
+                    }
+                } else if att_known && rest[0] == "MISS" {
+                    player_opt = .Some(attacker.clone())
+                    kind_opt = .Some(.OffensiveMiss)
+                }
+                match kind_opt {
+                    .Some(kind) => {
+                        let player = match player_opt {
+                            .Some(p) => p,
+                            .None => "",
+                        }
+                        let ai = data.avoidance.ensure_str(player, AvoidanceStats.default())
+                        let av = data.avoidance.values_view_mut()
+                        av[ai].record(kind)
+                        let pi = ensure_stats(mut data, player)
+                        let stats = data.player_stats.values_view_mut()
+                        stats[pi].accumulate_avoidance(kind)
+                        data.entries.push(LogEntry.Avoidance {
+                            timestamp: ts,
+                            attacker,
+                            defender,
+                            kind,
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            "AURA_APPLIED" | "AURA_APPLIED_DOSE" | "AURA_REMOVED" => {
+                let player = units.actor(dst, dname).0
+                if dfl & T_PLAYER == 0 || !data.all_combatants.contains_str(player) {
+                    continue
+                }
+                if suffix == "AURA_APPLIED" && src == dst {
+                    match parse_u32_opt(f[9]) {
+                        .Some(spell_id) => {
+                            match consumable_category(spell_id, spell_name) {
+                                .Some(category) => {
+                                    push_consumable(
+                                        mut data,
+                                        ts,
+                                        player,
+                                        spell_name,
+                                        category,
+                                    )
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if suffix == "AURA_REMOVED" {
+                    update_buff_stats(mut data, player, spell_name, true, ts)
+                    data.entries.push(LogEntry.AuraFade {
+                        timestamp: ts,
+                        player,
+                        aura: spell_name.to_owned(),
+                    })
+                } else {
+                    update_buff_stats(mut data, player, spell_name, false, ts)
+                    let stacks: u32 = if rest.len() > 1 {
+                        std.num.parse_u32(rest[1]) ?? 1
+                    } else {
+                        1
+                    }
+                    data.entries.push(LogEntry.AuraGain {
+                        timestamp: ts,
+                        player,
+                        aura: spell_name.to_owned(),
+                        stacks,
+                    })
+                }
+            }
+            "CAST_SUCCESS" | "CAST_START" => {
+                let spell_id: u32 = std.num.parse_u32(f[9]) ?? 0
+                if suffix == "CAST_SUCCESS" && sfl & T_PLAYER != 0 {
+                    match units.names.get_view_str(src) {
+                        .Some(player) => {
+                            if data.all_combatants.contains_str(player) {
+                                match consumable_category(spell_id, spell_name) {
+                                    .Some(category) => {
+                                        push_consumable(
+                                            mut data,
+                                            ts,
+                                            player,
+                                            spell_name,
+                                            category,
+                                        )
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                match class_for_spell_id(spell_id) {
+                    .Some(class) => {
+                        match units.names.get_view_str(src) {
+                            .Some(name) => {
+                                match data.all_combatants.index_of_str_opt(name) {
+                                    .Some(ci) => {
+                                        let cs = data.all_combatants.values_view_mut()
+                                        if cs[ci].class.is_empty() {
+                                            let _ = std.mem.replace(mut cs[ci].class, class)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            "ABSORBED" if f.len() >= 19 && !pvp => {
+                let a = f.len() - 10
+                let caster = units.actor(f[a], f[a + 1]).0
+                let target = units.actor(dst, dname).0
+                let spell = f[a + 5].to_owned()
+                let amount = num(f[a + 7])
+                if amount == 0 {
+                    continue
+                }
+                if data.all_combatants.contains_str(target) {
+                    add_healing(mut data, caster, spell, amount, amount, 0, false)
+                    let ti = ensure_stats(mut data, target)
+                    let stats = data.player_stats.values_view_mut()
+                    stats[ti].accumulate_healing_taken(
+                        caster,
+                        spell,
+                        amount,
+                        amount,
+                        0,
+                        false,
+                    )
+                }
+                data.entries.push(LogEntry.Healing {
+                    timestamp: ts,
+                    source: caster,
+                    target,
+                    spell,
+                    amount,
+                    effective_heal: amount,
+                    overheal: 0,
+                    is_crit: false,
+                    target_hp: .None,
+                })
+            }
+            "DISPEL" | "STOLEN" | "INTERRUPT" if rest.len() >= 2 => {
+                let caster = units.actor(src, sname).0
+                let target = units.actor(dst, dname).0
+                let spell = rest[1].to_owned()
+                if suffix == "INTERRUPT" {
+                    if !data.all_combatants.contains_str(caster) {
+                        continue
+                    }
+                    data.interrupts.push(InterruptEvent {
+                        timestamp: ts,
+                        caster: caster.clone(),
+                        target: target.clone(),
+                        spell: spell.clone(),
+                    })
+                    data.entries.push(LogEntry.Interrupt {
+                        timestamp: ts,
+                        caster,
+                        target,
+                        spell,
+                    })
+                } else {
+                    data.dispels.push(DispelEvent {
+                        timestamp: ts,
+                        caster: caster.clone(),
+                        target: target.clone(),
+                        spell: spell.clone(),
+                    })
+                    data.entries.push(LogEntry.Dispel {
+                        timestamp: ts,
+                        caster,
+                        target,
+                        spell,
+                    })
+                }
+            }
+            "RESURRECT" => {
+                let caster = units.actor(src, sname).0
+                let target = units.actor(dst, dname).0
+                data.resurrects.push(ResurrectEvent {
+                    timestamp: ts,
+                    caster: caster.clone(),
+                    target: target.clone(),
+                    spell: spell_name.to_owned(),
+                })
+                data.entries.push(LogEntry.Resurrect {
+                    timestamp: ts,
+                    caster,
+                    target,
+                    spell: spell_name.to_owned(),
+                })
+            }
+            "DAMAGE_LANDED" => {
+                match target_hp {
+                    .Some(hp) => {
+                        if data.entries.try_pop() is .Some(entry) {
+                            match move entry {
+                                .Damage {
+                                    timestamp,
+                                    source,
+                                    target,
+                                    spell,
+                                    amount,
+                                    raw_amount,
+                                    absorbed,
+                                    resisted,
+                                    blocked,
+                                    is_crit,
+                                    is_glancing,
+                                    is_crushing,
+                                    school,
+                                    is_pet_spell,
+                                    is_fully_resisted,
+                                    is_fully_absorbed,
+                                    is_fully_blocked,
+                                    target_hp,
+                                } => {
+                                    let new_hp = target_hp
+                                    if target_hp is .None
+                                        && std.f64.abs(timestamp - ts) < 0.001
+                                        && target == units.actor(dst, dname).0
+                                    {
+                                        new_hp = .Some(hp)
+                                    }
+                                    data.entries.push(LogEntry.Damage {
+                                        timestamp,
+                                        source,
+                                        target,
+                                        spell,
+                                        amount,
+                                        raw_amount,
+                                        absorbed,
+                                        resisted,
+                                        blocked,
+                                        is_crit,
+                                        is_glancing,
+                                        is_crushing,
+                                        school,
+                                        is_pet_spell,
+                                        is_fully_resisted,
+                                        is_fully_absorbed,
+                                        is_fully_blocked,
+                                        target_hp: new_hp,
+                                    })
+                                }
+                                other => data.entries.push(other),
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if state.in_combat {
+        let lc = last_combat ?? 0.0
+        end_combat(lc, mut data, mut state)
+    }
+    let gear_entries = gear_by_guid.into_entries()
+    for item in move gear_entries {
+        let guid = item.0
+        let gear_pair = item.1
+        match units.names.get_view_str(guid) {
+            .Some(name) => {
+                match data.all_combatants.index_of_str_opt(name) {
+                    .Some(ci) => {
+                        let cs = data.all_combatants.values_view_mut()
+                        let _ = std.mem.replace(mut cs[ci].gear, gear_pair.0)
+                        cs[ci].item_level = gear_pair.1
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    post_process(mut data)
+    data
+}

@@ -1,0 +1,725 @@
+namespace combat_scribe
+
+priv const PRE_PULL_BUFFER: f64 = 300.0
+
+@derive(Default, Copy)
+pub struct BuffUptime {
+    pub fraction: f64
+    pub gains: u64
+    pub fades: u64
+}
+
+pub fn LogData.build_timeline(
+    l: LogData,
+    filter: EncounterFilter,
+    big_hit_threshold: u64,
+) -> TimelineData {
+    let encounters = l.selected_encounters(filter)
+    if encounters.is_empty() {
+        return TimelineData.default()
+    }
+    let total_duration: f64 = 0.0
+    total_duration = -total_duration
+    for enc in encounters {
+        total_duration += enc.duration
+    }
+    if total_duration <= 0.0 {
+        return TimelineData.default()
+    }
+    let bucket_count = std.f64.ceil(total_duration).to_u64() + 1
+    let buckets: Vec<TimelineBucket> = []
+    let bi: u64 = 0
+    while bi < bucket_count {
+        buckets.push(TimelineBucket {
+            offset: bi.to_f64(),
+            damage: 0,
+            damage_taken: 0,
+            healing: 0,
+            boss_healing: 0,
+            alive_count: 0,
+        })
+        bi += 1
+    }
+    let events: Vec<TimelineEvent> = []
+    let dispel_marks: Vec<DispelMark> = []
+    let raid_count = l.combatants.len().to_u32()
+    let alive: u32 = 0
+    let offset_base: f64 = 0.0
+    let ei: u64 = 0
+    while ei < encounters.len() {
+        let enc = encounters[ei]
+        let enc_start = enc.start
+        let enc_duration = enc.duration
+        alive = raid_count
+        let first_bucket = std.f64.floor(offset_base).to_u64()
+        if first_bucket < buckets.len() {
+            buckets[first_bucket].alive_count = alive
+        }
+        let i: u64 = 0
+        while i < l.entries.len() {
+            let entry = l.entries[i]
+            let ts = entry.timestamp()
+            if ts >= enc_start && ts <= enc.end {
+                let relative = ts - enc_start + offset_base
+                let bucket_idx = std.f64.floor(relative).to_u64()
+                if bucket_idx < buckets.len() {
+                    match entry {
+                        .Damage {
+                            target,
+                            amount,
+                            spell,
+                            source,
+                            ..
+                        } => {
+                            if l.combatants.contains_str(source) {
+                                buckets[bucket_idx].damage += amount
+                            }
+                            if l.combatants.contains_str(target) {
+                                buckets[bucket_idx].damage_taken += amount
+                                if amount >= big_hit_threshold {
+                                    let label = ""
+                                    label.push(target)
+                                    label.push(" takes ")
+                                    label.push_u64(amount)
+                                    label.push(" from ")
+                                    label.push(source)
+                                    label.push("'s ")
+                                    label.push(spell)
+                                    events.push(TimelineEvent {
+                                        offset: relative,
+                                        kind: .BigHit,
+                                        label,
+                                    })
+                                }
+                            }
+                        }
+                        .Healing {
+                            source,
+                            target,
+                            effective_heal,
+                            ..
+                        } => {
+                            if l.combatants.contains_str(source) {
+                                if l.combatants.contains_str(target) {
+                                    buckets[bucket_idx].healing += effective_heal
+                                } else if !is_pet_target(target, l.combatants) {
+                                    buckets[bucket_idx].boss_healing += effective_heal
+                                }
+                            }
+                        }
+                        .Death { player, .. } => {
+                            if l.combatants.contains_str(player) {
+                                alive = std.u32.saturating_sub(alive, 1)
+                                let label = ""
+                                label.push(player)
+                                label.push(" died")
+                                events.push(TimelineEvent {
+                                    offset: relative,
+                                    kind: .Death,
+                                    label,
+                                })
+                            }
+                        }
+                        .Dispel {
+                            caster,
+                            target,
+                            spell,
+                            ..
+                        } => {
+                            let label = ""
+                            label.push(caster)
+                            label.push(" dispels ")
+                            label.push(spell)
+                            label.push(" on ")
+                            label.push(target)
+                            events.push(TimelineEvent {
+                                offset: relative,
+                                kind: .Dispel,
+                                label,
+                            })
+                            dispel_marks.push(DispelMark {
+                                caster: caster.clone(),
+                                target: target.clone(),
+                                spell: spell.clone(),
+                                offset: relative,
+                            })
+                        }
+                        .Resurrect { caster, target, .. } => {
+                            if l.combatants.contains_str(target) {
+                                let next_alive = std.u32.saturating_add(alive, 1)
+                                alive = if next_alive < raid_count {
+                                    next_alive
+                                } else {
+                                    raid_count
+                                }
+                                let label = ""
+                                label.push(caster)
+                                label.push(" resurrects ")
+                                label.push(target)
+                                events.push(TimelineEvent {
+                                    offset: relative,
+                                    kind: .Resurrect,
+                                    label,
+                                })
+                            }
+                        }
+                        .Interrupt {
+                            caster,
+                            target,
+                            spell,
+                            ..
+                        } => {
+                            let label = ""
+                            label.push(caster)
+                            label.push(" interrupts ")
+                            label.push(target)
+                            label.push(" with ")
+                            label.push(spell)
+                            events.push(TimelineEvent {
+                                offset: relative,
+                                kind: .Interrupt,
+                                label,
+                            })
+                        }
+                        .AuraGain { .. } | .AuraFade { .. } | .Avoidance { .. } => {}
+                    }
+                    buckets[bucket_idx].alive_count = alive
+                }
+            }
+            i += 1
+        }
+        offset_base += enc_duration
+        ei += 1
+    }
+    let last_alive = raid_count
+    let fbi: u64 = 0
+    while fbi < buckets.len() {
+        if buckets[fbi].alive_count == 0
+            && buckets[fbi].damage == 0
+            && buckets[fbi].healing == 0
+            && buckets[fbi].damage_taken == 0
+        {
+            buckets[fbi].alive_count = last_alive
+        } else {
+            last_alive = buckets[fbi].alive_count
+        }
+        fbi += 1
+    }
+    let max_dps: u64 = 0
+    let max_dtps: u64 = 0
+    let max_hps: u64 = 0
+    let max_boss_hps: u64 = 0
+    let mbi: u64 = 0
+    while mbi < buckets.len() {
+        let b = buckets[mbi]
+        if b.damage > max_dps {
+            max_dps = b.damage
+        }
+        if b.damage_taken > max_dtps {
+            max_dtps = b.damage_taken
+        }
+        if b.healing > max_hps {
+            max_hps = b.healing
+        }
+        if b.boss_healing > max_boss_hps {
+            max_boss_hps = b.boss_healing
+        }
+        mbi += 1
+    }
+    let (aura_intervals, available_auras) = build_aura_intervals(l, encounters, total_duration)
+    let (
+        consume_marks,
+        consume_duration,
+        consume_aura_categories,
+        available_consume_categories,
+    ) = build_consume_marks(
+        l.consumables,
+        l.start_time,
+        l.end_time,
+        encounters,
+        available_auras,
+    )
+    let consume_encounter_bounds = build_consume_encounter_bounds(
+        l.encounters,
+        l.start_time,
+        encounters,
+        filter,
+    )
+    let caster_counts: Map<str, u64> = Map.new()
+    for mark in dispel_marks {
+        let ci = caster_counts.ensure_default(mark.caster.clone())
+        let cv = caster_counts.values_view_mut()
+        cv[ci] += 1
+    }
+    let caster_pairs: Vec<(str, u64)> = []
+    let caster_keys = caster_counts.keys()
+    for k in move caster_keys {
+        match caster_counts.lookup_str(k) {
+            .Some(v) => caster_pairs.push((k, v)),
+            .None => {}
+        }
+    }
+    caster_pairs.sort_by({ a, b =>
+        if a.1 != b.1 {
+            if b.1 < a.1 {
+                .Less
+            } else {
+                .Greater
+            }
+        } else {
+            std.text.cmp(a.0, b.0)
+        }
+    })
+    let dispel_casters: Vec<str> = []
+    for cp in move caster_pairs {
+        dispel_casters.push(cp.0)
+    }
+    let consume_aura_offset_segments = build_consume_aura_segments(l.start_time, encounters)
+    TimelineData {
+        buckets,
+        events,
+        max_dps,
+        max_dtps,
+        max_hps,
+        max_boss_hps,
+        duration: total_duration,
+        raid_count,
+        aura_intervals,
+        available_auras,
+        dispel_marks,
+        dispel_casters,
+        consume_marks,
+        consume_duration,
+        consume_aura_categories,
+        available_consume_categories,
+        consume_encounter_bounds,
+        consume_aura_offset_segments,
+    }
+}
+
+priv fn consume_timeline_start(session_start: f64, encounters: [Encounter]) -> f64 {
+    let earliest: f64 = std.f64.INFINITY
+    for enc in encounters {
+        earliest = std.f64.min(earliest, enc.start)
+    }
+    std.f64.max(earliest - PRE_PULL_BUFFER, session_start)
+}
+
+priv fn build_aura_intervals(
+    l: LogData,
+    encounters: [Encounter],
+    total_duration: f64,
+) -> (Map<str, Vec<AuraInterval>>, Vec<str>) {
+    let open: Map<(str, str), Vec<f64>> = Map.new()
+    let intervals: Map<str, Vec<AuraInterval>> = Map.new()
+    let aura_names: Set<str> = Set.new()
+    let offset_base: f64 = 0.0
+    let ei: u64 = 0
+    while ei < encounters.len() {
+        let enc = encounters[ei]
+        let enc_start = enc.start
+        let enc_duration = enc.duration
+        let pre_state: Map<(str, str), bool> = Map.new()
+        let pi: u64 = 0
+        while pi < l.entries.len() {
+            let entry = l.entries[pi]
+            let ts = entry.timestamp()
+            if ts >= enc_start {
+                break
+            }
+            match entry {
+                .AuraGain { player, aura, .. } => {
+                    if l.all_combatants.contains_str(player) {
+                        pre_state.insert((player.clone(), aura.clone()), true)
+                    }
+                }
+                .AuraFade { player, aura, .. } => {
+                    pre_state.insert((player.clone(), aura.clone()), false)
+                }
+                _ => {}
+            }
+            pi += 1
+        }
+        let pre_keys = pre_state.keys_view()
+        let pre_vals = pre_state.values_view()
+        let pj: u64 = 0
+        while pj < pre_keys.len() {
+            if pre_vals[pj] {
+                let player = pre_keys[pj].0
+                let aura = pre_keys[pj].1
+                aura_names.insert(aura.clone())
+                let oi = open.ensure_default((player.clone(), aura.clone()))
+                let ov = open.values_view_mut()
+                ov[oi].push(offset_base)
+            }
+            pj += 1
+        }
+        let deaths: Map<str, f64> = Map.new()
+        let i: u64 = 0
+        while i < l.entries.len() {
+            let entry = l.entries[i]
+            let ts = entry.timestamp()
+            if ts >= enc_start && ts <= enc.end {
+                let relative = ts - enc_start + offset_base
+                match entry {
+                    .AuraGain { player, aura, .. } => {
+                        aura_names.insert(aura.clone())
+                        let oi = open.ensure_default((player.clone(), aura.clone()))
+                        let ov = open.values_view_mut()
+                        ov[oi].push(relative)
+                    }
+                    .AuraFade { player, aura, .. } => {
+                        aura_names.insert(aura.clone())
+                        let key = (player.clone(), aura.clone())
+                        if open.index_of_opt(key) is .Some(oi) {
+                            let popped: Option<f64> = .None
+                            {
+                                let ov = open.values_view_mut()
+                                popped = ov[oi].try_pop()
+                            }
+                            if popped is .Some(start) {
+                                let ai = intervals.ensure_default(aura.clone())
+                                let ivs = intervals.values_view_mut()
+                                ivs[ai].push(AuraInterval {
+                                    player: player.clone(),
+                                    start,
+                                    end: relative,
+                                })
+                            }
+                        }
+                    }
+                    .Death { player, .. } => {
+                        if !deaths.contains_str(player) {
+                            deaths.insert(player.clone(), relative)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1
+        }
+        let segment_end = offset_base + enc_duration
+        let open_keys: Vec<(str, str)> = []
+        for k in open.keys_view() {
+            open_keys.push((k.0.clone(), k.1.clone()))
+        }
+        for k in open_keys {
+            let player = k.0
+            let aura = k.1
+            let clamp: f64 = if is_death_persistent(aura) {
+                std.f64.min(segment_end, total_duration)
+            } else {
+                let death_clamp: f64 = match deaths.lookup_str(player) {
+                    .Some(d) => d,
+                    .None => segment_end,
+                }
+                std.f64.min(std.f64.min(death_clamp, segment_end), total_duration)
+            }
+            if open.index_of_opt((player.clone(), aura.clone())) is .Some(oi) {
+                let ov = open.values_view_mut()
+                let count = ov[oi].len()
+                let j: u64 = 0
+                while j < count {
+                    let start = ov[oi][j]
+                    if clamp > start {
+                        let ai = intervals.ensure_default(aura.clone())
+                        let ivs = intervals.values_view_mut()
+                        ivs[ai].push(AuraInterval {
+                            player: player.clone(),
+                            start,
+                            end: clamp,
+                        })
+                    }
+                    j += 1
+                }
+                ov[oi].clear()
+            }
+        }
+        offset_base += enc_duration
+        ei += 1
+    }
+    for k in intervals.keys() {
+        if intervals.index_of_str_opt(k) is .Some(oi) {
+            let ivs = intervals.values_view_mut()
+            ivs[oi].sort_by({ a, b => compare_f64_total(a.start, b.start) })
+        }
+    }
+    let sorted_names = aura_names.items()
+    sorted_names.sort_by_key({ n => std.text.lower(n) })
+    (intervals, sorted_names)
+}
+
+pub fn LogData.compute_buff_uptimes(
+    l: LogData,
+    filter: EncounterFilter,
+) -> (Map<str, Map<str, BuffUptime>>, f64) {
+    let encounters = l.selected_encounters(filter)
+    let total_duration: f64 = 0.0
+    total_duration = -total_duration
+    for enc in encounters {
+        total_duration += enc.duration
+    }
+    let uptimes: Map<str, Map<str, BuffUptime>> = Map.new()
+    if total_duration <= 0.0 {
+        return (uptimes, 0.0)
+    }
+    let (aura_intervals, _available) = build_aura_intervals(l, encounters, total_duration)
+    let gains_fades: Map<(str, str), (u64, u64)> = Map.new()
+    for enc in encounters {
+        let i: u64 = 0
+        while i < l.entries.len() {
+            let entry = l.entries[i]
+            let ts = entry.timestamp()
+            if ts >= enc.start && ts <= enc.end {
+                match entry {
+                    .AuraGain { player, aura, .. } => {
+                        let gi = gains_fades.ensure_default((player.clone(), aura.clone()))
+                        let gv = gains_fades.values_view_mut()
+                        let p = gv[gi]
+                        gv[gi] = (p.0 + 1, p.1)
+                    }
+                    .AuraFade { player, aura, .. } => {
+                        let gi = gains_fades.ensure_default((player.clone(), aura.clone()))
+                        let gv = gains_fades.values_view_mut()
+                        let p = gv[gi]
+                        gv[gi] = (p.0, p.1 + 1)
+                    }
+                    _ => {}
+                }
+            }
+            i += 1
+        }
+    }
+    for aura_name in aura_intervals.keys_view() {
+        if aura_intervals.index_of_str_opt(aura_name) is .Some(oi) {
+            let by_player: Map<str, Vec<(f64, f64)>> = Map.new()
+            {
+                let av = aura_intervals.values_view()
+                let ivs = av[oi]
+                for iv in ivs {
+                    let pti = by_player.ensure_str(iv.player, Vec.new())
+                    let pv = by_player.values_view_mut()
+                    pv[pti].push((iv.start, iv.end))
+                }
+            }
+            for player in by_player.keys() {
+                if by_player.index_of_str_opt(player) is .Some(pi) {
+                    {
+                        let pv = by_player.values_view_mut()
+                        pv[pi].sort_by({ a, b => compare_f64_total(a.0, b.0) })
+                    }
+                    let merged = merge_and_sum(by_player.values_view()[pi])
+                    let fraction = std.f64.min(merged / total_duration, 1.0)
+                    let gains: u64 = 0
+                    let fades: u64 = 0
+                    match gains_fades.lookup((player.clone(), aura_name.clone())) {
+                        .Some((g, f)) => {
+                            gains = g
+                            fades = f
+                        }
+                        .None => {}
+                    }
+                    let ui = uptimes.ensure_str(player, Map.new())
+                    let outer = uptimes.values_view_mut()
+                    outer[ui].insert(aura_name.clone(), BuffUptime {
+                        fraction,
+                        gains,
+                        fades,
+                    })
+                }
+            }
+        }
+    }
+    for key in gains_fades.keys_view() {
+        let gains: u64 = 0
+        let fades: u64 = 0
+        match gains_fades.lookup((key.0.clone(), key.1.clone())) {
+            .Some((g, f)) => {
+                gains = g
+                fades = f
+            }
+            .None => {}
+        }
+        let ui = uptimes.ensure_str(key.0, Map.new())
+        let outer = uptimes.values_view_mut()
+        if !outer[ui].contains_str(key.1) {
+            outer[ui].insert(key.1.clone(), BuffUptime {
+                fraction: 0.0,
+                gains,
+                fades,
+            })
+        }
+    }
+    (uptimes, total_duration)
+}
+
+priv fn build_consume_marks(
+    consumables: [ConsumableUse],
+    session_start: Option<f64>,
+    session_end: Option<f64>,
+    encounters: [Encounter],
+    aura_names: [str],
+) -> (Vec<ConsumeMark>, f64, Map<str, ConsumableCategory>, Vec<ConsumableCategory>) {
+    let t_session_start: f64 = 0.0
+    match session_start {
+        .Some(s) => t_session_start = s,
+        .None => return ([], 0.0, Map.new(), []),
+    }
+    let t_session_end = match session_end {
+        .Some(e) => e,
+        .None => t_session_start,
+    }
+    let t_start: f64 = 0.0
+    let t_end: f64 = 0.0
+    if encounters.is_empty() {
+        t_start = t_session_start
+        t_end = t_session_end
+    } else {
+        let latest: f64 = std.f64.NEG_INFINITY
+        for enc in encounters {
+            latest = std.f64.max(latest, enc.end)
+        }
+        t_start = consume_timeline_start(t_session_start, encounters)
+        t_end = latest
+    }
+    let consume_duration = std.f64.max(t_end - t_start, 0.0)
+    let marks: Vec<ConsumeMark> = []
+    let aura_categories: Map<str, ConsumableCategory> = Map.new()
+    let category_set: Set<ConsumableCategory> = Set.new()
+    for cu in consumables {
+        if cu.timestamp >= t_start && cu.timestamp <= t_end {
+            let relative = cu.timestamp - t_start
+            marks.push(ConsumeMark {
+                player: cu.player.clone(),
+                consumable: cu.consumable.clone(),
+                category: cu.category,
+                offset: relative,
+            })
+            let _ = category_set.insert(cu.category)
+            if !aura_categories.contains_str(cu.consumable) {
+                aura_categories.insert(cu.consumable.clone(), cu.category)
+            }
+        }
+    }
+    marks.sort_by({ a, b => compare_f64_total(a.offset, b.offset) })
+    for aura_name in aura_names {
+        if !aura_categories.contains_str(aura_name) {
+            match classify_buff(aura_name) {
+                .Some(category) => aura_categories.insert(aura_name.clone(), category),
+                .None => {}
+            }
+        }
+    }
+    let categories = category_set.items()
+    categories.sort()
+    (marks, consume_duration, aura_categories, categories)
+}
+
+priv fn build_consume_encounter_bounds(
+    all_encounters: [Encounter],
+    session_start: Option<f64>,
+    selected_encounters: [Encounter],
+    filter: EncounterFilter,
+) -> Vec<(f64, f64, str, bool)> {
+    let out: Vec<(f64, f64, str, bool)> = []
+    let t_session_start: f64 = 0.0
+    match session_start {
+        .Some(s) => t_session_start = s,
+        .None => return out,
+    }
+    let t_start = if selected_encounters.is_empty() {
+        t_session_start
+    } else {
+        consume_timeline_start(t_session_start, selected_encounters)
+    }
+    if filter is .All {
+        for enc in all_encounters {
+            if enc.is_boss {
+                let name = match enc.name {
+                    .Some(n) => n.clone(),
+                    .None => "Trash",
+                }
+                out.push((enc.start - t_start, enc.end - t_start, name, enc.is_kill))
+            }
+        }
+    } else {
+        for enc in selected_encounters {
+            let name = match enc.name {
+                .Some(n) => n.clone(),
+                .None => "Trash",
+            }
+            out.push((enc.start - t_start, enc.end - t_start, name, enc.is_kill))
+        }
+    }
+    out
+}
+
+priv fn build_consume_aura_segments(
+    session_start: Option<f64>,
+    encounters: [Encounter],
+) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = []
+    let t_session_start: f64 = 0.0
+    match session_start {
+        .Some(s) => t_session_start = s,
+        .None => return out,
+    }
+    if encounters.is_empty() {
+        return out
+    }
+    let t_start = consume_timeline_start(t_session_start, encounters)
+    let aura_offset: f64 = 0.0
+    for enc in encounters {
+        let consume_start = enc.start - t_start
+        out.push((aura_offset, aura_offset + enc.duration, consume_start))
+        aura_offset += enc.duration
+    }
+    out
+}
+
+priv fn merge_and_sum(spans: [(f64, f64)]) -> f64 {
+    if spans.is_empty() {
+        return 0.0
+    }
+    let total: f64 = 0.0
+    let current_start = spans[0].0
+    let current_end = spans[0].1
+    let i: u64 = 1
+    while i < spans.len() {
+        let start = spans[i].0
+        let end = spans[i].1
+        if start <= current_end {
+            current_end = std.f64.max(current_end, end)
+        } else {
+            total += current_end - current_start
+            current_start = start
+            current_end = end
+        }
+        i += 1
+    }
+    total += current_end - current_start
+    total
+}
+
+priv fn is_pet_target(target: str, combatants: Map<str, Combatant>) -> bool {
+    let paren_opt = std.text.find_byte_from(target, 0, { b => b == '(' })
+    if paren_opt is .Some(paren_start) {
+        let end = target.len()
+        while end > paren_start + 1 && target.byte(end - 1) == ')' {
+            end -= 1
+        }
+        let owner_raw: view str = target[paren_start + 1..end]
+        let owner: view str = std.text.trim_view(owner_raw)
+        let pet_raw: view str = target[..paren_start]
+        let pet_part: view str = std.text.trim_view(pet_raw)
+        match combatants.get_view_str(owner) {
+            .Some(c) => match c.pet_name {
+                .Some(pn) => pn == pet_part,
+                .None => false,
+            },
+            .None => false,
+        }
+    } else {
+        false
+    }
+}

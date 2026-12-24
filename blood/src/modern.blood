@@ -1,0 +1,153 @@
+namespace combat_scribe
+
+pub const MINE: u32 = 0x1
+const AFFILIATED: u32 = 0x1 | 0x2 | 0x4
+const HOSTILE_OR_NEUTRAL: u32 = 0x40 | 0x20
+pub const T_PLAYER: u32 = 0x400
+const T_NPC: u32 = 0x800
+pub const T_PET_OR_GUARDIAN: u32 = 0x1000 | 0x2000
+pub const NULL_GUID: str = "0000000000000000"
+pub const FIGHT_GAP_SECS: f64 = 5.0
+pub const ENCOUNTER_IDLE_SECS: f64 = 30.0
+
+@overflow(wrap)
+pub fn flags(s: str) -> u32 {
+    let rest: view str = s
+    while rest.starts_with("0x") {
+        rest = rest[2..]
+    }
+    if rest.len() == 0 {
+        return 0
+    }
+    let i: u64 = 0
+    if rest.byte(0) == '+' {
+        i = 1
+        if rest.len() == 1 {
+            return 0
+        }
+    }
+    let val: u32 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u32() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u32() + 10
+        } else {
+            return 0
+        }
+        let shifted = val * 16
+        if shifted / 16 != val && val != 0 {
+            return 0
+        }
+        val = shifted + d
+        if val < d {
+            return 0
+        }
+        i += 1
+    }
+    val
+}
+
+pub fn is_affiliated(fl: u32) -> bool {
+    fl & AFFILIATED != 0 && fl & (T_PLAYER | T_PET_OR_GUARDIAN) != 0
+}
+
+pub fn is_foe_npc(fl: u32) -> bool {
+    fl & T_NPC != 0 && fl & HOSTILE_OR_NEUTRAL != 0 && fl & AFFILIATED == 0
+}
+
+pub fn display_name(guid: str, name: str) -> str {
+    if !guid.starts_with("Player-") {
+        return name.clone()
+    }
+    let parts = name.split("-")
+    let n = parts.len()
+    if n <= 2 {
+        name.clone()
+    } else if n == 3 {
+        parts[0].clone()
+    } else {
+        let kept: Vec<str> = Vec.with_capacity<str>(n - 2)
+        for i in 0..(n - 2) {
+            kept.push(parts[i].clone())
+        }
+        std.text.join(kept, " ")
+    }
+}
+
+pub fn split_line(line: str) -> Option<(f64, Vec<str>)> {
+    let bytes: [u8] = line
+    let pair = parse_timestamp_fast(bytes) ?? return .None
+    let ts = pair.0
+    let end = pair.1
+    let tail: view str = line[end..]
+    let sep = find_text(tail, "  ") ?? return .None
+    let payload: view str = tail[sep + 2..]
+    .Some((ts, split_csv(payload)))
+}
+
+priv fn find_text(s: str, needle: str) -> Option<u64> {
+    std.text.find_sub_in(s, 0, s.len(), needle)
+}
+
+pub fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(32)
+    let start: u64 = 0
+    let depth: i32 = 0
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if (b == '[' || b == '(') && !quoted {
+            depth += 1
+        } else if (b == ']' || b == ')') && !quoted {
+            depth -= 1
+        } else if b == ',' && !quoted && depth <= 0 {
+            out.push(unquote(s[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(unquote(s[start..]))
+    out
+}
+
+priv fn unquote(f: str) -> str {
+    if f.starts_with("\"") {
+        let inner: view str = f[1..]
+        if inner.len() > 0 && inner.ends_with("\"") {
+            let out = ""
+            out.push(inner[..inner.len() - 1])
+            return out
+        }
+    }
+    let out = ""
+    out.push(f)
+    out
+}
+
+pub fn is_unit_event(f: [str]) -> bool {
+    f.len() >= 9 && f[3].starts_with("0x") && f[7].starts_with("0x")
+}
+
+pub fn is_combat_event(f: [str]) -> bool {
+    if !is_unit_event(f) {
+        return false
+    }
+    let ev = f[0]
+    let hostile_kind = ev.ends_with("_DAMAGE")
+        || ev.ends_with("_MISSED")
+        || ev == "DAMAGE_SHIELD"
+        || ev == "SPELL_CAST_SUCCESS"
+    if !hostile_kind || ev == "ENVIRONMENTAL_DAMAGE" {
+        return false
+    }
+    let sfl = flags(f[3])
+    let dfl = flags(f[7])
+    (is_affiliated(sfl) && is_foe_npc(dfl)) || (is_foe_npc(sfl) && is_affiliated(dfl))
+}

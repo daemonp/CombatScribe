@@ -1,0 +1,350 @@
+namespace combat_scribe
+
+priv fn cli_round0(v: f64) -> i64 {
+    let fl = std.f64.floor(v)
+    let frac = v - fl
+    let n = fl.to_i64()
+    if frac > 0.5 {
+        n + 1
+    } else if frac < 0.5 {
+        n
+    } else if n % 2 == 0 {
+        n
+    } else {
+        n + 1
+    }
+}
+
+priv fn cli_fmt0(v: f64) -> str {
+    let n = cli_round0(v)
+    let out = ""
+    if n == 0 && v < 0.0 {
+        out.push("-0")
+    } else {
+        out.push_i64(n)
+    }
+    out
+}
+
+priv fn cli_pad3(n: u64) -> str {
+    let out = ""
+    if n < 10 {
+        out.push("  ")
+    } else if n < 100 {
+        out.push(" ")
+    }
+    out.push_u64(n)
+    out
+}
+
+priv fn cli_attempt(a: Option<u64>) -> str {
+    let out = ""
+    match a {
+        .Some(n) => {
+            out.push(" #")
+            out.push_u64(n)
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn format_elapsed(ns: i64) -> str {
+    let out = ""
+    if ns < 1000 {
+        out.push_i64(ns)
+        out.push(".00ns")
+    } else if ns < 1_000_000 {
+        push_two_decimals(mut out, ns, 1000)
+        out.push(std.text.from_scalar(0x00B5u32))
+        out.push("s")
+    } else if ns < 1_000_000_000 {
+        push_two_decimals(mut out, ns, 1_000_000)
+        out.push("ms")
+    } else {
+        push_two_decimals(mut out, ns, 1_000_000_000)
+        out.push("s")
+    }
+    out
+}
+
+priv fn push_two_decimals(mut out: str, value: i64, scale: i64) {
+    let total = (value * 100 + scale / 2) / scale
+    let whole = total / 100
+    let frac = total % 100
+    out.push_i64(whole)
+    out.push(".")
+    if frac < 10 {
+        out.push("0")
+    }
+    out.push_i64(frac)
+}
+
+priv fn cli_load_lines(path: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Stdio } {
+    let lines = try {
+        load_file(path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Failed to read file: ${e.message}")
+            return .None
+        }
+    }
+    let has_content = for line in lines {
+        if !line.trim().is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_content && !is_modern_log(lines) {
+        std.sys.Stdio.eprintln("Unsupported log format: only WoW Forever logs are supported.")
+        return .None
+    }
+    .Some(lines)
+}
+
+pub fn run_bench(path: str) -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("Reading file...")
+    let t0 = std.time.wall_ns()
+    let lines = match cli_load_lines(path) {
+        .Some(v) => v,
+        .None => return 1,
+    }
+    let read_ns = std.time.wall_ns() - t0
+    let line_count = lines.len()
+    std.sys.Stdio.eprintln("  Read $line_count lines in ${format_elapsed(read_ns)}")
+    std.sys.Stdio.eprintln("Running formatter...")
+    let t1 = std.time.wall_ns()
+    let pair = try {
+        format_log(move lines)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Format failed: ${e.message}")
+            return 1
+        }
+    }
+    let fmt_ns = std.time.wall_ns() - t1
+    let formatted = pair.0
+    let player_names = pair.1
+    let formatted_count = formatted.len()
+    let player_count = player_names.len()
+    let joined = std.text.join(player_names, ", ")
+    std.sys.Stdio.eprintln("  Formatted $formatted_count lines in ${format_elapsed(fmt_ns)} ($player_count players: $joined)")
+    std.sys.Stdio.eprintln("Running parser...")
+    let t2 = std.time.wall_ns()
+    let data = parse_log(formatted)
+    let parse_ns = std.time.wall_ns() - t2
+    std.sys.Stdio.eprintln("  Parsed in ${format_elapsed(parse_ns)}: ${data.encounters.len()} encounters, ${data.combatants.len()} combatants, ${data.entries.len()} entries")
+    for enc in data.encounters {
+        if enc.is_boss {
+            let result = if enc.is_kill {
+                "Kill"
+            } else {
+                "Wipe"
+            }
+            let name = match enc.name {
+                .Some(n) => n.clone(),
+                .None => "Unknown",
+            }
+            std.sys.Stdio.eprintln("  $name - $result - ${cli_fmt0(enc.duration)}s")
+        }
+    }
+    let total_ns = std.time.wall_ns() - t0
+    std.sys.Stdio.eprintln("Total: ${format_elapsed(total_ns)}")
+    0
+}
+
+pub fn run_debug_sessions(path: str) -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("Reading file...")
+    let lines = match cli_load_lines(path) {
+        .Some(v) => v,
+        .None => return 1,
+    }
+    std.sys.Stdio.eprintln("  ${lines.len()} total lines in file")
+    std.sys.Stdio.eprintln("")
+    let sessions = detect_sessions(lines)
+    std.sys.Stdio.eprintln("Detected ${sessions.len()} sessions:")
+    std.sys.Stdio.eprintln("")
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        std.sys.Stdio.eprintln("  Session ${i + 1}: \"${s.name}\"")
+        let span = if s.end_line >= s.start_line {
+            s.end_line - s.start_line + 1
+        } else {
+            0
+        }
+        std.sys.Stdio.eprintln("    Scan window: lines ${s.start_line}..${s.end_line} ($span lines)")
+        std.sys.Stdio.eprintln("    Time: ${cli_fmt0(s.start_time)}..${cli_fmt0(s.end_time)} (${cli_fmt0(s.duration_secs)}s)")
+        std.sys.Stdio.eprintln("    Combat count: ${s.combat_count}")
+        if !s.you_players.is_empty() {
+            let players = std.text.join(s.you_players, ", ")
+            std.sys.Stdio.eprintln("    You: $players")
+        }
+        std.sys.Stdio.eprintln("")
+    }
+    for i in 0..sessions.len() {
+        let session = sessions[i]
+        std.sys.Stdio.eprintln("--- Session ${i + 1} parse details ---")
+        let session_lines = extract_session_lines(lines, session, sessions)
+        std.sys.Stdio.eprintln("  Extracted ${session_lines.len()} lines")
+        let pair = try {
+            format_log(move session_lines)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("Format failed: ${e.message}")
+                return 1
+            }
+        }
+        let formatted = pair.0
+        let player_names = pair.1
+        let joined = std.text.join(player_names, ", ")
+        std.sys.Stdio.eprintln("  Formatted ${formatted.len()} lines, players: [$joined]")
+        let data = parse_log(formatted)
+        std.sys.Stdio.eprintln("  Zone: \"${data.zone_name}\"")
+        std.sys.Stdio.eprintln("  Combatants: ${data.combatants.len()} (all: ${data.all_combatants.len()})")
+        std.sys.Stdio.eprintln("  Encounters: ${data.encounters.len()}")
+        for enc in data.encounters {
+            if enc.is_boss {
+                let result = if enc.is_kill {
+                    "Kill"
+                } else {
+                    "Wipe"
+                }
+                let name = match enc.name {
+                    .Some(n) => n.clone(),
+                    .None => "Unknown",
+                }
+                let attempt = cli_attempt(enc.attempt)
+                let zone = match enc.zone {
+                    .Some(z) => z.clone(),
+                    .None => "?",
+                }
+                std.sys.Stdio.eprintln("    $name - $result$attempt - ${cli_fmt0(enc.duration)}s [zone: $zone]")
+            }
+        }
+        let boss_count: u64 = 0
+        let trash_count: u64 = 0
+        for enc in data.encounters {
+            if enc.is_boss {
+                boss_count += 1
+            } else {
+                trash_count += 1
+            }
+        }
+        std.sys.Stdio.eprintln("  Boss encounters: $boss_count, Trash: $trash_count")
+        std.sys.Stdio.eprintln("")
+    }
+    0
+}
+
+pub fn run_debug_wipes(path: str, session_num: Option<u64>) -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("Reading file...")
+    let lines = match cli_load_lines(path) {
+        .Some(v) => v,
+        .None => return 1,
+    }
+    let sessions = detect_sessions(lines)
+    if sessions.is_empty() {
+        std.sys.Stdio.eprintln("No sessions found.")
+        return 0
+    }
+    let idx = match session_num {
+        .Some(n) => if n > 0 {
+            n - 1
+        } else {
+            0
+        },
+        .None => 0,
+    }
+    if idx >= sessions.len() {
+        std.sys.Stdio.eprintln("Session $idx not found (have ${sessions.len()} sessions)")
+        return 0
+    }
+    let session = sessions[idx]
+    std.sys.Stdio.eprintln("Analyzing session ${idx + 1}: \"${session.name}\"")
+    std.sys.Stdio.eprintln("")
+    let session_lines = extract_session_lines(lines, session, sessions)
+    let pair = try {
+        format_log(move session_lines)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Format failed: ${e.message}")
+            return 1
+        }
+    }
+    let formatted = pair.0
+    let data = parse_log(formatted)
+    let boss_count: u64 = 0
+    let trash_count: u64 = 0
+    for enc in data.encounters {
+        if enc.is_boss {
+            boss_count += 1
+        } else {
+            trash_count += 1
+        }
+    }
+    std.sys.Stdio.eprintln("Zone: \"${data.zone_name}\", ${data.encounters.len()} encounters ($boss_count boss, $trash_count trash)")
+    std.sys.Stdio.eprintln("")
+    let prev_end: Option<f64> = .None
+    let dash = std.text.from_scalar(0x2014u32)
+    let i: u64 = 0
+    while i < data.encounters.len() {
+        let enc = data.encounters[i]
+        let gap = match prev_end {
+            .Some(pe) => {
+                let s = "  gap: "
+                s.push(cli_fmt0(enc.start - pe))
+                s.push("s from prev")
+                s
+            }
+            .None => "  (first)",
+        }
+        let result = if enc.is_kill {
+            "KILL"
+        } else {
+            "WIPE"
+        }
+        let boss_tag = if enc.is_boss {
+            " [BOSS]"
+        } else {
+            ""
+        }
+        let name = match enc.name {
+            .Some(n) => n.clone(),
+            .None => "(unnamed)",
+        }
+        let zone = match enc.zone {
+            .Some(z) => z.clone(),
+            .None => "?",
+        }
+        let attempt = cli_attempt(enc.attempt)
+        let idx_str = cli_pad3(i + 1)
+        std.sys.Stdio.eprintln("  $idx_str. $name $dash $result$attempt$boss_tag")
+        std.sys.Stdio.eprintln("       duration: ${cli_fmt0(enc.duration)}s, start: ${cli_fmt0(enc.start)}, end: ${cli_fmt0(enc.end)}")
+        std.sys.Stdio.eprintln("       zone: $zone, deaths: ${enc.player_deaths}/${enc.active_players} active$gap")
+        match prev_end {
+            .Some(pe) => {
+                let gap_secs = enc.start - pe
+                if enc.is_boss && gap_secs < 60.0 {
+                    if i > 0 {
+                        let prev = data.encounters[i - 1]
+                        if prev.is_boss {
+                            let same = match (prev.name, enc.name) {
+                                (.Some(a), .Some(b)) => std.text.eq_ignore_ascii_case(a, b),
+                                _ => false,
+                            }
+                            if same {
+                                std.sys.Stdio.eprintln("       *** SHOULD MERGE with prev (same boss, ${cli_fmt0(gap_secs)}s gap < 60s) ***")
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        prev_end = .Some(enc.end)
+        std.sys.Stdio.eprintln("")
+        i += 1
+    }
+    0
+}

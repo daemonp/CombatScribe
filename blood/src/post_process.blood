@@ -1,0 +1,308 @@
+namespace combat_scribe
+
+priv const ACTIVITY_SCAN_SECS: f64 = KILL_GRACE_SECS
+priv const ACTIVITY_IDLE_TIMEOUT: f64 = 30.0
+priv const ENCOUNTER_MERGE_GAP: f64 = 60.0
+priv const WIPE_DEATH_THRESHOLD: f64 = 0.5
+
+pub fn post_process(mut data: LogData) {
+    extend_encounters_to_last_activity(mut data)
+    rename_encounter_groups(mut data)
+    merge_encounters(mut data)
+    classify_wipes(mut data)
+    number_attempts(mut data)
+    filter_combatants(mut data)
+}
+
+priv fn rename_encounter_groups(mut data: LogData) {
+    let n = data.encounters.len()
+    let encs = data.encounters.view_of_mut()
+    for i in 0..n {
+        if encs[i].is_boss && !encs[i].name.is_none() {
+            let nm = encs[i].name.clone()
+            match nm {
+                .Some(name) => match boss_encounter_name(name) {
+                    .Some(group_name) => {
+                        let _ = std.mem.replace(mut encs[i].name, .Some(group_name))
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn merge_encounters(mut data: LogData) {
+    let old = std.mem.take(mut data.encounters)
+    let merged = merge_boss_encounters(move old)
+    data.encounters = merged
+}
+
+priv fn merge_boss_encounters(move encounters: Vec<Encounter>) -> Vec<Encounter> {
+    if encounters.len() < 2 {
+        return encounters
+    }
+    let merged: Vec<Encounter> = Vec.with_capacity<Encounter>(encounters.len())
+    for enc in move encounters {
+        let should_merge = false
+        if enc.is_boss && !enc.logged && !enc.name.is_none() {
+            let mlen = merged.len()
+            if mlen > 0 {
+                let prev_view = merged.view_of()
+                let prev = prev_view[mlen - 1]
+                if prev.is_boss
+                    && !prev.name.is_none()
+                    && same_boss_name(prev.name, enc.name)
+                    && (enc.start - prev.end) < ENCOUNTER_MERGE_GAP
+                {
+                    should_merge = true
+                }
+            }
+        }
+        if should_merge {
+            let prevs = merged.view_of_mut()
+            let pidx = prevs.len() - 1
+            prevs[pidx].end = enc.end
+            prevs[pidx].duration = prevs[pidx].end - prevs[pidx].start
+            if enc.is_kill {
+                prevs[pidx].is_kill = true
+            }
+            prevs[pidx].player_deaths += enc.player_deaths
+            if enc.active_players > prevs[pidx].active_players {
+                prevs[pidx].active_players = enc.active_players
+            }
+            match enc.name {
+                .Some(name) => {
+                    if first_is_uppercase(name) {
+                        let _ = std.mem.replace(mut prevs[pidx].name, .Some(name))
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            merged.push(enc)
+        }
+    }
+    merged
+}
+
+priv fn first_is_uppercase(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    let b = name.byte(0)
+    if b < 128 {
+        return std.text.is_ascii_upper(b)
+    }
+    let dec = std.text.decode_char(name, 0)
+    let c = dec.c
+    if std.text.upper_char(c) != c {
+        return false
+    }
+    std.text.lower_char(c) != c
+}
+
+priv fn same_boss_name(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => std.text.eq_ignore_ascii_case(x, y),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn classify_wipes(mut data: LogData) {
+    let n = data.encounters.len()
+    let encs = data.encounters.view_of_mut()
+    for i in 0..n {
+        if encs[i].is_boss
+            && !encs[i].is_kill
+            && !encs[i].logged
+            && encs[i].active_players > 0
+        {
+            let death_ratio =
+                encs[i].player_deaths.to_f64() / encs[i].active_players.to_f64()
+            if death_ratio < WIPE_DEATH_THRESHOLD {
+                encs[i].is_boss = false
+            }
+        }
+    }
+}
+
+priv fn number_attempts(mut data: LogData) {
+    let counts: Map<str, u64> = Map.new()
+    let n = data.encounters.len()
+    let encs = data.encounters.view_of_mut()
+    for i in 0..n {
+        if encs[i].is_boss {
+            let nm = encs[i].name.clone()
+            match nm {
+                .Some(name) => {
+                    let key = std.text.lower(name)
+                    let ci = counts.ensure_str(key, 0)
+                    let vs = counts.values_view_mut()
+                    vs[ci] += 1
+                    let count = vs[ci]
+                    encs[i].attempt = .Some(count)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn filter_combatants(mut data: LogData) {
+    let names = data.all_combatants.keys()
+    for name in names {
+        if data.player_stats.contains_str(name) {
+            let found = data.all_combatants.get_view_str(name)
+            match found {
+                .Some(combatant) => {
+                    data.combatants.insert(name.clone(), combatant.to_owned())
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn extend_encounters_to_last_activity(mut data: LogData) {
+    if data.encounters.is_empty() {
+        return
+    }
+    let ceilings: Vec<f64> = Vec.with_capacity<f64>(data.encounters.len())
+    let en = data.encounters.len()
+    for i in 0..en {
+        let encs = data.encounters.view_of()
+        let scan_limit = encs[i].end + ACTIVITY_SCAN_SECS
+        if i + 1 < en {
+            ceilings.push(std.num.min(scan_limit, encs[i + 1].start))
+        } else {
+            ceilings.push(scan_limit)
+        }
+    }
+    let total = data.encounters.len()
+    for enc_idx in 0..total {
+        let skip = {
+            let encs = data.encounters.view_of()
+            encs[enc_idx].is_kill || encs[enc_idx].logged
+        }
+        if skip {
+            continue
+        }
+        let ceiling = ceilings[enc_idx]
+        let enc_start = data.encounters[enc_idx].start
+        let original_end = data.encounters[enc_idx].end
+        let last_activity = {
+            let entries = data.entries.view_of()
+            scan_extend_entries(entries, data.all_combatants, original_end, ceiling)
+        }
+        if last_activity > original_end {
+            data.encounters[enc_idx].end = last_activity
+            data.encounters[enc_idx].duration =
+                data.encounters[enc_idx].end - data.encounters[enc_idx].start
+            let (player_deaths, active_players) = {
+                let entries = data.entries.view_of()
+                recount_window(entries, data.all_combatants, enc_start, data.encounters[enc_idx].end)
+            }
+            data.encounters[enc_idx].player_deaths = player_deaths
+            data.encounters[enc_idx].active_players = active_players
+        }
+    }
+}
+
+priv fn partition_timestamp(entries: [LogEntry], threshold: f64) -> u64 {
+    let i: u64 = 0
+    let j = entries.len()
+    while i < j {
+        let mid = i + (j - i) / 2
+        if entries[mid].timestamp() < threshold {
+            i = mid + 1
+        } else {
+            j = mid
+        }
+    }
+    i
+}
+
+priv fn scan_extend_entries(
+    entries: [LogEntry],
+    all_combatants: Map<str, Combatant>,
+    original_end: f64,
+    ceiling: f64,
+) -> f64 {
+    let last_activity = original_end
+    let start_idx = partition_timestamp(entries, original_end)
+    let j = start_idx
+    while j < entries.len() {
+        let e = entries[j]
+        let ts = e.timestamp()
+        if ts > ceiling {
+            break
+        }
+        if ts - last_activity > ACTIVITY_IDLE_TIMEOUT {
+            break
+        }
+        let dominated_by_players = match e {
+            .Damage { source, target, .. } => {
+                all_combatants.contains_str(source) && all_combatants.contains_str(target)
+            }
+            .Healing { source, target, .. } => {
+                all_combatants.contains_str(source) && all_combatants.contains_str(target)
+            }
+            _ => true,
+        }
+        if !dominated_by_players {
+            last_activity = ts
+        }
+        j += 1
+    }
+    last_activity
+}
+
+priv fn recount_window(
+    entries: [LogEntry],
+    all_combatants: Map<str, Combatant>,
+    start: f64,
+    end: f64,
+) -> (u32, u32) {
+    let deaths: Set<str> = Set.new()
+    let active: Set<str> = Set.new()
+    let first = partition_timestamp(entries, start)
+    let j = first
+    while j < entries.len() {
+        let e = entries[j]
+        let ts = e.timestamp()
+        if ts > end {
+            break
+        }
+        match e {
+            .Death { player, .. } => {
+                if all_combatants.contains_str(player) && !deaths.contains_str(player) {
+                    let _ = deaths.insert(player.clone())
+                }
+            }
+            .Damage { source, target, .. } => {
+                if all_combatants.contains_str(source) && !active.contains_str(source) {
+                    let _ = active.insert(source.clone())
+                }
+                if all_combatants.contains_str(target) && !active.contains_str(target) {
+                    let _ = active.insert(target.clone())
+                }
+            }
+            .Healing { source, target, .. } => {
+                if all_combatants.contains_str(source) && !active.contains_str(source) {
+                    let _ = active.insert(source.clone())
+                }
+                if all_combatants.contains_str(target) && !active.contains_str(target) {
+                    let _ = active.insert(target.clone())
+                }
+            }
+            _ => {}
+        }
+        j += 1
+    }
+    (deaths.len().to_u32(), active.len().to_u32())
+}

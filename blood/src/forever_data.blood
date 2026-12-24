@@ -1,0 +1,56 @@
+namespace combat_scribe
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind {
+    Potion
+    FlaskOrElixir
+    Food
+}
+
+priv fn forever_binary_search_u32(keys: [u32], key: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = keys[mid]
+        if k == key {
+            return .Some(mid)
+        }
+        if k < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn class_for_spell_id(spell_id: u32) -> Option<str> {
+    match forever_binary_search_u32(CLASS_SPELLS_KEYS, spell_id) {
+        .Some(i) => {
+            let ci = CLASS_SPELLS_VALS[i].to_u64()
+            if ci < FOREVER_CLASSES.len() {
+                .Some(FOREVER_CLASSES[ci].clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn is_instance_map(map_id: u32) -> bool {
+    forever_binary_search_u32(INSTANCE_MAPS, map_id) is .Some(_)
+}
+
+pub fn consumable_kind(spell_id: u32) -> Option<ItemKind> {
+    match forever_binary_search_u32(ITEM_SPELLS_KEYS, spell_id) {
+        .Some(i) => match ITEM_SPELLS_VALS[i] {
+            1 => .Some(.Potion),
+            2 => .Some(.FlaskOrElixir),
+            3 => .Some(.Food),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}

@@ -1,0 +1,410 @@
+namespace combat_scribe
+
+pub fn LogData.selected_encounters(l: LogData, filter: EncounterFilter) -> Vec<Encounter> {
+    let out: Vec<Encounter> = []
+    match filter {
+        .All => {
+            for enc in l.encounters {
+                out.push(enc.clone())
+            }
+        }
+        .AllKills => {
+            for enc in l.encounters {
+                if enc.is_boss && enc.is_kill {
+                    out.push(enc.clone())
+                }
+            }
+        }
+        .AllWipes => {
+            for enc in l.encounters {
+                if enc.is_boss && !enc.is_kill {
+                    out.push(enc.clone())
+                }
+            }
+        }
+        .AllTrash => {
+            for enc in l.encounters {
+                if !enc.is_boss {
+                    out.push(enc.clone())
+                }
+            }
+        }
+        .Single(idx) => {
+            if idx < l.encounters.len() {
+                out.push(l.encounters[idx].clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn LogData.is_in_selection(l: LogData, timestamp: f64, filter: EncounterFilter) -> bool {
+    match filter {
+        .All => {
+            let start_ok = match l.start_time {
+                .Some(s) => timestamp >= s,
+                .None => false,
+            }
+            let end_ok = match l.end_time {
+                .Some(e) => timestamp <= e,
+                .None => false,
+            }
+            start_ok && end_ok
+        }
+        .Single(idx) => {
+            if idx >= l.encounters.len() {
+                return false
+            }
+            let enc = l.encounters[idx]
+            timestamp >= enc.start && timestamp <= enc.end
+        }
+        .AllKills => {
+            for enc in l.encounters {
+                if enc.is_boss && enc.is_kill && timestamp >= enc.start && timestamp <= enc.end {
+                    return true
+                }
+            }
+            false
+        }
+        .AllWipes => {
+            for enc in l.encounters {
+                if enc.is_boss && !enc.is_kill && timestamp >= enc.start && timestamp <= enc.end {
+                    return true
+                }
+            }
+            false
+        }
+        .AllTrash => {
+            for enc in l.encounters {
+                if !enc.is_boss && timestamp >= enc.start && timestamp <= enc.end {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn LogData.selected_duration(l: LogData, filter: EncounterFilter) -> f64 {
+    let duration: f64 = 0.0
+    duration = -duration
+    let encounters = l.selected_encounters(filter)
+    for enc in encounters {
+        duration += enc.duration
+    }
+    duration
+}
+
+priv fn strip_dot_suffix(spell: str) -> view str {
+    if spell.ends_with(" (dot)") {
+        let base: view str = spell[..spell.len() - 6]
+        base
+    } else {
+        let base: view str = spell
+        base
+    }
+}
+
+pub fn LogData.filtered_stats(
+    l: LogData,
+    filter: EncounterFilter,
+) -> (Map<str, PlayerStats>, f64) {
+    let duration = l.selected_duration(filter)
+    if filter is .All {
+        return (l.player_stats.clone(), duration)
+    }
+    (build_filtered_stats(l, filter), duration)
+}
+
+pub fn LogData.with_filtered_stats<R>(
+    l: LogData,
+    filter: EncounterFilter,
+    f: (Map<str, PlayerStats>, f64) -> R,
+) -> R {
+    let duration = l.selected_duration(filter)
+    if filter is .All {
+        return f(l.player_stats, duration)
+    }
+    let stats = build_filtered_stats(l, filter)
+    f(stats, duration)
+}
+
+priv fn build_filtered_stats(l: LogData, filter: EncounterFilter) -> Map<str, PlayerStats> {
+    let stats: Map<str, PlayerStats> = Map.new()
+    let entries = l.entries
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        let ts = entry.timestamp()
+        if l.is_in_selection(ts, filter) {
+            match entry {
+                .Damage {
+                    source,
+                    target,
+                    spell,
+                    amount,
+                    raw_amount,
+                    absorbed,
+                    resisted,
+                    blocked,
+                    is_crit,
+                    is_crushing,
+                    is_glancing,
+                    is_pet_spell,
+                    is_fully_resisted,
+                    is_fully_absorbed,
+                    is_fully_blocked,
+                    ..
+                } => {
+                    {
+                        let si = stats.ensure_str(source, PlayerStats.default())
+                        let vals = stats.values_view_mut()
+                        vals[si].accumulate_damage(spell, amount, is_crit)
+                        let base = strip_dot_suffix(spell)
+                        let base_is_pet = match vals[si].abilities.get_view_str(base) {
+                            .Some(ab) => ab.is_pet,
+                            .None => false,
+                        }
+                        let effective_pet = is_pet_spell || (base.len() < spell.len() && base_is_pet)
+                        if effective_pet {
+                            vals[si].pet_damage += amount
+                            let abi = vals[si].abilities.ensure_str(spell, AbilityStats.default())
+                            let ab = vals[si].abilities.values_view_mut()
+                            ab[abi].is_pet = true
+                            if is_pet_spell {
+                                let dot_key = spell.clone()
+                                dot_key.push(" (dot)")
+                                let dot_idx = vals[si].abilities.index_of_str_opt(dot_key)
+                                if dot_idx is .Some(di) {
+                                    let dot_total: u64 = 0
+                                    let dot_fix: bool = false
+                                    {
+                                        let dab = vals[si].abilities.values_view_mut()
+                                        if !dab[di].is_pet {
+                                            dab[di].is_pet = true
+                                            dot_total = dab[di].total
+                                            dot_fix = true
+                                        }
+                                    }
+                                    if dot_fix {
+                                        vals[si].pet_damage += dot_total
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    {
+                        let ti = stats.ensure_str(target, PlayerStats.default())
+                        let vals = stats.values_view_mut()
+                        vals[ti].accumulate_damage_taken(
+                            source,
+                            spell,
+                            amount,
+                            absorbed,
+                            resisted,
+                            blocked,
+                            is_crit,
+                            is_crushing,
+                            is_glancing,
+                            raw_amount,
+                            is_fully_resisted,
+                            is_fully_absorbed,
+                            is_fully_blocked,
+                        )
+                    }
+                }
+                .Healing {
+                    source,
+                    target,
+                    spell,
+                    amount,
+                    effective_heal,
+                    overheal,
+                    is_crit,
+                    ..
+                } => {
+                    if l.all_combatants.contains_str(target) {
+                        {
+                            let si = stats.ensure_str(source, PlayerStats.default())
+                            let vals = stats.values_view_mut()
+                            vals[si].accumulate_healing(
+                                spell,
+                                amount,
+                                effective_heal,
+                                overheal,
+                                is_crit,
+                            )
+                        }
+                        {
+                            let ti = stats.ensure_str(target, PlayerStats.default())
+                            let vals = stats.values_view_mut()
+                            vals[ti].accumulate_healing_taken(
+                                source,
+                                spell,
+                                amount,
+                                effective_heal,
+                                overheal,
+                                is_crit,
+                            )
+                        }
+                    }
+                }
+                .Avoidance {
+                    attacker,
+                    defender,
+                    kind,
+                    ..
+                } => {
+                    let player: view str = if kind is .OffensiveMiss {
+                        attacker
+                    } else {
+                        defender
+                    }
+                    if l.all_combatants.contains_str(player) {
+                        let pi = stats.ensure_str(player, PlayerStats.default())
+                        let vals = stats.values_view_mut()
+                        vals[pi].accumulate_avoidance(kind)
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    stats
+}
+
+pub fn LogData.filtered_deaths(l: LogData, filter: EncounterFilter) -> Vec<DeathEvent> {
+    let out: Vec<DeathEvent> = []
+    for e in l.deaths {
+        if l.is_in_selection(e.timestamp, filter) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn LogData.filtered_dispels(l: LogData, filter: EncounterFilter) -> Vec<DispelEvent> {
+    let out: Vec<DispelEvent> = []
+    for e in l.dispels {
+        if l.is_in_selection(e.timestamp, filter) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn LogData.filtered_resurrects(l: LogData, filter: EncounterFilter) -> Vec<ResurrectEvent> {
+    let out: Vec<ResurrectEvent> = []
+    for e in l.resurrects {
+        if l.is_in_selection(e.timestamp, filter) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn LogData.filtered_interrupts(l: LogData, filter: EncounterFilter) -> Vec<InterruptEvent> {
+    let out: Vec<InterruptEvent> = []
+    for e in l.interrupts {
+        if l.is_in_selection(e.timestamp, filter) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn LogData.opener_sequence(
+    l: LogData,
+    player: str,
+    event_type: PlayerEventType,
+    filter: EncounterFilter,
+) -> Vec<OpenerSpell> {
+    let limit: u64 = 8
+    let window_secs: f64 = 10.0
+    let matching: Vec<(str, f64, u64, bool)> = []
+    let entries = l.entries
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        let ts = entry.timestamp()
+        if l.is_in_selection(ts, filter) {
+            match entry {
+                .Damage {
+                    source,
+                    spell,
+                    amount,
+                    is_crit,
+                    timestamp,
+                    ..
+                } => {
+                    if event_type is .Damage && source == player {
+                        matching.push((spell.clone(), timestamp, amount, is_crit))
+                    }
+                }
+                .Healing {
+                    source,
+                    spell,
+                    amount,
+                    is_crit,
+                    timestamp,
+                    ..
+                } => {
+                    if event_type is .Healing && source == player {
+                        matching.push((spell.clone(), timestamp, amount, is_crit))
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    let out: Vec<OpenerSpell> = []
+    if matching.is_empty() {
+        return out
+    }
+    matching.sort_by({ a, b => compare_f64_total(a.1, b.1) })
+    let first_time = matching[0].1
+    let j: u64 = 0
+    while j < matching.len() {
+        let m = matching[j]
+        let ts = m.1
+        if ts > first_time + window_secs {
+            j += 1
+            continue
+        }
+        if out.len() >= limit {
+            break
+        }
+        let delay: f64 = if std.f64.abs(ts - first_time) < std.f64.EPSILON {
+            0.0
+        } else {
+            ts - first_time
+        }
+        out.push(OpenerSpell {
+            spell: m.0,
+            delay,
+            amount: m.2,
+            is_crit: m.3,
+        })
+        j += 1
+    }
+    out
+}
+
+pub fn LogData.filtered_consumables(l: LogData, filter: EncounterFilter) -> Vec<ConsumableUse> {
+    let out: Vec<ConsumableUse> = []
+    for e in l.consumables {
+        if l.is_in_selection(e.timestamp, filter) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn LogData.player_class(l: LogData, name: str) -> str {
+    match l.combatants.get_view_str(name) {
+        .Some(c) => c.class.clone(),
+        .None => "UNKNOWN",
+    }
+}

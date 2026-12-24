@@ -1,0 +1,188 @@
+namespace combat_scribe
+
+pub struct DamageEvent {
+    pub timestamp: f64
+    pub source: str
+    pub target: str
+    pub spell: str
+    pub amount: u64
+    pub absorbed: u64
+    pub resisted: u64
+    pub blocked: u64
+    pub is_crit: bool
+    pub is_glancing: bool
+    pub is_crushing: bool
+    pub school: Option<str>
+    pub is_pet_spell: bool
+    pub is_fully_resisted: bool
+    pub is_fully_absorbed: bool
+    pub is_fully_blocked: bool
+    pub raw_amount: Option<u64>
+    pub target_hp: Option<(u64, u64)>
+}
+
+pub fn record_damage(
+    mut data: LogData,
+    mut health_deficit: Map<str, u64>,
+    mut last_damage: Map<str, LastDamageInfo>,
+    event: DamageEvent,
+) {
+    add_damage_taken(
+        mut data,
+        event.source,
+        event.target,
+        event.spell,
+        event.amount,
+        event.absorbed,
+        event.resisted,
+        event.blocked,
+        event.is_crit,
+        event.is_crushing,
+        event.is_glancing,
+        event.raw_amount,
+        event.is_fully_resisted,
+        event.is_fully_absorbed,
+        event.is_fully_blocked,
+    )
+    add_damage(
+        mut data,
+        event.source,
+        event.spell,
+        event.amount,
+        event.is_pet_spell,
+        event.is_crit,
+    )
+    record_absorb(mut data, event.target, event.absorbed)
+    let hi = health_deficit.ensure_str(event.target, 0)
+    let hv = health_deficit.values_view_mut()
+    hv[hi] += event.amount
+    if data.all_combatants.contains_str(event.target) {
+        last_damage.insert(
+            event.target.clone(),
+            LastDamageInfo {
+                source: event.source.clone(),
+                spell: event.spell.clone(),
+                amount: event.amount,
+            },
+        )
+        if event.is_fully_resisted || event.is_fully_absorbed || event.is_fully_blocked {
+            let ai = data.avoidance.ensure_str(event.target, AvoidanceStats.default())
+            let av = data.avoidance.values_view_mut()
+            if event.is_fully_resisted {
+                av[ai].full_resists += 1
+            }
+            if event.is_fully_absorbed {
+                av[ai].full_absorbs += 1
+            }
+            if event.is_fully_blocked {
+                av[ai].full_blocks += 1
+            }
+        }
+    }
+    data.entries.push(LogEntry.Damage {
+        timestamp: event.timestamp,
+        source: event.source.clone(),
+        target: event.target.clone(),
+        spell: event.spell.clone(),
+        amount: event.amount,
+        raw_amount: event.raw_amount,
+        absorbed: event.absorbed,
+        resisted: event.resisted,
+        blocked: event.blocked,
+        is_crit: event.is_crit,
+        is_glancing: event.is_glancing,
+        is_crushing: event.is_crushing,
+        school: event.school.clone(),
+        is_pet_spell: event.is_pet_spell,
+        is_fully_resisted: event.is_fully_resisted,
+        is_fully_absorbed: event.is_fully_absorbed,
+        is_fully_blocked: event.is_fully_blocked,
+        target_hp: event.target_hp,
+    })
+}
+
+priv fn add_damage(
+    mut data: LogData,
+    source: str,
+    spell: str,
+    amount: u64,
+    is_pet_spell: bool,
+    is_crit: bool,
+) {
+    let si = ensure_stats(mut data, source)
+    let stats = data.player_stats.values_view_mut()
+    stats[si].accumulate_damage(spell, amount, is_crit)
+    let effective_pet = is_pet_spell
+    if !effective_pet && spell.ends_with(" (dot)") {
+        let base: view str = spell[..spell.len() - 6]
+        match stats[si].abilities.get_view_str(base) {
+            .Some(a) => {
+                if a.is_pet {
+                    effective_pet = true
+                }
+            }
+            .None => {}
+        }
+    }
+    if effective_pet {
+        stats[si].pet_damage += amount
+        let ai = stats[si].abilities.ensure_str(spell, AbilityStats.default())
+        let ab = stats[si].abilities.values_view_mut()
+        ab[ai].is_pet = true
+        if is_pet_spell {
+            let dot_key = "${spell} (dot)"
+            match stats[si].abilities.index_of_str_opt(dot_key) {
+                .Some(di) => {
+                    let dot_total: u64 = 0
+                    let mark = false
+                    let abs = stats[si].abilities.values_view_mut()
+                    if !abs[di].is_pet {
+                        abs[di].is_pet = true
+                        dot_total = abs[di].total
+                        mark = true
+                    }
+                    if mark {
+                        stats[si].pet_damage += dot_total
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn add_damage_taken(
+    mut data: LogData,
+    source: str,
+    target: str,
+    spell: str,
+    amount: u64,
+    absorbed: u64,
+    resisted: u64,
+    blocked: u64,
+    is_crit: bool,
+    is_crushing: bool,
+    is_glancing: bool,
+    raw_amount: Option<u64>,
+    is_fully_resisted: bool,
+    is_fully_absorbed: bool,
+    is_fully_blocked: bool,
+) {
+    let ti = ensure_stats(mut data, target)
+    let stats = data.player_stats.values_view_mut()
+    stats[ti].accumulate_damage_taken(
+        source,
+        spell,
+        amount,
+        absorbed,
+        resisted,
+        blocked,
+        is_crit,
+        is_crushing,
+        is_glancing,
+        raw_amount,
+        is_fully_resisted,
+        is_fully_absorbed,
+        is_fully_blocked,
+    )
+}
