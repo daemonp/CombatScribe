@@ -7,7 +7,10 @@ pub const ALIVE_CHART_HEIGHT: f32 = 40.0
 pub const DISPEL_LANE_HEIGHT: f32 = 18.0
 pub const AURA_HEADER_HEIGHT: f32 = 16.0
 pub const AURA_LANE_HEIGHT: f32 = 18.0
-pub const CHART_PRIMITIVE_BUDGET: u64 = 4000u64
+pub const CHART_PRIMITIVE_BUDGET: u64 = 3800u64
+pub const CHART_QUAD_BUDGET: u64 = 3200u64
+pub const CHART_MARKER_MAX: u64 = 300u64
+pub const WATERFALL_DEFAULT_BAR_CAP: u64 = 256u64
 
 @derive(Copy)
 pub struct ChartPoint {
@@ -24,6 +27,26 @@ pub struct TimelineSeries {
 pub struct ChartMarker {
     pub offset: f32
     pub color: ui.Color
+    pub priority: u8
+}
+
+pub struct MarkerPlan {
+    pub offsets: Vec<f32>
+    pub colors: Vec<ui.Color>
+    pub reduced: bool
+    pub original_count: u64
+}
+
+pub struct BarPlan {
+    pub bars: Vec<(f32, f32)>
+    pub reduced: bool
+    pub original_count: u64
+}
+
+pub struct MarkPlan {
+    pub marks: Vec<f32>
+    pub reduced: bool
+    pub original_count: u64
 }
 
 pub struct DispelLane {
@@ -210,7 +233,14 @@ pub fn timeline_markers(td: TimelineData, vis: TimelineVisibility) -> Vec<ChartM
             _ => .None,
         }
         match color {
-            .Some(c) => out.push(ChartMarker { offset: e.offset.to_f32(), color: c }),
+            .Some(c) => {
+                let priority: u8 = match e.kind {
+                    .Death => 0u8,
+                    .Resurrect => 1u8,
+                    _ => 2u8,
+                }
+                out.push(ChartMarker { offset: e.offset.to_f32(), color: c, priority: priority })
+            }
             .None => {}
         }
         i += 1u64
@@ -532,7 +562,7 @@ fn draw_text_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, text: str, s
         h: .Fill,
         style: st,
     }) { mut v =>
-        txt(mut v, "t", text, size, color, ui.FACE_REGULAR)
+        txt(mut v, "t", text, size, color, DFACE_REG)
     }
     v.decorative()
 }
@@ -661,6 +691,8 @@ pub fn draw_timeline_chart<Msg>(
     drag_end_msg: |f64| -> Msg,
 ) {
     let h = TIMELINE_CHART_HEIGHT
+    let label_band: f32 = 14.0
+    let plot_h = if h > label_band { h - label_band } else { 1.0 }
     let n = td.buckets.len()
     let (lo, span) = chart_view_range(zoom, td.duration)
     let view_lo = lo.to_f32()
@@ -670,65 +702,103 @@ pub fn draw_timeline_chart<Msg>(
     let markers = timeline_markers(td, vis)
     let y_labels = timeline_y_label_texts(td, vis, shared_y)
     let x_labels = timeline_x_label_entries(lo, span)
-    let bg_st = v.style(ui.Style {
-        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.3 }),
-        radius: 4.0,
-    })
-    let grid_st = v.style(ui.Style {
-        bg: .Some(color_white(0.04)),
+    let baseline_st = v.style(ui.Style {
+        bg: .Some(d_rule()),
         corners: .Sharp,
     })
-    let empty_tris: Vec<ui.engine.TriInst> = []
+    let tick_st = v.style(ui.Style {
+        bg: .Some(color_timeline_big_hit()),
+        corners: .Sharp,
+    })
+    let death_line_st = v.style(ui.Style {
+        bg: .Some(color_timeline_death().with_alpha(0.45)),
+        corners: .Sharp,
+    })
+    let death_dot_st = v.style(ui.Style {
+        bg: .Some(color_timeline_death()),
+        corners: .Sharp,
+    })
+    let res_line_st = v.style(ui.Style {
+        bg: .Some(color_timeline_resurrect().with_alpha(0.28)),
+        corners: .Sharp,
+    })
+    let res_dot_st = v.style(ui.Style {
+        bg: .Some(color_timeline_resurrect()),
+        corners: .Sharp,
+    })
     v.stack(key, ui.Box {
         w: .Fill,
         h: .Fixed { pt: h },
     }) { mut v =>
-        v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
-        draw_rect_at(mut v, "grid-top", CHART_LEFT_MARGIN, 0.0, plot_w, 1.0, grid_st)
-        draw_rect_at(mut v, "grid-mid", CHART_LEFT_MARGIN, h / 2.0, plot_w, 1.0, grid_st)
-        draw_rect_at(mut v, "grid-bot", CHART_LEFT_MARGIN, h - 1.0, plot_w, 1.0, grid_st)
+        draw_rect_at(mut v, "baseline", CHART_LEFT_MARGIN, plot_h - 1.0, plot_w, 1.0, baseline_st)
         let si: u64 = 0u64
         while si < series.len() {
             let s = series[si]
-            let geom = chart_series_draw_geometry(s.values, cols, w, view_lo, view_span, h)
+            let geom = chart_series_draw_geometry(s.values, cols, w, view_lo, view_span, plot_h)
             if geom.xs.len() >= 2u64 {
-                let tris = empty_tris.clone()
-                add_area_tris(mut tris, geom.xs, geom.ys, h, s.color.with_alpha(0.2))
-                v.stack("fill-${si}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.tris(tris.view_of())
-                }
-                draw_strokes(mut v, "line-${si}", w, h, geom.xs, geom.ys, s.color)
+                draw_strokes(mut v, "line-${si}", w, plot_h, geom.xs, geom.ys, s.color)
             }
             si += 1u64
         }
+        let big_count: u64 = 0u64
+        let mi0: u64 = 0u64
+        while mi0 < markers.len() {
+            if markers[mi0].priority >= 2u8 {
+                big_count += 1u64
+            }
+            mi0 += 1u64
+        }
+        let stride = if big_count > CHART_MARKER_MAX {
+            (big_count + CHART_MARKER_MAX - 1u64) / CHART_MARKER_MAX
+        } else {
+            1u64
+        }
+        let big_seen: u64 = 0u64
+        let last_tick_x: f32 = -1000.0
         let mi: u64 = 0u64
         while mi < markers.len() {
             let m = markers[mi]
-            let x = chart_x_at(w, view_lo, view_span, m.offset)
-            if chart_in_plot(w, x) {
-                let line_st = v.style(ui.Style {
-                    bg: .Some(m.color.with_alpha(0.5)),
-                    corners: .Sharp,
-                })
-                let dot_st = v.style(ui.Style {
-                    bg: .Some(m.color),
-                    radius: 3.0,
-                })
-                draw_rect_at(mut v, "mk-line-${mi}", x - 0.5, 0.0, 1.0, h, line_st)
-                draw_rect_at(mut v, "mk-dot-${mi}", x - 3.0, 1.0, 6.0, 6.0, dot_st)
+            if m.priority >= 2u8 {
+                let use_tick = (big_seen % stride) == 0u64
+                big_seen += 1u64
+                if use_tick {
+                    let x = chart_x_at(w, view_lo, view_span, m.offset)
+                    if chart_in_plot(w, x) && x - last_tick_x >= 1.0 {
+                        last_tick_x = x
+                        draw_rect_at(mut v, "mk-big-${mi}", x - 0.5, 2.0, 1.0, 7.0, tick_st)
+                    }
+                }
             }
             mi += 1u64
         }
+        let mi2: u64 = 0u64
+        while mi2 < markers.len() {
+            let m = markers[mi2]
+            if m.priority < 2u8 {
+                let x = chart_x_at(w, view_lo, view_span, m.offset)
+                if chart_in_plot(w, x) {
+                    if m.priority == 0u8 {
+                        draw_rect_at(mut v, "mk-death-line-${mi2}", x - 0.5, 0.0, 1.0, plot_h, death_line_st)
+                        draw_rect_at(mut v, "mk-death-dot-${mi2}", x - 2.5, 1.5, 5.0, 5.0, death_dot_st)
+                    } else {
+                        draw_rect_at(mut v, "mk-res-line-${mi2}", x - 0.5, 0.0, 1.0, plot_h, res_line_st)
+                        draw_rect_at(mut v, "mk-res-dot-${mi2}", x - 1.5, 2.0, 3.0, 3.0, res_dot_st)
+                    }
+                }
+            }
+            mi2 += 1u64
+        }
         if y_labels.len() >= 3u64 {
-            draw_text_at(mut v, "yl-top", 4.0, 0.0, y_labels[0], 10.0, color_text_muted())
-            draw_text_at(mut v, "yl-mid", 4.0, h / 2.0 - 6.0, y_labels[1], 10.0, color_text_muted())
-            draw_text_at(mut v, "yl-bot", 4.0, h - 16.0, y_labels[2], 10.0, color_text_muted())
+            draw_text_at(mut v, "yl-top", 4.0, 0.0, y_labels[0], 9.0, d_quiet())
+            draw_text_at(mut v, "yl-mid", 4.0, plot_h / 2.0 - 5.0, y_labels[1], 9.0, d_quiet())
+            draw_text_at(mut v, "yl-bot", 4.0, plot_h - 11.0, y_labels[2], 9.0, d_quiet())
         }
         let xi: u64 = 0u64
         while xi < x_labels.len() {
             let entry = x_labels[xi]
-            let x = CHART_LEFT_MARGIN + entry.0 * plot_w + 2.0
-            draw_text_at(mut v, "xl-${xi}", x, h - 14.0, entry.1, 9.0, color_white(0.3))
+            let x_raw = CHART_LEFT_MARGIN + entry.0 * plot_w + 2.0
+            let x = if x_raw > w - 34.0 { w - 34.0 } else { x_raw }
+            draw_text_at(mut v, "xl-${xi}", x, plot_h + 2.0, entry.1, 9.0, d_quiet())
             xi += 1u64
         }
         if drag is .Some(range) {
@@ -740,35 +810,35 @@ pub fn draw_timeline_chart<Msg>(
             let cb = if b < 0.0 { 0.0 } else if b > 1.0 { 1.0 } else { b }
             if cb > ca {
                 let sel_st = v.style(ui.Style {
-                    bg: .Some(color_zoom_accent().with_alpha(0.15)),
+                    bg: .Some(d_accent().with_alpha(0.12)),
                     corners: .Sharp,
                 })
-                draw_rect_at(mut v, "drag-sel", CHART_LEFT_MARGIN + ca * plot_w, 0.0, (cb - ca) * plot_w, h, sel_st)
+                draw_rect_at(mut v, "drag-sel", CHART_LEFT_MARGIN + ca * plot_w, 0.0, (cb - ca) * plot_w, plot_h, sel_st)
             }
         }
-        v.canvas_static("overlay", ui.Size { w: w, h: h }, |mut c| {
-            let hover_st = ui.canvas.StrokeStyle { width: 1.0, ink: color_white(0.6) }
+        v.canvas_static("overlay", ui.Size { w: w, h: plot_h }, |mut c| {
+            let hover_st = ui.canvas.StrokeStyle { width: 1.0, ink: d_primary().with_alpha(0.45) }
             match hover_idx {
                 .Some(idx) => {
                     let hx = chart_x_at(w, view_lo, view_span, idx.to_f32())
                     if chart_in_plot(w, hx) {
-                        c.line(ui.canvas.Pt.new(hx, 0.0), ui.canvas.Pt.new(hx, h), hover_st)
+                        c.line(ui.canvas.Pt.new(hx, 0.0), ui.canvas.Pt.new(hx, plot_h), hover_st)
                     }
                 }
                 .None => {}
             }
             match drag {
                 .Some(range) => {
-                    let edge_st = ui.canvas.StrokeStyle { width: 1.0, ink: color_zoom_accent().with_alpha(0.7) }
+                    let edge_st = ui.canvas.StrokeStyle { width: 1.0, ink: color_zoom_accent().with_alpha(0.8) }
                     let a = ((range.0 - lo) / span).to_f32()
                     let b = ((range.1 - lo) / span).to_f32()
                     if a >= 0.0 && a <= 1.0 {
                         let x = CHART_LEFT_MARGIN + a * plot_w
-                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), edge_st)
+                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, plot_h), edge_st)
                     }
                     if b >= 0.0 && b <= 1.0 {
                         let x = CHART_LEFT_MARGIN + b * plot_w
-                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), edge_st)
+                        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, plot_h), edge_st)
                     }
                 }
                 .None => {}
@@ -827,28 +897,23 @@ pub fn draw_alive_chart<Msg>(
     cols: u64,
 ) {
     let h = ALIVE_CHART_HEIGHT
+    let plot_h = if h > 2.0 { h - 2.0 } else { 1.0 }
     let (lo, span) = chart_view_range(zoom, td.duration)
     let view_lo = lo.to_f32()
     let view_span = span.to_f32()
     let vals = alive_series_values(td)
-    let geom = chart_series_draw_geometry(vals, cols, w, view_lo, view_span, h)
-    let bg_st = v.style(ui.Style {
-        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 }),
-        radius: 4.0,
+    let geom = chart_series_draw_geometry(vals, cols, w, view_lo, view_span, plot_h)
+    let baseline_st = v.style(ui.Style {
+        bg: .Some(d_rule()),
+        corners: .Sharp,
     })
-    let empty_tris: Vec<ui.engine.TriInst> = []
     v.stack(key, ui.Box {
         w: .Fill,
         h: .Fixed { pt: h },
     }) { mut v =>
-        v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
+        draw_rect_at(mut v, "baseline", CHART_LEFT_MARGIN, plot_h, chart_plot_w(w), 1.0, baseline_st)
         if geom.xs.len() >= 2u64 {
-            let tris = empty_tris.clone()
-            add_area_tris(mut tris, geom.xs, geom.ys, h, color_timeline_alive().with_alpha(0.25))
-            v.stack("fill", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                v.tris(tris.view_of())
-            }
-            draw_strokes(mut v, "line", w, h, geom.xs, geom.ys, color_timeline_alive())
+            draw_strokes(mut v, "line", w, plot_h, geom.xs, geom.ys, color_timeline_alive())
         }
     }
 }
@@ -868,16 +933,12 @@ pub fn draw_dispel_chart<Msg>(
     let (lo, span) = chart_view_range(zoom, duration)
     let view_lo = lo.to_f32()
     let view_span = span.to_f32()
-    let bg_st = v.style(ui.Style {
-        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.2 }),
-        radius: 4.0,
-    })
-    let stripe_st = v.style(ui.Style {
-        bg: .Some(color_white(0.02)),
+    let baseline_st = v.style(ui.Style {
+        bg: .Some(d_rule()),
         corners: .Sharp,
     })
     let hover_st = v.style(ui.Style {
-        bg: .Some(color_white(0.6)),
+        bg: .Some(d_primary().with_alpha(0.35)),
         corners: .Sharp,
     })
     v.stack(key, ui.Box {
@@ -885,27 +946,24 @@ pub fn draw_dispel_chart<Msg>(
         h: .Fixed { pt: if h > 0.0 { h } else { DISPEL_LANE_HEIGHT } },
     }) { mut v =>
         if active && !lanes.is_empty() {
-            v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
+            draw_rect_at(mut v, "baseline", CHART_LEFT_MARGIN, h - 1.0, chart_plot_w(w), 1.0, baseline_st)
             let li: u64 = 0u64
             while li < lanes.len() {
                 let lane = lanes[li]
                 let lane_y = li.to_f32() * DISPEL_LANE_HEIGHT
-                if li % 2u64 == 0u64 {
-                    draw_rect_at(mut v, "stripe-${li}", 0.0, lane_y, w, DISPEL_LANE_HEIGHT, stripe_st)
-                }
-                draw_text_at(mut v, "name-${li}", 4.0, lane_y + 2.0, lane.caster, 9.0, lane.color.with_alpha(0.8))
+                draw_text_at(mut v, "name-${li}", 4.0, lane_y + 3.0, lane.caster, 9.0, d_secondary())
                 let count_text = ""
                 count_text.push_u64(lane.marks.len())
-                draw_text_at(mut v, "count-${li}", w - 28.0, lane_y + 2.0, count_text, 9.0, lane.color.with_alpha(0.6))
+                draw_text_at(mut v, "count-${li}", w - 28.0, lane_y + 3.0, count_text, 9.0, d_quiet())
                 let dot_st = v.style(ui.Style {
-                    bg: .Some(lane.color.with_alpha(0.8)),
-                    radius: 3.0,
+                    bg: .Some(lane.color),
+                    corners: .Sharp,
                 })
                 let mj: u64 = 0u64
                 while mj < lane.marks.len() {
                     let mx = chart_x_at(w, view_lo, view_span, lane.marks[mj].to_f32())
                     if chart_in_plot(w, mx) {
-                        draw_rect_at(mut v, "mark-${li}-${mj}", mx - 3.0, lane_y + DISPEL_LANE_HEIGHT / 2.0 - 3.0, 6.0, 6.0, dot_st)
+                        draw_rect_at(mut v, "mark-${li}-${mj}", mx - 2.0, lane_y + DISPEL_LANE_HEIGHT / 2.0 - 2.0, 4.0, 4.0, dot_st)
                     }
                     mj += 1u64
                 }
@@ -962,16 +1020,12 @@ pub fn draw_waterfall_chart<Msg>(
     let view_span = span.to_f32()
     let plot_left = CHART_LEFT_MARGIN
     let plot_right = CHART_LEFT_MARGIN + chart_plot_w(w)
-    let bg_st = v.style(ui.Style {
-        bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.2 }),
-        radius: 4.0,
-    })
-    let stripe_st = v.style(ui.Style {
-        bg: .Some(color_white(0.02)),
+    let separator_st = v.style(ui.Style {
+        bg: .Some(d_rule()),
         corners: .Sharp,
     })
     let hover_st = v.style(ui.Style {
-        bg: .Some(color_white(0.6)),
+        bg: .Some(d_primary().with_alpha(0.35)),
         corners: .Sharp,
     })
     v.stack(key, ui.Box {
@@ -979,46 +1033,34 @@ pub fn draw_waterfall_chart<Msg>(
         h: .Fixed { pt: h },
     }) { mut v =>
         if active {
-            v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg_st })
             let y: f32 = 0.0
             let gi: u64 = 0u64
             while gi < groups.len() {
                 let g = groups[gi]
                 let sep_y = y + AURA_HEADER_HEIGHT - 1.0
-                let sep_st = v.style(ui.Style {
-                    bg: .Some(g.color.with_alpha(0.15)),
-                    corners: .Sharp,
-                })
-                draw_rect_at(mut v, "sep-${gi}", 0.0, sep_y, w, 1.0, sep_st)
-                draw_text_at(mut v, "gh-${gi}", 2.0, y + 1.0, g.label, 11.0, g.color.with_alpha(0.7))
+                draw_rect_at(mut v, "sep-${gi}", 0.0, sep_y, w, 1.0, separator_st)
+                draw_text_at(mut v, "gh-${gi}", 2.0, y + 2.0, g.label, 9.5, d_body())
                 y += AURA_HEADER_HEIGHT
                 let li: u64 = 0u64
                 while li < g.lanes.len() {
                     let lane = g.lanes[li]
                     let lane_y = y + li.to_f32() * AURA_LANE_HEIGHT
-                    if li % 2u64 == 0u64 {
-                        draw_rect_at(mut v, "stripe-${gi}-${li}", 0.0, lane_y, w, AURA_LANE_HEIGHT, stripe_st)
-                    }
                     let lane_color = match lane.color {
                         .Some(c) => c,
                         .None => g.color,
                     }
-                    draw_text_at(mut v, "pl-${gi}-${li}", 4.0, lane_y + 2.0, lane.label, 9.0, color_text_muted())
+                    draw_text_at(mut v, "pl-${gi}-${li}", 4.0, lane_y + 3.0, lane.label, 9.0, d_secondary())
                     match lane.count {
                         .Some(c) => {
                             let count_text = ""
                             count_text.push_u64(c)
-                            draw_text_at(mut v, "pc-${gi}-${li}", w - 28.0, lane_y + 2.0, count_text, 9.0, lane_color.with_alpha(0.6))
+                            draw_text_at(mut v, "pc-${gi}-${li}", w - 28.0, lane_y + 3.0, count_text, 9.0, d_quiet())
                         }
                         .None => {}
                     }
-                    let bar_bg = lane_color.with_alpha(0.55)
-                    let bar_border = lane_color.with_alpha(0.8)
                     let bar_st = v.style(ui.Style {
-                        bg: .Some(bar_bg),
-                        border_w: 1.0,
-                        border: .Some(bar_border),
-                        radius: 2.0,
+                        bg: .Some(lane_color),
+                        corners: .Sharp,
                     })
                     let bi: u64 = 0u64
                     while bi < lane.bars.len() {
@@ -1029,21 +1071,19 @@ pub fn draw_waterfall_chart<Msg>(
                         if x1 > plot_right { x1 = plot_right }
                         if !(x1 < plot_left || x0 > plot_right) {
                             let bar_w = std.f32.max(x1 - x0, 2.0)
-                            draw_rect_at(mut v, "bar-${gi}-${li}-${bi}", x0, lane_y + 2.0, bar_w, AURA_LANE_HEIGHT - 4.0, bar_st)
+                            draw_rect_at(mut v, "bar-${gi}-${li}-${bi}", x0, lane_y + 3.0, bar_w, AURA_LANE_HEIGHT - 6.0, bar_st)
                         }
                         bi += 1u64
                     }
                     let tick_st = v.style(ui.Style {
-                        bg: .Some(lane_color.with_alpha(0.8)),
-                        border_w: 1.0,
-                        border: .Some(lane_color),
-                        radius: g.tick_r,
+                        bg: .Some(lane_color),
+                        corners: .Sharp,
                     })
                     let ti: u64 = 0u64
                     while ti < lane.ticks.len() {
                         let tx = chart_x_at(w, view_lo, view_span, lane.ticks[ti])
                         if chart_in_plot(w, tx) {
-                            let r = g.tick_r
+                            let r = std.f32.min(g.tick_r, 2.0)
                             draw_rect_at(mut v, "tick-${gi}-${li}-${ti}", tx - r, lane_y + AURA_LANE_HEIGHT / 2.0 - r, r * 2.0, r * 2.0, tick_st)
                         }
                         ti += 1u64

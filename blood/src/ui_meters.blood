@@ -139,6 +139,10 @@ pub struct MeterRow {
     pub bar_color: ui.Color
     pub name_color: ui.Color
     pub tip_lines: Vec<TipLine>
+    pub total_text: str
+    pub ps_text: str
+    pub extra_text: str
+    pub detail_text: str
 }
 
 pub struct MeterPanel {
@@ -678,18 +682,24 @@ pub fn build_damage_panel(ctx: MeterContext, l: LogData, dtype: DamageType) -> M
         }
         let class_color = class_color(class)
         let key = "dmg-tip-${name}"
+        let total_text = format_number(value)
+        let ps_text = format_number_f64(pps)
         rows.push(MeterRow {
             key: key,
             rank: rank,
             name: name.clone(),
             class: class.clone(),
             value_text: value_text,
-            pct_text: pct_text,
+            pct_text: pct_text.clone(),
             main_pct: bar_pct,
             stacked_pct: 0.0,
             bar_color: class_color,
             name_color: class_color,
             tip_lines: tip_lines,
+            total_text: total_text,
+            ps_text: ps_text,
+            extra_text: pct_text,
+            detail_text: "",
         })
     }
     MeterPanel {
@@ -774,6 +784,18 @@ fn build_mitigation_panel(ctx: MeterContext, l: LogData) -> MeterPanel {
             "${format_number(summary.avoided)} avoided (${av_pct}) ${dot} ${format_number(summary.damage_taken)} taken"
         }
         let pct_text = format_pct1(summary.mitigation_pct)
+        let mit_pct = format_pct1(summary.mitigation_pct)
+        let av_pct = format_pct1(summary.avoidance_pct)
+        let total_text = if summary.total_mitigated > 0 {
+            format_number(summary.total_mitigated)
+        } else {
+            format_number(summary.avoided)
+        }
+        let detail_text = if summary.total_mitigated > 0 {
+            "mit (${mit_pct}) ${dot} ${av_pct} avoid"
+        } else {
+            "avoided (${av_pct}) ${dot} ${format_number(summary.damage_taken)} taken"
+        }
         let tip_lines: Vec<TipLine> = match ctx.stats.get_view_str(p.name) {
             .Some(ps) => build_mitigation_tooltip_lines(p.name, ps, ctx.duration),
             .None => []
@@ -792,6 +814,10 @@ fn build_mitigation_panel(ctx: MeterContext, l: LogData) -> MeterPanel {
             bar_color: cc,
             name_color: cc,
             tip_lines: tip_lines,
+            total_text: total_text,
+            ps_text: "",
+            extra_text: "",
+            detail_text: detail_text,
         })
     }
     MeterPanel {
@@ -897,6 +923,9 @@ fn build_stacked_healing_panel(
         } else {
             "heal-tip-${p.name}"
         }
+        let total_text = format_number(p.effective)
+        let ps_text = format_number_f64(eff_ps)
+        let extra_text = format_pct1(player_oh_pct)
         rows.push(MeterRow {
             key: key,
             rank: rank,
@@ -909,6 +938,10 @@ fn build_stacked_healing_panel(
             bar_color: cc,
             name_color: cc,
             tip_lines: tip_lines,
+            total_text: total_text,
+            ps_text: ps_text,
+            extra_text: extra_text,
+            detail_text: "",
         })
     }
     let empty = if mode_taken {
@@ -998,18 +1031,24 @@ fn build_simple_healing_panel(ctx: MeterContext, l: LogData, htype: HealingType)
         } else {
             "heal-tip-${name}"
         }
+        let total_text = format_number(value)
+        let ps_text = format_number_f64(pps)
         rows.push(MeterRow {
             key: key,
             rank: rank,
             name: name.clone(),
             class: class.clone(),
             value_text: value_text,
-            pct_text: pct_text,
+            pct_text: pct_text.clone(),
             main_pct: bar_pct,
             stacked_pct: 0.0,
             bar_color: cc,
             name_color: cc,
             tip_lines: tip_lines,
+            total_text: total_text,
+            ps_text: ps_text,
+            extra_text: pct_text,
+            detail_text: "",
         })
     }
     MeterPanel {

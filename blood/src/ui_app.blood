@@ -423,6 +423,7 @@ fn shell_main(s: AppState, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
             initial_size: ui.app.Size.new(1200.0, 800.0),
             min: .Some(ui.app.Size.new(800.0, 500.0)),
         },
+        motion: ui.MotionPref.Instant,
     }
     sh.window_with(ui.app.MAIN, "WoW Log Viewer", spec)
     if s.pending_jobs > 0u64 || !s.outbox.is_empty() || s.pending_picker {
@@ -729,7 +730,11 @@ priv fn flush_outbox(mut st: AppState, job_ch: std.sync.Channel<WorkerJob>) {
     }
 }
 
-pub fn run_ui(initial_path: Option<str>) -> u8 needs { std.sys.Host, ui.WindowHost, std.tasks.Tasks } {
+pub fn run_ui(initial_path: Option<str>) -> u8 needs { std.sys.Host, ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    run_ui_with_state(initial_path, .None)
+}
+
+pub fn run_ui_with_state(initial_path: Option<str>, preset: Option<AppState>) -> u8 needs { std.sys.Host, ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
         let job_ch: std.sync.Channel<WorkerJob> = std.sync.Channel.new<WorkerJob>(0u64)
         let result_ch: std.sync.Channel<WorkerResult> = std.sync.Channel.new<WorkerResult>(0u64)
         let stop_flag = std.sync.WaitFlag.new()
@@ -739,7 +744,27 @@ pub fn run_ui(initial_path: Option<str>) -> u8 needs { std.sys.Host, ui.WindowHo
             }
             let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
             defer r.close()
-            let st = init_state(initial_path)
+            let fonts = ui.app.FontSet.new()
+            let (font_reg, font_bold, font_cond) = ui_prepare_fonts()
+            fonts.add(DFACE_REG, font_reg, 0u8)
+            fonts.add(DFACE_BOLD, font_bold, 0u8)
+            fonts.add(DFACE_COND, font_cond, 0u8)
+            let cjk_path = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
+            let cjk_ok: bool = try {
+                std.sys.Fs.stat(cjk_path)?
+                true
+            } catch {
+                _ => false
+            }
+            if cjk_ok {
+                fonts.add(DFACE_CJK, cjk_path, 0u8)
+                fonts.add(DFACE_CJK_BOLD, cjk_path, 0u8)
+            }
+            r.set_fonts(move fonts)
+            let st = match preset {
+                .Some(s) => s,
+                .None => init_state(initial_path),
+            }
             flush_outbox(mut st, job_ch)
             let opened = false
             let clean = true

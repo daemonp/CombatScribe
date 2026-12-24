@@ -20,24 +20,37 @@ priv fn detail_category_color(cat: ConsumableCategory) -> ui.Color {
 
 priv fn detail_ink_color(ink: DetailInk) -> ui.Color {
     match ink {
-        .White => color_white(1.0),
-        .Secondary => color_text_secondary(),
-        .Muted => color_text_muted(),
+        .White => d_primary(),
+        .Secondary => d_secondary(),
+        .Muted => d_quiet(),
+        .Class(_) => d_body(),
+        .ClassPet(_) => d_secondary(),
+        .Source => d_body(),
+        .Crimson => d_body(),
+        .Crit => d_primary(),
+        .Crush => d_body(),
+        .Death => d_red(),
+        .Dispel => d_body(),
+        .Interrupt => d_body(),
+        .BarValue => d_primary(),
+        .BuffMuted => d_quiet(),
+        .Category(_) => d_body(),
+    }
+}
+
+priv fn detail_bar_color(ink: DetailInk) -> ui.Color {
+    match ink {
         .Class(c) => class_color(c),
-        .ClassPet(c) => {
-            let cc = class_color(c)
-            ui.Color { r: cc.r * 0.2176, g: cc.g * 0.2176, b: cc.b * 0.2176, a: 1.0 }
-        }
-        .Source => ui.Color.srgb(200u8, 160u8, 100u8, 1.0),
-        .Crimson => ui.Color.srgb(200u8, 100u8, 100u8, 1.0),
-        .Crit => ui.Color.srgb(230u8, 180u8, 70u8, 1.0),
-        .Crush => ui.Color.srgb(220u8, 90u8, 90u8, 1.0),
-        .Death => ui.Color.srgb(230u8, 77u8, 77u8, 1.0),
-        .Dispel => ui.Color.srgb(64u8, 224u8, 208u8, 1.0),
-        .Interrupt => ui.Color.srgb(255u8, 153u8, 51u8, 1.0),
-        .BarValue => ui.Color.srgb(220u8, 225u8, 230u8, 1.0),
-        .BuffMuted => ui.Color.srgb(102u8, 102u8, 102u8, 1.0),
+        .ClassPet(c) => class_color(c),
         .Category(c) => detail_category_color(c),
+        .Death => d_red(),
+        .Dispel => ui.Color.srgb(79u8, 190u8, 178u8, 1.0),
+        .Interrupt => ui.Color.srgb(190u8, 140u8, 70u8, 1.0),
+        .Source => ui.Color.srgb(180u8, 150u8, 100u8, 1.0),
+        .Crimson => ui.Color.srgb(180u8, 110u8, 110u8, 1.0),
+        .Crush => ui.Color.srgb(170u8, 120u8, 130u8, 1.0),
+        .Crit => d_accent(),
+        _ => d_accent(),
     }
 }
 
@@ -161,6 +174,25 @@ priv fn rows_total_height(rows: Vec<DetailUiRow>) -> f32 {
     sum
 }
 
+priv fn detail_long_text(text: str, size: f32) -> bool {
+    if size < 11.5 {
+        return false
+    }
+    if text.len() <= 80u64 {
+        return false
+    }
+    std.text.find_sub_in(text, 0, text.len(), " | ") is .Some(_)
+}
+
+priv fn opener_row_height(chips: Vec<OpenerChip>) -> f32 {
+    let count = chips.len()
+    if count <= 4u64 {
+        return 40.0
+    }
+    let lines = (count + 3u64) / 4u64
+    lines.to_f32() * 34.0 + (lines - 1u64).to_f32() * 4.0 + 2.0
+}
+
 priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable>, blocks: Vec<DetailBlock>, gap: f32, pad_left: f32) {
     let i: u64 = 0
     while i < blocks.len() {
@@ -170,8 +202,9 @@ priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable
         let block = blocks[i]
         match block {
             .Text { text, size, ink } => {
+                let h = if detail_long_text(text, size) { 38.0 } else { text_row_height(size) }
                 rows.push(DetailUiRow {
-                    height: text_row_height(size),
+                    height: h,
                     pad_left: pad_left,
                     kind: DetailUiRowKind.Text { text: text.clone(), size: size, ink: ink.clone() },
                 })
@@ -203,7 +236,8 @@ priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable
                 rows.push(DetailUiRow { height: 28.0, pad_left: pad_left, kind: DetailUiRowKind.Bar(bar.clone()) })
             }
             .Opener { chips } => {
-                rows.push(DetailUiRow { height: 40.0, pad_left: pad_left, kind: DetailUiRowKind.Opener { chips: chips.clone() } })
+                let h = opener_row_height(chips)
+                rows.push(DetailUiRow { height: h, pad_left: pad_left, kind: DetailUiRowKind.Opener { chips: chips.clone() } })
             }
             .LabelCount { label, count, size, ink } => {
                 let h = if count.is_empty() { 56.0 } else { 26.0 }
@@ -391,62 +425,57 @@ priv fn detail_class_icon_id(icons: ClassIcons, class: str) -> Option<ui.ImageId
 priv fn draw_detail_class_icon(mut v: ui.View<AppMsg>, key: str, class: str, size: f32, icons: ClassIcons) {
     match detail_class_icon_id(icons, class) {
         .Some(id) => {
-            v.image_styled(key, ui.Size { w: size, h: size }, id, v.style(ui.Style { radius: 4.0 }))
+            let st = v.style(ui.Style { radius: 2.0 })
+            v.image_styled(key, ui.Size { w: size, h: size }, id, st)
         }
         .None => {
             let c = class_color(class)
-            let st = v.style(ui.Style { bg: .Some(c.with_alpha(0.9)), radius: 4.0 })
+            let st = v.style(ui.Style { bg: .Some(c), radius: 2.0 })
             v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st })
         }
     }
 }
 
 priv fn draw_player_info(mut v: ui.View<AppMsg>, info: PlayerInfo, icons: ClassIcons) {
-    let class_c = class_color(info.class)
     v.row("detail-player-info", ui.Box {
         w: .Fill,
-        h: .Hug,
-        gap: 12.0,
+        h: .Fixed { pt: 22.0 },
+        gap: 10.0,
         align: .Center,
     }) { mut v =>
         draw_detail_class_icon(mut v, "detail-class-icon", info.class, 18.0, icons)
-        txt(mut v, "detail-player-name", info.name, 13.0, class_c, ui.FACE_REGULAR)
+        d_text(mut v, "detail-player-name", info.name, 13.0, d_primary(), DFACE_REG)
         match info.spec {
-            .Some(s) => txt(mut v, "detail-spec", s, 12.0, color_text_secondary(), ui.FACE_REGULAR),
+            .Some(s) => d_text(mut v, "detail-spec", s, 11.0, d_secondary(), DFACE_REG),
             .None => {}
         }
         match info.race {
-            .Some(r) => txt(mut v, "detail-race", r, 12.0, color_text_secondary(), ui.FACE_REGULAR),
+            .Some(r) => d_text(mut v, "detail-race", r, 11.0, d_secondary(), DFACE_REG),
             .None => {}
         }
         match info.guild {
             .Some(g) => {
                 let text = "<${g}>"
-                txt(mut v, "detail-guild", text, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+                d_text(mut v, "detail-guild", text, 11.0, d_secondary(), DFACE_REG)
             }
             .None => {}
         }
         match info.item_level {
             .Some(ilvl) => {
                 let text = "ilvl ${ilvl}"
-                txt(mut v, "detail-ilvl", text, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+                d_text(mut v, "detail-ilvl", text, 11.0, d_secondary(), DFACE_REG)
             }
             .None => {}
         }
         match info.gear_text {
-            .Some(t) => txt(mut v, "detail-gear", t, 11.0, color_text_muted(), ui.FACE_REGULAR),
+            .Some(t) => d_text(mut v, "detail-gear", t, 10.5, d_quiet(), DFACE_REG),
             .None => {}
         }
     }
 }
 
-priv fn draw_detail_close_button(mut v: ui.View<AppMsg>) {
-    primary_button(mut v, "detail-close", "X", 14.0, AppMsg.Viewer(.CloseDetail))
-}
-
 priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, height: f32, inner_w: f32, pad_left: f32) {
-    let bar_color = detail_ink_color(bar.bar_ink)
-    let seg_color = bar_segment_color(bar_color, 0.45)
+    let bar_color = detail_bar_color(bar.bar_ink)
     let pct = if bar.bar_pct < 1.0 {
         1.0
     } else if bar.bar_pct > 100.0 {
@@ -456,16 +485,16 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
     }
     let frac = (pct / 100.0).to_f32()
     let bar_w = if inner_w > 49.0 { inner_w - 49.0 } else { 1.0 }
-    let fill_w = if bar_w * frac > 0.0 { bar_w * frac } else { 1.0 }
+    let fill_w = if bar_w * frac > 0.0 { bar_w * frac } else { 0.0 }
     let label_color = detail_ink_color(bar.label_ink)
     let value_color = detail_ink_color(bar.value_ink)
     let pct_color = detail_ink_color(bar.pct_ink)
-    let seg_st = v.style(ui.Style {
-        bg: .Some(seg_color),
-        radius: 2.0,
+    let fill_st = v.style(ui.Style {
+        bg: .Some(bar_color),
+        corners: .Sharp,
     })
     let pct_st = v.style(ui.Style {
-        font: ui.Font.aligned(bar.pct_size, ui.FACE_REGULAR, .Right),
+        font: ui_font_aligned(bar.pct_size, DFACE_REG, .Right, bar.pct_label),
         color: .Some(pct_color),
     })
     v.row(key, ui.Box {
@@ -479,15 +508,27 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
             w: .Fill,
             h: .Fill,
         }) { mut v =>
-            v.row("bar-segments", ui.Box {
+            let track_st = v.style(ui.Style {
+                bg: .Some(d_track()),
+                corners: .Sharp,
+            })
+            v.rect("bar-track", ui.Box {
                 w: .Fill,
                 h: .Fill,
-            }) { mut v =>
-                v.rect("bar-main", ui.Box {
-                    w: .Fixed { pt: fill_w },
+                style: track_st,
+            })
+            if fill_w > 0.0 {
+                v.col("bar-fill-wrap", ui.Box {
+                    w: .Fill,
                     h: .Fill,
-                    style: seg_st,
-                })
+                    justify: .Start,
+                }) { mut v =>
+                    v.rect("bar-main", ui.Box {
+                        w: .Fixed { pt: fill_w },
+                        h: .Fill,
+                        style: fill_st,
+                    })
+                }
             }
             v.row("bar-content", ui.Box {
                 w: .Fill,
@@ -496,9 +537,9 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
                 align: .Center,
                 pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
             }) { mut v =>
-                bar_text(mut v, "bar-label", bar.label, bar.label_size, label_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                bar_text(mut v, "bar-label", bar.label, bar.label_size, label_color, DFACE_REG, .Left, .Hug, .Hug)
                 v.spacer("bar-spacer", .Fill, .Hug)
-                bar_text(mut v, "bar-value", bar.value, bar.value_size, value_color, ui.FACE_REGULAR, .Left, .Hug, .Hug)
+                bar_text(mut v, "bar-value", bar.value, bar.value_size, value_color, DFACE_REG, .Left, .Hug, .Hug)
             }
         }
         v.text_box("bar-pct", bar.pct_label, .Fixed { pt: 45.0 }, .Hug, pct_st)
@@ -507,34 +548,49 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
 
 priv fn draw_opener_row(mut v: ui.View<AppMsg>, key: str, chips: Vec<OpenerChip>, height: f32, pad_left: f32, clip_st: ui.StyleId) {
     let chip_st = v.style(ui.Style {
-        bg: .Some(color_white(0.05)),
-        radius: 3.0,
-        pad: ui.Insets.all(4.0),
+        bg: .Some(d_bg()),
+        border_w: 1.0,
+        border: .Some(d_border()),
+        radius: 2.0,
+        pad: ui.Insets.all(3.0),
     })
-    v.row(key, ui.Box {
+    v.col(key, ui.Box {
         w: .Fill,
         h: .Fixed { pt: height },
         gap: 4.0,
-        align: .Center,
+        justify: .Center,
         pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
         style: clip_st,
     }) { mut v =>
-        let i: u64 = 0
-        while i < chips.len() {
-            if i > 0u64 {
-                txt(mut v, "arrow-${i}", "->", 11.0, color_text_muted(), ui.FACE_REGULAR)
-            }
-            let chip = chips[i]
-            v.col("chip-${i}", ui.Box {
-                w: .Hug,
+        let line_start: u64 = 0
+        while line_start < chips.len() {
+            let line_end_raw = line_start + 4u64
+            let line_end = if line_end_raw > chips.len() { chips.len() } else { line_end_raw }
+            v.row("chip-line-${line_start}", ui.Box {
+                w: .Fill,
                 h: .Hug,
-                gap: 2.0,
-                style: chip_st,
+                gap: 5.0,
+                align: .Center,
             }) { mut v =>
-                txt(mut v, "chip-title", chip.title, 11.0, color_white(1.0), ui.FACE_REGULAR)
-                txt(mut v, "chip-sub", chip.sub, 10.0, color_text_secondary(), ui.FACE_REGULAR)
+                let j = line_start
+                while j < line_end {
+                    if j > line_start {
+                        d_text(mut v, "arrow-${j}", "->", 10.5, d_quiet(), DFACE_REG)
+                    }
+                    let chip = chips[j]
+                    v.col("chip-${j}", ui.Box {
+                        w: .Hug,
+                        h: .Hug,
+                        gap: 1.0,
+                        style: chip_st,
+                    }) { mut v =>
+                        d_text(mut v, "chip-title", chip.title, 10.0, d_body(), DFACE_REG)
+                        d_text(mut v, "chip-sub", chip.sub, 9.0, d_secondary(), DFACE_REG)
+                    }
+                    j += 1
+                }
             }
-            i += 1
+            line_start += 4u64
         }
     }
 }
@@ -549,7 +605,7 @@ priv fn draw_label_count_row(mut v: ui.View<AppMsg>, key: str, label: str, count
             align: .Center,
             style: clip_st,
         }) { mut v =>
-            txt(mut v, "empty-text", label, size, color, ui.FACE_REGULAR)
+            d_text(mut v, "empty-text", label, size, color, DFACE_REG)
         }
         return
     }
@@ -564,8 +620,18 @@ priv fn draw_label_count_row(mut v: ui.View<AppMsg>, key: str, label: str, count
         pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
         style: clip_st,
     }) { mut v =>
-        txt_box(mut v, "label", label, .Fixed { pt: lw }, .Hug, size, color, ui.FACE_REGULAR)
-        txt_box(mut v, "count", count, .Fixed { pt: cw }, .Hug, size, color_white(1.0), ui.FACE_REGULAR)
+        let l_st = v.style(ui.Style {
+            font: ui_font_sized(size, DFACE_REG, label),
+            color: .Some(color),
+            text_trim: .Cap,
+        })
+        v.text_box("label", label, .Fixed { pt: lw }, .Hug, l_st)
+        let c_st = v.style(ui.Style {
+            font: ui_font_sized(size, DFACE_REG, count),
+            color: .Some(d_primary()),
+            text_trim: .Cap,
+        })
+        v.text_box("count", count, .Fixed { pt: cw }, .Hug, c_st)
     }
 }
 
@@ -580,8 +646,13 @@ priv fn draw_header_row(mut v: ui.View<AppMsg>, key: str, left: str, left_size: 
         pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
         style: clip_st,
     }) { mut v =>
-        txt_box(mut v, "left", left, .Fill, .Hug, left_size, left_c, ui.FACE_REGULAR)
-        txt_box(mut v, "right", right, .Hug, .Hug, 12.0, right_c, ui.FACE_REGULAR)
+        let l_st = v.style(ui.Style {
+            font: ui_font_sized(left_size, DFACE_REG, left),
+            color: .Some(left_c),
+            text_trim: .Cap,
+        })
+        v.text_box("left", left, .Fill, .Hug, l_st)
+        d_text(mut v, "right", right, 11.0, right_c, DFACE_REG)
     }
 }
 
@@ -595,23 +666,68 @@ priv fn table_share_total(columns: Vec<DetailColumn>) -> f32 {
     s
 }
 
-priv fn table_cell_width(share: f32, total_share: f32, usable: f32, count: u64) -> f32 {
-    if count == 0u64 {
-        return 1.0
+priv fn detail_text_width(text: str, size: f32) -> f32 {
+    text.len().to_f32() * size * 0.68 + 2.0
+}
+
+priv fn table_column_widths(table: DetailUiTable, usable: f32) -> Vec<f32> {
+    let n = table.columns.len()
+    let widths: Vec<f32> = []
+    if n == 0u64 {
+        return widths
     }
-    let raw = if total_share > 0.0 {
-        usable * (share / total_share)
+    let mins: Vec<f32> = []
+    let i: u64 = 0
+    while i < n {
+        let col = table.columns[i]
+        let mut_w = detail_text_width(col.label, table.header_size)
+        let r: u64 = 0
+        while r < table.rows.len() {
+            let cells = table.rows[r].cells
+            if i < cells.len() {
+                let cw = detail_text_width(cells[i].text, cells[i].size)
+                if cw > mut_w {
+                    mut_w = cw
+                }
+            }
+            r += 1u64
+        }
+        mins.push(mut_w)
+        i += 1u64
+    }
+    let min_sum: f32 = 0.0
+    i = 0u64
+    while i < n {
+        min_sum += mins[i]
+        i += 1u64
+    }
+    let total_share = table_share_total(table.columns)
+    if min_sum <= usable {
+        let extra = usable - min_sum
+        i = 0u64
+        while i < n {
+            let share = if total_share > 0.0 { table.columns[i].share / total_share } else { 1.0 / n.to_f32() }
+            let v = mins[i] + extra * share
+            widths.push(if v > 1.0 { v } else { 1.0 })
+            i += 1u64
+        }
     } else {
-        usable / count.to_f32()
+        let scale = if min_sum > 0.0 { usable / min_sum } else { 1.0 }
+        i = 0u64
+        while i < n {
+            let v = mins[i] * scale
+            widths.push(if v > 1.0 { v } else { 1.0 })
+            i += 1u64
+        }
     }
-    if raw > 1.0 { raw } else { 1.0 }
+    widths
 }
 
 priv fn draw_table_header_row(mut v: ui.View<AppMsg>, key: str, table: DetailUiTable, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
     let n = table.columns.len()
-    let total_share = table_share_total(table.columns)
     let gaps = if n > 1u64 { (n - 1u64).to_f32() * 4.0 } else { 0.0 }
     let usable = if inner_w > gaps + 4.0 { inner_w - gaps - 4.0 } else { 1.0 }
+    let widths = table_column_widths(table, usable)
     let header_color = detail_ink_color(table.header_ink)
     v.row(key, ui.Box {
         w: .Fill,
@@ -623,8 +739,14 @@ priv fn draw_table_header_row(mut v: ui.View<AppMsg>, key: str, table: DetailUiT
     }) { mut v =>
         let i: u64 = 0
         while i < n {
-            let cw = table_cell_width(table.columns[i].share, total_share, usable, n)
-            txt_box(mut v, "c-${i}", table.columns[i].label, .Fixed { pt: cw }, .Hug, table.header_size, header_color, ui.FACE_MEDIUM)
+            let cw = if i < widths.len() { widths[i] } else { 1.0 }
+            let label = table.columns[i].label
+            let st = v.style(ui.Style {
+                font: ui_font_sized(table.header_size, DFACE_BOLD, label),
+                color: .Some(header_color),
+                text_trim: .Cap,
+            })
+            v.text_box("c-${i}", label, .Fixed { pt: cw }, .Hug, st)
             i += 1
         }
     }
@@ -635,9 +757,9 @@ priv fn draw_table_row(mut v: ui.View<AppMsg>, key: str, table: DetailUiTable, r
         return
     }
     let n = table.columns.len()
-    let total_share = table_share_total(table.columns)
     let gaps = if n > 1u64 { (n - 1u64).to_f32() * 4.0 } else { 0.0 }
     let usable = if inner_w > gaps + 4.0 { inner_w - gaps - 4.0 } else { 1.0 }
+    let widths = table_column_widths(table, usable)
     let cells = table.rows[ri].cells
     v.row(key, ui.Box {
         w: .Fill,
@@ -649,10 +771,16 @@ priv fn draw_table_row(mut v: ui.View<AppMsg>, key: str, table: DetailUiTable, r
     }) { mut v =>
         let i: u64 = 0
         while i < n {
-            let cw = table_cell_width(table.columns[i].share, total_share, usable, n)
+            let cw = if i < widths.len() { widths[i] } else { 1.0 }
             if i < cells.len() {
                 let cell = cells[i]
-                txt_box(mut v, "c-${i}", cell.text, .Fixed { pt: cw }, .Hug, cell.size, detail_ink_color(cell.ink), ui.FACE_REGULAR)
+                let ink = detail_ink_color(cell.ink)
+                let st = v.style(ui.Style {
+                    font: ui_font_sized(cell.size, DFACE_REG, cell.text),
+                    color: .Some(ink),
+                    text_trim: .Cap,
+                })
+                v.text_box("c-${i}", cell.text, .Fixed { pt: cw }, .Hug, st)
             } else {
                 v.spacer("c-${i}", .Fixed { pt: cw }, .Hug)
             }
@@ -698,7 +826,7 @@ priv fn draw_category_header_row(mut v: ui.View<AppMsg>, key: str, category: Con
     let cat_color = detail_category_color(category)
     let dot_st = v.style(ui.Style {
         bg: .Some(cat_color),
-        radius: 4.0,
+        corners: .Sharp,
     })
     v.row(key, ui.Box {
         w: .Fill,
@@ -709,17 +837,17 @@ priv fn draw_category_header_row(mut v: ui.View<AppMsg>, key: str, category: Con
         style: clip_st,
     }) { mut v =>
         v.rect("dot", ui.Box {
-            w: .Fixed { pt: 8.0 },
-            h: .Fixed { pt: 8.0 },
+            w: .Fixed { pt: 6.0 },
+            h: .Fixed { pt: 6.0 },
             style: dot_st,
         })
-        txt(mut v, "cat-label", label, 13.0, cat_color, ui.FACE_REGULAR)
-        txt(mut v, "cat-count", count, 11.0, color_text_muted(), ui.FACE_REGULAR)
+        d_text(mut v, "cat-label", label, 12.0, d_body(), DFACE_REG)
+        d_text(mut v, "cat-count", count, 10.5, d_secondary(), DFACE_REG)
     }
 }
 
 priv fn draw_consumable_item_row(mut v: ui.View<AppMsg>, key: str, category: ConsumableCategory, name: str, count: str, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
-    let cat_color = detail_category_color(category)
+    let _ = category
     let usable = if inner_w > 4.0 { inner_w - 4.0 } else { 1.0 }
     let lw = usable * 0.75
     let cw = usable * 0.25
@@ -731,8 +859,77 @@ priv fn draw_consumable_item_row(mut v: ui.View<AppMsg>, key: str, category: Con
         pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
         style: clip_st,
     }) { mut v =>
-        txt_box(mut v, "item-name", name, .Fixed { pt: lw }, .Hug, 12.0, cat_color, ui.FACE_REGULAR)
-        txt_box(mut v, "item-count", count, .Fixed { pt: cw }, .Hug, 12.0, color_white(1.0), ui.FACE_REGULAR)
+        let n_st = v.style(ui.Style {
+            font: ui_font_sized(11.5, DFACE_REG, name),
+            color: .Some(d_body()),
+            text_trim: .Cap,
+        })
+        v.text_box("item-name", name, .Fixed { pt: lw }, .Hug, n_st)
+        d_text(mut v, "item-count", count, 11.5, d_primary(), DFACE_REG)
+    }
+}
+
+priv fn split_detail_text_two(text: str) -> (str, str) {
+    let parts = text.split(" | ")
+    let n = parts.len()
+    if n < 2u64 {
+        return (text.clone(), "")
+    }
+    let total = text.len()
+    let boundary = total / 2u64
+    let pos: u64 = 0u64
+    let split: u64 = 1u64
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if i > 0u64 {
+            pos += 3u64
+        }
+        pos += parts[i].len()
+        if pos >= boundary {
+            split = i + 1u64
+            break
+        }
+        i += 1u64
+    }
+    if split >= n {
+        split = n - 1u64
+    }
+    let line1 = ""
+    let line2 = ""
+    let j: u64 = 0u64
+    while j < n {
+        let p = parts[j]
+        if j < split {
+            if j > 0u64 {
+                line1.push(" | ")
+            }
+            line1.push(p)
+        } else {
+            if j > split {
+                line2.push(" | ")
+            }
+            line2.push(p)
+        }
+        j += 1u64
+    }
+    (line1, line2)
+}
+
+priv fn draw_wrapped_detail_text(mut v: ui.View<AppMsg>, key: str, text: str, size: f32, ink_c: ui.Color, height: f32, pad_left: f32, clip_st: ui.StyleId) {
+    let pair = split_detail_text_two(text)
+    let line1 = pair.0
+    let line2 = pair.1
+    let fs = if size > 10.5 { 10.5 } else { size }
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: height },
+        gap: 0.0,
+        justify: .Center,
+        pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+        style: clip_st,
+    }) { mut v =>
+        d_text(mut v, "l1", line1, fs, ink_c, DFACE_REG)
+        d_text(mut v, "l2", line2, fs, ink_c, DFACE_REG)
     }
 }
 
@@ -744,14 +941,23 @@ priv fn draw_detail_row(mut v: ui.View<AppMsg>, key: str, item: DetailUiRow, tab
             v.spacer(key, .Fill, .Fixed { pt: item.height })
         }
         .Text { text, size, ink } => {
-            v.row(key, ui.Box {
-                w: .Fill,
-                h: .Fixed { pt: item.height },
-                align: .Center,
-                pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
-                style: clip_st,
-            }) { mut v =>
-                txt_box(mut v, "text", text, .Fill, .Hug, size, detail_ink_color(ink), ui.FACE_REGULAR)
+            let ink_c = detail_ink_color(ink)
+            if detail_long_text(text, size) {
+                draw_wrapped_detail_text(mut v, key, text, size, ink_c, item.height, pad_left, clip_st)
+            } else {
+                v.row(key, ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: item.height },
+                    align: .Center,
+                    pad: ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 },
+                    style: clip_st,
+                }) { mut v =>
+                    let st = v.style(ui.Style {
+                        font: ui_font_sized(size, DFACE_REG, text),
+                        color: .Some(ink_c),
+                    })
+                    v.text_box("text", text, .Fill, .Hug, st)
+                }
             }
         }
         .Divider => {
@@ -798,53 +1004,53 @@ priv fn draw_detail_row(mut v: ui.View<AppMsg>, key: str, item: DetailUiRow, tab
     }
 }
 
-pub fn draw_detail_overlay(mut v: ui.View<AppMsg>, state: DetailState, icons: ClassIcons) {
+pub fn draw_detail_panel(mut v: ui.View<AppMsg>, state: DetailState, icons: ClassIcons, avail_w: f32, avail_h: f32) {
     let model = match state.model {
         .Some(d) => d,
         .None => return,
     }
-    let vp = v.vp()
-    let avail_w = if vp.w > 68.0 { vp.w - 68.0 } else { 100.0 }
-    let panel_st = v.style(ui.Style {
-        bg: .Some(color_surface()),
-        border_w: 1.0,
-        border: .Some(color_surface_border()),
-        radius: 8.0,
-        pad: ui.Insets.all(14.0),
-    })
     let clip_st = v.style(ui.Style { clip_children: true })
     v.col("detail-panel", ui.Box {
         w: .Fill,
         h: .Fill,
         min_h: 0.0,
-        gap: 10.0,
-        style: panel_st,
+        gap: 0.0,
     }) { mut v =>
         v.row("detail-header", ui.Box {
             w: .Fill,
-            h: .Hug,
-            gap: 8.0,
+            h: .Fixed { pt: 28.0 },
             align: .Center,
+            gap: 12.0,
         }) { mut v =>
-            txt_box(mut v, "detail-title", model.title, .Fill, .Hug, 18.0, color_white(1.0), ui.FACE_REGULAR)
-            draw_detail_close_button(mut v)
+            d_text(mut v, "detail-title", model.title, 20.0, d_primary(), DFACE_COND)
+            v.spacer("detail-head-sp", .Fill, .Hug)
+            d_link(mut v, "detail-close", "CLOSE", AppMsg.Viewer(.CloseDetail))
         }
         match model.player_info {
             .Some(info) => draw_player_info(mut v, info, icons),
             .None => {}
         }
+        v.spacer("detail-header-gap", .Fill, .Fixed { pt: 6.0 })
         divider(mut v, "detail-divider")
-        let range_h = if vp.h > state.view_h { vp.h } else { state.view_h }
+        v.spacer("detail-rule-gap", .Fill, .Fixed { pt: 4.0 })
+        let range_h = if avail_h > state.view_h { avail_h } else { state.view_h }
         let list_at = detail_list_at(model, state.scroll_y, state.view_h, range_h)
-        v.list("detail-rows", ui.Box {
+        v.col("detail-rows-wrap", ui.Box {
             w: .Fill,
             h: .Fill,
             min_h: 0.0,
-        }, list_at) { mut v =>
-            let i = list_at.first
-            while i < list_at.end {
-                draw_detail_row(mut v, "${i}", model.rows[i], model.tables, avail_w, clip_st)
-                i += 1
+            style: clip_st,
+        }) { mut v =>
+            v.list("detail-rows", ui.Box {
+                w: .Fill,
+                h: .Fill,
+                min_h: 0.0,
+            }, list_at) { mut v =>
+                let i = list_at.first
+                while i < list_at.end {
+                    draw_detail_row(mut v, "${i}", model.rows[i], model.tables, avail_w, clip_st)
+                    i += 1
+                }
             }
         }
         v.on_input(|move e| match e.kind {
@@ -853,7 +1059,6 @@ pub fn draw_detail_overlay(mut v: ui.View<AppMsg>, state: DetailState, icons: Cl
         })
     }
 }
-
 
 priv fn select_clamp_pt(v: f32, lo: f32, hi: f32) -> f32 {
     if hi < lo {

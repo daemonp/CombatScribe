@@ -282,8 +282,8 @@ pub fn export_update(mut st: AppState, move msg: ExportMsg) {
 
 priv fn export_wrap_label(mut v: ui.View<AppMsg>, key: str, text: str, size: f32, color: ui.Color) {
     let st = v.style(ui.Style {
-        font: ui.Font.sized(size, ui.FACE_REGULAR),
-        color: .Some(color),
+        font: ui_font_sized(size, DFACE_REG, text),
+        color: .Some(d_readable(color)),
     })
     v.text_box(key, text, .Fill, .Hug, st)
 }
@@ -295,39 +295,34 @@ priv fn export_checkbox(
     checked: bool,
     move msg: AppMsg,
 ) {
-    let accent = color_accent()
     let box_st = v.style(ui.Style {
-        bg: .Some(if checked {
-            accent.with_alpha(0.3)
-        } else {
-            ui.Color.clear()
-        }),
+        bg: .Some(if checked { d_accent() } else { ui.Color.clear() }),
         border_w: 1.0,
-        border: .Some(if checked {
-            accent
-        } else {
-            color_surface_border()
-        }),
-        radius: 3.0,
+        border: .Some(if checked { d_accent() } else { d_border() }),
+        corners: .Sharp,
+    })
+    let mark_st = v.style(ui.Style {
+        font: ui_font_aligned(9.5, DFACE_BOLD, .Center, "x"),
+        color: .Some(d_primary()),
     })
     v.row(key, ui.Box {
         w: .Fill,
         h: .Hug,
         gap: 8.0,
-        align: .Center,
+        align: .Start,
     }) { mut v =>
-        v.row("check-box", ui.Box {
-            w: .Fixed { pt: 16.0 },
-            h: .Fixed { pt: 16.0 },
+        v.col("check-box", ui.Box {
+            w: .Fixed { pt: 14.0 },
+            h: .Fixed { pt: 14.0 },
             align: .Center,
             justify: .Center,
             style: box_st,
         }) { mut v =>
             if checked {
-                txt(mut v, "check-mark", "x", 10.0, color_white(1.0), ui.FACE_REGULAR)
+                v.text_box("check-mark", "x", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 }, mark_st)
             }
         }
-        export_wrap_label(mut v, "check-label", label, 12.0, color_white(1.0))
+        export_wrap_label(mut v, "check-label", label, 11.5, d_body())
     }
     v.on_input(|move e| match e.kind {
         .Down { button: .Left, .. } => .Send(msg.clone()),
@@ -337,28 +332,30 @@ priv fn export_checkbox(
 
 priv fn export_primary_style(mut v: ui.View<AppMsg>, opacity: f32) -> ui.StyleId {
     v.style(ui.Style {
-        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
-        color: .Some(color_white(1.0)),
-        bg: .Some(ui.Color.srgb(64u8, 102u8, 217u8, 1.0)),
-        hover_bg: .Some(ui.Color.srgb(77u8, 115u8, 230u8, 1.0)),
-        pressed_bg: .Some(ui.Color.srgb(52u8, 88u8, 196u8, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.srgb(89u8, 128u8, 255u8, 0.3)),
-        radius: 6.0,
-        pad: ui.Insets.xy(24.0, 8.0),
+        font: ui.Font.aligned(11.5, DFACE_REG, .Center),
+        color: .Some(d_primary()),
+        bg: .Some(d_accent()),
+        hover_bg: .Some(ui.Color.srgb(126u8, 160u8, 255u8, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(71u8, 107u8, 230u8, 1.0)),
+        border_w: 0.0,
+        radius: 2.0,
+        pad: ui.Insets.xy(18.0, 8.0),
         opacity: opacity,
     })
 }
 
 priv fn export_secondary_style(mut v: ui.View<AppMsg>) -> ui.StyleId {
     v.style(ui.Style {
-        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
-        color: .Some(color_white(1.0)),
-        bg: .Some(color_white(0.08)),
-        hover_bg: .Some(color_white(0.14)),
-        pressed_bg: .Some(color_white(0.05)),
-        radius: 6.0,
-        pad: ui.Insets.xy(24.0, 8.0),
+        font: ui.Font.aligned(11.5, DFACE_REG, .Center),
+        color: .Some(d_body()),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.srgb(48u8, 52u8, 60u8, 1.0)),
+        pressed_bg: .Some(d_track()),
+        hover_color: .Some(d_primary()),
+        border_w: 1.0,
+        border: .Some(d_border()),
+        radius: 2.0,
+        pad: ui.Insets.xy(18.0, 8.0),
     })
 }
 
@@ -372,16 +369,7 @@ priv fn export_action_row(mut v: ui.View<AppMsg>, primary: str, busy: bool) {
         let cancel_st = export_secondary_style(mut v)
         v.button_box("export-cancel", "Cancel", .Fill, .Hug, cancel_st, AppMsg.Export(.CloseModal))
         if busy {
-            let busy_st = v.style(ui.Style {
-                font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
-                color: .Some(color_white(1.0)),
-                bg: .Some(ui.Color.srgb(64u8, 102u8, 217u8, 1.0)),
-                border_w: 1.0,
-                border: .Some(ui.Color.srgb(89u8, 128u8, 255u8, 0.3)),
-                radius: 6.0,
-                pad: ui.Insets.xy(24.0, 8.0),
-                opacity: 0.6,
-            })
+            let busy_st = export_primary_style(mut v, 0.55)
             v.row("export-busy", ui.Box {
                 w: .Fill,
                 h: .Hug,
@@ -389,7 +377,7 @@ priv fn export_action_row(mut v: ui.View<AppMsg>, primary: str, busy: bool) {
                 justify: .Center,
                 style: busy_st,
             }) { mut v =>
-                txt(mut v, "export-busy-label", "Exporting\u{2026}", 14.0, color_white(1.0), ui.FACE_REGULAR)
+                txt(mut v, "export-busy-label", "Exporting...", 11.5, d_primary(), DFACE_REG)
             }
         } else {
             let action_st = export_primary_style(mut v, 1.0)
@@ -407,10 +395,10 @@ priv fn export_failed(mut v: ui.View<AppMsg>, err: str) {
     v.col("export-failed", ui.Box {
         w: .Fill,
         h: .Hug,
-        gap: 12.0,
+        gap: 10.0,
     }) { mut v =>
         let msg = "Export failed: ${err}"
-        txt(mut v, "export-failed-text", msg, 13.0, ui.Color.srgb(255u8, 77u8, 77u8, 1.0), ui.FACE_REGULAR)
+        export_wrap_label(mut v, "export-failed-text", msg, 11.5, d_red())
         export_action_row(mut v, "Retry", false)
     }
 }
@@ -426,7 +414,7 @@ priv fn draw_single_result(mut v: ui.View<AppMsg>, result: ExportSingleResult) {
             v.col("export-single-done", ui.Box {
                 w: .Fill,
                 h: .Hug,
-                gap: 12.0,
+                gap: 10.0,
             }) { mut v =>
                 v.col("export-single-details", ui.Box {
                     w: .Fill,
@@ -434,18 +422,18 @@ priv fn draw_single_result(mut v: ui.View<AppMsg>, result: ExportSingleResult) {
                     gap: 4.0,
                 }) { mut v =>
                     let lines_label = "Exported ${info_lines} lines"
-                    txt(mut v, "export-lines", lines_label, 13.0, ui.Color.srgb(77u8, 204u8, 128u8, 1.0), ui.FACE_REGULAR)
-                    txt(mut v, "export-path", info_path, 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                    export_wrap_label(mut v, "export-lines", lines_label, 12.0, d_primary())
+                    export_wrap_label(mut v, "export-path", info_path, 10.5, d_secondary())
                     if info_players.len() > 0u64 {
                         let joined = std.text.join(info_players, ", ")
                         let players_label = "Players: ${joined}"
-                        txt(mut v, "export-players", players_label, 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                        export_wrap_label(mut v, "export-players", players_label, 10.5, d_secondary())
                     }
                     if info_zipped {
-                        txt(mut v, "export-zipped", "ZIP archive created", 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                        export_wrap_label(mut v, "export-zipped", "ZIP archive created", 10.5, d_secondary())
                     }
                     if info_zeroed {
-                        txt(mut v, "export-zeroed", "Original log file cleared", 11.0, ui.Color.srgb(255u8, 153u8, 51u8, 1.0), ui.FACE_REGULAR)
+                        export_wrap_label(mut v, "export-zeroed", "Original log file cleared", 10.5, d_body())
                     }
                 }
                 export_done_button(mut v)
@@ -465,7 +453,7 @@ priv fn draw_batch_result(mut v: ui.View<AppMsg>, result: ExportBatchResult) {
             v.col("export-batch-done", ui.Box {
                 w: .Fill,
                 h: .Hug,
-                gap: 12.0,
+                gap: 10.0,
             }) { mut v =>
                 v.col("export-batch-details", ui.Box {
                     w: .Fill,
@@ -473,14 +461,14 @@ priv fn draw_batch_result(mut v: ui.View<AppMsg>, result: ExportBatchResult) {
                     gap: 4.0,
                 }) { mut v =>
                     let summary = "Exported ${exported} sessions (${total_lines} total lines)"
-                    txt(mut v, "export-batch-summary", summary, 13.0, ui.Color.srgb(77u8, 204u8, 128u8, 1.0), ui.FACE_REGULAR)
+                    export_wrap_label(mut v, "export-batch-summary", summary, 12.0, d_primary())
                     let i: u64 = 0
                     while i < files.len() {
-                        txt(mut v, "export-batch-file-${i}", files[i], 11.0, color_text_secondary(), ui.FACE_REGULAR)
+                        export_wrap_label(mut v, "export-batch-file-${i}", files[i], 10.5, d_secondary())
                         i += 1u64
                     }
                     if zeroed {
-                        txt(mut v, "export-batch-zeroed", "Original log file cleared", 11.0, ui.Color.srgb(255u8, 153u8, 51u8, 1.0), ui.FACE_REGULAR)
+                        export_wrap_label(mut v, "export-batch-zeroed", "Original log file cleared", 10.5, d_body())
                     }
                 }
                 export_done_button(mut v)
@@ -502,6 +490,7 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
     } else {
         "Export Session"
     }
+    let shown_title = d_upper(title)
     let session_label: str = if export_all {
         "${raid_count} raid sessions will be exported as individual zip files"
     } else {
@@ -520,16 +509,16 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
     let backdrop_st = v.style(ui.Style {
         overlay: true,
         blocks_input: true,
-        bg: .Some(color_black(0.6)),
+        bg: .Some(color_black(0.45)),
     })
     let card_st = v.style(ui.Style {
         overlay: true,
         blocks_input: true,
-        bg: .Some(ui.Color.srgb(31u8, 33u8, 38u8, 1.0)),
+        bg: .Some(d_surface()),
         border_w: 1.0,
-        border: .Some(color_surface_border()),
-        radius: 8.0,
-        pad: ui.Insets.all(24.0),
+        border: .Some(d_border()),
+        radius: 2.0,
+        pad: ui.Insets.all(20.0),
     })
     v.stack("export-modal", ui.Box {
         w: .Fill,
@@ -554,20 +543,20 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
             v.col("export-card", ui.Box {
                 w: .Fixed { pt: 420.0 },
                 h: .Hug,
-                gap: 12.0,
+                gap: 10.0,
                 style: card_st,
             }) { mut v =>
                 v.on_input(|move e| match e.kind {
                     .Down { .. } => .Take,
                     _ => .Pass,
                 })
-                txt(mut v, "export-title", title, 18.0, color_white(1.0), ui.FACE_BOLD)
-                txt(mut v, "export-session", session_label, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+                txt(mut v, "export-title", shown_title, 16.0, d_primary(), DFACE_COND)
+                export_wrap_label(mut v, "export-session", session_label, 10.5, d_secondary())
                 divider(mut v, "export-divider-1")
                 v.col("export-options", ui.Box {
                     w: .Fill,
                     h: .Hug,
-                    gap: 10.0,
+                    gap: 8.0,
                 }) { mut v =>
                     if raid_count > 1u64 {
                         let all_label = "Export all raid sessions (${raid_count} sessions)"
@@ -609,21 +598,19 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
                         h: .Hug,
                         gap: 2.0,
                     }) { mut v =>
-                        txt(
+                        export_wrap_label(
                             mut v,
                             "export-zero-warning-1",
                             "The original log file will be emptied after export.",
-                            12.0,
-                            ui.Color.srgb(255u8, 153u8, 51u8, 1.0),
-                            ui.FACE_REGULAR,
+                            11.0,
+                            d_body(),
                         )
-                        txt(
+                        export_wrap_label(
                             mut v,
                             "export-zero-warning-2",
                             "Only use this for the live WoWCombatLog.txt so WoW starts a fresh log.",
-                            11.0,
-                            color_text_muted(),
-                            ui.FACE_REGULAR,
+                            10.0,
+                            d_secondary(),
                         )
                     }
                 }

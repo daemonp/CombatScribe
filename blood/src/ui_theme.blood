@@ -13,11 +13,11 @@ pub fn color_surface() -> ui.Color {
 }
 
 pub fn color_surface_border() -> ui.Color {
-    ui.Color { r: 0.039682, g: 0.046964, b: 0.063724, a: 1.0 }
+    ui.Color.srgb(72u8, 80u8, 94u8, 1.0)
 }
 
 pub fn color_text_muted() -> ui.Color {
-    ui.Color { r: 0.132868, g: 0.154872, b: 0.187317, a: 1.0 }
+    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
 }
 
 pub fn color_text_secondary() -> ui.Color {
@@ -128,60 +128,60 @@ pub fn encounter_separator() -> str {
 }
 
 pub fn color_timeline_dps() -> ui.Color {
-    ui.Color { r: 0.890005407, g: 0.522521554, b: 0.033104767, a: 1.0 }
+    ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
 }
 
 pub fn color_timeline_dtps() -> ui.Color {
-    ui.Color { r: 0.787412289, g: 0.050876088, b: 0.050876088, a: 1.0 }
+    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
 }
 
 pub fn color_timeline_hps() -> ui.Color {
-    ui.Color { r: 0.050876088, g: 0.692071057, b: 0.10048151, a: 1.0 }
+    ui.Color.srgb(126u8, 160u8, 255u8, 1.0)
 }
 
 pub fn color_timeline_boss_heal() -> ui.Color {
-    ui.Color { r: 0.522521554, g: 0.073238956, b: 0.692071057, a: 1.0 }
+    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
 }
 
 pub fn color_timeline_death() -> ui.Color {
-    ui.Color { r: 1.0, g: 0.019606649, b: 0.019606649, a: 1.0 }
+    ui.Color.srgb(255u8, 90u8, 100u8, 1.0)
 }
 
 pub fn color_timeline_big_hit() -> ui.Color {
-    ui.Color { r: 1.0, g: 0.21404114, b: 0.019606649, a: 1.0 }
+    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
 }
 
 pub fn color_timeline_alive() -> ui.Color {
-    ui.Color { r: 0.132868322, g: 0.318546778, b: 0.787412289, a: 1.0 }
+    ui.Color.srgb(90u8, 130u8, 255u8, 1.0)
 }
 
 pub fn color_timeline_dispel() -> ui.Color {
-    ui.Color { r: 0.051277344, g: 0.744577729, b: 0.631302732, a: 1.0 }
+    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
 }
 
 pub fn color_timeline_resurrect() -> ui.Color {
-    ui.Color { r: 0.057949299, g: 1.0, b: 0.057949299, a: 1.0 }
+    ui.Color.srgb(230u8, 232u8, 236u8, 1.0)
 }
 
 pub fn color_timeline_interrupt() -> ui.Color {
-    ui.Color { r: 1.0, g: 0.318546778, b: 0.033104767, a: 1.0 }
+    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
 }
 
 pub fn color_aura_at(index: u64) -> ui.Color {
     match index % 6u64 {
-        0u64 => ui.Color { r: 0.462361369, g: 0.263273408, b: 1.0, a: 1.0 },
-        1u64 => ui.Color { r: 1.0, g: 0.263273408, b: 0.263273408, a: 1.0 },
-        2u64 => ui.Color { r: 0.263273408, g: 0.787412289, b: 1.0, a: 1.0 },
-        3u64 => ui.Color { r: 1.0, g: 0.638283215, b: 0.10048151, a: 1.0 },
-        4u64 => ui.Color { r: 0.263273408, g: 1.0, b: 0.380056336, a: 1.0 },
-        _ => ui.Color { r: 1.0, g: 0.263273408, b: 0.638283215, a: 1.0 },
+        0u64 => ui.Color.srgb(90u8, 130u8, 255u8, 1.0),
+        1u64 => ui.Color.srgb(126u8, 160u8, 255u8, 1.0),
+        2u64 => ui.Color.srgb(230u8, 232u8, 236u8, 1.0),
+        3u64 => ui.Color.srgb(153u8, 161u8, 171u8, 1.0),
+        4u64 => ui.Color.srgb(138u8, 146u8, 157u8, 1.0),
+        _ => ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
     }
 }
 
 pub fn color_aura_accent() -> ui.Color {
-    ui.Color.srgb(180u8, 140u8, 255u8, 1.0)
+    ui.Color.srgb(126u8, 160u8, 255u8, 1.0)
 }
 
 pub fn color_zoom_accent() -> ui.Color {
-    ui.Color.srgb(100u8, 180u8, 255u8, 1.0)
+    ui.Color.srgb(90u8, 130u8, 255u8, 1.0)
 }

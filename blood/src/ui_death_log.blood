@@ -143,64 +143,40 @@ priv fn death_log_row_click(player: str) -> ViewerMessage {
     ViewerMessage.ShowDetail { player: player.clone(), kind: .Deaths }
 }
 
+pub const DEATH_LOG_ROW_H: f32 = 32.0
+
 @derive(Copy)
 pub struct DeathLogCols {
     pub time: f32
-    pub encounter: f32
-    pub player: f32
+    pub player_w: f32
     pub killer: f32
-    pub ability: f32
     pub damage: f32
+    pub gap: f32
 }
 
-fn death_log_cols(vp_w: f32) -> DeathLogCols {
-    let content_w = if vp_w > 40.0 { vp_w - 40.0 } else { 0.0 }
-    let panel_inner = if content_w > 24.0 { content_w - 24.0 } else { 0.0 }
-    let usable = if panel_inner > 32.0 { panel_inner - 32.0 } else { 1.0 }
+fn death_log_cols(main_w: f32) -> DeathLogCols {
+    let wide = main_w >= 540.0
     DeathLogCols {
-        time: usable * 2.0 / 12.0,
-        encounter: usable * 3.0 / 12.0,
-        player: usable * 2.0 / 12.0,
-        killer: usable * 2.0 / 12.0,
-        ability: usable * 2.0 / 12.0,
-        damage: usable * 1.0 / 12.0,
+        time: if wide { 56.0 } else { 48.0 },
+        player_w: if wide { 140.0 } else { 112.0 },
+        killer: if wide { 130.0 } else { 104.0 },
+        damage: if wide { 68.0 } else { 56.0 },
+        gap: if wide { 8.0 } else { 6.0 },
     }
-}
-
-fn death_log_cell(
-    mut v: ui.View<AppMsg>,
-    key: str,
-    text: str,
-    size: f32,
-    color: ui.Color,
-    width: f32,
-) {
-    let st = v.style(ui.Style {
-        font: ui.Font.sized(size, ui.FACE_REGULAR),
-        color: .Some(color),
-        text_trim: .Cap,
-    })
-    v.text_box(key, text, .Fixed { pt: width }, .Hug, st)
-}
-
-fn death_log_killer_color() -> ui.Color {
-    ui.Color { r: 0.7874123, g: 0.07323895, b: 0.07323895, a: 1.0 }
 }
 
 fn draw_death_log_headers(mut v: ui.View<AppMsg>, cols: DeathLogCols) {
     v.row("death-log-cols", ui.Box {
         w: .Fill,
-        h: .Hug,
-        gap: 4.0,
-        pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 },
+        h: .Fixed { pt: 18.0 },
+        gap: cols.gap,
+        align: .Center,
     }) { mut v =>
-        let c = color_text_muted()
-        death_log_cell(mut v, "col-time", "Time", 11.0, c, cols.time)
-        death_log_cell(mut v, "col-encounter", "Encounter", 11.0, c, cols.encounter)
-        death_log_cell(mut v, "col-player", "Player", 11.0, c, cols.player)
-        death_log_cell(mut v, "col-killer", "Killed By", 11.0, c, cols.killer)
-        death_log_cell(mut v, "col-ability", "Ability", 11.0, c, cols.ability)
-        death_log_cell(mut v, "col-damage", "Damage", 11.0, c, cols.damage)
+        d_text_left(mut v, "col-time", "TIME", cols.time, 14.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_left(mut v, "col-player", "PLAYER", cols.player_w, 14.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_fill_left(mut v, "col-killer", "KILLED BY", 14.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_left(mut v, "col-ability", "ABILITY", cols.killer, 14.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_right(mut v, "col-damage", "DAMAGE", cols.damage, 14.0, 9.0, d_quiet(), DFACE_REG)
     }
 }
 
@@ -209,85 +185,148 @@ fn draw_death_log_row(
     row: ListsDeathLogRow,
     ix: u64,
     cols: DeathLogCols,
+    icons: ClassIcons,
+    body_h: f32,
 ) {
-    let row_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(color_white(0.06)),
-        pressed_bg: .Some(color_white(0.03)),
-        radius: 4.0,
-    })
-    v.row("death-log-row-${ix}", ui.Box {
-        style: row_st,
+    let clickable = true
+    let hop = death_log_row_click(row.player)
+    v.col("death-log-row-${ix}", ui.Box {
         w: .Fill,
-        h: .Hug,
-        gap: 4.0,
-        align: .Center,
-        pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0 },
+        h: .Fixed { pt: DEATH_LOG_ROW_H },
+        gap: 0.0,
     }) { mut v =>
-        v.on_click(AppMsg.Viewer(death_log_row_click(row.player)))
-        death_log_cell(mut v, "time", row.time, 12.0, color_text_muted(), cols.time)
-        death_log_cell(mut v, "encounter", row.encounter, 12.0, color_text_secondary(), cols.encounter)
-        death_log_cell(mut v, "player", row.player, 12.0, class_color(row.class), cols.player)
-        death_log_cell(mut v, "killer", row.killer, 12.0, death_log_killer_color(), cols.killer)
-        death_log_cell(mut v, "ability", row.ability, 12.0, color_srgb(220u8, 225u8, 230u8, 1.0), cols.ability)
-        death_log_cell(mut v, "damage", row.damage, 12.0, color_srgb(200u8, 200u8, 200u8, 1.0), cols.damage)
+        v.row("line1", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 18.0 },
+            gap: cols.gap,
+            align: .Center,
+        }) { mut v =>
+            d_text_left(mut v, "time", row.time, cols.time, 16.0, 10.0, d_quiet(), DFACE_REG)
+            v.row("player-cell", ui.Box {
+                w: .Fixed { pt: cols.player_w },
+                h: .Fixed { pt: 18.0 },
+                gap: 5.0,
+                align: .Center,
+            }) { mut v =>
+                draw_class_icon(mut v, "icon", row.class, 15.0, icons)
+                let name_w = if cols.player_w > 26.0 { cols.player_w - 26.0 } else { 1.0 }
+                d_text_left(mut v, "player", row.player, name_w, 16.0, 11.5, d_body(), DFACE_REG)
+            }
+            d_text_fill_left(mut v, "killer", row.killer, 16.0, 10.5, d_secondary(), DFACE_REG)
+            d_text_left(mut v, "ability", row.ability, cols.killer, 16.0, 10.5, d_secondary(), DFACE_REG)
+            d_text_right(mut v, "damage", row.damage, cols.damage, 16.0, 11.0, d_body(), DFACE_REG)
+        }
+        v.row("line2", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 13.0 },
+            gap: cols.gap,
+            align: .Center,
+        }) { mut v =>
+            v.spacer("l2-time", .Fixed { pt: cols.time }, .Fixed { pt: 12.0 })
+            let enc_cell_w = cols.player_w + 64.0
+            let enc_left = cols.gap + 20.0
+            v.row("enc-cell", ui.Box {
+                w: .Fixed { pt: enc_cell_w },
+                h: .Fixed { pt: 12.0 },
+                pad: ui.Insets { left: enc_left, top: 0.0, right: 0.0, bottom: 0.0 },
+            }) { mut v =>
+                let inner = if enc_cell_w > enc_left + 4.0 { enc_cell_w - enc_left } else { 1.0 }
+                d_text_left(mut v, "encounter", row.encounter, inner, 12.0, 9.5, d_quiet(), DFACE_REG)
+            }
+            let ability_w = cols.killer * 2.0 + cols.gap + cols.damage - 64.0
+            d_text_left(mut v, "ability2", row.ability, if ability_w > 20.0 { ability_w } else { 20.0 }, 12.0, 9.5, d_quiet(), DFACE_REG)
+        }
+    }
+    if clickable {
+        v.on_input(|move e| match e.kind {
+            .Down { button: .Left, .. } => .Send(AppMsg.Viewer(hop.clone())),
+            .Wheel { dy, .. } => .Send(AppMsg.Viewer(.Lists(.DeathScroll { dy: dy, view_h: body_h }))),
+            _ => .Pass,
+        })
     }
 }
 
-pub fn draw_death_log_tab(mut v: ui.View<AppMsg>, vs: ViewerState) {
-    let cols = death_log_cols(v.vp().w)
-    v.scroll("death-log-scroll", ui.Box {
+pub fn draw_death_log_tab(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons, main_w: f32, main_h: f32) {
+    let cols = death_log_cols(main_w)
+    let heading_h: f32 = 28.0
+    let header_h: f32 = 18.0
+    let body_h = if main_h > heading_h + 8.0 + header_h + 5.0 {
+        main_h - heading_h - 8.0 - header_h - 5.0
+    } else {
+        40.0
+    }
+    v.col("death-log-tab", ui.Box {
         w: .Fill,
-        h: .Fill,
+        h: .Fixed { pt: main_h },
         min_h: 0.0,
+        gap: 0.0,
     }) { mut v =>
-        let panel_st = v.style(ui.Style {
-            bg: .Some(color_surface()),
-            border_w: 1.0,
-            border: .Some(color_surface_border()),
-            radius: 6.0,
-            pad: ui.Insets.all(12.0),
-        })
-        v.col("death-log-panel", ui.Box {
-            style: panel_st,
+        v.row("death-log-heading", ui.Box {
             w: .Fill,
-            h: .Hug,
-            gap: 6.0,
+            h: .Fixed { pt: heading_h },
+            gap: 12.0,
+            align: .Center,
         }) { mut v =>
-            v.row("death-log-header", ui.Box {
+            d_text(mut v, "death-log-title", "DEATH LOG", 20.0, d_primary(), DFACE_COND)
+            d_text(mut v, "death-log-summary", vs.lists.death_log_summary, 11.0, d_secondary(), DFACE_REG)
+            v.spacer("death-log-head-sp", .Fill, .Hug)
+            let trigger_w = d_trigger_width(death_log_mode_label(vs.lists.death_log_mode), 180.0)
+            anchored_select_trigger(
+                mut v,
+                "death-log-mode-picker",
+                death_log_mode_label(vs.lists.death_log_mode),
+                trigger_w,
+                vs.lists.open is .DeathLogMode,
+                |rect| AppMsg.Viewer(.Lists(.AnchorDropdown(.DeathLogMode, rect))),
+            )
+        }
+        v.spacer("death-log-gap", .Fill, .Fixed { pt: 8.0 })
+        draw_death_log_headers(mut v, cols)
+        d_rule_box(mut v, "death-log-rule", d_rule(), 1.0)
+        v.spacer("death-log-body-gap", .Fill, .Fixed { pt: 4.0 })
+        if vs.lists.death_log_rows.is_empty() {
+            v.row("death-log-empty", ui.Box {
                 w: .Fill,
-                h: .Hug,
-                gap: 8.0,
+                h: .Fixed { pt: body_h },
                 align: .Center,
+                justify: .Center,
             }) { mut v =>
-                anchored_select_trigger(
-                    mut v,
-                    "death-log-mode-picker",
-                    death_log_mode_label(vs.lists.death_log_mode),
-                    180.0,
-                    vs.lists.open is .DeathLogMode,
-                    |rect| AppMsg.Viewer(.Lists(.AnchorDropdown(.DeathLogMode, rect))),
-                )
-                txt(mut v, "death-log-summary", vs.lists.death_log_summary, 12.0, color_text_secondary(), ui.FACE_REGULAR)
+                d_text(mut v, "death-log-empty-text", "No deaths recorded", 11.5, d_quiet(), DFACE_REG)
             }
-            divider(mut v, "death-log-divider-top")
-            draw_death_log_headers(mut v, cols)
-            divider(mut v, "death-log-divider-mid")
-            v.col("death-log-rows", ui.Box {
+        } else {
+            let rows = vs.lists.death_log_rows
+            let win = row_window(rows.len(), DEATH_LOG_ROW_H, body_h, vs.lists.death_scroll)
+            let clip_st = v.style(ui.Style { clip_children: true })
+            v.col("death-log-viewport", ui.Box {
                 w: .Fill,
-                h: .Hug,
-                gap: 1.0,
+                h: .Fixed { pt: body_h },
+                style: clip_st,
             }) { mut v =>
-                if vs.lists.death_log_rows.is_empty() {
-                    draw_lists_empty(mut v, "death-log-empty", "No deaths recorded")
-                } else {
-                    let i: u64 = 0
-                    while i < vs.lists.death_log_rows.len() {
-                        draw_death_log_row(mut v, vs.lists.death_log_rows[i], i, cols)
+                let at = ui.ListAt {
+                    first: win.first,
+                    end: win.end,
+                    anchor: win.first,
+                    top: win.top,
+                    sticky: .None,
+                    count: rows.len(),
+                }
+                v.list("death-log-list", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                }, at, |mut v| {
+                    let i = win.first
+                    while i < win.end {
+                        if i < rows.len() {
+                            draw_death_log_row(mut v, rows[i], i, cols, icons, body_h)
+                        }
                         i += 1u64
                     }
-                }
+                })
             }
+            v.on_input(|move e| match e.kind {
+                .Wheel { dy, .. } => .Send(AppMsg.Viewer(.Lists(.DeathScroll { dy: dy, view_h: body_h }))),
+                _ => .Pass,
+            })
         }
     }
 }

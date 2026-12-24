@@ -1,0 +1,482 @@
+namespace combat_scribe
+
+pub const DFACE_REG: u8 = 16u8
+pub const DFACE_BOLD: u8 = 17u8
+pub const DFACE_COND: u8 = 18u8
+pub const DFACE_CJK: u8 = 19u8
+pub const DFACE_CJK_BOLD: u8 = 20u8
+
+pub fn d_bg() -> ui.Color {
+    color_bg()
+}
+
+pub fn d_surface() -> ui.Color {
+    color_surface()
+}
+
+pub fn d_border() -> ui.Color {
+    color_srgb(72u8, 80u8, 94u8, 1.0)
+}
+
+pub fn d_primary() -> ui.Color {
+    color_white(1.0)
+}
+
+pub fn d_body() -> ui.Color {
+    color_srgb(230u8, 232u8, 236u8, 1.0)
+}
+
+pub fn d_secondary() -> ui.Color {
+    color_text_secondary()
+}
+
+pub fn d_quiet() -> ui.Color {
+    color_srgb(138u8, 146u8, 157u8, 1.0)
+}
+
+pub fn d_accent() -> ui.Color {
+    color_accent()
+}
+
+pub fn d_accent_text() -> ui.Color {
+    color_srgb(126u8, 160u8, 255u8, 1.0)
+}
+
+pub fn d_red() -> ui.Color {
+    color_srgb(255u8, 90u8, 100u8, 1.0)
+}
+
+pub fn d_track() -> ui.Color {
+    color_srgb(29u8, 31u8, 35u8, 1.0)
+}
+
+pub fn d_hatch() -> ui.Color {
+    color_srgb(48u8, 52u8, 60u8, 1.0)
+}
+
+pub fn d_rule() -> ui.Color {
+    color_srgb(66u8, 73u8, 85u8, 1.0)
+}
+
+pub fn d_upper(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn d_mmss(seconds: f64) -> str {
+    let total = if seconds > 0.0 { seconds.to_u64() } else { 0u64 }
+    let mins = total / 60u64
+    let secs = total % 60u64
+    let out = ""
+    out.push_u64(mins)
+    out.push(":")
+    if secs < 10u64 {
+        out.push("0")
+    }
+    out.push_u64(secs)
+    out
+}
+
+pub fn d_mmss_tenth(seconds: f64) -> str {
+    let total = if seconds > 0.0 { (seconds * 10.0 + 0.5).to_u64() } else { 0u64 }
+    let mins = total / 600u64
+    let secs = (total / 10u64) % 60u64
+    let tenth = total % 10u64
+    let out = ""
+    out.push_u64(mins)
+    out.push(":")
+    if secs < 10u64 {
+        out.push("0")
+    }
+    out.push_u64(secs)
+    out.push(".")
+    out.push_u64(tenth)
+    out
+}
+
+
+pub fn d_trigger_width(label: str, max_w: f32) -> f32 {
+    let raw = label.len().to_f32() * 6.4 + 28.0
+    let cap = if max_w > 80.0 { max_w } else { 80.0 }
+    if raw > cap {
+        cap
+    } else if raw < 80.0 {
+        80.0
+    } else {
+        raw
+    }
+}
+
+pub fn d_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo {
+        return lo
+    }
+    if !std.f32.is_finite(v) {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn ui_text_has_non_ascii(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] >= 0x80u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ui_face_for_text(text: str, base: u8) -> u8 {
+    if ui_text_has_non_ascii(text) {
+        if base == DFACE_BOLD || base == DFACE_COND {
+            return DFACE_CJK_BOLD
+        }
+        return DFACE_CJK
+    }
+    base
+}
+
+pub fn ui_font_sized(size: f32, face: u8, text: str) -> ui.Font {
+    ui.Font.sized(size, ui_face_for_text(text, face))
+}
+
+pub fn ui_font_aligned(size: f32, face: u8, align: ui.TextAlign, text: str) -> ui.Font {
+    ui.Font.aligned(size, ui_face_for_text(text, face), align)
+}
+
+pub fn d_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color, face: u8) {
+    let st = v.style(ui.Style {
+        font: ui_font_sized(size, face, text),
+        color: .Some(color),
+    })
+    v.text(key, text, st)
+}
+
+pub fn d_text_left<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: f32, h: f32, size: f32, color: ui.Color, face: u8) {
+    let st = v.style(ui.Style {
+        font: ui_font_aligned(size, face, .Left, text),
+        color: .Some(color),
+        text_trim: .Cap,
+    })
+    v.text_box(key, text, .Fixed { pt: w }, .Fixed { pt: h }, st)
+}
+
+pub fn d_text_right<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: f32, h: f32, size: f32, color: ui.Color, face: u8) {
+    let st = v.style(ui.Style {
+        font: ui_font_aligned(size, face, .Right, text),
+        color: .Some(color),
+        text_trim: .Cap,
+    })
+    v.text_box(key, text, .Fixed { pt: w }, .Fixed { pt: h }, st)
+}
+
+pub fn d_text_fill_left<Msg>(mut v: ui.View<Msg>, key: str, text: str, h: f32, size: f32, color: ui.Color, face: u8) {
+    let st = v.style(ui.Style {
+        font: ui_font_aligned(size, face, .Left, text),
+        color: .Some(color),
+        text_trim: .Cap,
+    })
+    v.text_box(key, text, .Fill, .Fixed { pt: h }, st)
+}
+
+pub fn d_text_fill_right<Msg>(mut v: ui.View<Msg>, key: str, text: str, h: f32, size: f32, color: ui.Color, face: u8) {
+    let st = v.style(ui.Style {
+        font: ui_font_aligned(size, face, .Right, text),
+        color: .Some(color),
+        text_trim: .Cap,
+    })
+    v.text_box(key, text, .Fill, .Fixed { pt: h }, st)
+}
+
+pub fn d_rule_box<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color, h: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(color),
+        corners: .Sharp,
+    })
+    v.rect(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: h },
+        style: st,
+    })
+}
+
+pub fn d_rect_w<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color, w: f32, h: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(color),
+        corners: .Sharp,
+    })
+    v.rect(key, ui.Box {
+        w: .Fixed { pt: w },
+        h: .Fixed { pt: h },
+        style: st,
+    })
+}
+
+pub fn d_link<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let shown = d_upper(label)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.zero(),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pressed_bg: .Some(ui.Color.clear()),
+        font: ui_font_sized(10.5, DFACE_REG, shown),
+        color: .Some(d_accent_text()),
+        hover_color: .Some(d_primary()),
+        pressed_color: .Some(d_accent_text()),
+        corners: .Sharp,
+    })
+    v.button_styled(key, shown, st, move msg)
+}
+
+pub fn d_link_color<Msg>(mut v: ui.View<Msg>, key: str, label: str, ink: ui.Color, move msg: Msg) {
+    let shown = d_upper(label)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.zero(),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pressed_bg: .Some(ui.Color.clear()),
+        font: ui_font_sized(10.5, DFACE_REG, shown),
+        color: .Some(ink),
+        hover_color: .Some(d_primary()),
+        pressed_color: .Some(ink),
+        corners: .Sharp,
+    })
+    v.button_styled(key, shown, st, move msg)
+}
+
+pub fn d_tab<Msg>(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let shown = d_upper(label)
+    let ink = if active { d_primary() } else { d_secondary() }
+    v.col(key, ui.Box {
+        w: .Hug,
+        h: .Hug,
+        gap: 5.0,
+    }) { mut v =>
+        let st = v.style(ui.Style {
+            pad: ui.Insets.zero(),
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(ui.Color.clear()),
+            pressed_bg: .Some(ui.Color.clear()),
+            font: ui_font_sized(11.5, DFACE_REG, shown),
+            color: .Some(ink),
+            hover_color: .Some(d_primary()),
+            pressed_color: .Some(d_primary()),
+            corners: .Sharp,
+        })
+        v.button_styled("label", shown, st, move msg)
+        let line_color = if active { d_accent() } else { ui.Color.clear() }
+        let line_st = v.style(ui.Style {
+            bg: .Some(line_color),
+            corners: .Sharp,
+        })
+        v.rect("underline", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 2.0 },
+            style: line_st,
+        })
+    }
+}
+
+pub fn d_hatch_paint(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    c.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+    let st = ui.canvas.StrokeStyle {
+        width: 1.0,
+        ink: d_hatch(),
+    }
+    let gap: f32 = 6.0
+    let start: f32 = 0.0 - h
+    let x = start
+    while x < w {
+        c.line(ui.canvas.Pt.new(x, h), ui.canvas.Pt.new(x + h, 0.0), st)
+        x += gap
+    }
+}
+
+pub fn d_class_code(class: str) -> str {
+    match class {
+        "WARRIOR" => "WAR",
+        "PALADIN" => "PAL",
+        "HUNTER" => "HUN",
+        "ROGUE" => "ROG",
+        "PRIEST" => "PRI",
+        "SHAMAN" => "SHA",
+        "MAGE" => "MAG",
+        "WARLOCK" => "WLK",
+        "DRUID" => "DRU",
+        _ => "?",
+    }
+}
+
+pub struct RowWindow {
+    pub first: u64
+    pub end: u64
+    pub top: f32
+}
+
+pub fn clamp_scroll(total: u64, row_h: f32, view_h: f32, scroll: f32) -> f32 {
+    let content = total.to_f32() * row_h
+    let max_scroll = if content > view_h { content - view_h } else { 0.0 }
+    d_clamp_f32(scroll, 0.0, max_scroll)
+}
+
+pub fn row_window(total: u64, row_h: f32, view_h: f32, scroll: f32) -> RowWindow {
+    if total == 0u64 || row_h <= 0.0 || view_h <= 0.0 {
+        return RowWindow { first: 0u64, end: 0u64, top: 0.0 }
+    }
+    let clamped = clamp_scroll(total, row_h, view_h, scroll)
+    let first = std.f32.floor(clamped / row_h).to_u64()
+    let first_clamped = if first >= total { total - 1u64 } else { first }
+    let rem = clamped - first_clamped.to_f32() * row_h
+    let visible = std.f32.ceil((view_h + rem) / row_h).to_u64() + 1u64
+    let end_raw = first_clamped + visible
+    let end = if end_raw > total { total } else { end_raw }
+    RowWindow {
+        first: first_clamped,
+        end: end,
+        top: 0.0 - rem,
+    }
+}
+
+pub struct ShellMetrics {
+    pub w: f32
+    pub h: f32
+    pub pad_x: f32
+    pub pad_y: f32
+    pub rail_w: f32
+    pub rail_gap: f32
+    pub main_w: f32
+    pub panel_gap: f32
+    pub panel_w: f32
+    pub chart_h: f32
+    pub row_h: f32
+    pub rail_row_h: f32
+}
+
+pub fn shell_metrics(w: f32, h: f32) -> ShellMetrics {
+    let pad_x: f32 = if w < 1000.0 { 20.0 } else { 24.0 }
+    let pad_y: f32 = 18.0
+    let rail_w: f32 = if w < 1000.0 { 200.0 } else if w >= 1600.0 { 300.0 } else { 250.0 }
+    let rail_gap: f32 = if w < 1000.0 { 20.0 } else if w >= 1600.0 { 32.0 } else { 26.0 }
+    let main_w = if w > pad_x * 2.0 + rail_w + rail_gap {
+        w - pad_x * 2.0 - rail_w - rail_gap
+    } else {
+        1.0
+    }
+    let panel_gap: f32 = if w < 1000.0 { 20.0 } else if w >= 1600.0 { 36.0 } else { 26.0 }
+    let panel_w = if main_w > panel_gap { (main_w - panel_gap) * 0.5 } else { main_w }
+    let chart_h: f32 = if h >= 950.0 { 96.0 } else { 72.0 }
+    ShellMetrics {
+        w: w,
+        h: h,
+        pad_x: pad_x,
+        pad_y: pad_y,
+        rail_w: rail_w,
+        rail_gap: rail_gap,
+        main_w: main_w,
+        panel_gap: panel_gap,
+        panel_w: panel_w,
+        chart_h: chart_h,
+        row_h: 21.0,
+        rail_row_h: 38.0,
+    }
+}
+
+priv fn write_font_if_needed(path: str, bytes: Vec<u8>) needs { std.sys.Fs } {
+    let ok = false
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        _ => .None
+    }
+    match stat {
+        .Some(st) => {
+            if st.len == bytes.len() {
+                ok = true
+            }
+        }
+        .None => {}
+    }
+    if !ok {
+        let wrote: bool = try {
+            std.sys.Fs.write(path, bytes)?
+            true
+        } catch {
+            _ => false
+        }
+        let _ = wrote
+    }
+}
+
+pub fn ui_prepare_fonts() -> (str, str, str) needs { std.sys.Env, std.sys.Fs } {
+    let base = match std.sys.cache_dir() {
+        .Some(d) => d.clone(),
+        .None => std.sys.temp_dir(),
+    }
+    let dir = std.path.join(std.path.join(base, "combatscribe"), "fonts")
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = made
+    let reg = std.path.join(dir, "openmono-regular-latin.ttf")
+    let bold = std.path.join(dir, "openmono-bold-latin.ttf")
+    let cond = std.path.join(dir, "openmono-cond-500.ttf")
+    write_font_if_needed(reg, regular_ttf_bytes())
+    write_font_if_needed(bold, bold_ttf_bytes())
+    write_font_if_needed(cond, cond_ttf_bytes())
+    (reg, bold, cond)
+}
+
+pub fn d_readable(ink: ui.Color) -> ui.Color {
+    let l = 0.2126 * ink.r + 0.7152 * ink.g + 0.0722 * ink.b
+    let bg = color_bg()
+    let lbg = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
+    let req = 4.5 * (lbg + 0.05) - 0.05
+    if l >= req || l >= 1.0 {
+        return ink
+    }
+    let t = (req - l) / (1.0 - l)
+    ui.Color {
+        r: ink.r + (1.0 - ink.r) * t,
+        g: ink.g + (1.0 - ink.g) * t,
+        b: ink.b + (1.0 - ink.b) * t,
+        a: ink.a,
+    }
+}
+
+pub fn d_fmt_u64(v: u64) -> str {
+    let s = ""
+    s.push_u64(v)
+    s
+}
+
+pub fn d_deaths_text(n: u64) -> str {
+    if n == 1u64 {
+        "1 death"
+    } else {
+        "${d_fmt_u64(n)} deaths"
+    }
+}
