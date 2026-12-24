@@ -1,0 +1,15 @@
+namespace combat_scribe
+
+pub fn format_log(move lines: Vec<str>) -> (Vec<str>, Vec<str>) fails { ScribeError } {
+    let has_content = for line in lines {
+        if !line.trim().is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_content && !is_modern_log(lines) {
+        fail ScribeError { message: "only WoW Forever logs are supported" }
+    }
+    (lines, [])
+}

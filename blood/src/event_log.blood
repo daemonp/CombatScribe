@@ -1,0 +1,85 @@
+namespace combat_scribe
+
+@derive(Copy, Eq, Default, Show)
+pub enum EventLogMode {
+    @std.Default(default)
+    AllEvents
+    KeyEvents
+    DeathLog
+}
+
+pub fn EventLogMode.display(m: EventLogMode) -> str {
+    match m {
+        .AllEvents => "All Events",
+        .KeyEvents => "Key Events",
+        .DeathLog => "Death Log",
+    }
+}
+
+@derive(Copy, Eq, Default, Show)
+pub enum DeathLogWindow {
+    @std.Default(default)
+    Seconds10
+    Seconds15
+    Seconds20
+    Seconds30
+}
+
+pub fn DeathLogWindow.all() -> [DeathLogWindow; 4] {
+    [
+        .Seconds10,
+        .Seconds15,
+        .Seconds20,
+        .Seconds30,
+    ]
+}
+
+pub fn DeathLogWindow.as_secs(w: DeathLogWindow) -> f64 {
+    match w {
+        .Seconds10 => 10.0,
+        .Seconds15 => 15.0,
+        .Seconds20 => 20.0,
+        .Seconds30 => 30.0,
+    }
+}
+
+pub fn DeathLogWindow.display(w: DeathLogWindow) -> str {
+    match w {
+        .Seconds10 => "10s",
+        .Seconds15 => "15s",
+        .Seconds20 => "20s",
+        .Seconds30 => "30s",
+    }
+}
+
+@derive(Copy, Default)
+pub struct EventLogTypeFilter {
+    pub show_damage: bool = true
+    pub show_healing: bool = true
+    pub show_deaths: bool = true
+    pub show_dispels: bool = true
+    pub show_interrupts: bool = true
+}
+
+pub fn EventLogTypeFilter.accepts(f: EventLogTypeFilter, entry: LogEntry) -> bool {
+    match entry {
+        .Damage { .. } => f.show_damage,
+        .Healing { .. } => f.show_healing,
+        .Death { .. } => f.show_deaths,
+        .Resurrect { .. } => f.show_deaths,
+        .Dispel { .. } => f.show_dispels,
+        .Interrupt { .. } => f.show_interrupts,
+        .AuraGain { .. } => false,
+        .AuraFade { .. } => false,
+        .Avoidance { .. } => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventLogTypeKind {
+    Damage
+    Healing
+    Deaths
+    Dispels
+    Interrupts
+}

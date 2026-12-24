@@ -1,0 +1,629 @@
+namespace combat_scribe
+
+@derive(Copy, Eq, Show)
+pub enum AvoidanceKind {
+    Dodge
+    Parry
+    Miss
+    FullBlock
+    FullResist
+    FullAbsorb
+    OffensiveMiss
+}
+
+pub enum LogEntry {
+    Damage {
+        pub timestamp: f64
+        pub source: str
+        pub target: str
+        pub spell: str
+        pub amount: u64
+        pub raw_amount: Option<u64>
+        pub absorbed: u64
+        pub resisted: u64
+        pub blocked: u64
+        pub is_crit: bool
+        pub is_glancing: bool
+        pub is_crushing: bool
+        pub school: Option<str>
+        pub is_pet_spell: bool
+        pub is_fully_resisted: bool
+        pub is_fully_absorbed: bool
+        pub is_fully_blocked: bool
+        pub target_hp: Option<(u64, u64)>
+    }
+    Healing {
+        pub timestamp: f64
+        pub source: str
+        pub target: str
+        pub spell: str
+        pub amount: u64
+        pub effective_heal: u64
+        pub overheal: u64
+        pub is_crit: bool
+        pub target_hp: Option<(u64, u64)>
+    }
+    Death {
+        pub timestamp: f64
+        pub player: str
+    }
+    Dispel {
+        pub timestamp: f64
+        pub caster: str
+        pub target: str
+        pub spell: str
+    }
+    Resurrect {
+        pub timestamp: f64
+        pub caster: str
+        pub target: str
+        pub spell: str
+    }
+    Interrupt {
+        pub timestamp: f64
+        pub caster: str
+        pub target: str
+        pub spell: str
+    }
+    AuraGain {
+        pub timestamp: f64
+        pub player: str
+        pub aura: str
+        pub stacks: u32
+    }
+    AuraFade {
+        pub timestamp: f64
+        pub player: str
+        pub aura: str
+    }
+    Avoidance {
+        pub timestamp: f64
+        pub attacker: str
+        pub defender: str
+        pub kind: AvoidanceKind
+    }
+}
+
+pub fn LogEntry.timestamp(e: LogEntry) -> f64 {
+    match e {
+        .Damage { timestamp, .. } => timestamp,
+        .Healing { timestamp, .. } => timestamp,
+        .Death { timestamp, .. } => timestamp,
+        .Dispel { timestamp, .. } => timestamp,
+        .Resurrect { timestamp, .. } => timestamp,
+        .Interrupt { timestamp, .. } => timestamp,
+        .AuraGain { timestamp, .. } => timestamp,
+        .AuraFade { timestamp, .. } => timestamp,
+        .Avoidance { timestamp, .. } => timestamp,
+    }
+}
+
+pub fn LogEntry.source(e: LogEntry) -> view str {
+    match e {
+        .Damage { source, .. } => {
+            let v: view str = source
+            v
+        }
+        .Healing { source, .. } => {
+            let v: view str = source
+            v
+        }
+        .Death { player, .. } => {
+            let v: view str = player
+            v
+        }
+        .AuraGain { player, .. } => {
+            let v: view str = player
+            v
+        }
+        .AuraFade { player, .. } => {
+            let v: view str = player
+            v
+        }
+        .Dispel { caster, .. } => {
+            let v: view str = caster
+            v
+        }
+        .Resurrect { caster, .. } => {
+            let v: view str = caster
+            v
+        }
+        .Interrupt { caster, .. } => {
+            let v: view str = caster
+            v
+        }
+        .Avoidance { attacker, .. } => {
+            let v: view str = attacker
+            v
+        }
+    }
+}
+
+pub fn LogEntry.target(e: LogEntry) -> Option<view str> {
+    match e {
+        .Damage { target, .. } => .Some(target),
+        .Healing { target, .. } => .Some(target),
+        .Death { .. } => .None,
+        .AuraGain { .. } => .None,
+        .AuraFade { .. } => .None,
+        .Dispel { target, .. } => .Some(target),
+        .Resurrect { target, .. } => .Some(target),
+        .Interrupt { target, .. } => .Some(target),
+        .Avoidance { defender, .. } => .Some(defender),
+    }
+}
+
+pub struct GearSlot {
+    pub item_id: u32
+    pub enchant_id: u32
+    pub suffix_id: i32
+    pub raw: str
+}
+
+pub struct ConsumableUse {
+    pub timestamp: f64
+    pub player: str
+    pub consumable: str
+    pub category: ConsumableCategory
+}
+
+@derive(Default)
+pub struct Combatant {
+    pub class: str
+    pub race: str
+    pub guild: Option<str>
+    pub gear: Vec<Option<GearSlot>>
+    pub talent_summary: Option<str>
+    pub guid: Option<str>
+    pub pet_name: Option<str>
+    pub item_level: Option<u32>
+}
+
+pub struct Encounter {
+    pub name: Option<str>
+    pub start: f64
+    pub end: f64
+    pub duration: f64
+    pub is_boss: bool
+    pub is_kill: bool
+    pub zone: Option<str>
+    pub attempt: Option<u64>
+    pub player_deaths: u32
+    pub active_players: u32
+    pub logged: bool
+}
+
+@derive(Default)
+pub struct PlayerStats {
+    pub damage: u64
+    pub healing: u64
+    pub effective_healing: u64
+    pub overhealing: u64
+    pub healing_taken: u64
+    pub effective_healing_taken: u64
+    pub overhealing_taken: u64
+    pub damage_taken: u64
+    pub pet_damage: u64
+    pub abilities: Map<str, AbilityStats>
+    pub healing_abilities: Map<str, AbilityStats>
+    pub healing_taken_breakdown: Map<str, Map<str, AbilityStats>>
+    pub damage_taken_breakdown: Map<str, Map<str, DamageTakenAbilityStats>>
+    pub avoidance: AvoidanceStats
+}
+
+@derive(Copy, Default)
+pub struct AbilityStats {
+    pub total: u64
+    pub hits: u64
+    pub crits: u64
+    pub crit_total: u64
+    pub effective: u64
+    pub overheal: u64
+    pub is_pet: bool
+}
+
+@derive(Default)
+pub struct MitigationSummary {
+    pub damage_taken: u64
+    pub armor_mitigated: u64
+    pub blocked: u64
+    pub absorbed: u64
+    pub resisted: u64
+    pub total_mitigated: u64
+    pub total_incoming: u64
+    pub mitigation_pct: f64
+    pub landed_hits: u64
+    pub crits: u64
+    pub crushing_hits: u64
+    pub partial_blocks: u64
+    pub full_blocks: u64
+    pub total_blocks: u64
+    pub dodges: u64
+    pub parries: u64
+    pub misses: u64
+    pub full_absorbs: u64
+    pub full_resists: u64
+    pub avoided: u64
+    pub total_swings: u64
+    pub avoidance_pct: f64
+    pub block_pct: f64
+    pub crit_pct: f64
+    pub crush_pct: f64
+}
+
+@derive(Default)
+pub struct DamageTakenAbilityStats {
+    pub total: u64
+    pub hits: u64
+    pub crits: u64
+    pub crit_total: u64
+    pub absorbed: u64
+    pub resisted: u64
+    pub blocked: u64
+    pub blocked_hits: u64
+    pub armor_mitigated: u64
+    pub full_mit_hits: u64
+    pub crushing_hits: u64
+    pub glancing_hits: u64
+}
+
+@derive(Copy, Default)
+pub struct AvoidanceStats {
+    pub dodges: u64
+    pub parries: u64
+    pub blocks: u64
+    pub missed_by: u64
+    pub misses: u64
+    pub full_resists: u64
+    pub full_absorbs: u64
+    pub full_blocks: u64
+}
+
+pub fn AvoidanceStats.record(mut s: AvoidanceStats, kind: AvoidanceKind) {
+    match kind {
+        .Dodge => s.dodges += 1,
+        .Parry => s.parries += 1,
+        .Miss => s.missed_by += 1,
+        .FullBlock => s.full_blocks += 1,
+        .FullResist => s.full_resists += 1,
+        .FullAbsorb => s.full_absorbs += 1,
+        .OffensiveMiss => s.misses += 1,
+    }
+}
+
+pub fn AvoidanceStats.total(s: AvoidanceStats) -> u64 {
+    s.dodges + s.parries + s.blocks + s.missed_by
+}
+
+pub fn AvoidanceStats.total_full_mitigation(s: AvoidanceStats) -> u64 {
+    s.full_resists + s.full_absorbs + s.full_blocks
+}
+
+@derive(Copy, Default)
+pub struct BuffStats {
+    pub gains: u64
+    pub fades: u64
+    pub first_gain: Option<f64>
+    pub last_fade: Option<f64>
+}
+pub struct DeathEvent {
+    pub timestamp: f64
+    pub player: str
+    pub killer: Option<str>
+    pub killing_blow: Option<str>
+    pub damage_amount: Option<u64>
+}
+
+pub struct ResurrectEvent {
+    pub timestamp: f64
+    pub caster: str
+    pub target: str
+    pub spell: str
+}
+
+pub struct DispelEvent {
+    pub timestamp: f64
+    pub caster: str
+    pub target: str
+    pub spell: str
+}
+
+pub struct InterruptEvent {
+    pub timestamp: f64
+    pub caster: str
+    pub target: str
+    pub spell: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayerEventType {
+    Damage
+    Healing
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EncounterFilter {
+    All
+    AllKills
+    AllWipes
+    AllTrash
+    Single(u64)
+}
+
+pub struct OpenerSpell {
+    pub spell: str
+    pub delay: f64
+    pub amount: u64
+    pub is_crit: bool
+}
+
+priv struct AuraStartState {
+    start: f64
+    active: Vec<(str, str)>
+}
+
+@derive(Default)
+pub struct LogData {
+    pub entries: Vec<LogEntry>
+    pub combatants: Map<str, Combatant>
+    pub all_combatants: Map<str, Combatant>
+    pub encounters: Vec<Encounter>
+    pub start_time: Option<f64>
+    pub end_time: Option<f64>
+    pub zone_name: str
+    pub player_stats: Map<str, PlayerStats>
+    pub deaths: Vec<DeathEvent>
+    pub resurrects: Vec<ResurrectEvent>
+    pub dispels: Vec<DispelEvent>
+    pub interrupts: Vec<InterruptEvent>
+    pub absorbs: Map<str, u64>
+    pub pet_owners: Map<str, str>
+    pub avoidance: Map<str, AvoidanceStats>
+    pub buffs: Map<str, Map<str, BuffStats>>
+    pub consumables: Vec<ConsumableUse>
+    pub modern: bool
+    priv aura_start_states: Vec<AuraStartState>
+    priv prefix_max_ts: Vec<f64>
+    priv suffix_min_ts: Vec<f64>
+}
+
+pub fn LogData.new() -> LogData {
+    LogData.default()
+}
+
+pub fn compare_f64_total(a: f64, b: f64) -> Ordering {
+    let ab: u64 = std.f64.to_bits(a)
+    let bb: u64 = std.f64.to_bits(b)
+    if (ab >> 63) != 0 {
+        ab ^= 0x7fff_ffff_ffff_ffff
+    }
+    if (bb >> 63) != 0 {
+        bb ^= 0x7fff_ffff_ffff_ffff
+    }
+    let ai: i64 = ab.to_i64()
+    let bi: i64 = bb.to_i64()
+    if ai < bi {
+        .Less
+    } else if ai > bi {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn pct_of_swings(count: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        count.to_f64() / total.to_f64() * 100.0
+    }
+}
+
+pub fn PlayerStats.accumulate_damage(
+    mut s: PlayerStats,
+    spell: str,
+    amount: u64,
+    is_crit: bool,
+) {
+    s.damage += amount
+    let i = s.abilities.ensure_str(spell, AbilityStats.default())
+    let vals = s.abilities.values_view_mut()
+    vals[i].total += amount
+    vals[i].hits += 1
+    if is_crit {
+        vals[i].crits += 1
+        vals[i].crit_total += amount
+    }
+}
+
+pub fn PlayerStats.accumulate_damage_taken(
+    mut s: PlayerStats,
+    source: str,
+    spell: str,
+    amount: u64,
+    absorbed: u64,
+    resisted: u64,
+    blocked: u64,
+    is_crit: bool,
+    is_crushing: bool,
+    is_glancing: bool,
+    raw_amount: Option<u64>,
+    is_fully_resisted: bool,
+    is_fully_absorbed: bool,
+    is_fully_blocked: bool,
+) {
+    s.damage_taken += amount
+    let outer_i = s.damage_taken_breakdown.ensure_str(source, Map.new())
+    let outer = s.damage_taken_breakdown.values_view_mut()
+    let ab_i = outer[outer_i].ensure_str(spell, DamageTakenAbilityStats.default())
+    let ab = outer[outer_i].values_view_mut()
+    ab[ab_i].total += amount
+    ab[ab_i].hits += 1
+    ab[ab_i].absorbed += absorbed
+    ab[ab_i].resisted += resisted
+    ab[ab_i].blocked += blocked
+    let explicit_total = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_add(amount, absorbed),
+            resisted,
+        ),
+        blocked,
+    )
+    let armor_mit = match raw_amount {
+        .Some(raw) => std.u64.saturating_sub(raw, explicit_total),
+        .None => 0,
+    }
+    ab[ab_i].armor_mitigated += armor_mit
+    if blocked > 0 && amount > 0 {
+        ab[ab_i].blocked_hits += 1
+    }
+    if is_crit {
+        ab[ab_i].crits += 1
+        ab[ab_i].crit_total += amount
+    }
+    if is_crushing {
+        ab[ab_i].crushing_hits += 1
+    }
+    if is_glancing {
+        ab[ab_i].glancing_hits += 1
+    }
+    if is_fully_resisted || is_fully_absorbed || is_fully_blocked {
+        ab[ab_i].full_mit_hits += 1
+    }
+    if is_fully_resisted {
+        s.avoidance.full_resists += 1
+    }
+    if is_fully_absorbed {
+        s.avoidance.full_absorbs += 1
+    }
+    if is_fully_blocked {
+        s.avoidance.full_blocks += 1
+    }
+}
+
+pub fn PlayerStats.accumulate_healing(
+    mut s: PlayerStats,
+    spell: str,
+    amount: u64,
+    effective: u64,
+    overheal: u64,
+    is_crit: bool,
+) {
+    s.healing += amount
+    s.effective_healing += effective
+    s.overhealing += overheal
+    let i = s.healing_abilities.ensure_str(spell, AbilityStats.default())
+    let ab = s.healing_abilities.values_view_mut()
+    ab[i].total += amount
+    ab[i].effective += effective
+    ab[i].overheal += overheal
+    ab[i].hits += 1
+    if is_crit {
+        ab[i].crits += 1
+        ab[i].crit_total += amount
+    }
+}
+
+pub fn PlayerStats.accumulate_healing_taken(
+    mut s: PlayerStats,
+    source: str,
+    spell: str,
+    amount: u64,
+    effective: u64,
+    overheal: u64,
+    is_crit: bool,
+) {
+    s.healing_taken += amount
+    s.effective_healing_taken += effective
+    s.overhealing_taken += overheal
+    let outer_i = s.healing_taken_breakdown.ensure_str(source, Map.new())
+    let outer = s.healing_taken_breakdown.values_view_mut()
+    let ab_i = outer[outer_i].ensure_str(spell, AbilityStats.default())
+    let ab = outer[outer_i].values_view_mut()
+    ab[ab_i].total += amount
+    ab[ab_i].effective += effective
+    ab[ab_i].overheal += overheal
+    ab[ab_i].hits += 1
+    if is_crit {
+        ab[ab_i].crits += 1
+        ab[ab_i].crit_total += amount
+    }
+}
+
+pub fn PlayerStats.accumulate_avoidance(mut s: PlayerStats, kind: AvoidanceKind) {
+    s.avoidance.record(kind)
+}
+
+pub fn PlayerStats.mitigation_summary(s: PlayerStats) -> MitigationSummary {
+    let armor_mitigated: u64 = 0
+    let blocked: u64 = 0
+    let absorbed: u64 = 0
+    let resisted: u64 = 0
+    let total_hits: u64 = 0
+    let full_mit_hits: u64 = 0
+    let crits: u64 = 0
+    let crushing_hits: u64 = 0
+    let partial_blocks: u64 = 0
+
+    for abilities in s.damage_taken_breakdown.values_view() {
+        for ab in abilities.values_view() {
+            armor_mitigated += ab.armor_mitigated
+            blocked += ab.blocked
+            absorbed += ab.absorbed
+            resisted += ab.resisted
+            total_hits += ab.hits
+            full_mit_hits += ab.full_mit_hits
+            crits += ab.crits
+            crushing_hits += ab.crushing_hits
+            partial_blocks += ab.blocked_hits
+        }
+    }
+
+    let damage_taken = s.damage_taken
+    let total_mitigated = armor_mitigated + blocked + absorbed + resisted
+    let total_incoming = damage_taken + total_mitigated
+    let mitigation_pct = if total_incoming == 0 {
+        0.0
+    } else {
+        total_mitigated.to_f64() / total_incoming.to_f64() * 100.0
+    }
+
+    let landed_hits = std.u64.saturating_sub(total_hits, full_mit_hits)
+    let full_blocks = s.avoidance.full_blocks
+    let total_blocks = partial_blocks + full_blocks
+    let dodges = s.avoidance.dodges
+    let parries = s.avoidance.parries
+    let misses = s.avoidance.missed_by
+    let full_absorbs = s.avoidance.full_absorbs
+    let full_resists = s.avoidance.full_resists
+    let avoided = dodges + parries + misses
+    let total_swings = landed_hits + avoided + full_blocks + full_absorbs + full_resists
+
+    MitigationSummary {
+        damage_taken,
+        armor_mitigated,
+        blocked,
+        absorbed,
+        resisted,
+        total_mitigated,
+        total_incoming,
+        mitigation_pct,
+        landed_hits,
+        crits,
+        crushing_hits,
+        partial_blocks,
+        full_blocks,
+        total_blocks,
+        dodges,
+        parries,
+        misses,
+        full_absorbs,
+        full_resists,
+        avoided,
+        total_swings,
+        avoidance_pct: pct_of_swings(avoided, total_swings),
+        block_pct: pct_of_swings(total_blocks, total_swings),
+        crit_pct: pct_of_swings(crits, total_swings),
+        crush_pct: pct_of_swings(crushing_hits, total_swings),
+    }
+}

@@ -1,0 +1,142 @@
+namespace combat_scribe
+
+priv fn raid_binary_search(keys: [str], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = keys[mid]
+        if k == key {
+            return .Some(mid)
+        }
+        if k < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn raid_binary_search_map(keys: [str], vals: [str], key: str) -> Option<str> {
+    match raid_binary_search(keys, key) {
+        .Some(i) => .Some(vals[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn npc_raid(name: str) -> Option<str> {
+    let lower = to_lower_checked(name) ?? return .None
+    raid_binary_search_map(NPC_TO_RAID_KEYS, NPC_TO_RAID_VALS, lower)
+}
+
+pub fn boss_raid(name: str) -> Option<str> {
+    let lower = to_lower_checked(name) ?? return .None
+    raid_binary_search_map(BOSS_TO_RAID_KEYS, BOSS_TO_RAID_VALS, lower)
+}
+
+pub fn boss_encounter_name(name: str) -> Option<str> {
+    let lower = to_lower_checked(name) ?? return .None
+    raid_binary_search_map(BOSS_TO_ENCOUNTER_KEYS, BOSS_TO_ENCOUNTER_VALS, lower)
+}
+
+pub fn is_boss(name: str) -> bool {
+    let lower = to_lower_checked(name) ?? return false
+    raid_binary_search(ALL_BOSSES, lower) is .Some(_)
+}
+
+pub fn is_raid_zone(zone: str) -> bool {
+    let lower = std.text.lower(zone)
+    raid_binary_search(ALL_RAID_ZONES, lower) is .Some(_)
+}
+
+pub fn is_dungeon_zone(zone: str) -> bool {
+    let lower = std.text.lower(zone)
+    raid_binary_search(DUNGEON_ZONES, lower) is .Some(_)
+}
+
+pub fn encounter_count(zone: str) -> Option<u64> {
+    let lower = std.text.lower(zone)
+    match raid_binary_search(RAID_ENCOUNTER_COUNTS_KEYS, lower) {
+        .Some(i) => .Some(RAID_ENCOUNTER_COUNTS_VALS[i]),
+        .None => .None,
+    }
+}
+
+pub fn normalize_zone(zone: str) -> str {
+    let lower = std.text.lower(zone)
+    match raid_binary_search_map(ZONE_ALIASES_KEYS, ZONE_ALIASES_VALS, lower) {
+        .Some(v) => v,
+        .None => lower,
+    }
+}
+
+pub fn instance_from_bosses(boss_kills: [str]) -> Option<str> {
+    let instance: Option<str> = .None
+    for boss in boss_kills {
+        match boss_raid(boss) {
+            .Some(inst) => match instance {
+                .None => {
+                    instance = .Some(inst)
+                }
+                .Some(prev) => {
+                    if prev != inst {
+                        return .None
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    instance
+}
+
+pub fn all_boss_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(ALL_BOSSES.len())
+    for b in ALL_BOSSES {
+        out.push(b.clone())
+    }
+    out
+}
+
+pub fn bosses_for_zone(zone: Option<str>) -> Option<Vec<str>> {
+    let zone_raw = zone ?? return .None
+    let canonical = normalize_zone(zone_raw)
+    let zone_lower = std.text.lower(zone_raw)
+    let bosses: Vec<str> = []
+    for i in 0..BOSS_TO_RAID_KEYS.len() {
+        let raid = std.text.lower(BOSS_TO_RAID_VALS[i])
+        if raid == canonical || raid == zone_lower {
+            bosses.push(BOSS_TO_RAID_KEYS[i].clone())
+        }
+    }
+    if bosses.is_empty() {
+        .None
+    } else {
+        .Some(bosses)
+    }
+}
+
+pub fn format_zone_name(zone: str) -> str {
+    let words = zone.split_whitespace()
+    let out: Vec<str> = Vec.with_capacity<str>(words.len())
+    for word in words {
+        if word.is_empty() {
+            continue
+        }
+        let dec = std.text.decode_char(word, 0)
+        let up = std.text.upper_char(dec.c)
+        let w = std.text.from_scalar(up)
+        let rest: view str = word[dec.len..]
+        w.push(rest)
+        out.push(w)
+    }
+    std.text.join(out, " ")
+}
+
+priv fn to_lower_checked(name: str) -> Option<str> {
+    if name.len() > 128 {
+        return .None
+    }
+    .Some(std.text.lower(name))
+}

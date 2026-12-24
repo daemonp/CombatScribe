@@ -1,0 +1,15 @@
+namespace combat_scribe
+
+pub fn add_healing(
+    mut data: LogData,
+    source: str,
+    spell: str,
+    amount: u64,
+    effective: u64,
+    overheal: u64,
+    is_crit: bool,
+) {
+    let si = ensure_stats(mut data, source)
+    let stats = data.player_stats.values_view_mut()
+    stats[si].accumulate_healing(spell, amount, effective, overheal, is_crit)
+}

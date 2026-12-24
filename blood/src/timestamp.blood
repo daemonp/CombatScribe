@@ -1,0 +1,151 @@
+namespace combat_scribe
+
+@overflow(wrap)
+priv fn parse_int_fast(bytes: [u8], start: u64, end: u64) -> Option<u32> {
+    if start >= end {
+        return .None
+    }
+    let val: u32 = 0
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u32()
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn memchr(needle: u8, haystack: [u8], start: u64, max_end: u64) -> Option<u64> {
+    let hay_len = haystack.len()
+    let end = if max_end < hay_len { max_end } else { hay_len }
+    let i = start
+    while i < end {
+        if haystack[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_timestamp_fast(line: [u8]) -> Option<(f64, u64)> {
+    if line.len() < 11 || line[0] < '0' || line[0] > '9' {
+        return .None
+    }
+    let slash = memchr('/', line, 0, 5) ?? return .None
+    let month = parse_int_fast(line, 0, slash) ?? return .None
+    let day_end_limit = line.len()
+    let day_lim = if slash + 4 < day_end_limit { slash + 4 } else { day_end_limit }
+    let day_end = memchr_digit_end(line, slash + 1, day_lim) ?? return .None
+    let day = parse_int_fast(line, slash + 1, day_end) ?? return .None
+    let space: u64 = if line[day_end] == '/' {
+        memchr(' ', line, day_end + 1, day_end + 6) ?? return .None
+    } else {
+        day_end
+    }
+    if line[space] != ' ' {
+        return .None
+    }
+    let c1 = memchr(':', line, space + 1, space + 4) ?? return .None
+    let hour = parse_int_fast(line, space + 1, c1) ?? return .None
+    let c2 = memchr(':', line, c1 + 1, c1 + 4) ?? return .None
+    let min = parse_int_fast(line, c1 + 1, c2) ?? return .None
+    let dot = memchr('.', line, c2 + 1, c2 + 4) ?? return .None
+    let sec = parse_int_fast(line, c2 + 1, dot) ?? return .None
+    let max_ms_end: u64 = if space == day_end {
+        line.len()
+    } else {
+        dot + 4
+    }
+    let ms_end = dot + 1
+    let scan_end = if line.len() < max_ms_end { line.len() } else { max_ms_end }
+    while ms_end < scan_end && line[ms_end] >= '0' && line[ms_end] <= '9' {
+        ms_end += 1
+    }
+    if ms_end == dot + 1 {
+        return .None
+    }
+    let ms = parse_int_fast(line, dot + 1, ms_end) ?? return .None
+    let month_f = month.to_f64()
+    let day_f = day.to_f64()
+    let hour_f = hour.to_f64()
+    let min_f = min.to_f64()
+    let sec_f = sec.to_f64()
+    let ms_f = ms.to_f64()
+    let secs = std.f64.fma(month_f * 31.0 + day_f, 86400.0, hour_f * 3600.0)
+        + min_f * 60.0 + sec_f + ms_f / 1000.0
+    .Some((secs, ms_end))
+}
+
+priv fn memchr_digit_end(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn timestamp_year(line: str) -> Option<i32> {
+    let date_parts = line.split(" ")
+    if date_parts.len() == 0 {
+        return .None
+    }
+    let date = date_parts[0]
+    let parts = date.splitn("/", 3)
+    if parts.len() < 3 {
+        return .None
+    }
+    let year = parts[2]
+    let parsed: Option<i32> = try {
+        .Some(std.num.parse_i32(year)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+pub fn is_modern_log(lines: [str]) -> bool {
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            return timestamp_year(trimmed) is .Some(_)
+        }
+    }
+    false
+}
+
+pub fn format_duration(seconds: f64) -> str {
+    if seconds < 60.0 {
+        let s = seconds.to_u64()
+        let out = ""
+        out.push_u64(s)
+        out.push("s")
+        out
+    } else if seconds < 3600.0 {
+        let m = (seconds / 60.0).to_u64()
+        let s = (seconds % 60.0).to_u64()
+        let out = ""
+        out.push_u64(m)
+        out.push("m ")
+        out.push_u64(s)
+        out.push("s")
+        out
+    } else {
+        let hours = (seconds / 3600.0).to_u64()
+        let mins = ((seconds % 3600.0) / 60.0).to_u64()
+        let out = ""
+        out.push_u64(hours)
+        out.push("h ")
+        out.push_u64(mins)
+        out.push("m")
+        out
+    }
+}

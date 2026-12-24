@@ -1,0 +1,5 @@
+namespace combat_scribe
+
+pub struct ScribeError {
+    pub message: str
+}

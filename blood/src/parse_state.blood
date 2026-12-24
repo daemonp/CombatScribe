@@ -1,0 +1,54 @@
+namespace combat_scribe
+
+pub struct LastDamageInfo {
+    pub source: str
+    pub spell: str
+    pub amount: u64
+}
+
+pub fn LastDamageInfo.new(source: str, spell: str, amount: u64) -> LastDamageInfo {
+    LastDamageInfo {
+        source: source.clone(),
+        spell: spell.clone(),
+        amount,
+    }
+}
+
+@derive(Default)
+pub struct ParseState {
+    pub in_combat: bool
+    pub combat_start: Option<f64>
+    pub current_boss: Option<str>
+    pub current_boss_killed: bool
+    pub current_zone: Option<str>
+    pub health_deficit: Map<str, u64>
+    pub encounter_deaths: Set<str>
+    pub encounter_active: Set<str>
+    pub last_damage: Map<str, LastDamageInfo>
+    pub log_encounter: bool
+}
+
+pub fn ParseState.new() -> ParseState {
+    ParseState.default()
+}
+
+pub fn track_encounter_active(data: LogData, mut state: ParseState) {
+    if state.in_combat && !data.entries.is_empty() {
+        let entries = data.entries.view_of()
+        let entry = entries[entries.len() - 1]
+        let src = entry.source()
+        if data.all_combatants.contains_str(src) && !state.encounter_active.contains_str(src) {
+            let _ = state.encounter_active.insert(src.to_owned())
+        }
+        match entry.target() {
+            .Some(tgt) => {
+                if data.all_combatants.contains_str(tgt)
+                    && !state.encounter_active.contains_str(tgt)
+                {
+                    let _ = state.encounter_active.insert(tgt.to_owned())
+                }
+            }
+            .None => {}
+        }
+    }
+}

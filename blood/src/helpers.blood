@@ -1,0 +1,13 @@
+namespace combat_scribe
+
+pub fn record_absorb(mut data: LogData, target: str, absorbed_amount: u64) {
+    if absorbed_amount > 0 && data.all_combatants.contains_str(target) {
+        let ai = data.absorbs.ensure_str(target, 0)
+        let vs = data.absorbs.values_view_mut()
+        vs[ai] += absorbed_amount
+    }
+}
+
+pub fn ensure_stats(mut data: LogData, name: str) -> u64 {
+    data.player_stats.ensure_str(name, PlayerStats.default())
+}

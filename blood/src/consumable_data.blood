@@ -1,0 +1,156 @@
+namespace combat_scribe
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ConsumableCategory {
+    Flask
+    Elixir
+    Potion
+    Food
+    WeaponBuff
+    Juju
+    BlastedLands
+    Zanza
+    Scroll
+    Engineering
+    Bandage
+    Utility
+    Other
+}
+
+pub fn ConsumableCategory.from_index(idx: u8) -> ConsumableCategory {
+    if idx == 0 {
+        .Flask
+    } else if idx == 1 {
+        .Elixir
+    } else if idx == 2 {
+        .Potion
+    } else if idx == 3 {
+        .Food
+    } else if idx == 4 {
+        .WeaponBuff
+    } else if idx == 5 {
+        .Juju
+    } else if idx == 6 {
+        .BlastedLands
+    } else if idx == 7 {
+        .Zanza
+    } else if idx == 8 {
+        .Scroll
+    } else if idx == 9 {
+        .Engineering
+    } else if idx == 10 {
+        .Bandage
+    } else if idx == 11 {
+        .Utility
+    } else {
+        .Other
+    }
+}
+
+pub fn ConsumableCategory.all() -> [ConsumableCategory; 13] {
+    [
+        .Flask,
+        .Elixir,
+        .Potion,
+        .Food,
+        .WeaponBuff,
+        .Juju,
+        .BlastedLands,
+        .Zanza,
+        .Scroll,
+        .Engineering,
+        .Bandage,
+        .Utility,
+        .Other,
+    ]
+}
+
+pub fn consumable_from_index(idx: u8) -> ConsumableCategory {
+    ConsumableCategory.from_index(idx)
+}
+
+pub fn consumable_category_index(cat: ConsumableCategory) -> u64 {
+    match cat {
+        .Flask => 0,
+        .Elixir => 1,
+        .Potion => 2,
+        .Food => 3,
+        .WeaponBuff => 4,
+        .Juju => 5,
+        .BlastedLands => 6,
+        .Zanza => 7,
+        .Scroll => 8,
+        .Engineering => 9,
+        .Bandage => 10,
+        .Utility => 11,
+        .Other => 12,
+    }
+}
+
+pub fn classify(name: str) -> Option<ConsumableCategory> {
+    if consumable_binary_search(IGNORED_ITEMS, name) is .Some(_) {
+        return .None
+    }
+    if consumable_binary_search(ITEM_TO_CATEGORY_KEYS, name) is .Some(idx) {
+        return .Some(consumable_from_index(ITEM_TO_CATEGORY_VALS[idx]))
+    }
+    for i in 0..CATEGORY_PREFIXES_KEYS.len() {
+        if name.starts_with(CATEGORY_PREFIXES_KEYS[i]) {
+            return .Some(consumable_from_index(CATEGORY_PREFIXES_VALS[i]))
+        }
+    }
+    .Some(.Other)
+}
+
+pub fn classify_buff(buff_name: str) -> Option<ConsumableCategory> {
+    match consumable_binary_search(BUFF_TO_CATEGORY_KEYS, buff_name) {
+        .Some(idx) => .Some(consumable_from_index(BUFF_TO_CATEGORY_VALS[idx])),
+        .None => .None,
+    }
+}
+
+pub fn is_death_persistent(name: str) -> bool {
+    if consumable_binary_search(ITEM_TO_CATEGORY_KEYS, name) is .Some(idx) {
+        return death_persistent_contains(ITEM_TO_CATEGORY_VALS[idx])
+    }
+    if consumable_binary_search(BUFF_TO_CATEGORY_KEYS, name) is .Some(idx) {
+        return death_persistent_contains(BUFF_TO_CATEGORY_VALS[idx])
+    }
+    false
+}
+
+pub fn category_display_name(cat: ConsumableCategory) -> str {
+    let idx = consumable_category_index(cat)
+    if idx < CATEGORY_DISPLAY_NAMES.len() {
+        CATEGORY_DISPLAY_NAMES[idx].clone()
+    } else {
+        "Other"
+    }
+}
+
+priv fn death_persistent_contains(idx: u8) -> bool {
+    for i in 0..DEATH_PERSISTENT_CATEGORIES.len() {
+        if DEATH_PERSISTENT_CATEGORIES[i] == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn consumable_binary_search(keys: [str], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = keys[mid]
+        if k == key {
+            return .Some(mid)
+        }
+        if k < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}

@@ -1,0 +1,193 @@
+namespace combat_scribe
+
+pub const KILL_GRACE_SECS: f64 = 600.0
+
+priv fn current_boss_is_shorter(boss: Option<str>, len: u64) -> bool {
+    match boss {
+        .Some(b) => len > b.len(),
+        .None => true,
+    }
+}
+
+pub fn has_known_boss(boss: Option<str>) -> bool {
+    match boss {
+        .Some(name) => is_known_boss(name),
+        .None => false,
+    }
+}
+
+pub fn start_combat(timestamp: f64, mut state: ParseState) {
+    state.in_combat = true
+    state.combat_start = .Some(timestamp)
+    state.encounter_deaths.clear()
+    state.encounter_active.clear()
+    state.health_deficit.clear()
+}
+
+pub fn end_combat(timestamp: f64, mut data: LogData, mut state: ParseState) {
+    if state.in_combat {
+        match state.combat_start {
+            .Some(start) => {
+                let duration = timestamp - start
+                if duration > 5.0 || state.log_encounter {
+                    let is_boss = state.log_encounter || has_known_boss(state.current_boss)
+                    let player_deaths = state.encounter_deaths.len().to_u32()
+                    let active_players = state.encounter_active.len().to_u32()
+                    data.encounters.push(Encounter {
+                        name: state.current_boss.clone(),
+                        start,
+                        end: timestamp,
+                        duration,
+                        is_boss,
+                        is_kill: is_boss && state.current_boss_killed,
+                        zone: state.current_zone.clone(),
+                        attempt: .None,
+                        player_deaths,
+                        active_players,
+                        logged: state.log_encounter,
+                    })
+                }
+                state.current_boss = .None
+                state.current_boss_killed = false
+                state.log_encounter = false
+                state.encounter_deaths.clear()
+                state.encounter_active.clear()
+                state.health_deficit.clear()
+                state.last_damage.clear()
+            }
+            .None => {}
+        }
+    }
+    state.in_combat = false
+}
+
+pub fn handle_unit_died(
+    dead_unit: str,
+    is_player: bool,
+    timestamp: f64,
+    mut data: LogData,
+    mut state: ParseState,
+) {
+    if is_player {
+        let killer: Option<str> = .None
+        let killing_blow: Option<str> = .None
+        let damage_amount: Option<u64> = .None
+        match state.last_damage.get_view_str(dead_unit) {
+            .Some(last_dmg) => {
+                killer = .Some(last_dmg.source.clone())
+                killing_blow = .Some(last_dmg.spell.clone())
+                damage_amount = .Some(last_dmg.amount)
+            }
+            .None => {}
+        }
+        data.deaths.push(DeathEvent {
+            timestamp,
+            player: dead_unit.clone(),
+            killer,
+            killing_blow,
+            damage_amount,
+        })
+        data.entries.push(LogEntry.Death {
+            timestamp,
+            player: dead_unit.clone(),
+        })
+        let _ = state.last_damage.remove(dead_unit)
+        if state.in_combat {
+            let _ = state.encounter_deaths.insert(dead_unit.clone())
+        }
+    } else if state.log_encounter {
+    } else if !data.all_combatants.contains_str(dead_unit) && dead_unit != "Unknown" {
+        if is_known_boss(dead_unit) {
+            if state.in_combat {
+                state.current_boss = .Some(dead_unit.clone())
+                state.current_boss_killed = true
+            } else {
+                retroactive_boss_kill(mut data, dead_unit, timestamp)
+            }
+        } else if state.in_combat && !state.current_boss_killed {
+            let dominated = !has_known_boss(state.current_boss)
+                && current_boss_is_shorter(state.current_boss, dead_unit.len())
+            if dominated {
+                state.current_boss = .Some(dead_unit.clone())
+            }
+        }
+    }
+}
+
+priv fn retroactive_boss_kill(mut data: LogData, boss_name: str, death_timestamp: f64) {
+    let n = data.encounters.len()
+    let encs = data.encounters.view_of_mut()
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        if death_timestamp - encs[idx].end > KILL_GRACE_SECS {
+            break
+        }
+        let name_matches = false
+        if !encs[idx].name.is_none() {
+            let nm = encs[idx].name.clone()
+            match nm {
+                .Some(n) => {
+                    name_matches = std.text.eq_ignore_ascii_case(n, boss_name)
+                }
+                .None => {}
+            }
+        }
+        if name_matches || encs[idx].name.is_none() {
+            let _ = std.mem.replace(mut encs[idx].name, .Some(boss_name.clone()))
+            encs[idx].is_boss = true
+            encs[idx].is_kill = true
+            if death_timestamp > encs[idx].end {
+                encs[idx].end = death_timestamp
+                encs[idx].duration = encs[idx].end - encs[idx].start
+            }
+            return
+        }
+    }
+}
+
+pub fn detect_boss_from_combat(trimmed: str, data: LogData, mut state: ParseState) {
+    if !state.in_combat {
+        return
+    }
+    if has_known_boss(state.current_boss) {
+        return
+    }
+    if !data.entries.is_empty() {
+        let entries = data.entries.view_of()
+        let entry = entries[entries.len() - 1]
+        match entry {
+            .Damage { source, target, .. } => {
+                if detect_boss_name(source, data, mut state) {
+                    return
+                }
+                let _ = detect_boss_name(target, data, mut state)
+            }
+            .Healing { source, target, .. } => {
+                if detect_boss_name(source, data, mut state) {
+                    return
+                }
+                let _ = detect_boss_name(target, data, mut state)
+            }
+            _ => {}
+        }
+    }
+    let _ = trimmed
+}
+
+priv fn detect_boss_name(name: str, data: LogData, mut state: ParseState) -> bool {
+    if data.all_combatants.contains_str(name)
+        || name == "Unknown"
+        || name.ends_with("(self damage)")
+    {
+        return false
+    }
+    if is_known_boss(name) {
+        state.current_boss = .Some(name.clone())
+        return true
+    }
+    if current_boss_is_shorter(state.current_boss, name.len()) {
+        state.current_boss = .Some(name.clone())
+    }
+    false
+}

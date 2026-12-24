@@ -1,0 +1,142 @@
+namespace combat_scribe
+
+@derive(Copy, Default)
+pub struct TimelineBucket {
+    pub offset: f64
+    pub damage: u64
+    pub damage_taken: u64
+    pub healing: u64
+    pub boss_healing: u64
+    pub alive_count: u32
+}
+
+pub struct TimelineEvent {
+    pub offset: f64
+    pub kind: TimelineEventKind
+    pub label: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimelineEventKind {
+    Death
+    BigHit
+    Dispel
+    Resurrect
+    Interrupt
+}
+
+pub struct AuraInterval {
+    pub player: str
+    pub start: f64
+    pub end: f64
+}
+
+pub struct DispelMark {
+    pub caster: str
+    pub target: str
+    pub spell: str
+    pub offset: f64
+}
+
+pub struct ConsumeMark {
+    pub player: str
+    pub consumable: str
+    pub category: ConsumableCategory
+    pub offset: f64
+}
+
+@derive(Copy, Eq, Default, Show)
+pub enum ConsumeViewMode {
+    @std.Default(default)
+    Bars
+    Ticks
+}
+
+@derive(Default)
+pub struct TimelineData {
+    pub buckets: Vec<TimelineBucket>
+    pub events: Vec<TimelineEvent>
+    pub max_dps: u64
+    pub max_dtps: u64
+    pub max_hps: u64
+    pub max_boss_hps: u64
+    pub duration: f64
+    pub raid_count: u32
+    pub aura_intervals: Map<str, Vec<AuraInterval>>
+    pub available_auras: Vec<str>
+    pub dispel_marks: Vec<DispelMark>
+    pub dispel_casters: Vec<str>
+    pub consume_marks: Vec<ConsumeMark>
+    pub consume_duration: f64
+    pub consume_aura_categories: Map<str, ConsumableCategory>
+    pub available_consume_categories: Vec<ConsumableCategory>
+    pub consume_encounter_bounds: Vec<(f64, f64, str, bool)>
+    pub consume_aura_offset_segments: Vec<(f64, f64, f64)>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimelineSeriesKind {
+    Dps
+    Dtps
+    Hps
+    BossHeal
+    Death
+    BigHit
+    Alive
+    Dispel
+}
+
+@derive(Copy, Default)
+pub struct TimelineVisibility {
+    pub show_dps: bool = true
+    pub show_dtps: bool = true
+    pub show_hps: bool = true
+    pub show_boss_heals: bool = true
+    pub show_deaths: bool = true
+    pub show_big_hits: bool = true
+    pub show_alive: bool = true
+    pub show_dispels: bool = false
+}
+
+pub fn TimelineVisibility.toggle(mut v: TimelineVisibility, kind: TimelineSeriesKind) {
+    match kind {
+        .Dps => v.show_dps = !v.show_dps,
+        .Dtps => v.show_dtps = !v.show_dtps,
+        .Hps => v.show_hps = !v.show_hps,
+        .BossHeal => v.show_boss_heals = !v.show_boss_heals,
+        .Death => v.show_deaths = !v.show_deaths,
+        .BigHit => v.show_big_hits = !v.show_big_hits,
+        .Alive => v.show_alive = !v.show_alive,
+        .Dispel => v.show_dispels = !v.show_dispels,
+    }
+}
+
+pub fn TimelineVisibility.is_event_visible(v: TimelineVisibility, kind: TimelineEventKind) -> bool {
+    match kind {
+        .BigHit => v.show_big_hits,
+        .Dispel => v.show_dispels,
+        .Interrupt => true,
+        .Death => v.show_deaths,
+        .Resurrect => v.show_deaths,
+    }
+}
+
+pub struct AuraPreset {
+    pub label: str
+    pub auras: [str; 7]
+}
+
+pub const AURA_PRESETS: [AuraPreset; 1] = [
+    AuraPreset {
+        label: "World Buffs",
+        auras: [
+            "Rallying Cry of the Dragonslayer",
+            "Spirit of Zandalar",
+            "Songflower Serenade",
+            "Warchief's Blessing",
+            "Mol'dar's Moxie",
+            "Fengus' Ferocity",
+            "Slip'kik's Savvy",
+        ],
+    },
+]
