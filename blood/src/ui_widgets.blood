@@ -242,6 +242,7 @@ pub fn anchored_select_menu<Msg>(
     selected: Option<u64>,
     pick: |u64| -> Msg,
     move close: Msg,
+    move escape: Msg,
 ) {
     let raw_anchor = match anchor {
         .Some(r) => r,
@@ -355,6 +356,7 @@ pub fn anchored_select_menu<Msg>(
                 h: .Fixed { pt: menu_h },
                 gap: 0.0,
             }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, move escape)
                 v.col("list-wrap", ui.Box {
                     w: .Fill,
                     h: .Fixed { pt: list_h },

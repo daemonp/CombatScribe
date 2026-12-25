@@ -1003,6 +1003,7 @@ pub fn draw_lists_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             sel,
             |i| AppMsg.Viewer(.Lists(.PickDispelType(i))),
             AppMsg.Viewer(.Lists(.CloseDropdown)),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
         )
     } else if open is .DeathType {
         let labels = death_subtype_labels()
@@ -1016,6 +1017,7 @@ pub fn draw_lists_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             labels,
             sel,
             |i| AppMsg.Viewer(.Lists(.PickDeathType(i))),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
             AppMsg.Viewer(.Lists(.CloseDropdown)),
         )
     } else if open is .DeathLogMode {
@@ -1031,6 +1033,7 @@ pub fn draw_lists_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             sel,
             |i| AppMsg.Viewer(.Lists(.PickDeathLogMode(i))),
             AppMsg.Viewer(.Lists(.CloseDropdown)),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
         )
     } else if open is .EventPlayer {
         let sel = event_player_index(vs.lists.event_player_names, vs.lists.event_player_filter)
@@ -1043,6 +1046,7 @@ pub fn draw_lists_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             vs.lists.event_player_names,
             sel,
             |i| AppMsg.Viewer(.Lists(.PickEventPlayer(i))),
+            AppMsg.Viewer(.Lists(.CloseDropdown)),
             AppMsg.Viewer(.Lists(.CloseDropdown)),
         )
     }

@@ -241,6 +241,7 @@ pub fn draw_consume_mode_menu(mut v: ui.View<AppMsg>, vs: ViewerState) {
         sel,
         |i| AppMsg.Viewer(.Consume(.PickMode(i))),
         AppMsg.Viewer(.Consume(.CloseModeMenu)),
+        AppMsg.Viewer(.Consume(.CloseModeMenu)),
     )
 }
 

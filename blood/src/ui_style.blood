@@ -133,20 +133,72 @@ pub fn d_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
-priv fn ui_text_has_non_ascii(text: str) -> bool {
-    let bytes: [u8] = text
-    let i: u64 = 0
-    while i < bytes.len() {
-        if bytes[i] >= 0x80u8 {
-            return true
-        }
-        i += 1u64
-    }
+priv fn ui_openmono_cp(cp: u32) -> bool {
+    if cp <= 0x7Eu32 { return true }
+    if cp >= 0xA0u32 && cp <= 0x17Fu32 { return true }
+    if cp == 0x3A3u32 || cp == 0x3C3u32 { return true }
+    if cp >= 0x2000u32 && cp <= 0x200Du32 { return true }
+    if cp >= 0x2010u32 && cp <= 0x2029u32 { return true }
+    if cp >= 0x202Fu32 && cp <= 0x2064u32 { return true }
+    if cp == 0x2070u32 || (cp >= 0x2074u32 && cp <= 0x2079u32) || (cp >= 0x2080u32 && cp <= 0x2081u32) { return true }
+    if cp == 0x20ACu32 || cp == 0x2122u32 { return true }
+    if cp >= 0x2190u32 && cp <= 0x21FFu32 { return true }
+    if cp >= 0x2211u32 && cp <= 0x2212u32 { return true }
+    if cp == 0x2219u32 || cp == 0x221Au32 || cp == 0x221Eu32 || cp == 0x2248u32 || cp == 0x2260u32 || cp == 0x22C5u32 || cp == 0x22EFu32 { return true }
+    if cp == 0x2303u32 || cp == 0x2318u32 || cp == 0x2325u32 || cp == 0x232Bu32 || cp == 0x238Bu32 || cp == 0x23CEu32 { return true }
+    if cp >= 0x2500u32 && cp <= 0x25FFu32 { return true }
+    if cp == 0x26A0u32 || cp == 0x2713u32 || cp == 0xFFFDu32 { return true }
+    if cp == 0x10C0DEu32 { return true }
     false
 }
 
+priv fn ui_text_openmono_ok(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        let need: u64 = if (b0 & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            return false
+        }
+        if i + need > bytes.len() {
+            return false
+        }
+        let cp: u32 = if need == 2u64 {
+            (b0 & 0x1Fu8).to_u32()
+        } else if need == 3u64 {
+            (b0 & 0x0Fu8).to_u32()
+        } else {
+            (b0 & 0x07u8).to_u32()
+        }
+        let j: u64 = 1u64
+        while j < need {
+            let bx = bytes[i + j]
+            if (bx & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            cp = (cp << 6u32) | (bx & 0x3Fu8).to_u32()
+            j += 1u64
+        }
+        if !ui_openmono_cp(cp) {
+            return false
+        }
+        i += need
+    }
+    true
+}
+
 pub fn ui_face_for_text(text: str, base: u8) -> u8 {
-    if ui_text_has_non_ascii(text) {
+    if !ui_text_openmono_ok(text) {
         if base == DFACE_BOLD || base == DFACE_COND {
             return DFACE_CJK_BOLD
         }

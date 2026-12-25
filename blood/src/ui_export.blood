@@ -546,6 +546,7 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
                 gap: 10.0,
                 style: card_st,
             }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.Esc)
                 v.on_input(|move e| match e.kind {
                     .Down { .. } => .Take,
                     _ => .Pass,

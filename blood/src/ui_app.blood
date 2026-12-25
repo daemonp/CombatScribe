@@ -241,6 +241,13 @@ pub fn handle_viewer_msg(mut st: AppState, move msg: ViewerMessage) -> bool need
                 start_session_switch(mut st, name)
             }
         }
+        .PickSession(i) => {
+            if st.screen is .Viewing && i < st.viewer.session_names.len() {
+                let name = st.viewer.session_names[i].clone()
+                st.viewer.open_dropdown = .None
+                start_session_switch(mut st, name)
+            }
+        }
         .ShowExport => export_open(mut st),
         .Timeline(tmsg) => {
             if st.screen is .Viewing {

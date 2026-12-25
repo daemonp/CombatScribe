@@ -264,6 +264,35 @@ pub fn timeline_x_label_entries(lo: f64, span: f64) -> Vec<(f32, str)> {
     out
 }
 
+fn timeline_x_label_interval_width(span: f64, plot_w: f32) -> f64 {
+    let base = timeline_x_label_interval(span)
+    let cap = if plot_w > 128.0 { std.f32.floor(plot_w / 64.0).to_u64() } else { 2u64 }
+    let max_labels = if cap < 2u64 { 2u64 } else { cap }
+    let min_interval = span / max_labels.to_f64()
+    let want = if base > min_interval { base } else { min_interval }
+    let intervals: [f64; 10] = [5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0]
+    let i: u64 = 0
+    while i < intervals.len() {
+        if intervals[i] >= want {
+            return intervals[i]
+        }
+        i += 1u64
+    }
+    1800.0
+}
+
+fn timeline_x_label_entries_width(lo: f64, span: f64, plot_w: f32) -> Vec<(f32, str)> {
+    let out: Vec<(f32, str)> = []
+    let interval = timeline_x_label_interval_width(span, plot_w)
+    let t = std.f64.ceil(lo / interval) * interval
+    while t < lo + span {
+        let frac = ((t - lo) / span).to_f32()
+        out.push((frac, format_encounter_time(t)))
+        t += interval
+    }
+    out
+}
+
 pub fn timeline_hover_text(td: TimelineData, vis: TimelineVisibility, idx: u64) -> str {
     if idx >= td.buckets.len() {
         return ""
@@ -701,7 +730,7 @@ pub fn draw_timeline_chart<Msg>(
     let series = timeline_series(td, vis, shared_y)
     let markers = timeline_markers(td, vis)
     let y_labels = timeline_y_label_texts(td, vis, shared_y)
-    let x_labels = timeline_x_label_entries(lo, span)
+    let x_labels = timeline_x_label_entries_width(lo, span, plot_w)
     let baseline_st = v.style(ui.Style {
         bg: .Some(d_rule()),
         corners: .Sharp,
@@ -844,48 +873,48 @@ pub fn draw_timeline_chart<Msg>(
                 .None => {}
             }
         })
-    }
-    v.on_input(|move e| {
-        match e.kind {
-            .Move => {
-                if n == 0u64 {
-                    .Pass
-                } else {
-                    let sec = chart_second_at(e.x, e.rect.w, lo, span)
-                    let idx = std.f64.floor(sec).to_u64()
-                    if idx >= n { idx = n - 1u64 }
-                    match hover_idx {
-                        .Some(cur) => if cur == idx { .Pass } else { .Send(hover_msg(.Some(idx))) },
-                        .None => .Send(hover_msg(.Some(idx))),
+        v.on_input(|move e| {
+            match e.kind {
+                .Move => {
+                    if n == 0u64 {
+                        .Pass
+                    } else {
+                        let sec = chart_second_at(e.x, e.rect.w, lo, span)
+                        let idx = std.f64.floor(sec).to_u64()
+                        if idx >= n { idx = n - 1u64 }
+                        match hover_idx {
+                            .Some(cur) => if cur == idx { .Pass } else { .Send(hover_msg(.Some(idx))) },
+                            .None => .Send(hover_msg(.Some(idx))),
+                        }
+                    }
+                }
+                .Leave => .Send(hover_msg(.None)),
+                _ => .Pass,
+            }
+        })
+        v.on_drag(|d| {
+            if n == 0u64 {
+                .None
+            } else {
+                let width = d.rect.w
+                let local_x = d.x - d.rect.x
+                let second = chart_second_at(local_x, width, lo, span)
+                match d.kind {
+                    .Start => .Some(drag_start_msg(second)),
+                    .Move => {
+                        let idx = std.f64.floor(second).to_u64()
+                        if idx >= n { idx = n - 1u64 }
+                        .Some(drag_move_msg(second, idx))
+                    }
+                    .End => .Some(drag_end_msg(second)),
+                    .Cancel => {
+                        let start_local = d.start_x - d.rect.x
+                        .Some(drag_end_msg(chart_second_at(start_local, width, lo, span)))
                     }
                 }
             }
-            .Leave => .Send(hover_msg(.None)),
-            _ => .Pass,
-        }
-    })
-    v.on_drag(|d| {
-        if n == 0u64 {
-            .None
-        } else {
-            let width = d.rect.w
-            let local_x = d.x - d.rect.x
-            let second = chart_second_at(local_x, width, lo, span)
-            match d.kind {
-                .Start => .Some(drag_start_msg(second)),
-                .Move => {
-                    let idx = std.f64.floor(second).to_u64()
-                    if idx >= n { idx = n - 1u64 }
-                    .Some(drag_move_msg(second, idx))
-                }
-                .End => .Some(drag_end_msg(second)),
-                .Cancel => {
-                    let start_local = d.start_x - d.rect.x
-                    .Some(drag_end_msg(chart_second_at(start_local, width, lo, span)))
-                }
-            }
-        }
-    })
+        })
+    }
 }
 
 pub fn draw_alive_chart<Msg>(

@@ -1,6 +1,7 @@
 namespace combat_scribe
 
 const RAIL_ROW_STEP: f32 = 38.0
+const RAIL_GROUP_STEP: f32 = 26.0
 const RAIL_SESSION_H: f32 = 126.0
 const METER_ROW_STEP: f32 = 21.0
 
@@ -738,9 +739,10 @@ pub fn update_viewer_state(mut vs: ViewerState, move msg: ViewerMessage) {
             detail_scroll(mut vs.detail, dy, view_h)
         }
         .RailScroll { dy, view_h } => {
-            let total = vs.rail_entries.len()
             let vh = if view_h > 0.0 { view_h } else { 1.0 }
-            vs.rail_scroll = clamp_scroll(total, RAIL_ROW_STEP, vh, vs.rail_scroll + dy)
+            let total = rail_total_h(vs.rail_entries)
+            let max_scroll = if total > vh { total - vh } else { 0.0 }
+            vs.rail_scroll = d_clamp_f32(vs.rail_scroll + dy, 0.0, max_scroll)
         }
         .MeterScroll { panel, dy, view_h } => {
             let vh = if view_h > 0.0 { view_h } else { 1.0 }
@@ -972,11 +974,61 @@ fn draw_viewer_tabs(mut v: ui.View<AppMsg>, vs: ViewerState) {
     }
 }
 
+fn rail_entry_h(kind: u8) -> f32 {
+    if kind == 0u8 { RAIL_GROUP_STEP } else { RAIL_ROW_STEP }
+}
+
+fn rail_total_h(entries: Vec<FightRailEntry>) -> f32 {
+    let total: f32 = 0.0
+    let i: u64 = 0
+    while i < entries.len() {
+        total += rail_entry_h(entries[i].kind)
+        i += 1u64
+    }
+    total
+}
+
+struct RailWindow {
+    first: u64
+    end: u64
+    top: f32
+}
+
+fn rail_window(entries: Vec<FightRailEntry>, view_h: f32, scroll: f32) -> RailWindow {
+    let total = rail_total_h(entries)
+    if entries.len() == 0u64 || view_h <= 0.0 {
+        return RailWindow { first: 0u64, end: 0u64, top: 0.0 }
+    }
+    let max_scroll = if total > view_h { total - view_h } else { 0.0 }
+    let clamped = d_clamp_f32(scroll, 0.0, max_scroll)
+    let first: u64 = 0u64
+    let y: f32 = 0.0
+    while first < entries.len() {
+        let h = rail_entry_h(entries[first].kind)
+        if y + h > clamped {
+            break
+        }
+        y += h
+        first += 1u64
+    }
+    if first >= entries.len() {
+        first = entries.len() - 1u64
+        y = rail_total_h(entries) - rail_entry_h(entries[first].kind)
+    }
+    let end: u64 = first
+    let yy: f32 = y
+    while end < entries.len() && yy < clamped + view_h + 1.0 {
+        yy += rail_entry_h(entries[end].kind)
+        end += 1u64
+    }
+    RailWindow { first: first, end: end, top: y - clamped }
+}
+
 fn draw_rail_row(mut v: ui.View<AppMsg>, entry: FightRailEntry, selected: bool, row_w: f32, index: u64, view_h: f32) {
     let row_key = "rail-row-${index}"
     v.col(row_key, ui.Box {
         w: .Fill,
-        h: .Fixed { pt: RAIL_ROW_STEP },
+        h: .Fixed { pt: rail_entry_h(entry.kind) },
     }) { mut v =>
         v.row("line", ui.Box {
             w: .Fill,
@@ -1077,7 +1129,7 @@ fn draw_rail(mut v: ui.View<AppMsg>, vs: ViewerState, rail_w: f32, content_h: f3
         v.spacer("g4", .Fill, .Fixed { pt: 20.0 })
         d_text_left(mut v, "fights-label", "FIGHTS", rail_w, 14.0, 9.5, d_quiet(), DFACE_REG)
         v.spacer("g5", .Fill, .Fixed { pt: 6.0 })
-        let win = row_window(vs.rail_entries.len(), RAIL_ROW_STEP, fights_vh, vs.rail_scroll)
+        let win = rail_window(vs.rail_entries, fights_vh, vs.rail_scroll)
         let clip_st = v.style(ui.Style {
             clip_children: true,
         })
@@ -1091,7 +1143,7 @@ fn draw_rail(mut v: ui.View<AppMsg>, vs: ViewerState, rail_w: f32, content_h: f3
                 first: win.first,
                 end: win.end,
                 anchor: win.first,
-                top: win.top,
+                top: 0.0 - win.top,
                 sticky: .None,
                 count: vs.rail_entries.len(),
             }
@@ -1286,14 +1338,9 @@ fn panel_extra_label(panel: MeterPanel) -> str {
 }
 
 fn panel_header_h(panel: MeterPanel, panel_w: f32) -> f32 {
-    let trig_w = d_trigger_width(panel.picker_label, panel_w * 0.55)
-    let sum_w = if panel_w > trig_w + 8.0 { panel_w - trig_w - 8.0 } else { 1.0 }
-    let chars = (sum_w / 6.25).to_u64()
-    let per_line = if chars < 1u64 { 1u64 } else { chars }
-    let len = panel.header_text.len()
-    let lines = if len == 0u64 { 1u64 } else { (len + per_line - 1u64) / per_line }
-    let h_raw = lines.to_f32() * 14.0 + 8.0
-    if h_raw < 24.0 { 24.0 } else { h_raw }
+    let _ = panel
+    let _ = panel_w
+    24.0
 }
 
 fn draw_meter_panel_header(mut v: ui.View<AppMsg>, panel: MeterPanel, key: str, open: bool, kind: DropdownKind, panel_w: f32, header_h: f32) {
@@ -1314,9 +1361,14 @@ fn draw_meter_panel_header(mut v: ui.View<AppMsg>, panel: MeterPanel, key: str, 
             |rect| AppMsg.Viewer(.AnchorDropdown(kind, rect)),
         )
         let sum_w = if panel_w > trig_w + 8.0 { panel_w - trig_w - 8.0 } else { 1.0 }
+        let base_size: f32 = 10.5
+        let tw = v.measure_text(panel.header_text, ui_font_sized(base_size, DFACE_REG, panel.header_text))
+        let avail = if sum_w > 1.0 { sum_w - 1.0 } else { 1.0 }
+        let size = if tw > avail && tw > 0.0 { base_size * avail / tw } else { base_size }
         let st = v.style(ui.Style {
-            font: ui_font_aligned(10.5, DFACE_REG, .Right, panel.header_text),
+            font: ui_font_aligned(size, DFACE_REG, .Right, panel.header_text),
             color: .Some(d_secondary()),
+            text_trim: .Cap,
         })
         v.text_box("panel-summary", panel.header_text, .Fixed { pt: sum_w }, .Fixed { pt: h - 2.0 }, st)
     }
@@ -1707,6 +1759,7 @@ fn draw_dropdown_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             sel,
             |i| AppMsg.Viewer(.PickSession(i)),
             AppMsg.Viewer(.CloseDropdown),
+            AppMsg.Viewer(.CloseDropdown),
         )
     } else if kind is .Encounter {
         let sel = selected_name_index(vs.encounter_names, vs.selected_encounter_name)
@@ -1719,6 +1772,7 @@ fn draw_dropdown_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             vs.encounter_names,
             sel,
             |i| AppMsg.Viewer(.PickEncounter(i)),
+            AppMsg.Viewer(.CloseDropdown),
             AppMsg.Viewer(.CloseDropdown),
         )
     } else if kind is .DamageType {
@@ -1734,6 +1788,7 @@ fn draw_dropdown_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             sel,
             |i| AppMsg.Viewer(.PickDamageType(i)),
             AppMsg.Viewer(.CloseDropdown),
+            AppMsg.Viewer(.CloseDropdown),
         )
     } else if kind is .HealingType {
         let labels = healing_type_labels()
@@ -1747,6 +1802,7 @@ fn draw_dropdown_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
             labels,
             sel,
             |i| AppMsg.Viewer(.PickHealingType(i)),
+            AppMsg.Viewer(.CloseDropdown),
             AppMsg.Viewer(.CloseDropdown),
         )
     }
