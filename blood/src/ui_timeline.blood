@@ -21,6 +21,7 @@ pub enum TimelineMsg {
     ToggleAura(str)
     ToggleAuraPicker
     SetAuraSearch(str)
+    SetAuraSearchFocus(bool)
     ApplyAuraPreset(u64)
     ClearAuras
     AuraHover(Option<f64>)
@@ -52,6 +53,8 @@ pub struct TimelineTabState {
     pub tracked_auras: Set<str>
     pub aura_picker_open: bool
     pub aura_search: str
+    pub aura_search_focused: bool
+    pub copy_feedback: str
     pub aura_hover_second: Option<f64>
     pub zoom_range: Option<(f64, f64)>
     pub zoom_drag_start: Option<f64>
@@ -88,6 +91,8 @@ pub fn timeline_state_new() -> TimelineTabState {
         tracked_auras: Set.new(),
         aura_picker_open: false,
         aura_search: "",
+        aura_search_focused: false,
+        copy_feedback: "",
         aura_hover_second: .None,
         zoom_range: .None,
         zoom_drag_start: .None,
@@ -175,12 +180,23 @@ pub fn timeline_ensure_state(mut vs: ViewerState) {
     }
 }
 
+pub fn timeline_clear_transient_state(mut vs: ViewerState) {
+    vs.timeline.aura_picker_open = false
+    vs.timeline.aura_search = ""
+    vs.timeline.aura_search_focused = false
+    vs.timeline.event_log_player_open = false
+    vs.timeline.zoom_drag_start = .None
+    vs.timeline.zoom_drag_end = .None
+}
+
 pub fn timeline_on_encounter_change(mut vs: ViewerState) {
     vs.timeline.hover = .None
     vs.timeline.clicked_second = .None
     vs.timeline.zoom_range = .None
     vs.timeline.zoom_drag_start = .None
     vs.timeline.zoom_drag_end = .None
+    vs.timeline.log_scroll = 0.0
+    timeline_clear_transient_state(mut vs)
     vs.timeline.rows_ready = false
     timeline_ensure_state(mut vs)
 }
@@ -189,6 +205,7 @@ pub fn timeline_escape(mut vs: ViewerState) -> bool {
     if vs.timeline.aura_picker_open {
         vs.timeline.aura_picker_open = false
         vs.timeline.aura_search = ""
+        vs.timeline.aura_search_focused = false
         return true
     }
     if vs.timeline.event_log_player_open {
@@ -270,10 +287,12 @@ pub fn update_timeline_state(mut vs: ViewerState, move msg: TimelineMsg) {
         .SetLogMode(mode) => {
             vs.timeline.event_log_mode = mode
             vs.timeline.rows_ready = false
+            vs.timeline.log_scroll = 0.0
         }
         .SetDeathWindow(w) => {
             vs.timeline.death_log_window = w
             vs.timeline.rows_ready = false
+            vs.timeline.log_scroll = 0.0
         }
         .ToggleLogType(kind) => {
             let t = vs.timeline.event_log_types
@@ -286,6 +305,7 @@ pub fn update_timeline_state(mut vs: ViewerState, move msg: TimelineMsg) {
             }
             vs.timeline.event_log_types = t
             vs.timeline.rows_ready = false
+            vs.timeline.log_scroll = 0.0
         }
         .TogglePlayerPicker => {
             vs.timeline.event_log_player_open = !vs.timeline.event_log_player_open
@@ -294,12 +314,28 @@ pub fn update_timeline_state(mut vs: ViewerState, move msg: TimelineMsg) {
             vs.timeline.event_log_player = player
             vs.timeline.event_log_player_open = false
             vs.timeline.rows_ready = false
+            vs.timeline.log_scroll = 0.0
         }
         .CopyLog => {
             timeline_ensure_state(mut vs)
-            vs.timeline.copy_pending = .Some(timeline_log_text(vs.timeline.rows))
+            if vs.timeline.rows.is_empty() {
+                vs.timeline.copy_pending = .None
+                vs.timeline.copy_feedback = "Nothing to copy"
+            } else {
+                let text = timeline_log_text(vs.timeline.rows)
+                if text.is_empty() {
+                    vs.timeline.copy_pending = .None
+                    vs.timeline.copy_feedback = "Nothing to copy"
+                } else {
+                    vs.timeline.copy_pending = .Some(text)
+                    vs.timeline.copy_feedback = ""
+                }
+            }
         }
-        .JumpToSecond(second) => timeline_jump_to_second(mut vs, second),
+        .JumpToSecond(second) => {
+            timeline_ensure_state(mut vs)
+            timeline_jump_to_second(mut vs, second)
+        }
         .ToggleAura(name) => {
             if vs.timeline.tracked_auras.contains_str(name) {
                 let _ = vs.timeline.tracked_auras.remove(name)
@@ -312,9 +348,11 @@ pub fn update_timeline_state(mut vs: ViewerState, move msg: TimelineMsg) {
             vs.timeline.aura_picker_open = !vs.timeline.aura_picker_open
             if !vs.timeline.aura_picker_open {
                 vs.timeline.aura_search = ""
+                vs.timeline.aura_search_focused = false
             }
         }
         .SetAuraSearch(text) => vs.timeline.aura_search = text,
+        .SetAuraSearchFocus(focused) => vs.timeline.aura_search_focused = focused,
         .ApplyAuraPreset(idx) => {
             if idx < AURA_PRESETS.len() {
                 let preset = AURA_PRESETS[idx]
@@ -547,6 +585,10 @@ fn tl_draw_filter_bar(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32) {
             tl_flat_filter_button(mut v, "log-player-picker", "${player_label} v", d_accent_text(), vs.timeline.event_log_player_open, AppMsg.Viewer(.Timeline(.TogglePlayerPicker)))
         }
         tl_flat_filter_button(mut v, "log-copy", "Copy", d_accent_text(), false, AppMsg.Viewer(.Timeline(.CopyLog)))
+        if !vs.timeline.copy_feedback.is_empty() {
+            let feedback_ink = if vs.timeline.copy_feedback == "Copy failed" { d_red() } else { d_secondary() }
+            d_text(mut v, "copy-feedback", vs.timeline.copy_feedback.clone(), 10.0, feedback_ink, DFACE_REG)
+        }
     }
 }
 
@@ -706,6 +748,11 @@ fn tl_aura_picker_inner(mut v: ui.View<AppMsg>, vs: ViewerState) {
             },
             { move next => AppMsg.Viewer(.Timeline(.SetAuraSearch(next))) },
         )
+        v.on_input(|move e| match e.kind {
+            .Focus => .Send(AppMsg.Viewer(.Timeline(.SetAuraSearchFocus(true)))),
+            .Blur => .Send(AppMsg.Viewer(.Timeline(.SetAuraSearchFocus(false)))),
+            _ => .Pass,
+        })
         let search_lower = std.text.lower(vs.timeline.aura_search)
         v.scroll("aura-picker-scroll", ui.Box {
             w: .Fill,

@@ -233,7 +233,7 @@ fn draw_death_log_row(
                 let inner = if enc_cell_w > enc_left + 4.0 { enc_cell_w - enc_left } else { 1.0 }
                 d_text_left(mut v, "encounter", row.encounter, inner, 20.0, 9.5, d_quiet(), DFACE_REG)
             }
-            let ability_w = cols.killer * 2.0 + cols.gap + cols.damage - 64.0
+            let ability_w = cols.killer + cols.damage + cols.gap * 2.0 - 64.0
             d_text_left(mut v, "ability2", row.ability, if ability_w > 20.0 { ability_w } else { 20.0 }, 20.0, 9.5, d_quiet(), DFACE_REG)
         }
     }

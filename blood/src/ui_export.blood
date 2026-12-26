@@ -37,6 +37,8 @@ pub struct ExportJob {
     pub create_zip: bool
     pub zero_log: bool
     pub rename_output: bool
+    pub token: u64
+    pub cancel_path: str
 }
 
 pub struct ExportState {
@@ -49,6 +51,9 @@ pub struct ExportState {
     pub single_result: Option<ExportSingleResult>
     pub batch_result: Option<ExportBatchResult>
     pub previews: Vec<ExportSessionPreview>
+    pub active_token: u64
+    pub active_cancel_path: str
+    pub job_seq: u64
 }
 
 pub fn new_export_state() -> ExportState {
@@ -62,6 +67,9 @@ pub fn new_export_state() -> ExportState {
         single_result: .None,
         batch_result: .None,
         previews: [],
+        active_token: 0u64,
+        active_cancel_path: "",
+        job_seq: 0u64,
     }
 }
 
@@ -152,6 +160,7 @@ pub fn export_run_job(
     job: ExportJob,
     lines: Vec<str>,
     sessions: Vec<Session>,
+    source_from_zip: bool,
 ) -> ExportCompletion needs { std.sys.Fs, std.sys.Clock } {
     if job.batch {
         let output_dir: str = match std.path.parent_view(job.file_path) {
@@ -165,7 +174,15 @@ pub fn export_run_job(
             .None => ".",
         }
         let result: BatchExportResult = try {
-            do_batch_export(lines, sessions, output_dir, job.zero_log, .Some(job.file_path.clone()))?
+            do_batch_export(
+                lines,
+                sessions,
+                output_dir,
+                job.zero_log,
+                .Some(job.file_path.clone()),
+                source_from_zip,
+                job.cancel_path,
+            )?
         } catch {
             e => {
                 return ExportCompletion.Batch(ExportBatchResult.Failed(e.message))
@@ -182,7 +199,7 @@ pub fn export_run_job(
         job.rename_output,
     )
     let result: DoneInfo = try {
-        do_export(lines, sessions, job.selected, opts)?
+        do_export(lines, sessions, job.selected, opts, source_from_zip, job.cancel_path)?
     } catch {
         e => {
             return ExportCompletion.Single(ExportSingleResult.Failed(e.message))
@@ -210,14 +227,29 @@ pub fn export_open(mut st: AppState) {
     }
 }
 
-pub fn export_close_modal(mut st: AppState) {
+pub fn export_close_modal(mut st: AppState) needs { std.sys.Fs } {
+    if st.export.exporting {
+        export_request_cancel(st.export.active_cancel_path.clone())
+        st.export.active_cancel_path = ""
+        st.export.exporting = false
+        st.export.active_token = 0u64
+    }
     st.export.show_modal = false
     st.export.single_result = .None
     st.export.batch_result = .None
     st.export.export_all = false
 }
 
-pub fn export_handle_escape(mut st: AppState) -> bool {
+pub fn export_cancel_active(mut st: AppState) needs { std.sys.Fs } {
+    if st.export.exporting {
+        export_request_cancel(st.export.active_cancel_path.clone())
+        st.export.active_cancel_path = ""
+    }
+    st.export.exporting = false
+    st.export.active_token = 0u64
+}
+
+pub fn export_handle_escape(mut st: AppState) -> bool needs { std.sys.Fs } {
     if st.export.show_modal {
         export_close_modal(mut st)
         return true
@@ -229,8 +261,14 @@ pub fn export_on_loaded(mut st: AppState, move previews: Vec<ExportSessionPrevie
     st.export.previews = move previews
 }
 
-pub fn export_apply_completion(mut st: AppState, move completion: ExportCompletion) {
+pub fn export_apply_completion(mut st: AppState, token: u64, move completion: ExportCompletion) needs { std.sys.Fs } {
+    if token == 0u64 || token != st.export.active_token || !st.export.exporting {
+        return
+    }
+    export_clear_cancel(st.export.active_cancel_path.clone())
+    st.export.active_cancel_path = ""
     st.export.exporting = false
+    st.export.active_token = 0u64
     match move completion {
         .Single(result) => {
             st.export.single_result = .Some(result)
@@ -241,7 +279,7 @@ pub fn export_apply_completion(mut st: AppState, move completion: ExportCompleti
     }
 }
 
-pub fn export_start(mut st: AppState) {
+pub fn export_start(mut st: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if st.export.exporting {
         return
     }
@@ -250,11 +288,19 @@ pub fn export_start(mut st: AppState) {
         return
     }
     let batch = st.export.export_all
+    if !batch && st.export.zero_log && !st.export.rename_output {
+        st.export.single_result = .Some(ExportSingleResult.Failed("Cannot clear the original log when Rename output is off"))
+        return
+    }
     let selected: Option<str> = if batch {
         .None
     } else {
         st.selected_session.clone()
     }
+    st.export.job_seq += 1u64
+    let token = st.export.job_seq
+    let cancel_path = export_cancel_path(token)
+    export_clear_cancel(cancel_path.clone())
     let job = ExportJob {
         batch: batch,
         file_path: st.file_path.clone(),
@@ -262,19 +308,34 @@ pub fn export_start(mut st: AppState) {
         create_zip: st.export.create_zip,
         zero_log: st.export.zero_log,
         rename_output: st.export.rename_output,
+        token: token,
+        cancel_path: cancel_path.clone(),
     }
     st.export.exporting = true
+    st.export.active_token = token
+    st.export.active_cancel_path = cancel_path
     st.pending_jobs += 1u64
     st.outbox.push(WorkerJob.Export { job: job })
 }
 
-pub fn export_update(mut st: AppState, move msg: ExportMsg) {
+pub fn export_update(mut st: AppState, move msg: ExportMsg) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     match move msg {
         .CloseModal => export_close_modal(mut st),
         .DismissResult => export_close_modal(mut st),
         .ToggleZip => st.export.create_zip = !st.export.create_zip,
-        .ToggleZeroLog => st.export.zero_log = !st.export.zero_log,
-        .ToggleRename => st.export.rename_output = !st.export.rename_output,
+        .ToggleZeroLog => {
+            st.export.zero_log = !st.export.zero_log
+            if st.export.zero_log {
+                st.export.rename_output = true
+            }
+        },
+        .ToggleRename => {
+            if st.export.zero_log {
+                st.export.rename_output = true
+            } else {
+                st.export.rename_output = !st.export.rename_output
+            }
+        },
         .ToggleExportAll => st.export.export_all = !st.export.export_all,
         .Start => export_start(mut st),
     }
@@ -359,7 +420,7 @@ priv fn export_secondary_style(mut v: ui.View<AppMsg>) -> ui.StyleId {
     })
 }
 
-priv fn export_action_row(mut v: ui.View<AppMsg>, primary: str, busy: bool) {
+priv fn export_action_row(mut v: ui.View<AppMsg>, primary: str, busy: bool, blocked: bool) {
     v.row("export-actions", ui.Box {
         w: .Fill,
         h: .Hug,
@@ -378,6 +439,17 @@ priv fn export_action_row(mut v: ui.View<AppMsg>, primary: str, busy: bool) {
                 style: busy_st,
             }) { mut v =>
                 txt(mut v, "export-busy-label", "Exporting...", 11.5, d_primary(), DFACE_REG)
+            }
+        } else if blocked {
+            let busy_st = export_primary_style(mut v, 0.55)
+            v.row("export-blocked", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                align: .Center,
+                justify: .Center,
+                style: busy_st,
+            }) { mut v =>
+                txt(mut v, "export-blocked-label", "Unavailable", 11.5, d_primary(), DFACE_REG)
             }
         } else {
             let action_st = export_primary_style(mut v, 1.0)
@@ -399,7 +471,7 @@ priv fn export_failed(mut v: ui.View<AppMsg>, err: str) {
     }) { mut v =>
         let msg = "Export failed: ${err}"
         export_wrap_label(mut v, "export-failed-text", msg, 11.5, d_red())
-        export_action_row(mut v, "Retry", false)
+        export_action_row(mut v, "Retry", false, false)
     }
 }
 
@@ -411,6 +483,7 @@ priv fn draw_single_result(mut v: ui.View<AppMsg>, result: ExportSingleResult) {
             let info_lines = info.line_count
             let info_zipped = info.zipped
             let info_zeroed = info.zeroed
+            let info_note = info.clear_note.clone()
             v.col("export-single-done", ui.Box {
                 w: .Fill,
                 h: .Hug,
@@ -434,6 +507,8 @@ priv fn draw_single_result(mut v: ui.View<AppMsg>, result: ExportSingleResult) {
                     }
                     if info_zeroed {
                         export_wrap_label(mut v, "export-zeroed", "Original log file cleared", 10.5, d_body())
+                    } else if !info_note.is_empty() {
+                        export_wrap_label(mut v, "export-clear-note", info_note, 10.5, d_body())
                     }
                 }
                 export_done_button(mut v)
@@ -450,6 +525,7 @@ priv fn draw_batch_result(mut v: ui.View<AppMsg>, result: ExportBatchResult) {
             let total_lines = info.total_lines
             let files = info.files.clone()
             let zeroed = info.zeroed
+            let clear_note = info.clear_note.clone()
             v.col("export-batch-done", ui.Box {
                 w: .Fill,
                 h: .Hug,
@@ -469,6 +545,8 @@ priv fn draw_batch_result(mut v: ui.View<AppMsg>, result: ExportBatchResult) {
                     }
                     if zeroed {
                         export_wrap_label(mut v, "export-batch-zeroed", "Original log file cleared", 10.5, d_body())
+                    } else if !clear_note.is_empty() {
+                        export_wrap_label(mut v, "export-batch-clear-note", clear_note, 10.5, d_body())
                     }
                 }
                 export_done_button(mut v)
@@ -485,6 +563,7 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
     let zero_log = st.export.zero_log
     let rename_output = st.export.rename_output
     let exporting = st.export.exporting
+    let blocked = !export_all && zero_log && !rename_output
     let title = if export_all {
         "Export All Sessions"
     } else {
@@ -613,6 +692,13 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
                             10.0,
                             d_secondary(),
                         )
+                        export_wrap_label(
+                            mut v,
+                            "export-zero-warning-3",
+                            "Rename output stays on so the export never overwrites the original log.",
+                            10.0,
+                            if blocked { d_red() } else { d_secondary() },
+                        )
                     }
                 }
                 divider(mut v, "export-divider-2")
@@ -620,7 +706,7 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
                     .Some(result) => draw_batch_result(mut v, result),
                     .None => match single_result {
                         .Some(result) => draw_single_result(mut v, result),
-                        .None => export_action_row(mut v, "Export", exporting),
+                        .None => export_action_row(mut v, "Export", exporting, blocked),
                     },
                 }
             }

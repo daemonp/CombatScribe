@@ -617,11 +617,15 @@ priv fn navigate_detail(mut vs: ViewerState, forward: bool) {
 pub fn update_viewer_state(mut vs: ViewerState, move msg: ViewerMessage) {
     match msg {
         .SwitchTab(tab) => {
+            let changed = vs.current_tab != tab
             vs.current_tab = tab
             vs.open_dropdown = .None
             vs.hover_tip = .None
             vs.hover_tip_anchor = .None
             vs.view_prefs_dirty = true
+            if changed {
+                timeline_clear_transient_state(mut vs)
+            }
             consume_tab_switch(mut vs, tab)
             timeline_ensure_state(mut vs)
             vs.detail = no_detail_state()
@@ -1147,7 +1151,7 @@ fn draw_rail(mut v: ui.View<AppMsg>, vs: ViewerState, rail_w: f32, content_h: f3
                 first: win.first,
                 end: win.end,
                 anchor: win.first,
-                top: 0.0 - win.top,
+                top: win.top,
                 sticky: .None,
                 count: vs.rail_entries.len(),
             }
