@@ -222,7 +222,7 @@ pub fn build_event_rows(
     rows
 }
 
-pub const EVENT_ROW_H: f32 = 22.0
+pub const EVENT_ROW_H: f32 = 30.0
 
 priv fn event_text_is_death(text: str) -> bool {
     match std.text.find_sub_in(text, 0, text.len(), " died") {
@@ -243,14 +243,14 @@ fn draw_event_row(mut v: ui.View<AppMsg>, row: ListsEventRow, idx: u64) {
         gap: 10.0,
         align: .Center,
     }) { mut v =>
-        d_text_left(mut v, "time", row.time, 78.0, 16.0, 10.0, d_quiet(), DFACE_REG)
-        d_text_fill_left(mut v, "text", row.text, 16.0, 11.0, ink, DFACE_REG)
+        d_text_left(mut v, "time", row.time, 88.0, 22.0, 10.0, d_quiet(), DFACE_REG)
+        d_text_fill_left(mut v, "text", row.text, 22.0, 11.0, ink, DFACE_REG)
     }
 }
 
 pub fn draw_events_tab(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, main_h: f32) {
-    let heading_h: f32 = 28.0
-    let col_h: f32 = 18.0
+    let heading_h: f32 = 34.0
+    let col_h: f32 = 24.0
     let body_h = if main_h > heading_h + 8.0 + col_h + 5.0 {
         main_h - heading_h - 8.0 - col_h - 5.0
     } else {
@@ -290,8 +290,8 @@ pub fn draw_events_tab(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, mai
             gap: 10.0,
             align: .Center,
         }) { mut v =>
-            d_text_left(mut v, "time-h", "TIME", 78.0, 14.0, 9.0, d_quiet(), DFACE_REG)
-            d_text_fill_left(mut v, "event-h", "EVENT", 14.0, 9.0, d_quiet(), DFACE_REG)
+            d_text_left(mut v, "time-h", "TIME", 88.0, 20.0, 9.0, d_quiet(), DFACE_REG)
+            d_text_fill_left(mut v, "event-h", "EVENT", 20.0, 9.0, d_quiet(), DFACE_REG)
         }
         d_rule_box(mut v, "events-rule", d_rule(), 1.0)
         v.spacer("events-body-gap", .Fill, .Fixed { pt: 4.0 })

@@ -143,7 +143,7 @@ priv fn death_log_row_click(player: str) -> ViewerMessage {
     ViewerMessage.ShowDetail { player: player.clone(), kind: .Deaths }
 }
 
-pub const DEATH_LOG_ROW_H: f32 = 32.0
+pub const DEATH_LOG_ROW_H: f32 = 48.0
 
 @derive(Copy)
 pub struct DeathLogCols {
@@ -157,10 +157,10 @@ pub struct DeathLogCols {
 fn death_log_cols(main_w: f32) -> DeathLogCols {
     let wide = main_w >= 540.0
     DeathLogCols {
-        time: if wide { 56.0 } else { 48.0 },
-        player_w: if wide { 140.0 } else { 112.0 },
-        killer: if wide { 130.0 } else { 104.0 },
-        damage: if wide { 68.0 } else { 56.0 },
+        time: if wide { 68.0 } else { 56.0 },
+        player_w: if wide { 168.0 } else { 132.0 },
+        killer: if wide { 150.0 } else { 116.0 },
+        damage: if wide { 82.0 } else { 64.0 },
         gap: if wide { 8.0 } else { 6.0 },
     }
 }
@@ -168,15 +168,15 @@ fn death_log_cols(main_w: f32) -> DeathLogCols {
 fn draw_death_log_headers(mut v: ui.View<AppMsg>, cols: DeathLogCols) {
     v.row("death-log-cols", ui.Box {
         w: .Fill,
-        h: .Fixed { pt: 18.0 },
+        h: .Fixed { pt: 24.0 },
         gap: cols.gap,
         align: .Center,
     }) { mut v =>
-        d_text_left(mut v, "col-time", "TIME", cols.time, 14.0, 9.0, d_quiet(), DFACE_REG)
-        d_text_left(mut v, "col-player", "PLAYER", cols.player_w, 14.0, 9.0, d_quiet(), DFACE_REG)
-        d_text_fill_left(mut v, "col-killer", "KILLED BY", 14.0, 9.0, d_quiet(), DFACE_REG)
-        d_text_left(mut v, "col-ability", "ABILITY", cols.killer, 14.0, 9.0, d_quiet(), DFACE_REG)
-        d_text_right(mut v, "col-damage", "DAMAGE", cols.damage, 14.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_left(mut v, "col-time", "TIME", cols.time, 20.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_left(mut v, "col-player", "PLAYER", cols.player_w, 20.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_fill_left(mut v, "col-killer", "KILLED BY", 20.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_left(mut v, "col-ability", "ABILITY", cols.killer, 20.0, 9.0, d_quiet(), DFACE_REG)
+        d_text_right(mut v, "col-damage", "DAMAGE", cols.damage, 20.0, 9.0, d_quiet(), DFACE_REG)
     }
 }
 
@@ -197,44 +197,44 @@ fn draw_death_log_row(
     }) { mut v =>
         v.row("line1", ui.Box {
             w: .Fill,
-            h: .Fixed { pt: 18.0 },
+            h: .Fixed { pt: 24.0 },
             gap: cols.gap,
             align: .Center,
         }) { mut v =>
-            d_text_left(mut v, "time", row.time, cols.time, 16.0, 10.0, d_quiet(), DFACE_REG)
+            d_text_left(mut v, "time", row.time, cols.time, 24.0, 10.0, d_quiet(), DFACE_REG)
             v.row("player-cell", ui.Box {
                 w: .Fixed { pt: cols.player_w },
-                h: .Fixed { pt: 18.0 },
+                h: .Fixed { pt: 24.0 },
                 gap: 5.0,
                 align: .Center,
             }) { mut v =>
-                draw_class_icon(mut v, "icon", row.class, 15.0, icons)
-                let name_w = if cols.player_w > 26.0 { cols.player_w - 26.0 } else { 1.0 }
-                d_text_left(mut v, "player", row.player, name_w, 16.0, 11.5, d_body(), DFACE_REG)
+                draw_class_icon(mut v, "icon", row.class, 18.0, icons)
+                let name_w = if cols.player_w > 28.0 { cols.player_w - 28.0 } else { 1.0 }
+                d_text_left(mut v, "player", row.player, name_w, 24.0, 11.5, d_body(), DFACE_REG)
             }
-            d_text_fill_left(mut v, "killer", row.killer, 16.0, 10.5, d_secondary(), DFACE_REG)
-            d_text_left(mut v, "ability", row.ability, cols.killer, 16.0, 10.5, d_secondary(), DFACE_REG)
-            d_text_right(mut v, "damage", row.damage, cols.damage, 16.0, 11.0, d_body(), DFACE_REG)
+            d_text_fill_left(mut v, "killer", row.killer, 24.0, 10.5, d_secondary(), DFACE_REG)
+            d_text_left(mut v, "ability", row.ability, cols.killer, 24.0, 10.5, d_secondary(), DFACE_REG)
+            d_text_right(mut v, "damage", row.damage, cols.damage, 24.0, 11.0, d_body(), DFACE_REG)
         }
         v.row("line2", ui.Box {
             w: .Fill,
-            h: .Fixed { pt: 13.0 },
+            h: .Fixed { pt: 20.0 },
             gap: cols.gap,
             align: .Center,
         }) { mut v =>
-            v.spacer("l2-time", .Fixed { pt: cols.time }, .Fixed { pt: 12.0 })
+            v.spacer("l2-time", .Fixed { pt: cols.time }, .Fixed { pt: 18.0 })
             let enc_cell_w = cols.player_w + 64.0
-            let enc_left = cols.gap + 20.0
+            let enc_left = cols.gap + 24.0
             v.row("enc-cell", ui.Box {
                 w: .Fixed { pt: enc_cell_w },
-                h: .Fixed { pt: 12.0 },
+                h: .Fixed { pt: 20.0 },
                 pad: ui.Insets { left: enc_left, top: 0.0, right: 0.0, bottom: 0.0 },
             }) { mut v =>
                 let inner = if enc_cell_w > enc_left + 4.0 { enc_cell_w - enc_left } else { 1.0 }
-                d_text_left(mut v, "encounter", row.encounter, inner, 12.0, 9.5, d_quiet(), DFACE_REG)
+                d_text_left(mut v, "encounter", row.encounter, inner, 20.0, 9.5, d_quiet(), DFACE_REG)
             }
             let ability_w = cols.killer * 2.0 + cols.gap + cols.damage - 64.0
-            d_text_left(mut v, "ability2", row.ability, if ability_w > 20.0 { ability_w } else { 20.0 }, 12.0, 9.5, d_quiet(), DFACE_REG)
+            d_text_left(mut v, "ability2", row.ability, if ability_w > 20.0 { ability_w } else { 20.0 }, 20.0, 9.5, d_quiet(), DFACE_REG)
         }
     }
     if clickable {
@@ -248,8 +248,8 @@ fn draw_death_log_row(
 
 pub fn draw_death_log_tab(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons, main_w: f32, main_h: f32) {
     let cols = death_log_cols(main_w)
-    let heading_h: f32 = 28.0
-    let header_h: f32 = 18.0
+    let heading_h: f32 = 34.0
+    let header_h: f32 = 24.0
     let body_h = if main_h > heading_h + 8.0 + header_h + 5.0 {
         main_h - heading_h - 8.0 - header_h - 5.0
     } else {

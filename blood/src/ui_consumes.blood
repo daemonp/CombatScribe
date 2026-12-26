@@ -344,14 +344,14 @@ priv fn draw_consume_bar(mut v: ui.View<AppMsg>, class: str, frac_in: f32, bar_w
     })
     v.stack("bar", ui.Box {
         w: .Fixed { pt: bar_w },
-        h: .Fixed { pt: 8.0 },
+        h: .Fixed { pt: 10.0 },
     }) { mut v =>
         v.rect("track", ui.Box {
             w: .Fill,
             h: .Fill,
             style: track_st,
         })
-        v.canvas_static("hatch", ui.Size { w: bar_w, h: 8.0 }) { mut c =>
+        v.canvas_static("hatch", ui.Size { w: bar_w, h: 10.0 }) { mut c =>
             d_hatch_paint(mut c)
         }
         if fill_w > 0.0 {
@@ -381,7 +381,7 @@ priv fn draw_consume_bar(mut v: ui.View<AppMsg>, class: str, frac_in: f32, bar_w
 priv fn draw_consumes_heading(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32) {
     v.row("consumes-heading", ui.Box {
         w: .Fill,
-        h: .Fixed { pt: 28.0 },
+        h: .Fixed { pt: 36.0 },
         gap: 12.0,
         align: .Center,
     }) { mut v =>
@@ -431,13 +431,13 @@ priv fn draw_raid_overview(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Class
                 let pname = row_data.player.clone()
                 v.row("consumes-player-header-${i}", ui.Box {
                     w: .Fill,
-                    h: .Fixed { pt: 28.0 },
+                    h: .Fixed { pt: 38.0 },
                     gap: 8.0,
                     align: .Center,
                     pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 },
                 }) { mut v =>
                     d_text(mut v, "arrow", arrow, 10.0, d_quiet(), DFACE_REG)
-                    draw_consume_class_icon(mut v, "icon", row_data.class, icons, 18.0)
+                    draw_consume_class_icon(mut v, "icon", row_data.class, icons, 20.0)
                     d_text(mut v, "player", row_data.player, 11.5, d_body(), DFACE_REG)
                     v.spacer("spacer", .Fill, .Hug)
                     let total_label = "${d_fmt_u64(row_data.total)} uses"
@@ -457,7 +457,7 @@ priv fn draw_raid_overview(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Class
                         })
                         v.row("consumes-cat-head-${i}-${ci}", ui.Box {
                             w: .Fill,
-                            h: .Fixed { pt: 22.0 },
+                            h: .Fixed { pt: 30.0 },
                             gap: 6.0,
                             align: .Center,
                             pad: ui.Insets { left: 28.0, top: 0.0, right: 4.0, bottom: 0.0 },
@@ -476,7 +476,7 @@ priv fn draw_raid_overview(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Class
                             let item = cat.items[ii].clone()
                             v.row("consumes-item-${i}-${ci}-${ii}", ui.Box {
                                 w: .Fill,
-                                h: .Fixed { pt: 19.0 },
+                                h: .Fixed { pt: 26.0 },
                                 gap: 8.0,
                                 align: .Center,
                                 pad: ui.Insets { left: 42.0, top: 0.0, right: 4.0, bottom: 0.0 },
@@ -491,7 +491,7 @@ priv fn draw_raid_overview(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Class
                         }
                         ci += 1u64
                     }
-                    v.spacer("consumes-player-gap-${i}", .Fill, .Fixed { pt: 6.0 })
+                    v.spacer("consumes-player-gap-${i}", .Fill, .Fixed { pt: 8.0 })
                 }
                 i += 1u64
             }
@@ -517,9 +517,9 @@ priv fn draw_consume_breakdown_row(
     let frac = (pct / 100.0).to_f32()
     let bar_w_raw = main_w * 0.32
     let bar_w = if bar_w_raw < 80.0 { 80.0 } else if bar_w_raw > 280.0 { 280.0 } else { bar_w_raw }
-    let rank_w: f32 = 22.0
-    let icon_w: f32 = 18.0
-    let value_w: f32 = 54.0
+    let rank_w: f32 = 24.0
+    let icon_w: f32 = 20.0
+    let value_w: f32 = 68.0
     let gap: f32 = 6.0
     let fixed = 2.0 + rank_w + icon_w + bar_w + value_w + gap * 5.0
     let name_w = if main_w > fixed + 30.0 { main_w - fixed } else { 30.0 }
@@ -531,13 +531,13 @@ priv fn draw_consume_breakdown_row(
         gap: gap,
         align: .Center,
     }) { mut v =>
-        v.spacer("mark", .Fixed { pt: 2.0 }, .Fixed { pt: 16.0 })
-        d_text_right(mut v, "rank", "${d_fmt_u64(rank)}.", rank_w, 18.0, 10.0, d_quiet(), DFACE_REG)
-        draw_consume_class_icon(mut v, "icon", row_data.class, icons, 16.0)
-        d_text_left(mut v, "name", row_data.player, name_w, 18.0, 11.5, d_body(), DFACE_REG)
+        v.spacer("mark", .Fixed { pt: 2.0 }, .Fixed { pt: 22.0 })
+        d_text_right(mut v, "rank", "${d_fmt_u64(rank)}.", rank_w, 26.0, 10.0, d_quiet(), DFACE_REG)
+        draw_consume_class_icon(mut v, "icon", row_data.class, icons, 20.0)
+        d_text_left(mut v, "name", row_data.player, name_w, 26.0, 11.5, d_body(), DFACE_REG)
         draw_consume_bar(mut v, row_data.class, frac, bar_w)
         let value_text = format_number(row_data.value)
-        d_text_right(mut v, "value", value_text, value_w, 18.0, 11.5, d_primary(), DFACE_REG)
+        d_text_right(mut v, "value", value_text, value_w, 26.0, 11.5, d_primary(), DFACE_REG)
     }
     v.on_input(|move e| match e.kind {
         .Down { button: .Left, .. } => .Send(AppMsg.Viewer(hop.clone())),
@@ -554,7 +554,7 @@ priv fn draw_player_breakdown(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Cl
     let bar_w_raw = main_w * 0.32
     let bar_w = if bar_w_raw < 80.0 { 80.0 } else if bar_w_raw > 280.0 { 280.0 } else { bar_w_raw }
     let gap: f32 = 6.0
-    let row_h: f32 = 25.0
+    let row_h: f32 = 36.0
     v.col("consumes-breakdown-wrap", ui.Box {
         w: .Fill,
         h: .Fixed { pt: body_h },
@@ -563,20 +563,20 @@ priv fn draw_player_breakdown(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Cl
     }) { mut v =>
         v.row("breakdown-col-head", ui.Box {
             w: .Fill,
-            h: .Fixed { pt: 18.0 },
+            h: .Fixed { pt: 24.0 },
             gap: gap,
             align: .Center,
         }) { mut v =>
-            v.spacer("mark-h", .Fixed { pt: 2.0 }, .Fixed { pt: 14.0 })
-            d_text_right(mut v, "rank-h", "R", 22.0, 14.0, 9.0, d_quiet(), DFACE_REG)
-            v.spacer("icon-h", .Fixed { pt: 18.0 }, .Fixed { pt: 14.0 })
-            d_text_fill_left(mut v, "name-h", "PLAYER", 14.0, 9.0, d_quiet(), DFACE_REG)
-            v.spacer("bar-h", .Fixed { pt: bar_w }, .Fixed { pt: 14.0 })
-            d_text_right(mut v, "value-h", "USES", 54.0, 14.0, 9.0, d_quiet(), DFACE_REG)
+            v.spacer("mark-h", .Fixed { pt: 2.0 }, .Fixed { pt: 20.0 })
+            d_text_right(mut v, "rank-h", "R", 22.0, 20.0, 9.0, d_quiet(), DFACE_REG)
+            v.spacer("icon-h", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 })
+            d_text_fill_left(mut v, "name-h", "PLAYER", 20.0, 9.0, d_quiet(), DFACE_REG)
+            v.spacer("bar-h", .Fixed { pt: bar_w }, .Fixed { pt: 20.0 })
+            d_text_right(mut v, "value-h", "USES", 54.0, 20.0, 9.0, d_quiet(), DFACE_REG)
         }
         d_rule_box(mut v, "breakdown-rule", d_rule(), 1.0)
         v.spacer("breakdown-gap", .Fill, .Fixed { pt: 4.0 })
-        let list_h = if body_h > 23.0 { body_h - 23.0 } else { 40.0 }
+        let list_h = if body_h > 29.0 { body_h - 29.0 } else { 40.0 }
         v.scroll("consumes-breakdown-scroll", ui.Box {
             w: .Fill,
             h: .Fixed { pt: list_h },
@@ -600,7 +600,7 @@ priv fn draw_player_breakdown(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Cl
 priv fn draw_matrix_header_cell(mut v: ui.View<AppMsg>, key: str, width: f32, text: str) {
     v.row(key, ui.Box {
         w: .Fixed { pt: width },
-        h: .Fixed { pt: 18.0 },
+        h: .Fixed { pt: 26.0 },
         align: .Center,
         justify: .Center,
     }) { mut v =>
@@ -609,7 +609,7 @@ priv fn draw_matrix_header_cell(mut v: ui.View<AppMsg>, key: str, width: f32, te
             color: .Some(d_quiet()),
             text_trim: .Cap,
         })
-        v.text_box("t", text, .Fixed { pt: width }, .Fixed { pt: 14.0 }, st)
+        v.text_box("t", text, .Fixed { pt: width }, .Fixed { pt: 20.0 }, st)
         v.decorative()
     }
 }
@@ -626,7 +626,7 @@ priv fn draw_encounter_matrix(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Cl
     let player_w = unit * 5.0
     let cat_w = unit
     let total_w = unit
-    let row_h: f32 = 24.0
+    let row_h: f32 = 34.0
     v.col("consumes-matrix", ui.Box {
         w: .Fill,
         h: .Fixed { pt: body_h },
@@ -635,13 +635,13 @@ priv fn draw_encounter_matrix(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Cl
     }) { mut v =>
         v.row("consumes-matrix-header", ui.Box {
             w: .Fill,
-            h: .Fixed { pt: 20.0 },
+            h: .Fixed { pt: 28.0 },
             gap: 0.0,
             align: .Center,
         }) { mut v =>
             v.row("matrix-player-col", ui.Box {
                 w: .Fixed { pt: player_w },
-                h: .Fixed { pt: 18.0 },
+                h: .Fixed { pt: 26.0 },
                 align: .Center,
                 pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 },
             }) { mut v =>
@@ -657,7 +657,7 @@ priv fn draw_encounter_matrix(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Cl
         }
         d_rule_box(mut v, "consumes-matrix-rule", d_rule(), 1.0)
         v.spacer("matrix-body-gap", .Fill, .Fixed { pt: 3.0 })
-        let list_h = if body_h > 24.0 { body_h - 24.0 } else { 40.0 }
+        let list_h = if body_h > 32.0 { body_h - 32.0 } else { 40.0 }
         v.scroll("consumes-matrix-scroll", ui.Box {
             w: .Fill,
             h: .Fixed { pt: list_h },
@@ -685,9 +685,9 @@ priv fn draw_encounter_matrix(mut v: ui.View<AppMsg>, vs: ViewerState, icons: Cl
                             align: .Center,
                             pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 },
                         }) { mut v =>
-                            draw_consume_class_icon(mut v, "icon", row_data.class, icons, 15.0)
-                            let name_w = if player_w > 30.0 { player_w - 30.0 } else { 1.0 }
-                            d_text_left(mut v, "player-name", row_data.player, name_w, 16.0, 10.5, d_body(), DFACE_REG)
+                            draw_consume_class_icon(mut v, "icon", row_data.class, icons, 18.0)
+                            let name_w = if player_w > 34.0 { player_w - 34.0 } else { 1.0 }
+                            d_text_left(mut v, "player-name", row_data.player, name_w, 24.0, 10.5, d_body(), DFACE_REG)
                         }
                         let ci: u64 = 0
                         while ci < cat_count {
@@ -740,8 +740,8 @@ priv fn draw_consume_timeline(
 ) {
     let timeline = vs.consumes.timeline
     let available = timeline.available_consume_categories.clone()
-    let sidebar_w: f32 = if main_w >= 760.0 { 220.0 } else { 188.0 }
-    let gap: f32 = if main_w >= 760.0 { 18.0 } else { 14.0 }
+    let sidebar_w: f32 = if main_w >= 760.0 { 240.0 } else { 172.0 }
+    let gap: f32 = if main_w >= 760.0 { 18.0 } else { 12.0 }
     let chart_w = if main_w > sidebar_w + gap { main_w - sidebar_w - gap } else { 240.0 }
     v.row("consumes-timeline-body", ui.Box {
         w: .Fill,
@@ -759,7 +759,7 @@ priv fn draw_consume_timeline(
             d_text(mut v, "view-mode-label", "VIEW", 9.5, d_quiet(), DFACE_REG)
             v.row("consumes-view-mode-row", ui.Box {
                 w: .Fill,
-                h: .Fixed { pt: 20.0 },
+                h: .Fixed { pt: 28.0 },
                 gap: 12.0,
                 align: .Center,
             }) { mut v =>
@@ -782,12 +782,14 @@ priv fn draw_consume_timeline(
             v.spacer("cat-label-gap", .Fill, .Fixed { pt: 2.0 })
             d_text(mut v, "consumes-categories-label", "CATEGORIES", 9.5, d_quiet(), DFACE_REG)
             v.spacer("cat-list-gap", .Fill, .Fixed { pt: 2.0 })
-            let actions_h: f32 = 24.0
-            let cat_list_h = if body_h > 132.0 + actions_h {
-                body_h - 132.0 - actions_h
+            let actions_h: f32 = 32.0
+            let cat_raw = if body_h > 112.0 + actions_h {
+                body_h - 112.0 - actions_h
             } else {
                 60.0
             }
+            let cat_rows = std.f32.floor(cat_raw / 30.0).to_u64()
+            let cat_list_h = if cat_rows < 1u64 { 30.0 } else { cat_rows.to_f32() * 30.0 }
             v.scroll("consumes-categories-scroll", ui.Box {
                 w: .Fill,
                 h: .Fixed { pt: cat_list_h },
@@ -807,7 +809,7 @@ priv fn draw_consume_timeline(
                         let msg = AppMsg.Viewer(.Consume(.ToggleCategory(cat)))
                         v.row("consumes-cat-${i}", ui.Box {
                             w: .Fill,
-                            h: .Fixed { pt: 22.0 },
+                            h: .Fixed { pt: 30.0 },
                             gap: 6.0,
                             align: .Center,
                         }) { mut v =>
@@ -818,11 +820,11 @@ priv fn draw_consume_timeline(
                                 })
                                 v.rect("mark", ui.Box {
                                     w: .Fixed { pt: 2.0 },
-                                    h: .Fixed { pt: 13.0 },
+                                    h: .Fixed { pt: 18.0 },
                                     style: mark_st,
                                 })
                             } else {
-                                v.spacer("mark-empty", .Fixed { pt: 2.0 }, .Fixed { pt: 13.0 })
+                                v.spacer("mark-empty", .Fixed { pt: 2.0 }, .Fixed { pt: 18.0 })
                             }
                             let dot_st = v.style(ui.Style {
                                 bg: .Some(consumable_category_color(cat)),
@@ -846,12 +848,13 @@ priv fn draw_consume_timeline(
                                 pad: ui.Insets.zero(),
                                 text_trim: .Cap,
                             })
-                            v.button_box("label", display, .Fixed { pt: text_w }, .Fixed { pt: 18.0 }, st, msg)
+                            v.button_box("label", display, .Fixed { pt: text_w }, .Fixed { pt: 24.0 }, st, msg)
                         }
                         i += 1u64
                     }
                 }
             }
+            v.spacer("consumes-cat-spacer", .Fill, .Hug)
             v.row("consumes-category-actions", ui.Box {
                 w: .Fill,
                 h: .Fixed { pt: actions_h },
@@ -896,11 +899,11 @@ priv fn draw_consume_timeline(
             }
             v.row("consumes-hover-line", ui.Box {
                 w: .Fill,
-                h: .Fixed { pt: 20.0 },
+                h: .Fixed { pt: 28.0 },
                 align: .Center,
             }) { mut v =>
                 if !hover_text.is_empty() {
-                    d_text_fill_left(mut v, "consumes-hover-text", hover_text, 16.0, 10.0, d_secondary(), DFACE_REG)
+                    d_text_fill_left(mut v, "consumes-hover-text", hover_text, 22.0, 10.0, d_secondary(), DFACE_REG)
                 }
             }
             if vs.consumes.layout.is_empty() {
@@ -954,7 +957,7 @@ priv fn draw_consume_timeline(
                     gi += 1u64
                 }
                 let total_h = if total_h_raw > AURA_LANE_HEIGHT { total_h_raw } else { AURA_LANE_HEIGHT }
-                let chart_area_h = if body_h > 20.0 { body_h - 20.0 } else { 40.0 }
+                let chart_area_h = if body_h > 28.0 { body_h - 28.0 } else { 40.0 }
                 v.col("consumes-chart-scroll-wrap", ui.Box {
                     w: .Fill,
                     h: .Fixed { pt: chart_area_h },
@@ -1004,7 +1007,7 @@ priv fn draw_consume_timeline(
 }
 
 pub fn draw_consumes_tab(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons, main_w: f32, main_h: f32) {
-    let heading_h: f32 = 28.0
+    let heading_h: f32 = 36.0
     let body_h = if main_h > heading_h + 15.0 { main_h - heading_h - 15.0 } else { 40.0 }
     v.col("consumes-tab", ui.Box {
         w: .Fill,

@@ -2,7 +2,7 @@ namespace combat_scribe
 
 pub fn text_style<Msg>(mut v: ui.View<Msg>, size: f32, color: ui.Color, face: u8) -> ui.StyleId {
     v.style(ui.Style {
-        font: ui.Font.sized(size, face),
+        font: ui.Font.sized(ui_type_pt(size), face),
         color: .Some(color),
     })
 }
@@ -215,13 +215,13 @@ pub fn anchored_select_trigger<Msg>(
     })
     v.row(key, ui.Box {
         w: .Fixed { pt: width },
-        h: .Fixed { pt: 22.0 },
+        h: .Fixed { pt: 32.0 },
         gap: 6.0,
         align: .Center,
         style: st,
     }) { mut v =>
-        v.text_box("label", shown, .Hug, .Fixed { pt: 18.0 }, label_st)
-        v.text_box("arrow", if open { "^" } else { "v" }, .Fixed { pt: 8.0 }, .Fixed { pt: 18.0 }, arrow_st)
+        v.text_box("label", shown, .Hug, .Fixed { pt: 26.0 }, label_st)
+        v.text_box("arrow", if open { "^" } else { "v" }, .Fixed { pt: 12.0 }, .Fixed { pt: 26.0 }, arrow_st)
         v.decorative()
     }
     v.on_input(|move e| match e.kind {
@@ -252,9 +252,9 @@ pub fn anchored_select_menu<Msg>(
     let vp_h = v.vp().h
     let margin: f32 = 12.0
     let offset: f32 = 4.0
-    let row_h: f32 = 30.0
+    let row_h: f32 = 38.0
     let pad: f32 = 6.0
-    let footer_h: f32 = 20.0
+    let footer_h: f32 = 24.0
     let max_win_w = if vp_w > margin * 2.0 { vp_w - margin * 2.0 } else { 1.0 }
     let max_win_h = if vp_h > margin * 2.0 { vp_h - margin * 2.0 } else { 1.0 }
     let anchor_rect = clamp_rect_viewport(raw_anchor, vp_w, vp_h)
@@ -389,7 +389,7 @@ pub fn anchored_select_menu<Msg>(
                                     })
                                     v.rect("marker", ui.Box {
                                         w: .Fixed { pt: 2.0 },
-                                        h: .Fixed { pt: 16.0 },
+                                        h: .Fixed { pt: 22.0 },
                                         style: mark_st,
                                     })
                                     let item_st = v.style(ui.Style {
@@ -430,20 +430,20 @@ priv fn tooltip_estimate_height<Msg>(
     lines: Vec<TipLine>,
     card_w: f32,
 ) -> f32 {
-    let inner_w = if card_w > 22.0 { card_w - 22.0 } else { 1.0 }
-    let h: f32 = 22.0
+    let inner_w = if card_w > 28.0 { card_w - 28.0 } else { 1.0 }
+    let h: f32 = 28.0
     let n = lines.len()
     let i: u64 = 0
     while i < n {
         let line = lines[i]
         if i > 0u64 {
-            h += 3.0
+            h += 4.0
         }
         if line.style == 3u8 {
             h += 1.0
         } else {
             let size = if line.style == 0u8 { 13.0 } else { 11.5 }
-            let line_h = if line.style == 0u8 { 18.0 } else { 19.0 }
+            let line_h = if line.style == 0u8 { 24.0 } else { 23.0 }
             let face = if line.style == 0u8 { DFACE_BOLD } else { DFACE_REG }
             let tw = v.measure_text(line.text, ui_font_sized(size, face, line.text))
             let rows = if tw > inner_w && inner_w > 0.0 {
@@ -473,7 +473,7 @@ pub fn anchored_tooltip<Msg>(
     let offset: f32 = 6.0
     let max_w = if vp_w > margin * 2.0 { vp_w - margin * 2.0 } else { 1.0 }
     let max_h = if vp_h > margin * 2.0 { vp_h - margin * 2.0 } else { 1.0 }
-    let desired_w = if width > 1.0 { std.f32.min(width, 380.0) } else { 380.0 }
+    let desired_w = if width > 1.0 { std.f32.min(width, 440.0) } else { 440.0 }
     let card_w = clamp_pt(std.f32.min(desired_w, max_w), 1.0, max_w)
     let card_h = clamp_pt(tooltip_estimate_height(mut v, lines, card_w), 1.0, max_h)
     let anchor_rect = clamp_rect_viewport(anchor, vp_w, vp_h)
@@ -508,7 +508,7 @@ pub fn anchored_tooltip<Msg>(
         border_w: 1.0,
         border: .Some(d_border()),
         radius: 2.0,
-        pad: ui.Insets.all(11.0),
+        pad: ui.Insets.all(14.0),
     })
     let title_ink = d_readable(title_color)
     v.stack(key, ui.Box {
@@ -532,7 +532,7 @@ pub fn anchored_tooltip<Msg>(
                 while i < n {
                     let line = lines[i]
                     if line.style == 3u8 {
-                        v.spacer("tip-gap-${i}", .Fill, .Fixed { pt: 3.0 })
+                        v.spacer("tip-gap-${i}", .Fill, .Fixed { pt: 4.0 })
                     } else if line.style == 0u8 {
                         d_text(mut v, "tip-line-${i}", line.text, 13.0, title_ink, DFACE_BOLD)
                     } else if line.style == 1u8 {

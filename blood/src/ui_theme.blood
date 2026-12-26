@@ -17,7 +17,7 @@ pub fn color_surface_border() -> ui.Color {
 }
 
 pub fn color_text_muted() -> ui.Color {
-    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
+    ui.Color.srgb(160u8, 168u8, 180u8, 1.0)
 }
 
 pub fn color_text_secondary() -> ui.Color {

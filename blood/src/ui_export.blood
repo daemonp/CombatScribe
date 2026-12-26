@@ -312,14 +312,14 @@ priv fn export_checkbox(
         align: .Start,
     }) { mut v =>
         v.col("check-box", ui.Box {
-            w: .Fixed { pt: 14.0 },
-            h: .Fixed { pt: 14.0 },
+            w: .Fixed { pt: 20.0 },
+            h: .Fixed { pt: 20.0 },
             align: .Center,
             justify: .Center,
             style: box_st,
         }) { mut v =>
             if checked {
-                v.text_box("check-mark", "x", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 }, mark_st)
+                v.text_box("check-mark", "x", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }, mark_st)
             }
         }
         export_wrap_label(mut v, "check-label", label, 11.5, d_body())
@@ -332,21 +332,21 @@ priv fn export_checkbox(
 
 priv fn export_primary_style(mut v: ui.View<AppMsg>, opacity: f32) -> ui.StyleId {
     v.style(ui.Style {
-        font: ui.Font.aligned(11.5, DFACE_REG, .Center),
+        font: ui.Font.aligned(ui_type_pt(11.5), DFACE_REG, .Center),
         color: .Some(d_primary()),
         bg: .Some(d_accent()),
         hover_bg: .Some(ui.Color.srgb(126u8, 160u8, 255u8, 1.0)),
         pressed_bg: .Some(ui.Color.srgb(71u8, 107u8, 230u8, 1.0)),
         border_w: 0.0,
         radius: 2.0,
-        pad: ui.Insets.xy(18.0, 8.0),
+        pad: ui.Insets.xy(20.0, 10.0),
         opacity: opacity,
     })
 }
 
 priv fn export_secondary_style(mut v: ui.View<AppMsg>) -> ui.StyleId {
     v.style(ui.Style {
-        font: ui.Font.aligned(11.5, DFACE_REG, .Center),
+        font: ui.Font.aligned(ui_type_pt(11.5), DFACE_REG, .Center),
         color: .Some(d_body()),
         bg: .Some(ui.Color.clear()),
         hover_bg: .Some(ui.Color.srgb(48u8, 52u8, 60u8, 1.0)),
@@ -355,7 +355,7 @@ priv fn export_secondary_style(mut v: ui.View<AppMsg>) -> ui.StyleId {
         border_w: 1.0,
         border: .Some(d_border()),
         radius: 2.0,
-        pad: ui.Insets.xy(18.0, 8.0),
+        pad: ui.Insets.xy(20.0, 10.0),
     })
 }
 
@@ -518,7 +518,7 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
         border_w: 1.0,
         border: .Some(d_border()),
         radius: 2.0,
-        pad: ui.Insets.all(20.0),
+        pad: ui.Insets.all(24.0),
     })
     v.stack("export-modal", ui.Box {
         w: .Fill,
@@ -541,9 +541,9 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
             justify: .Center,
         }) { mut v =>
             v.col("export-card", ui.Box {
-                w: .Fixed { pt: 420.0 },
+                w: .Fixed { pt: 560.0 },
                 h: .Hug,
-                gap: 10.0,
+                gap: 12.0,
                 style: card_st,
             }) { mut v =>
                 v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.Esc)
@@ -557,7 +557,7 @@ pub fn draw_export_modal(mut v: ui.View<AppMsg>, st: AppState) {
                 v.col("export-options", ui.Box {
                     w: .Fill,
                     h: .Hug,
-                    gap: 8.0,
+                    gap: 10.0,
                 }) { mut v =>
                     if raid_count > 1u64 {
                         let all_label = "Export all raid sessions (${raid_count} sessions)"

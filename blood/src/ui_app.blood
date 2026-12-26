@@ -41,6 +41,9 @@ pub enum AppMsg {
     ExportKey
     QuitKey
     Digit(u64)
+    ScaleUp
+    ScaleDown
+    ScaleReset
 }
 
 pub struct AppState {
@@ -59,6 +62,12 @@ pub struct AppState {
     pub viewer: ViewerState
     pub export: ExportState
     pub outbox: Vec<WorkerJob>
+    pub ui_scale_milli: u64
+    pub applied_scale_milli: u64
+    pub ui_scale_pending: bool
+    pub ui_scale_pending_w: f32
+    pub ui_scale_pending_ticks: u64
+    pub ui_scale_pending_h: f32
 }
 
 priv fn file_name_of(path: str) -> str {
@@ -129,8 +138,144 @@ fn start_session_switch(mut st: AppState, name: str) {
     queue_job(mut st, WorkerJob.Parse { gen: gen, session_index: .Some(pick) })
 }
 
+priv fn ui_scale_steps() -> [u64; 10] {
+    [750u64, 800u64, 900u64, 1000u64, 1100u64, 1200u64, 1300u64, 1400u64, 1500u64, 1600u64]
+}
+
+priv fn ui_scale_snap(value: u64) -> u64 {
+    let v = if value < 750u64 { 750u64 } else if value > 1600u64 { 1600u64 } else { value }
+    let steps = ui_scale_steps()
+    let best = steps[0]
+    let best_d = if v >= best { v - best } else { best - v }
+    let mut_d = best_d
+    let mut_best = best
+    let i: u64 = 1u64
+    while i < steps.len() {
+        let s = steps[i]
+        let d = if v >= s { v - s } else { s - v }
+        if d < mut_d || (d == mut_d && s > mut_best) {
+            mut_d = d
+            mut_best = s
+        }
+        i += 1u64
+    }
+    mut_best
+}
+
+priv fn ui_scale_step_up(cur: u64) -> u64 {
+    let steps = ui_scale_steps()
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if steps[i] > cur {
+            return steps[i]
+        }
+        i += 1u64
+    }
+    steps[steps.len() - 1u64]
+}
+
+priv fn ui_scale_step_down(cur: u64) -> u64 {
+    let steps = ui_scale_steps()
+    if cur <= steps[0] {
+        return steps[0]
+    }
+    let mut_best = steps[0]
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if steps[i] < cur {
+            mut_best = steps[i]
+        }
+        i += 1u64
+    }
+    mut_best
+}
+
+priv fn ui_scale_default_milli() -> u64 {
+    1000u64
+}
+
+priv fn ui_scale_effective(chosen: u64, phys_w: f32, phys_h: f32) -> u64 {
+    let steps = ui_scale_steps()
+    let mut_i: i64 = steps.len().to_i64() - 1i64
+    while mut_i >= 0i64 {
+        let s = steps[mut_i.to_u64()]
+        if s <= chosen {
+            let lw = phys_w * 1000.0 / s.to_f32()
+            let lh = phys_h * 1000.0 / s.to_f32()
+            if lw >= 749.5 && lh >= 499.5 {
+                return s
+            }
+        }
+        mut_i -= 1i64
+    }
+    steps[0]
+}
+
+priv fn sync_ui_scale<WinId: std.Eq, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    mut st: AppState,
+    id: WinId,
+) needs { ui.WindowHost } {
+    let info_opt = r.window(id)
+    let info = match info_opt {
+        .Some(w) => w,
+        .None => return,
+    }
+    if st.ui_scale_pending {
+        let dw = info.w - st.ui_scale_pending_w
+        let dh = info.h - st.ui_scale_pending_h
+        let fw = if dw < 0.0 { 0.0 - dw } else { dw }
+        let fh = if dh < 0.0 { 0.0 - dh } else { dh }
+        if fw <= 2.0 && fh <= 2.0 {
+            st.ui_scale_pending = false
+            st.ui_scale_pending_ticks = 0u64
+        } else {
+            st.ui_scale_pending_ticks += 1u64
+            if st.ui_scale_pending_ticks >= 30u64 {
+                st.ui_scale_pending = false
+                st.ui_scale_pending_ticks = 0u64
+            }
+        }
+        return
+    }
+    let applied = if st.applied_scale_milli == 0u64 { 1000u64 } else { st.applied_scale_milli }
+    let phys_w = info.w * applied.to_f32() / 1000.0
+    let phys_h = info.h * applied.to_f32() / 1000.0
+    let target = ui_scale_effective(st.ui_scale_milli, phys_w, phys_h)
+    if target == applied {
+        return
+    }
+    let nw_f = phys_w * 1000.0 / target.to_f32()
+    let nh_f = phys_h * 1000.0 / target.to_f32()
+    let nw: u32 = if nw_f < 10.0 { 10u32 } else if nw_f > 16384.0 { 16384u32 } else { (nw_f + 0.5).to_u32() }
+    let nh: u32 = if nh_f < 10.0 { 10u32 } else if nh_f > 16384.0 { 16384u32 } else { (nh_f + 0.5).to_u32() }
+    let applied_ok = false
+    let opened = r.with_window(id, |mut sh| {
+        if sh.set_ui_scale(target) {
+            sh.set_logical_size(nw, nh)
+            applied_ok = true
+        }
+    })
+    if opened && applied_ok {
+        st.applied_scale_milli = target
+        st.ui_scale_pending = true
+        st.ui_scale_pending_w = nw.to_f32()
+        st.ui_scale_pending_h = nh.to_f32()
+        r.invalidate(id)
+    }
+}
+
 pub fn init_state(initial_path: Option<str>) -> AppState needs { std.sys.Env, std.sys.Fs } {
     let config = AppConfig.load()
+    let loaded_raw = load_ui_scale_milli()
+    let loaded_scale = match loaded_raw {
+        .Some(v) => ui_scale_snap(v),
+        .None => ui_scale_default_milli(),
+    }
+    match loaded_raw {
+        .Some(v) => if v != loaded_scale { save_ui_scale_milli(loaded_scale) },
+        .None => {}
+    }
     let cfg_view = config.view.clone()
     let viewer = new_viewer(LogData.new(), cfg_view)
     let st = AppState {
@@ -149,6 +294,12 @@ pub fn init_state(initial_path: Option<str>) -> AppState needs { std.sys.Env, st
         viewer: viewer,
         export: new_export_state(),
         outbox: [],
+        ui_scale_milli: loaded_scale,
+        applied_scale_milli: 1000u64,
+        ui_scale_pending: false,
+        ui_scale_pending_w: 0.0,
+        ui_scale_pending_ticks: 0u64,
+        ui_scale_pending_h: 0.0,
     }
     match initial_path {
         .Some(path) => begin_load(mut st, path),
@@ -380,7 +531,33 @@ pub fn update_app(mut st: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>)
         .ExportKey => export_open_from_key(mut st),
         .QuitKey => cmds.quit(),
         .Digit(ix) => handle_digit(mut st, ix),
+        .ScaleUp => set_scale_choice(mut st, ui_scale_step_up(st.ui_scale_milli)),
+        .ScaleDown => set_scale_choice(mut st, ui_scale_step_down(st.ui_scale_milli)),
+        .ScaleReset => set_scale_choice(mut st, 1000u64),
     }
+}
+
+priv fn set_scale_choice(mut st: AppState, value: u64) needs { std.sys.Env, std.sys.Fs } {
+    let snapped = ui_scale_snap(value)
+    st.ui_scale_milli = snapped
+    save_ui_scale_milli(snapped)
+}
+
+pub fn bind_scale_keys(mut v: ui.View<AppMsg>) {
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { cmd: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { cmd: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { cmd: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleReset)
+    v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { cmd: true }, AppMsg.ScaleReset)
 }
 
 fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
@@ -399,6 +576,7 @@ fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
         v.key(ui.KeyIn.Char { ch: 101u32 }, ui.Mods { cmd: true }, AppMsg.ExportKey)
         v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, AppMsg.QuitKey)
         v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, AppMsg.QuitKey)
+        bind_scale_keys(mut v)
         v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, AppMsg.Digit(1u64))
         v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, AppMsg.Digit(2u64))
         v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods {}, AppMsg.Digit(3u64))
@@ -421,6 +599,18 @@ fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
         if s.export.show_modal {
             draw_export_modal(mut v, s)
         }
+        let scale_key_layer = v.style(ui.Style {
+            overlay: true,
+            blocks_input: false,
+        })
+        v.stack("scale-key-layer", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: scale_key_layer,
+        }) { mut v =>
+            bind_scale_keys(mut v)
+        }
+        v.decorative()
     }
 }
 
@@ -428,7 +618,7 @@ fn shell_main(s: AppState, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(1200.0, 800.0),
-            min: .Some(ui.app.Size.new(800.0, 500.0)),
+            min: .Some(ui.app.Size.new(750.0, 500.0)),
         },
         motion: ui.MotionPref.Instant,
     }
@@ -790,6 +980,7 @@ pub fn run_ui_with_state(initial_path: Option<str>, preset: Option<AppState>) ->
                             st.class_icons = uploaded_icons
                             r.invalidate(ui.app.MAIN)
                         }
+                        sync_ui_scale(mut r, mut st, ui.app.MAIN)
                     } else if !alive {
                         clean = true
                         break
@@ -798,6 +989,9 @@ pub fn run_ui_with_state(initial_path: Option<str>, preset: Option<AppState>) ->
                 if !alive {
                     clean = true
                     break
+                }
+                if opened {
+                    sync_ui_scale(mut r, mut st, ui.app.MAIN)
                 }
                 flush_outbox(mut st, job_ch)
                 let more = true

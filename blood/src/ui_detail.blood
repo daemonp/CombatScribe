@@ -151,16 +151,25 @@ pub fn make_detail_state(view: DetailView, doc: DetailDoc) -> DetailState {
 }
 
 priv fn text_row_height(size: f32) -> f32 {
-    if size >= 16.0 {
+    let s = ui_type_pt(size)
+    if s >= 24.0 {
+        38.0
+    } else if s >= 21.0 {
+        34.0
+    } else if s >= 19.0 {
         30.0
-    } else if size >= 14.0 {
+    } else if s >= 17.0 {
+        28.0
+    } else if s >= 16.0 {
         26.0
-    } else if size >= 13.0 {
+    } else if s >= 15.0 {
         24.0
-    } else if size >= 12.0 {
+    } else if s >= 14.0 {
         22.0
-    } else {
+    } else if s >= 13.0 {
         20.0
+    } else {
+        18.0
     }
 }
 
@@ -175,7 +184,7 @@ priv fn rows_total_height(rows: Vec<DetailUiRow>) -> f32 {
 }
 
 priv fn detail_long_text(text: str, size: f32) -> bool {
-    if size < 11.5 {
+    if ui_type_pt(size) < 14.0 {
         return false
     }
     if text.len() <= 80u64 {
@@ -187,10 +196,10 @@ priv fn detail_long_text(text: str, size: f32) -> bool {
 priv fn opener_row_height(chips: Vec<OpenerChip>) -> f32 {
     let count = chips.len()
     if count <= 4u64 {
-        return 40.0
+        return 58.0
     }
     let lines = (count + 3u64) / 4u64
-    lines.to_f32() * 34.0 + (lines - 1u64).to_f32() * 4.0 + 2.0
+    lines.to_f32() * 56.0 + (lines - 1u64).to_f32() * 4.0 + 4.0
 }
 
 priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable>, blocks: Vec<DetailBlock>, gap: f32, pad_left: f32) {
@@ -202,7 +211,7 @@ priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable
         let block = blocks[i]
         match block {
             .Text { text, size, ink } => {
-                let h = if detail_long_text(text, size) { 38.0 } else { text_row_height(size) }
+                let h = if detail_long_text(text, size) { 56.0 } else { text_row_height(size) }
                 rows.push(DetailUiRow {
                     height: h,
                     pad_left: pad_left,
@@ -210,7 +219,7 @@ priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable
                 })
             }
             .Divider => {
-                rows.push(DetailUiRow { height: 13.0, pad_left: pad_left, kind: DetailUiRowKind.Divider })
+                rows.push(DetailUiRow { height: 16.0, pad_left: pad_left, kind: DetailUiRowKind.Divider })
             }
             .Col { gap: inner_gap, blocks: inner, pad_left: inner_pad } => {
                 flatten_blocks(mut rows, mut tables, inner, inner_gap, pad_left + inner_pad)
@@ -225,22 +234,22 @@ priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable
                     pad_y: table.pad_y,
                     header_ink: table.header_ink.clone(),
                 })
-                rows.push(DetailUiRow { height: 24.0, pad_left: pad_left, kind: DetailUiRowKind.TableHeader { table: tix } })
+                rows.push(DetailUiRow { height: 30.0, pad_left: pad_left, kind: DetailUiRowKind.TableHeader { table: tix } })
                 let ri: u64 = 0
                 while ri < row_count {
-                    rows.push(DetailUiRow { height: 24.0, pad_left: pad_left, kind: DetailUiRowKind.TableRow { table: tix, row: ri } })
+                    rows.push(DetailUiRow { height: 30.0, pad_left: pad_left, kind: DetailUiRowKind.TableRow { table: tix, row: ri } })
                     ri += 1
                 }
             }
             .Bar(bar) => {
-                rows.push(DetailUiRow { height: 28.0, pad_left: pad_left, kind: DetailUiRowKind.Bar(bar.clone()) })
+                rows.push(DetailUiRow { height: 36.0, pad_left: pad_left, kind: DetailUiRowKind.Bar(bar.clone()) })
             }
             .Opener { chips } => {
                 let h = opener_row_height(chips)
                 rows.push(DetailUiRow { height: h, pad_left: pad_left, kind: DetailUiRowKind.Opener { chips: chips.clone() } })
             }
             .LabelCount { label, count, size, ink } => {
-                let h = if count.is_empty() { 56.0 } else { 26.0 }
+                let h = if count.is_empty() { 64.0 } else { 34.0 }
                 rows.push(DetailUiRow {
                     height: h,
                     pad_left: pad_left,
@@ -249,7 +258,7 @@ priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable
             }
             .HeaderRow { left, left_size, left_ink, right, right_ink } => {
                 rows.push(DetailUiRow {
-                    height: 28.0,
+                    height: 36.0,
                     pad_left: pad_left,
                     kind: DetailUiRowKind.HeaderRow {
                         left: left.clone(),
@@ -276,14 +285,14 @@ priv fn flatten_blocks(mut rows: Vec<DetailUiRow>, mut tables: Vec<DetailUiTable
             }
             .CategoryHeader { category, label, count } => {
                 rows.push(DetailUiRow {
-                    height: 26.0,
+                    height: 34.0,
                     pad_left: pad_left,
                     kind: DetailUiRowKind.CategoryHeader { category: category, label: label.clone(), count: count.clone() },
                 })
             }
             .ConsumableItem { category, name, count } => {
                 rows.push(DetailUiRow {
-                    height: 22.0,
+                    height: 30.0,
                     pad_left: pad_left,
                     kind: DetailUiRowKind.ConsumableItem { category: category, name: name.clone(), count: count.clone() },
                 })
@@ -439,11 +448,11 @@ priv fn draw_detail_class_icon(mut v: ui.View<AppMsg>, key: str, class: str, siz
 priv fn draw_player_info(mut v: ui.View<AppMsg>, info: PlayerInfo, icons: ClassIcons) {
     v.row("detail-player-info", ui.Box {
         w: .Fill,
-        h: .Fixed { pt: 22.0 },
+        h: .Fixed { pt: 32.0 },
         gap: 10.0,
         align: .Center,
     }) { mut v =>
-        draw_detail_class_icon(mut v, "detail-class-icon", info.class, 18.0, icons)
+        draw_detail_class_icon(mut v, "detail-class-icon", info.class, 22.0, icons)
         d_text(mut v, "detail-player-name", info.name, 13.0, d_primary(), DFACE_REG)
         match info.spec {
             .Some(s) => d_text(mut v, "detail-spec", s, 11.0, d_secondary(), DFACE_REG),
@@ -484,7 +493,7 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
         bar.bar_pct
     }
     let frac = (pct / 100.0).to_f32()
-    let bar_w = if inner_w > 49.0 { inner_w - 49.0 } else { 1.0 }
+    let bar_w = if inner_w > 58.0 { inner_w - 58.0 } else { 1.0 }
     let fill_w = if bar_w * frac > 0.0 { bar_w * frac } else { 0.0 }
     let label_color = detail_ink_color(bar.label_ink)
     let value_color = detail_ink_color(bar.value_ink)
@@ -535,14 +544,14 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
                 h: .Fill,
                 gap: 6.0,
                 align: .Center,
-                pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
+                pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
             }) { mut v =>
                 bar_text(mut v, "bar-label", bar.label, bar.label_size, label_color, DFACE_REG, .Left, .Hug, .Hug)
                 v.spacer("bar-spacer", .Fill, .Hug)
                 bar_text(mut v, "bar-value", bar.value, bar.value_size, value_color, DFACE_REG, .Left, .Hug, .Hug)
             }
         }
-        v.text_box("bar-pct", bar.pct_label, .Fixed { pt: 45.0 }, .Hug, pct_st)
+        v.text_box("bar-pct", bar.pct_label, .Fixed { pt: 54.0 }, .Hug, pct_st)
     }
 }
 
@@ -552,7 +561,7 @@ priv fn draw_opener_row(mut v: ui.View<AppMsg>, key: str, chips: Vec<OpenerChip>
         border_w: 1.0,
         border: .Some(d_border()),
         radius: 2.0,
-        pad: ui.Insets.all(3.0),
+        pad: ui.Insets.all(5.0),
     })
     v.col(key, ui.Box {
         w: .Fill,
@@ -667,7 +676,8 @@ priv fn table_share_total(columns: Vec<DetailColumn>) -> f32 {
 }
 
 priv fn detail_text_width(text: str, size: f32) -> f32 {
-    text.len().to_f32() * size * 0.68 + 2.0
+    let s = ui_type_pt(size)
+    text.len().to_f32() * s * 0.66 + 4.0
 }
 
 priv fn table_column_widths(table: DetailUiTable, usable: f32) -> Vec<f32> {
@@ -919,7 +929,7 @@ priv fn draw_wrapped_detail_text(mut v: ui.View<AppMsg>, key: str, text: str, si
     let pair = split_detail_text_two(text)
     let line1 = pair.0
     let line2 = pair.1
-    let fs = if size > 10.5 { 10.5 } else { size }
+    let fs = if ui_type_pt(size) > 14.0 { 10.0 } else { size }
     v.col(key, ui.Box {
         w: .Fill,
         h: .Fixed { pt: height },
@@ -1018,7 +1028,7 @@ pub fn draw_detail_panel(mut v: ui.View<AppMsg>, state: DetailState, icons: Clas
     }) { mut v =>
         v.row("detail-header", ui.Box {
             w: .Fill,
-            h: .Fixed { pt: 28.0 },
+            h: .Fixed { pt: 36.0 },
             align: .Center,
             gap: 12.0,
         }) { mut v =>
@@ -1108,9 +1118,9 @@ pub fn viewer_select_menu<Msg: std.Clone>(
     let vp_h = v.vp().h
     let margin: f32 = 8.0
     let offset: f32 = 4.0
-    let row_h: f32 = 30.0
+    let row_h: f32 = 40.0
     let row_gap: f32 = 2.0
-    let pad: f32 = 4.0
+    let pad: f32 = 6.0
     let max_win_w = if vp_w > margin * 2.0 { vp_w - margin * 2.0 } else { 1.0 }
     let max_win_h = if vp_h > margin * 2.0 { vp_h - margin * 2.0 } else { 1.0 }
     let anchor_rect = clamp_rect_viewport(raw_anchor, vp_w, vp_h)
@@ -1226,13 +1236,13 @@ pub fn viewer_select_menu<Msg: std.Clone>(
                             let is_sel = selected is .Some(ix) && ix == i
                             let label = labels[i]
                             let item_st = v.style(ui.Style {
-                                font: ui.Font.aligned(13.0, if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left),
+                                font: ui.Font.aligned(ui_type_pt(11.5), if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left),
                                 color: .Some(color_white(1.0)),
                                 bg: .Some(if is_sel { color_surface_border().with_alpha(1.0) } else { ui.Color.clear() }),
                                 hover_bg: .Some(color_white(0.06)),
                                 pressed_bg: .Some(color_white(0.03)),
                                 radius: 4.0,
-                                pad: ui.Insets.xy(8.0, 5.0),
+                                pad: ui.Insets.xy(10.0, 6.0),
                             })
                             v.button_box("item-${i}", label, .Fill, .Fixed { pt: row_h }, item_st, pick(i))
                         }

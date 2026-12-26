@@ -1,12 +1,12 @@
 namespace combat_scribe
 
-pub const CHART_LEFT_MARGIN: f32 = 80.0
-pub const CHART_RIGHT_MARGIN: f32 = 30.0
-pub const TIMELINE_CHART_HEIGHT: f32 = 220.0
-pub const ALIVE_CHART_HEIGHT: f32 = 40.0
-pub const DISPEL_LANE_HEIGHT: f32 = 18.0
-pub const AURA_HEADER_HEIGHT: f32 = 16.0
-pub const AURA_LANE_HEIGHT: f32 = 18.0
+pub const CHART_LEFT_MARGIN: f32 = 104.0
+pub const CHART_RIGHT_MARGIN: f32 = 40.0
+pub const TIMELINE_CHART_HEIGHT: f32 = 230.0
+pub const ALIVE_CHART_HEIGHT: f32 = 48.0
+pub const DISPEL_LANE_HEIGHT: f32 = 24.0
+pub const AURA_HEADER_HEIGHT: f32 = 22.0
+pub const AURA_LANE_HEIGHT: f32 = 26.0
 pub const CHART_PRIMITIVE_BUDGET: u64 = 3800u64
 pub const CHART_QUAD_BUDGET: u64 = 3200u64
 pub const CHART_MARKER_MAX: u64 = 300u64
@@ -266,7 +266,7 @@ pub fn timeline_x_label_entries(lo: f64, span: f64) -> Vec<(f32, str)> {
 
 fn timeline_x_label_interval_width(span: f64, plot_w: f32) -> f64 {
     let base = timeline_x_label_interval(span)
-    let cap = if plot_w > 128.0 { std.f32.floor(plot_w / 64.0).to_u64() } else { 2u64 }
+    let cap = if plot_w > 160.0 { std.f32.floor(plot_w / 84.0).to_u64() } else { 2u64 }
     let max_labels = if cap < 2u64 { 2u64 } else { cap }
     let min_interval = span / max_labels.to_f64()
     let want = if base > min_interval { base } else { min_interval }
@@ -707,6 +707,7 @@ pub fn draw_timeline_chart<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     w: f32,
+    h: f32,
     td: TimelineData,
     vis: TimelineVisibility,
     shared_y: bool,
@@ -719,8 +720,7 @@ pub fn draw_timeline_chart<Msg>(
     drag_move_msg: |f64, u64| -> Msg,
     drag_end_msg: |f64| -> Msg,
 ) {
-    let h = TIMELINE_CHART_HEIGHT
-    let label_band: f32 = 14.0
+    let label_band: f32 = 20.0
     let plot_h = if h > label_band { h - label_band } else { 1.0 }
     let n = td.buckets.len()
     let (lo, span) = chart_view_range(zoom, td.duration)
@@ -819,15 +819,15 @@ pub fn draw_timeline_chart<Msg>(
         }
         if y_labels.len() >= 3u64 {
             draw_text_at(mut v, "yl-top", 4.0, 0.0, y_labels[0], 9.0, d_quiet())
-            draw_text_at(mut v, "yl-mid", 4.0, plot_h / 2.0 - 5.0, y_labels[1], 9.0, d_quiet())
-            draw_text_at(mut v, "yl-bot", 4.0, plot_h - 11.0, y_labels[2], 9.0, d_quiet())
+            draw_text_at(mut v, "yl-mid", 4.0, plot_h / 2.0 - 7.0, y_labels[1], 9.0, d_quiet())
+            draw_text_at(mut v, "yl-bot", 4.0, plot_h - 16.0, y_labels[2], 9.0, d_quiet())
         }
         let xi: u64 = 0u64
         while xi < x_labels.len() {
             let entry = x_labels[xi]
             let x_raw = CHART_LEFT_MARGIN + entry.0 * plot_w + 2.0
-            let x = if x_raw > w - 34.0 { w - 34.0 } else { x_raw }
-            draw_text_at(mut v, "xl-${xi}", x, plot_h + 2.0, entry.1, 9.0, d_quiet())
+            let x = if x_raw > w - 42.0 { w - 42.0 } else { x_raw }
+            draw_text_at(mut v, "xl-${xi}", x, plot_h + 3.0, entry.1, 9.0, d_quiet())
             xi += 1u64
         }
         if drag is .Some(range) {
@@ -980,10 +980,10 @@ pub fn draw_dispel_chart<Msg>(
             while li < lanes.len() {
                 let lane = lanes[li]
                 let lane_y = li.to_f32() * DISPEL_LANE_HEIGHT
-                draw_text_at(mut v, "name-${li}", 4.0, lane_y + 3.0, lane.caster, 9.0, d_secondary())
+                draw_text_at(mut v, "name-${li}", 4.0, lane_y + 5.0, lane.caster, 9.0, d_secondary())
                 let count_text = ""
                 count_text.push_u64(lane.marks.len())
-                draw_text_at(mut v, "count-${li}", w - 28.0, lane_y + 3.0, count_text, 9.0, d_quiet())
+                draw_text_at(mut v, "count-${li}", w - 38.0, lane_y + 5.0, count_text, 9.0, d_quiet())
                 let dot_st = v.style(ui.Style {
                     bg: .Some(lane.color),
                     corners: .Sharp,
@@ -1068,7 +1068,7 @@ pub fn draw_waterfall_chart<Msg>(
                 let g = groups[gi]
                 let sep_y = y + AURA_HEADER_HEIGHT - 1.0
                 draw_rect_at(mut v, "sep-${gi}", 0.0, sep_y, w, 1.0, separator_st)
-                draw_text_at(mut v, "gh-${gi}", 2.0, y + 2.0, g.label, 9.5, d_body())
+                draw_text_at(mut v, "gh-${gi}", 2.0, y + 3.0, g.label, 9.5, d_body())
                 y += AURA_HEADER_HEIGHT
                 let li: u64 = 0u64
                 while li < g.lanes.len() {

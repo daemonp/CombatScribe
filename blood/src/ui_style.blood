@@ -31,7 +31,7 @@ pub fn d_secondary() -> ui.Color {
 }
 
 pub fn d_quiet() -> ui.Color {
-    color_srgb(138u8, 146u8, 157u8, 1.0)
+    color_srgb(160u8, 168u8, 180u8, 1.0)
 }
 
 pub fn d_accent() -> ui.Color {
@@ -106,12 +106,12 @@ pub fn d_mmss_tenth(seconds: f64) -> str {
 
 
 pub fn d_trigger_width(label: str, max_w: f32) -> f32 {
-    let raw = label.len().to_f32() * 6.4 + 28.0
-    let cap = if max_w > 80.0 { max_w } else { 80.0 }
+    let raw = label.len().to_f32() * 8.4 + 26.0
+    let cap = if max_w > 96.0 { max_w } else { 96.0 }
     if raw > cap {
         cap
-    } else if raw < 80.0 {
-        80.0
+    } else if raw < 96.0 {
+        96.0
     } else {
         raw
     }
@@ -207,12 +207,46 @@ pub fn ui_face_for_text(text: str, base: u8) -> u8 {
     base
 }
 
+pub fn ui_type_pt(size: f32) -> f32 {
+    if size <= 9.0 {
+        12.0
+    } else if size <= 9.5 {
+        12.5
+    } else if size <= 10.0 {
+        13.0
+    } else if size <= 10.5 {
+        14.0
+    } else if size <= 11.0 {
+        14.0
+    } else if size <= 11.5 {
+        14.5
+    } else if size <= 12.0 {
+        15.0
+    } else if size <= 12.5 {
+        15.0
+    } else if size <= 13.0 {
+        16.0
+    } else if size <= 13.5 {
+        17.0
+    } else if size <= 15.0 {
+        19.0
+    } else if size <= 17.0 {
+        21.0
+    } else if size <= 20.0 {
+        24.0
+    } else if size <= 24.0 {
+        28.0
+    } else {
+        size * 1.25
+    }
+}
+
 pub fn ui_font_sized(size: f32, face: u8, text: str) -> ui.Font {
-    ui.Font.sized(size, ui_face_for_text(text, face))
+    ui.Font.sized(ui_type_pt(size), ui_face_for_text(text, face))
 }
 
 pub fn ui_font_aligned(size: f32, face: u8, align: ui.TextAlign, text: str) -> ui.Font {
-    ui.Font.aligned(size, ui_face_for_text(text, face), align)
+    ui.Font.aligned(ui_type_pt(size), ui_face_for_text(text, face), align)
 }
 
 pub fn d_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color, face: u8) {
@@ -426,18 +460,18 @@ pub struct ShellMetrics {
 }
 
 pub fn shell_metrics(w: f32, h: f32) -> ShellMetrics {
-    let pad_x: f32 = if w < 1000.0 { 20.0 } else { 24.0 }
-    let pad_y: f32 = 18.0
-    let rail_w: f32 = if w < 1000.0 { 200.0 } else if w >= 1600.0 { 300.0 } else { 250.0 }
-    let rail_gap: f32 = if w < 1000.0 { 20.0 } else if w >= 1600.0 { 32.0 } else { 26.0 }
+    let pad_x: f32 = if w < 900.0 { 14.0 } else if w >= 1600.0 { 28.0 } else { 22.0 }
+    let pad_y: f32 = if h < 620.0 { 12.0 } else { 16.0 }
+    let rail_w: f32 = if w < 900.0 { 190.0 } else if w >= 1600.0 { 276.0 } else { 220.0 }
+    let rail_gap: f32 = if w < 900.0 { 14.0 } else if w >= 1600.0 { 28.0 } else { 20.0 }
     let main_w = if w > pad_x * 2.0 + rail_w + rail_gap {
         w - pad_x * 2.0 - rail_w - rail_gap
     } else {
         1.0
     }
-    let panel_gap: f32 = if w < 1000.0 { 20.0 } else if w >= 1600.0 { 36.0 } else { 26.0 }
+    let panel_gap: f32 = if main_w < 560.0 { 14.0 } else if main_w >= 1100.0 { 32.0 } else { 24.0 }
     let panel_w = if main_w > panel_gap { (main_w - panel_gap) * 0.5 } else { main_w }
-    let chart_h: f32 = if h >= 950.0 { 96.0 } else { 72.0 }
+    let chart_h: f32 = if h >= 950.0 { 96.0 } else if h >= 620.0 { 72.0 } else { 50.0 }
     ShellMetrics {
         w: w,
         h: h,
@@ -449,8 +483,8 @@ pub fn shell_metrics(w: f32, h: f32) -> ShellMetrics {
         panel_gap: panel_gap,
         panel_w: panel_w,
         chart_h: chart_h,
-        row_h: 21.0,
-        rail_row_h: 38.0,
+        row_h: 28.0,
+        rail_row_h: 50.0,
     }
 }
 

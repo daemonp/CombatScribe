@@ -447,8 +447,8 @@ pub fn build_consume_matrix(l: LogData, filter: EncounterFilter) -> ConsumeMatri
     }
 }
 
-pub const CONSUME_HEADER_HEIGHT: f32 = 16.0
-pub const CONSUME_LANE_HEIGHT: f32 = 18.0
+pub const CONSUME_HEADER_HEIGHT: f32 = 24.0
+pub const CONSUME_LANE_HEIGHT: f32 = 26.0
 
 pub struct ConsumeLaneGroup {
     pub category: ConsumableCategory
