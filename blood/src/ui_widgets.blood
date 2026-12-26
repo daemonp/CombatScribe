@@ -1,0 +1,549 @@
+namespace combat_scribe
+
+pub fn text_style<Msg>(mut v: ui.View<Msg>, size: f32, color: ui.Color, face: u8) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(ui_type_pt(size), face),
+        color: .Some(color),
+    })
+}
+
+pub fn txt<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color, face: u8) {
+    let st = v.style(ui.Style {
+        font: ui_font_sized(size, face, text),
+        color: .Some(color),
+    })
+    v.text(key, text, st)
+}
+
+pub fn txt_box<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h: ui.Sizing, size: f32, color: ui.Color, face: u8) {
+    let st = v.style(ui.Style {
+        font: ui_font_sized(size, face, text),
+        color: .Some(color),
+    })
+    v.text_box(key, text, w, h, st)
+}
+
+pub fn divider<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(d_rule()),
+        corners: .Sharp,
+    })
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 1.0 },
+        style: st,
+    }) { mut v =>
+        v.decorative()
+    }
+}
+
+pub fn panel<Msg>(mut v: ui.View<Msg>, key: str, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        min_w: 0.0,
+        gap: gap,
+    }) { mut v =>
+        body(mut v)
+    }
+}
+
+pub fn header_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    d_link(mut v, key, label, move msg)
+}
+
+pub fn header_button_disabled<Msg>(mut v: ui.View<Msg>, label: str) {
+    let shown = d_upper(label)
+    let st = v.style(ui.Style {
+        font: ui_font_sized(10.5, DFACE_REG, shown),
+        color: .Some(d_quiet()),
+    })
+    v.label_styled(shown, st)
+}
+
+pub fn primary_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui_font_sized(size, DFACE_BOLD, label),
+        color: .Some(ui.Color.srgb(11u8, 13u8, 16u8, 1.0)),
+        bg: .Some(d_accent()),
+        hover_bg: .Some(d_accent_text()),
+        pressed_bg: .Some(ui.Color.srgb(71u8, 107u8, 230u8, 1.0)),
+        border_w: 0.0,
+        radius: 2.0,
+        pad: ui.Insets.xy(18.0, 7.0),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn secondary_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui_font_sized(size, DFACE_REG, label),
+        color: .Some(d_body()),
+        bg: .Some(d_bg()),
+        hover_bg: .Some(ui.Color.srgb(48u8, 52u8, 60u8, 1.0)),
+        pressed_bg: .Some(d_surface()),
+        border_w: 1.0,
+        border: .Some(d_border()),
+        radius: 2.0,
+        pad: ui.Insets.xy(16.0, 7.0),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn ghost_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, color: ui.Color, move msg: Msg) {
+    let shown = d_upper(label)
+    let _ = size
+    let ink = d_readable(color)
+    let st = v.style(ui.Style {
+        font: ui_font_sized(10.5, DFACE_REG, shown),
+        color: .Some(ink),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pressed_bg: .Some(ui.Color.clear()),
+        hover_color: .Some(d_primary()),
+        pressed_color: .Some(ink),
+        corners: .Sharp,
+        pad: ui.Insets.zero(),
+    })
+    v.button_styled(key, shown, st, move msg)
+}
+
+pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let shown = d_upper(label)
+    let ink = if active { d_primary() } else { d_secondary() }
+    let st = v.style(ui.Style {
+        font: ui_font_sized(11.5, DFACE_REG, shown),
+        color: .Some(ink),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pressed_bg: .Some(ui.Color.clear()),
+        hover_color: .Some(d_primary()),
+        pressed_color: .Some(d_primary()),
+        corners: .Sharp,
+        pad: ui.Insets.zero(),
+    })
+    v.button_styled(key, shown, st, move msg)
+}
+
+priv fn clamp_pt(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo {
+        return lo
+    }
+    if !std.f32.is_finite(v) {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn clamp_rect_viewport(r: ui.Rect, vp_w: f32, vp_h: f32) -> ui.Rect {
+    let w = if std.f32.is_finite(vp_w) && vp_w > 0.0 { vp_w } else { 0.0 }
+    let h = if std.f32.is_finite(vp_h) && vp_h > 0.0 { vp_h } else { 0.0 }
+    let x0 = clamp_pt(r.x, 0.0, w)
+    let y0 = clamp_pt(r.y, 0.0, h)
+    let x1 = clamp_pt(r.x + r.w, 0.0, w)
+    let y1 = clamp_pt(r.y + r.h, 0.0, h)
+    let rw = if x1 > x0 { x1 - x0 } else { 0.0 }
+    let rh = if y1 > y0 { y1 - y0 } else { 0.0 }
+    ui.Rect.new(x0, y0, rw, rh)
+}
+
+priv fn pt_from_f32(value: f32) -> i64 {
+    let v = if std.f32.is_finite(value) { value } else { 0.0 }
+    (v * 64.0).to_i64()
+}
+
+priv fn f32_from_pt(value: i64) -> f32 {
+    (value.to_f64() / 64.0).to_f32()
+}
+
+priv fn anchor_rect_pt(r: ui.Rect) -> ui.PtRect {
+    ui.PtRect.new(pt_from_f32(r.x), pt_from_f32(r.y), pt_from_f32(r.w), pt_from_f32(r.h))
+}
+
+pub fn bar_text<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    size: f32,
+    color: ui.Color,
+    face: u8,
+    align: ui.TextAlign,
+    w: ui.Sizing,
+    h: ui.Sizing,
+) {
+    let ink = d_readable(color)
+    let st = v.style(ui.Style {
+        font: ui_font_aligned(size, face, align, text),
+        color: .Some(ink),
+    })
+    v.text_box(key, text, w, h, st)
+}
+
+pub fn anchored_select_trigger<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    width: f32,
+    open: bool,
+    on_trigger: |ui.Rect| -> Msg,
+) {
+    let shown = d_upper(label)
+    let ink = if open { d_primary() } else { d_accent_text() }
+    let arrow_ink = if open { d_primary() } else { d_accent_text() }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pressed_bg: .Some(ui.Color.clear()),
+        border_w: 0.0,
+        radius: 2.0,
+        pad: ui.Insets.zero(),
+    })
+    let label_st = v.style(ui.Style {
+        font: ui_font_sized(10.5, DFACE_REG, shown),
+        color: .Some(ink),
+        text_trim: .Cap,
+    })
+    let arrow_st = v.style(ui.Style {
+        font: ui_font_sized(9.5, DFACE_REG, if open { "^" } else { "v" }),
+        color: .Some(arrow_ink),
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: width },
+        h: .Fixed { pt: 32.0 },
+        gap: 6.0,
+        align: .Center,
+        style: st,
+    }) { mut v =>
+        v.text_box("label", shown, .Hug, .Fixed { pt: 26.0 }, label_st)
+        v.text_box("arrow", if open { "^" } else { "v" }, .Fixed { pt: 12.0 }, .Fixed { pt: 26.0 }, arrow_st)
+        v.decorative()
+    }
+    v.on_input(|move e| match e.kind {
+        .Down { button: .Left, .. } => .Send(on_trigger(e.rect)),
+        .Key { key: .Enter, repeat: false } => .Send(on_trigger(e.rect)),
+        .Key { key: .Space, repeat: false } => .Send(on_trigger(e.rect)),
+        _ => .Pass,
+    })
+}
+
+pub fn anchored_select_menu<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    anchor: Option<ui.Rect>,
+    fallback_width: f32,
+    max_height: f32,
+    labels: [str],
+    selected: Option<u64>,
+    pick: |u64| -> Msg,
+    move close: Msg,
+    move escape: Msg,
+) {
+    let raw_anchor = match anchor {
+        .Some(r) => r,
+        .None => return,
+    }
+    let vp_w = v.vp().w
+    let vp_h = v.vp().h
+    let margin: f32 = 12.0
+    let offset: f32 = 4.0
+    let row_h: f32 = 38.0
+    let pad: f32 = 6.0
+    let footer_h: f32 = 24.0
+    let max_win_w = if vp_w > margin * 2.0 { vp_w - margin * 2.0 } else { 1.0 }
+    let max_win_h = if vp_h > margin * 2.0 { vp_h - margin * 2.0 } else { 1.0 }
+    let anchor_rect = clamp_rect_viewport(raw_anchor, vp_w, vp_h)
+    let desired_w = if fallback_width > 1.0 {
+        fallback_width
+    } else if anchor_rect.w > 1.0 {
+        anchor_rect.w
+    } else {
+        200.0
+    }
+    let menu_w = clamp_pt(std.f32.min(desired_w, max_win_w), 1.0, max_win_w)
+    let count = labels.len()
+    let content_h = if count > 0u64 {
+        row_h * count.to_f32()
+    } else {
+        0.0
+    }
+    let total_h = content_h + pad * 2.0 + footer_h
+    let height_cap = if max_height > 1.0 {
+        std.f32.min(total_h, max_height)
+    } else {
+        total_h
+    }
+    let want_h = clamp_pt(std.f32.min(height_cap, max_win_h), 1.0, max_win_h)
+    let vp_rect = ui.PtRect.new(0i64, 0i64, pt_from_f32(vp_w), pt_from_f32(vp_h))
+    let spec = ui.AnchorSpec {
+        anchor: anchor_rect_pt(anchor_rect),
+        offset_main: pt_from_f32(offset),
+        offset_cross: 0i64,
+        margin: pt_from_f32(margin),
+        placement: .BottomStart,
+        flip: true,
+        shift: true,
+    }
+    let first = ui.resolve_anchor(spec, pt_from_f32(menu_w), pt_from_f32(want_h), vp_rect)
+    let avail_h = if first.available_h > 0i64 {
+        f32_from_pt(first.available_h)
+    } else {
+        want_h
+    }
+    let menu_h = clamp_pt(std.f32.min(want_h, avail_h), 1.0, max_win_h)
+    let resolved = ui.resolve_anchor(spec, pt_from_f32(menu_w), pt_from_f32(menu_h), vp_rect)
+    let max_x = if vp_w - margin - menu_w > margin { vp_w - margin - menu_w } else { margin }
+    let max_y = if vp_h - margin - menu_h > margin { vp_h - margin - menu_h } else { margin }
+    let x = clamp_pt(f32_from_pt(resolved.x), margin, max_x)
+    let y = clamp_pt(f32_from_pt(resolved.y), margin, max_y)
+    let list_h = if menu_h > pad * 2.0 + footer_h {
+        menu_h - pad * 2.0 - footer_h
+    } else {
+        1.0
+    }
+    let overlay_bg = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.clear()),
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(color_black(0.28)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let menu_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(d_surface()),
+        border_w: 1.0,
+        border: .Some(d_border()),
+        radius: 2.0,
+        pad: ui.Insets.all(pad),
+        clip_children: true,
+    })
+    let pos_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 },
+    })
+    v.stack(key, ui.Box {
+        style: overlay_bg,
+        w: .Fill,
+        h: .Fill,
+    }) { mut v =>
+        v.rect("backdrop", ui.Box {
+            style: backdrop_st,
+            w: .Fill,
+            h: .Fill,
+        })
+        v.on_input(|move e| match e.kind {
+            .Down { .. } => .Send(move close),
+            _ => .Pass,
+        })
+        v.col("pos", ui.Box {
+            style: pos_st,
+            w: .Fill,
+            h: .Fill,
+        }) { mut v =>
+            v.col("menu", ui.Box {
+                style: menu_st,
+                w: .Fixed { pt: menu_w },
+                h: .Fixed { pt: menu_h },
+                gap: 0.0,
+            }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, move escape)
+                v.col("list-wrap", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: list_h },
+                    min_h: 0.0,
+                }) { mut v =>
+                    v.scroll("list", ui.Box {
+                        w: .Fill,
+                        h: .Fill,
+                        min_h: 0.0,
+                    }) { mut v =>
+                        v.col("list-content", ui.Box {
+                            w: .Fill,
+                            h: .Fixed { pt: content_h },
+                            gap: 0.0,
+                        }) { mut v =>
+                            for i in 0..count {
+                                let is_sel = selected is .Some(ix) && ix == i
+                                let label = labels[i]
+                                let item_key = "item-row-${i}"
+                                v.row(item_key, ui.Box {
+                                    w: .Fill,
+                                    h: .Fixed { pt: row_h },
+                                    gap: 6.0,
+                                    align: .Center,
+                                }) { mut v =>
+                                    let mark_color = if is_sel { d_accent() } else { ui.Color.clear() }
+                                    let mark_st = v.style(ui.Style {
+                                        bg: .Some(mark_color),
+                                        corners: .Sharp,
+                                    })
+                                    v.rect("marker", ui.Box {
+                                        w: .Fixed { pt: 2.0 },
+                                        h: .Fixed { pt: 22.0 },
+                                        style: mark_st,
+                                    })
+                                    let item_st = v.style(ui.Style {
+                                        font: ui_font_aligned(11.5, DFACE_REG, .Left, label),
+                                        color: .Some(if is_sel { d_primary() } else { d_body() }),
+                                        hover_color: .Some(d_primary()),
+                                        pressed_color: .Some(d_primary()),
+                                        bg: .Some(ui.Color.clear()),
+                                        hover_bg: .Some(ui.Color.clear()),
+                                        pressed_bg: .Some(ui.Color.clear()),
+                                        corners: .Sharp,
+                                        pad: ui.Insets.zero(),
+                                        text_trim: .Cap,
+                                    })
+                                    v.button_box("item-${i}", label, .Fill, .Fixed { pt: row_h }, item_st, pick(i))
+                                    v.decorative()
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("footer", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: footer_h },
+                    align: .Center,
+                    gap: 0.0,
+                    pad: ui.Insets { left: 8.0, top: 4.0, right: 0.0, bottom: 0.0 },
+                }) { mut v =>
+                    d_text(mut v, "footer-note", "ESC CLOSES", 9.0, d_quiet(), DFACE_REG)
+                }
+            }
+        }
+    }
+}
+
+priv fn tooltip_estimate_height<Msg>(
+    mut v: ui.View<Msg>,
+    lines: Vec<TipLine>,
+    card_w: f32,
+) -> f32 {
+    let inner_w = if card_w > 28.0 { card_w - 28.0 } else { 1.0 }
+    let h: f32 = 28.0
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i]
+        if i > 0u64 {
+            h += 4.0
+        }
+        if line.style == 3u8 {
+            h += 1.0
+        } else {
+            let size = if line.style == 0u8 { 13.0 } else { 11.5 }
+            let line_h = if line.style == 0u8 { 24.0 } else { 23.0 }
+            let face = if line.style == 0u8 { DFACE_BOLD } else { DFACE_REG }
+            let tw = v.measure_text(line.text, ui_font_sized(size, face, line.text))
+            let rows = if tw > inner_w && inner_w > 0.0 {
+                std.f32.ceil(tw / inner_w)
+            } else {
+                1.0
+            }
+            h += rows * line_h
+        }
+        i += 1u64
+    }
+    h
+}
+
+pub fn anchored_tooltip<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    anchor: ui.Rect,
+    width: f32,
+    placement: ui.Placement,
+    title_color: ui.Color,
+    lines: Vec<TipLine>,
+) {
+    let vp_w = v.vp().w
+    let vp_h = v.vp().h
+    let margin: f32 = 12.0
+    let offset: f32 = 6.0
+    let max_w = if vp_w > margin * 2.0 { vp_w - margin * 2.0 } else { 1.0 }
+    let max_h = if vp_h > margin * 2.0 { vp_h - margin * 2.0 } else { 1.0 }
+    let desired_w = if width > 1.0 { std.f32.min(width, 440.0) } else { 440.0 }
+    let card_w = clamp_pt(std.f32.min(desired_w, max_w), 1.0, max_w)
+    let card_h = clamp_pt(tooltip_estimate_height(mut v, lines, card_w), 1.0, max_h)
+    let anchor_rect = clamp_rect_viewport(anchor, vp_w, vp_h)
+    let vp_rect = ui.PtRect.new(0i64, 0i64, pt_from_f32(vp_w), pt_from_f32(vp_h))
+    let spec = ui.AnchorSpec {
+        anchor: anchor_rect_pt(anchor_rect),
+        offset_main: pt_from_f32(offset),
+        offset_cross: 0i64,
+        margin: pt_from_f32(margin),
+        placement: placement,
+        flip: true,
+        shift: true,
+    }
+    let resolved = ui.resolve_anchor(spec, pt_from_f32(card_w), pt_from_f32(card_h), vp_rect)
+    let max_x = if vp_w - margin - card_w > margin { vp_w - margin - card_w } else { margin }
+    let max_y = if vp_h - margin - card_h > margin { vp_h - margin - card_h } else { margin }
+    let x = clamp_pt(f32_from_pt(resolved.x), margin, max_x)
+    let y = clamp_pt(f32_from_pt(resolved.y), margin, max_y)
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let pos_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 },
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        bg: .Some(d_surface()),
+        border_w: 1.0,
+        border: .Some(d_border()),
+        radius: 2.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_ink = d_readable(title_color)
+    v.stack(key, ui.Box {
+        style: overlay_st,
+        w: .Fill,
+        h: .Fill,
+    }) { mut v =>
+        v.col("tooltip-pos", ui.Box {
+            style: pos_st,
+            w: .Fill,
+            h: .Fill,
+        }) { mut v =>
+            v.col("tooltip-card", ui.Box {
+                style: card_st,
+                w: .Fixed { pt: card_w },
+                h: .Hug,
+                gap: 2.0,
+            }) { mut v =>
+                let n = lines.len()
+                let i: u64 = 0
+                while i < n {
+                    let line = lines[i]
+                    if line.style == 3u8 {
+                        v.spacer("tip-gap-${i}", .Fill, .Fixed { pt: 4.0 })
+                    } else if line.style == 0u8 {
+                        d_text(mut v, "tip-line-${i}", line.text, 13.0, title_ink, DFACE_BOLD)
+                    } else if line.style == 1u8 {
+                        d_text(mut v, "tip-line-${i}", line.text, 11.5, d_primary(), DFACE_REG)
+                    } else {
+                        d_text(mut v, "tip-line-${i}", line.text, 11.5, d_secondary(), DFACE_REG)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        v.decorative()
+    }
+}

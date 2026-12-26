@@ -7,6 +7,11 @@ pub fn is_zip_file(path: str) -> bool {
     }
 }
 
+pub struct LoadedLog {
+    pub lines: Vec<str>
+    pub from_zip: bool
+}
+
 priv const ZIP_READ_MAX_ENTRIES: u64 = 65_536u64
 priv const ZIP_READ_MAX_ARCHIVE_BYTES: u64 = 8_589_934_592u64
 priv const ZIP_READ_MAX_ENTRY_BYTES: u64 = 4_294_967_296u64
@@ -72,21 +77,48 @@ pub fn read_text_from_zip_bytes(bytes: [u8]) -> str fails { ScribeError } {
     }
 }
 
-pub fn load_file(path: str) -> Vec<str> needs { std.sys.Fs } fails { ScribeError } {
-    let content = if is_zip_file(path) {
-        let bytes = try {
-            std.sys.Fs.read(path)?
-        } catch {
-            std.sys.IoError { .. } => fail ScribeError { message: "Failed to read zip file" },
-        }
+priv fn bytes_look_like_zip(bytes: [u8]) -> bool {
+    if bytes.len < 4u64 {
+        return false
+    }
+    if bytes[0u64] != 80u8 || bytes[1u64] != 75u8 {
+        return false
+    }
+    if bytes[2u64] == 3u8 && bytes[3u64] == 4u8 {
+        return true
+    }
+    if bytes[2u64] == 5u8 && bytes[3u64] == 6u8 {
+        return true
+    }
+    if bytes[2u64] == 7u8 && bytes[3u64] == 8u8 {
+        return true
+    }
+    false
+}
+
+pub fn load_file_full(path: str) -> LoadedLog needs { std.sys.Fs } fails { ScribeError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to read file" },
+    }
+    let from_zip = bytes_look_like_zip(bytes)
+    let content = if from_zip {
         read_text_from_zip_bytes(bytes)?
     } else {
         try {
-            std.sys.Fs.read_text(path)?
+            std.text.from_utf8_slice(bytes)?
         } catch {
-            std.sys.IoError { .. } => fail ScribeError { message: "Failed to read file" },
             std.Malformed { .. } => fail ScribeError { message: "Failed to read file" },
         }
     }
-    content.lines()
+    LoadedLog {
+        lines: content.lines(),
+        from_zip: from_zip,
+    }
+}
+
+pub fn load_file(path: str) -> Vec<str> needs { std.sys.Fs } fails { ScribeError } {
+    let loaded = load_file_full(path)?
+    loaded.lines
 }

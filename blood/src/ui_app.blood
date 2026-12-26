@@ -1,0 +1,1101 @@
+namespace combat_scribe
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Empty
+    Loading
+    Viewing
+    Error
+}
+
+pub enum PickerOutcome {
+    Selected(str)
+    Cancelled
+    Failed(str)
+}
+
+pub enum WorkerJob {
+    Load { gen: u64, path: str }
+    Parse { gen: u64, session_index: Option<u64> }
+    Pick { last_dir: Option<str> }
+    Export { job: ExportJob }
+}
+
+pub enum WorkerResult {
+    Stage { gen: u64, phase: str }
+    Loaded { gen: u64, session_names: Vec<str>, previews: Vec<ExportSessionPreview> }
+    LoadFailed { gen: u64, message: str }
+    Parsed { gen: u64, data: LogData }
+    ParseFailed { gen: u64, message: str }
+    Picked { outcome: PickerOutcome }
+    ExportDone { token: u64, completion: ExportCompletion }
+}
+
+pub enum AppMsg {
+    Viewer(ViewerMessage)
+    Worker(WorkerResult)
+    Export(ExportMsg)
+    Poll
+    Esc
+    OpenFileKey
+    ExportKey
+    QuitKey
+    Digit(u64)
+    ScaleUp
+    ScaleDown
+    ScaleReset
+}
+
+pub struct AppState {
+    pub screen: Screen
+    pub config: AppConfig
+    pub file_path: str
+    pub file_name: str
+    pub loading_phase: str
+    pub error_message: str
+    pub picker_error_message: str
+    pub generation: u64
+    pub selected_session: Option<str>
+    pub session_names: Vec<str>
+    pub pending_picker: bool
+    pub pending_jobs: u64
+    pub class_icons: ClassIcons
+    pub viewer: ViewerState
+    pub export: ExportState
+    pub outbox: Vec<WorkerJob>
+    pub ui_scale_milli: u64
+    pub ui_scale_saved_milli: u64
+    pub applied_scale_milli: u64
+    pub ui_scale_phys_w: f32
+    pub ui_scale_phys_h: f32
+    pub ui_scale_logical_w: f32
+    pub ui_scale_logical_h: f32
+}
+
+priv fn file_name_of(path: str) -> str {
+    match std.path.file_name_view(path) {
+        .Some(n) => n.to_owned(),
+        .None => path.clone(),
+    }
+}
+
+priv fn queue_job(mut st: AppState, move job: WorkerJob) {
+    st.pending_jobs += 1u64
+    st.outbox.push(move job)
+}
+
+fn begin_load(mut st: AppState, path: str) needs { std.sys.Env, std.sys.Fs } {
+    st.config.set_last_directory_from_file(path)
+    st.config.save()
+    st.file_path = path.clone()
+    st.file_name = file_name_of(path)
+    st.generation += 1
+    st.screen = .Loading
+    st.loading_phase = "Reading file..."
+    st.error_message = ""
+    st.picker_error_message = ""
+    st.selected_session = .None
+    st.session_names = []
+    let cfg_view = st.config.view.clone()
+    st.viewer = new_viewer(LogData.new(), cfg_view)
+    let gen = st.generation
+    queue_job(mut st, WorkerJob.Load { gen: gen, path: path.clone() })
+}
+
+fn start_picker(mut st: AppState) {
+    if st.pending_picker {
+        return
+    }
+    st.picker_error_message = ""
+    st.pending_picker = true
+    if st.screen is .Viewing {
+        st.viewer.open_dropdown = .None
+        st.viewer.hover_tip = .None
+        st.viewer.hover_tip_anchor = .None
+    }
+    let last = st.config.last_directory.clone()
+    queue_job(mut st, WorkerJob.Pick { last_dir: last })
+}
+
+fn start_session_switch(mut st: AppState, name: str) {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < st.session_names.len() {
+        if st.session_names[i] == name {
+            idx = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let pick = match idx {
+        .Some(v) => v,
+        .None => return,
+    }
+    st.selected_session = .Some(name.clone())
+    st.generation += 1
+    st.screen = .Loading
+    st.loading_phase = "Switching session..."
+    st.error_message = ""
+    let cfg_view = st.config.view.clone()
+    st.viewer = new_viewer(LogData.new(), cfg_view)
+    let gen = st.generation
+    queue_job(mut st, WorkerJob.Parse { gen: gen, session_index: .Some(pick) })
+}
+
+priv fn ui_scale_steps() -> [u64; 10] {
+    [750u64, 800u64, 900u64, 1000u64, 1100u64, 1200u64, 1300u64, 1400u64, 1500u64, 1600u64]
+}
+
+priv fn ui_scale_snap(value: u64) -> u64 {
+    let v = if value < 750u64 { 750u64 } else if value > 1600u64 { 1600u64 } else { value }
+    let steps = ui_scale_steps()
+    let best = steps[0]
+    let best_d = if v >= best { v - best } else { best - v }
+    let mut_d = best_d
+    let mut_best = best
+    let i: u64 = 1u64
+    while i < steps.len() {
+        let s = steps[i]
+        let d = if v >= s { v - s } else { s - v }
+        if d < mut_d || (d == mut_d && s > mut_best) {
+            mut_d = d
+            mut_best = s
+        }
+        i += 1u64
+    }
+    mut_best
+}
+
+priv fn ui_scale_step_up(cur: u64) -> u64 {
+    let steps = ui_scale_steps()
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if steps[i] > cur {
+            return steps[i]
+        }
+        i += 1u64
+    }
+    steps[steps.len() - 1u64]
+}
+
+priv fn ui_scale_step_down(cur: u64) -> u64 {
+    let steps = ui_scale_steps()
+    if cur <= steps[0] {
+        return steps[0]
+    }
+    let mut_best = steps[0]
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if steps[i] < cur {
+            mut_best = steps[i]
+        }
+        i += 1u64
+    }
+    mut_best
+}
+
+priv fn ui_scale_default_milli() -> u64 {
+    1000u64
+}
+
+priv fn ui_scale_effective(chosen: u64, phys_w: f32, phys_h: f32) -> u64 {
+    let steps = ui_scale_steps()
+    let mut_i: i64 = steps.len().to_i64() - 1i64
+    while mut_i >= 0i64 {
+        let s = steps[mut_i.to_u64()]
+        if s <= chosen {
+            let lw = phys_w * 1000.0 / s.to_f32()
+            let lh = phys_h * 1000.0 / s.to_f32()
+            if lw >= 749.5 && lh >= 499.5 {
+                return s
+            }
+        }
+        mut_i -= 1i64
+    }
+    steps[0]
+}
+
+priv fn sync_ui_scale<WinId: std.Eq, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    mut st: AppState,
+    id: WinId,
+) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    if st.ui_scale_milli != st.ui_scale_saved_milli {
+        save_ui_scale_milli(st.ui_scale_milli)
+        st.ui_scale_saved_milli = st.ui_scale_milli
+    }
+    let info_opt = r.window(id)
+    let info = match info_opt {
+        .Some(w) => w,
+        .None => return,
+    }
+    let applied = if st.applied_scale_milli == 0u64 { 1000u64 } else { st.applied_scale_milli }
+    if st.ui_scale_phys_w <= 0.0 || st.ui_scale_phys_h <= 0.0 {
+        st.ui_scale_phys_w = info.w * applied.to_f32() / 1000.0
+        st.ui_scale_phys_h = info.h * applied.to_f32() / 1000.0
+        st.ui_scale_logical_w = info.w
+        st.ui_scale_logical_h = info.h
+    } else {
+        let dw = info.w - st.ui_scale_logical_w
+        let dh = info.h - st.ui_scale_logical_h
+        let fw = if dw < 0.0 { 0.0 - dw } else { dw }
+        let fh = if dh < 0.0 { 0.0 - dh } else { dh }
+        if fw > 2.0 || fh > 2.0 {
+            st.ui_scale_phys_w = info.w * applied.to_f32() / 1000.0
+            st.ui_scale_phys_h = info.h * applied.to_f32() / 1000.0
+            st.ui_scale_logical_w = info.w
+            st.ui_scale_logical_h = info.h
+        }
+    }
+    let target = ui_scale_effective(st.ui_scale_milli, st.ui_scale_phys_w, st.ui_scale_phys_h)
+    if target == applied {
+        return
+    }
+    let nw_f = st.ui_scale_phys_w * 1000.0 / target.to_f32()
+    let nh_f = st.ui_scale_phys_h * 1000.0 / target.to_f32()
+    let nw: u32 = if nw_f < 10.0 { 10u32 } else if nw_f > 16384.0 { 16384u32 } else { (nw_f + 0.5).to_u32() }
+    let nh: u32 = if nh_f < 10.0 { 10u32 } else if nh_f > 16384.0 { 16384u32 } else { (nh_f + 0.5).to_u32() }
+    let applied_ok = false
+    let opened = r.with_window(id, |mut sh| {
+        if sh.set_ui_scale(target) {
+            sh.set_logical_size(nw, nh)
+            let rw = (nw.to_f32() * 16.0 + 0.5).to_i32()
+            let rh = (nh.to_f32() * 16.0 + 0.5).to_i32()
+            let _ = sh.post_event(ui.engine.EV_RESIZE, 0u32, rw, rh)
+            applied_ok = true
+        }
+    })
+    if opened && applied_ok {
+        st.applied_scale_milli = target
+        st.ui_scale_logical_w = nw.to_f32()
+        st.ui_scale_logical_h = nh.to_f32()
+        r.invalidate(id)
+    }
+}
+
+pub fn init_state(initial_path: Option<str>) -> AppState needs { std.sys.Env, std.sys.Fs } {
+    let config = AppConfig.load()
+    let loaded_raw = load_ui_scale_milli()
+    let loaded_scale = match loaded_raw {
+        .Some(v) => ui_scale_snap(v),
+        .None => ui_scale_default_milli(),
+    }
+    let mut_saved: u64 = 0u64
+    match loaded_raw {
+        .Some(v) => {
+            if v != loaded_scale { save_ui_scale_milli(loaded_scale) }
+            mut_saved = loaded_scale
+        }
+        .None => {}
+    }
+    let cfg_view = config.view.clone()
+    let viewer = new_viewer(LogData.new(), cfg_view)
+    let st = AppState {
+        screen: .Empty,
+        config: config,
+        file_path: "",
+        file_name: "",
+        loading_phase: "",
+        error_message: "",
+        picker_error_message: "",
+        generation: 0u64,
+        selected_session: .None,
+        session_names: [],
+        pending_picker: false,
+        pending_jobs: 0u64,
+        class_icons: no_class_icons(),
+        viewer: viewer,
+        export: new_export_state(),
+        outbox: [],
+        ui_scale_milli: loaded_scale,
+        ui_scale_saved_milli: mut_saved,
+        applied_scale_milli: 1000u64,
+        ui_scale_phys_w: 0.0,
+        ui_scale_phys_h: 0.0,
+        ui_scale_logical_w: 0.0,
+        ui_scale_logical_h: 0.0,
+    }
+    match initial_path {
+        .Some(path) => begin_load(mut st, path),
+        .None => {}
+    }
+    st
+}
+
+fn handle_escape(mut st: AppState) needs { std.sys.Fs } {
+    if export_handle_escape(mut st) {
+        return
+    }
+    if !(st.screen is .Viewing) {
+        return
+    }
+    if !(st.viewer.open_dropdown is .None) {
+        st.viewer.open_dropdown = .None
+        return
+    }
+    if st.viewer.detail.view is .Some(_) {
+        st.viewer.detail = no_detail_state()
+        return
+    }
+    if lists_escape(mut st.viewer) {
+        return
+    }
+    if consume_handle_escape(mut st.viewer) {
+        return
+    }
+    if timeline_escape(mut st.viewer) {
+        return
+    }
+    match st.viewer.hover_tip {
+        .Some(_) => {
+            st.viewer.hover_tip = .None
+            st.viewer.hover_tip_anchor = .None
+        }
+        .None => {}
+    }
+}
+
+fn handle_digit(mut st: AppState, ix: u64) {
+    if st.export.show_modal || !(st.screen is .Viewing) {
+        return
+    }
+    if st.viewer.detail.view is .Some(_) {
+        return
+    }
+    let tab: Option<ViewerTab> = match ix {
+        1u64 => .Some(.Meters),
+        2u64 => .Some(.Utility),
+        3u64 => .Some(.DeathLog),
+        4u64 => .Some(.Timeline),
+        6u64 => .Some(.Consumes),
+        7u64 => .Some(.Events),
+        _ => .None,
+    }
+    match tab {
+        .Some(t) => update_viewer_state(mut st.viewer, .SwitchTab(t)),
+        .None => {}
+    }
+}
+
+pub fn handle_viewer_msg(mut st: AppState, move msg: ViewerMessage) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match move msg {
+        .Quit => return true,
+        .LoadFile => {
+            if !(st.screen is .Loading) && !st.pending_picker {
+                start_picker(mut st)
+            }
+        }
+        .SaveViewPrefs => {
+            if st.screen is .Viewing {
+                let dt = damage_type_config_key(st.viewer.damage_type)
+                let ht = healing_type_config_key(st.viewer.healing_type)
+                let tab = viewer_tab_config_key(st.viewer.current_tab)
+                st.config.view = .Some(ViewPrefs {
+                    damage_type: dt,
+                    healing_type: ht,
+                    damage_per_second: false,
+                    healing_per_second: false,
+                    default_tab: tab,
+                })
+                st.config.save()
+                st.viewer.view_prefs_dirty = false
+            }
+        }
+        .SwitchSession(name) => {
+            if st.screen is .Viewing {
+                start_session_switch(mut st, name)
+            }
+        }
+        .PickSession(i) => {
+            if st.screen is .Viewing && i < st.viewer.session_names.len() {
+                let name = st.viewer.session_names[i].clone()
+                st.viewer.open_dropdown = .None
+                start_session_switch(mut st, name)
+            }
+        }
+        .ShowExport => export_open(mut st),
+        .Timeline(tmsg) => {
+            if st.screen is .Viewing {
+                update_viewer_state(mut st.viewer, .Timeline(move tmsg))
+                if st.viewer.timeline.auras_dirty {
+                    st.config.tracked_auras = st.viewer.timeline.tracked_auras.clone()
+                    st.config.save()
+                    st.viewer.timeline.auras_dirty = false
+                }
+            }
+        }
+        other => {
+            if st.screen is .Viewing {
+                update_viewer_state(mut st.viewer, move other)
+            }
+        }
+    }
+    false
+}
+
+pub fn handle_worker_result(mut st: AppState, move result: WorkerResult) needs { std.sys.Env, std.sys.Fs } {
+    match move result {
+        .Stage { gen, phase } => {
+            if gen == st.generation && st.screen is .Loading {
+                st.loading_phase = phase
+            }
+        }
+        .Loaded { gen, session_names, previews } => {
+            if st.pending_jobs > 0u64 {
+                st.pending_jobs -= 1u64
+            }
+            if gen == st.generation && st.screen is .Loading {
+                st.session_names = session_names
+                export_on_loaded(mut st, move previews)
+                if st.session_names.len() > 0u64 {
+                    st.selected_session = .Some(st.session_names[0].clone())
+                    st.loading_phase = "Formatting and parsing log..."
+                    let g = st.generation
+                    queue_job(mut st, WorkerJob.Parse { gen: g, session_index: .Some(0u64) })
+                } else {
+                    st.selected_session = .None
+                    st.loading_phase = "Formatting and parsing log..."
+                    let g = st.generation
+                    queue_job(mut st, WorkerJob.Parse { gen: g, session_index: .None })
+                }
+            }
+        }
+        .LoadFailed { gen, message } => {
+            if st.pending_jobs > 0u64 {
+                st.pending_jobs -= 1u64
+            }
+            if gen == st.generation {
+                st.screen = .Error
+                st.error_message = message
+                st.selected_session = .None
+                st.session_names = []
+                let cfg_view = st.config.view.clone()
+                st.viewer = new_viewer(LogData.new(), cfg_view)
+            }
+        }
+        .Parsed { gen, data } => {
+            if st.pending_jobs > 0u64 {
+                st.pending_jobs -= 1u64
+            }
+            if gen == st.generation {
+                let cfg_view = st.config.view.clone()
+                let vs = new_viewer(move data, cfg_view)
+                vs.session_names = st.session_names.clone()
+                vs.selected_session_name = st.selected_session.clone()
+                vs.timeline.tracked_auras = st.config.tracked_auras.clone()
+                timeline_ensure_state(mut vs)
+                st.viewer = vs
+                st.screen = .Viewing
+                st.loading_phase = ""
+            }
+        }
+        .ParseFailed { gen, message } => {
+            if st.pending_jobs > 0u64 {
+                st.pending_jobs -= 1u64
+            }
+            if gen == st.generation {
+                st.screen = .Error
+                st.error_message = message
+                let cfg_view = st.config.view.clone()
+                st.viewer = new_viewer(LogData.new(), cfg_view)
+            }
+        }
+        .ExportDone { token, completion } => {
+            if st.pending_jobs > 0u64 {
+                st.pending_jobs -= 1u64
+            }
+            export_apply_completion(mut st, token, move completion)
+        }
+        .Picked { outcome } => {
+            st.pending_picker = false
+            if st.pending_jobs > 0u64 {
+                st.pending_jobs -= 1u64
+            }
+            match outcome {
+                .Selected(path) => begin_load(mut st, path),
+                .Cancelled => {}
+                .Failed(detail) => {
+                    let msg = "Could not open file dialog: ${detail}"
+                    st.picker_error_message = msg.clone()
+                    if !(st.screen is .Viewing) {
+                        st.screen = .Error
+                        st.error_message = msg
+                        let cfg_view = st.config.view.clone()
+                        st.viewer = new_viewer(LogData.new(), cfg_view)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn update_app(mut st: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .Viewer(vmsg) => {
+            if handle_viewer_msg(mut st, move vmsg) {
+                cmds.quit()
+            }
+        }
+        .Worker(result) => handle_worker_result(mut st, move result),
+        .Export(emsg) => export_update(mut st, move emsg),
+        .Poll => {}
+        .Esc => handle_escape(mut st),
+        .OpenFileKey => {
+            if !st.export.show_modal && !(st.screen is .Loading) && !st.pending_picker {
+                start_picker(mut st)
+            }
+        }
+        .ExportKey => export_open_from_key(mut st),
+        .QuitKey => {
+            export_cancel_active(mut st)
+            cmds.quit()
+        },
+        .Digit(ix) => handle_digit(mut st, ix),
+        .ScaleUp => set_scale_choice(mut st, ui_scale_step_up(st.ui_scale_milli)),
+        .ScaleDown => set_scale_choice(mut st, ui_scale_step_down(st.ui_scale_milli)),
+        .ScaleReset => set_scale_choice(mut st, 1000u64),
+    }
+}
+
+priv fn set_scale_choice(mut st: AppState, value: u64) {
+    let snapped = ui_scale_snap(value)
+    st.ui_scale_milli = snapped
+}
+
+pub fn bind_scale_keys(mut v: ui.View<AppMsg>) {
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { cmd: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { cmd: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleUp)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { cmd: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleReset)
+    v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { cmd: true }, AppMsg.ScaleReset)
+}
+
+fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(color_bg()),
+    })
+    v.stack("app-root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: root_st,
+    }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.Esc)
+        v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { ctrl: true }, AppMsg.OpenFileKey)
+        v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, AppMsg.OpenFileKey)
+        v.key(ui.KeyIn.Char { ch: 101u32 }, ui.Mods { ctrl: true }, AppMsg.ExportKey)
+        v.key(ui.KeyIn.Char { ch: 101u32 }, ui.Mods { cmd: true }, AppMsg.ExportKey)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, AppMsg.QuitKey)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, AppMsg.QuitKey)
+        bind_scale_keys(mut v)
+        let typing = s.screen is .Viewing && s.viewer.timeline.aura_search_focused
+        if !typing {
+            v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, AppMsg.Digit(1u64))
+            v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, AppMsg.Digit(2u64))
+            v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods {}, AppMsg.Digit(3u64))
+            v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods {}, AppMsg.Digit(4u64))
+            v.key(ui.KeyIn.Char { ch: 53u32 }, ui.Mods {}, AppMsg.Digit(5u64))
+            v.key(ui.KeyIn.Char { ch: 54u32 }, ui.Mods {}, AppMsg.Digit(6u64))
+            v.key(ui.KeyIn.Char { ch: 55u32 }, ui.Mods {}, AppMsg.Digit(7u64))
+        }
+        if s.screen is .Viewing {
+            if s.viewer.detail.view is .Some(_) {
+                v.key(ui.KeyIn.Up, ui.Mods {}, AppMsg.Viewer(.DetailPrev))
+                v.key(ui.KeyIn.Down, ui.Mods {}, AppMsg.Viewer(.DetailNext))
+            }
+        }
+        match s.screen {
+            .Empty => draw_empty_screen(mut v),
+            .Loading => draw_loading_screen(mut v, s.loading_phase, s.file_name),
+            .Viewing => draw_viewer(mut v, s.viewer, s.class_icons),
+            .Error => draw_error_screen(mut v, s.error_message),
+        }
+        if s.screen is .Viewing && !s.picker_error_message.is_empty() {
+            draw_picker_error_banner(mut v, s.picker_error_message)
+        }
+        if s.export.show_modal {
+            draw_export_modal(mut v, s)
+        }
+        let scale_key_layer = v.style(ui.Style {
+            overlay: true,
+            blocks_input: false,
+        })
+        v.stack("scale-key-layer", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: scale_key_layer,
+        }) { mut v =>
+            bind_scale_keys(mut v)
+        }
+        v.decorative()
+    }
+}
+
+fn draw_picker_error_banner(mut v: ui.View<AppMsg>, message: str) {
+    let layer_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(d_surface()),
+        border_w: 1.0,
+        border: .Some(d_red()),
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    v.stack("picker-error-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: layer_st,
+    }) { mut v =>
+        v.col("picker-error-pos", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Start,
+            justify: .Center,
+            pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 },
+        }) { mut v =>
+            v.row("picker-error-box", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                style: box_st,
+            }) { mut v =>
+                d_text(mut v, "picker-error-text", message, 13.0, d_red(), DFACE_REG)
+            }
+        }
+        v.decorative()
+    }
+}
+
+fn shell_main(s: AppState, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1200.0, 800.0),
+            min: .Some(ui.app.Size.new(750.0, 500.0)),
+        },
+        motion: ui.MotionPref.Instant,
+    }
+    sh.window_with(ui.app.MAIN, "WoW Log Viewer", spec)
+    if s.pending_jobs > 0u64 || !s.outbox.is_empty() || s.pending_picker {
+        sh.every("poll", std.time.millis(16), AppMsg.Poll)
+    }
+}
+
+fn draw_main(_id: ui.app.Main, s: AppState, mut v: ui.View<AppMsg>) {
+    draw_app(s, mut v)
+}
+
+priv fn send_worker_result(result_out: std.sync.Channel<WorkerResult>, move result: WorkerResult) {
+    let _ = result_out.try_send(move result)
+}
+
+priv fn picker_start_dir(last_dir: Option<str>) -> str {
+    match last_dir {
+        .Some(d) => {
+            if d.ends_with("/") {
+                d.clone()
+            } else {
+                let s = ""
+                s.push(d)
+                s.push("/")
+                s
+            }
+        }
+        .None => "",
+    }
+}
+
+priv fn status_exit_code(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code { code } => .Some(code),
+        .Signal { .. } => .None,
+        .Unknown => .None,
+    }
+}
+
+priv fn picker_outcome(prog: str, out: std.sys.Output) -> PickerOutcome {
+    let code = match status_exit_code(out.status) {
+        .Some(c) => c,
+        .None => {
+            let msg = "${prog} terminated by a signal"
+            return PickerOutcome.Failed(msg)
+        }
+    }
+    if code == 0u8 {
+        let picked = std.text.trim(out.stdout)
+        if picked.is_empty() {
+            PickerOutcome.Cancelled
+        } else {
+            PickerOutcome.Selected(picked)
+        }
+    } else if code == 1u8 {
+        PickerOutcome.Cancelled
+    } else {
+        let msg = "${prog} exited with code "
+        msg.push_u64(code.to_u64())
+        PickerOutcome.Failed(msg)
+    }
+}
+
+priv fn run_picker_program(
+    cmd: std.sys.Command,
+    prog: str,
+    stop_flag: std.sync.WaitFlag,
+) -> Option<PickerOutcome> needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let child = match spawned {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let cancelled = false
+    let wait_err = ""
+    let done = false
+    while !done {
+        if stop_flag.is_set() {
+            cancelled = true
+            break
+        }
+        let polled: Option<std.sys.Exit> = try {
+            child.wait_within(2_000_000u64)?
+        } catch {
+            e => {
+                wait_err = e.kind.message()
+                break
+            }
+        }
+        match polled {
+            .Some(_) => done = true,
+            .None => {}
+        }
+    }
+    if cancelled {
+        child.abort()
+        return .Some(PickerOutcome.Cancelled)
+    }
+    if !wait_err.is_empty() {
+        child.abort()
+        return .Some(PickerOutcome.Failed(wait_err))
+    }
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(child.close()?)
+    } catch {
+        e => {
+            let msg = "${prog} failed: ${e.kind.message()}"
+            return .Some(PickerOutcome.Failed(msg))
+        }
+    }
+    match out_opt {
+        .Some(out) => .Some(picker_outcome(prog, out)),
+        .None => .None,
+    }
+}
+
+fn pick_with_kdialog(last_dir: Option<str>, stop_flag: std.sync.WaitFlag) -> PickerOutcome needs { std.sys.Process } {
+    let cmd = std.sys.command("kdialog")
+    std.sys.arg(mut cmd, "--getopenfilename")
+    let start = picker_start_dir(last_dir)
+    if start.is_empty() {
+        std.sys.arg(mut cmd, ".")
+    } else {
+        std.sys.arg(mut cmd, start)
+    }
+    std.sys.arg(mut cmd, "--title")
+    std.sys.arg(mut cmd, "Select WoW Combat Log")
+    std.sys.arg(mut cmd, "WoW Combat Log (*.txt *.zip)")
+    match run_picker_program(cmd, "kdialog", stop_flag) {
+        .Some(outcome) => outcome,
+        .None => PickerOutcome.Failed("zenity and kdialog are not available"),
+    }
+}
+
+pub fn pick_file_dialog(last_dir: Option<str>, stop_flag: std.sync.WaitFlag) -> PickerOutcome needs { std.sys.Process } {
+    let cmd = std.sys.command("zenity")
+    std.sys.arg(mut cmd, "--file-selection")
+    std.sys.arg(mut cmd, "--title")
+    std.sys.arg(mut cmd, "Select WoW Combat Log")
+    let start = picker_start_dir(last_dir)
+    if !start.is_empty() {
+        let filename_arg = "--filename=${start}"
+        std.sys.arg(mut cmd, filename_arg)
+    }
+    std.sys.arg(mut cmd, "--file-filter=WoW Combat Log (*.txt *.zip) | *.txt *.zip")
+    match run_picker_program(cmd, "zenity", stop_flag) {
+        .Some(outcome) => outcome,
+        .None => pick_with_kdialog(last_dir, stop_flag),
+    }
+}
+
+pub struct WorkerState {
+    lines: Vec<str>
+    all_sessions: Vec<Session>
+    raid_indices: Vec<u64>
+    loaded: bool
+    source_from_zip: bool
+}
+
+priv fn worker_clear(mut ws: WorkerState) {
+    ws.lines = []
+    ws.all_sessions = []
+    ws.raid_indices = []
+    ws.loaded = false
+    ws.source_from_zip = false
+}
+
+priv fn worker_do_load(
+    mut ws: WorkerState,
+    gen: u64,
+    path: str,
+    result_out: std.sync.Channel<WorkerResult>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    worker_clear(mut ws)
+    let loaded: Option<LoadedLog> = try {
+        .Some(load_file_full(path)?)
+    } catch {
+        e => {
+            send_worker_result(result_out, .LoadFailed { gen: gen, message: e.message })
+            .None
+        }
+    }
+    let loaded_log = match loaded {
+        .Some(v) => v,
+        .None => return,
+    }
+    let lines = loaded_log.lines
+    let from_zip = loaded_log.from_zip
+    ws.loaded = true
+    ws.source_from_zip = from_zip
+    let has_content = for line in lines {
+        if !line.trim().is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_content && !is_modern_log(lines) {
+        send_worker_result(result_out, .LoadFailed {
+            gen: gen,
+            message: "Unsupported log format: only WoW Forever logs are supported.",
+        })
+        return
+    }
+    send_worker_result(result_out, .Stage { gen: gen, phase: "Detecting sessions..." })
+    let sessions = detect_sessions(lines)
+    let raid_indices: Vec<u64> = []
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < sessions.len() {
+        if sessions[i].is_raid {
+            raid_indices.push(i)
+            names.push(session_display(sessions[i]))
+        }
+        i += 1
+    }
+    let previews = export_build_previews(sessions.clone())
+    ws.lines = lines
+    ws.all_sessions = sessions
+    ws.raid_indices = raid_indices
+    send_worker_result(result_out, .Loaded { gen: gen, session_names: names, previews: move previews })
+}
+
+priv fn worker_do_parse(
+    ws: WorkerState,
+    gen: u64,
+    session_index: Option<u64>,
+    result_out: std.sync.Channel<WorkerResult>,
+) {
+    if !ws.loaded {
+        send_worker_result(result_out, .ParseFailed { gen: gen, message: "No log file loaded" })
+        return
+    }
+    let lines_to_parse: Vec<str> = match session_index {
+        .Some(ix) => {
+            if ix < ws.raid_indices.len() {
+                let sess_ix = ws.raid_indices[ix]
+                extract_session_lines(ws.lines, ws.all_sessions[sess_ix], ws.all_sessions)
+            } else {
+                ws.lines.clone()
+            }
+        }
+        .None => ws.lines.clone(),
+    }
+    let formatted_opt: Option<Vec<str>> = try {
+        let pair = format_log(move lines_to_parse)?
+        .Some(pair.0)
+    } catch {
+        e => {
+            let msg = "Format failed: ${e.message}"
+            send_worker_result(result_out, .ParseFailed { gen: gen, message: msg })
+            .None
+        }
+    }
+    let formatted = match formatted_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let data = parse_log(formatted)
+    send_worker_result(result_out, .Parsed { gen: gen, data: move data })
+}
+
+priv fn worker_loop(
+    job_in: std.sync.Channel<WorkerJob>,
+    result_out: std.sync.Channel<WorkerResult>,
+    stop_flag: std.sync.WaitFlag,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let ws = WorkerState { lines: [], all_sessions: [], raid_indices: [], loaded: false, source_from_zip: false }
+    loop {
+        let job: WorkerJob = try {
+            job_in.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        match move job {
+            .Load { gen, path } => worker_do_load(mut ws, gen, path, result_out),
+            .Parse { gen, session_index } => worker_do_parse(ws, gen, session_index, result_out),
+            .Pick { last_dir } => {
+                let outcome = pick_file_dialog(last_dir, stop_flag)
+                send_worker_result(result_out, .Picked { outcome: move outcome })
+            }
+            .Export { job } => {
+                let token = job.token
+                let from_zip = ws.source_from_zip
+                let completion = export_run_job(job, ws.lines.clone(), ws.all_sessions.clone(), from_zip)
+                export_clear_cancel(job.cancel_path)
+                send_worker_result(result_out, .ExportDone { token: token, completion: move completion })
+            }
+        }
+    }
+}
+
+priv fn flush_outbox(mut st: AppState, job_ch: std.sync.Channel<WorkerJob>) {
+    while !st.outbox.is_empty() {
+        let job: WorkerJob = try {
+            st.outbox.swap_remove(0)?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let _ = job_ch.try_send(move job)
+    }
+}
+
+pub fn run_ui(initial_path: Option<str>) -> u8 needs { std.sys.Host, ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    run_ui_with_state(initial_path, .None)
+}
+
+pub fn run_ui_with_state(initial_path: Option<str>, preset: Option<AppState>) -> u8 needs { std.sys.Host, ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+        let job_ch: std.sync.Channel<WorkerJob> = std.sync.Channel.new<WorkerJob>(0u64)
+        let result_ch: std.sync.Channel<WorkerResult> = std.sync.Channel.new<WorkerResult>(0u64)
+        let stop_flag = std.sync.WaitFlag.new()
+        let code: u8 = scope {
+            let worker_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                worker_loop(job_ch, result_ch, stop_flag)
+            }
+            let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
+            defer r.close()
+            let fonts = ui.app.FontSet.new()
+            let (font_reg, font_bold, font_cond) = ui_prepare_fonts()
+            fonts.add(DFACE_REG, font_reg, 0u8)
+            fonts.add(DFACE_BOLD, font_bold, 0u8)
+            fonts.add(DFACE_COND, font_cond, 0u8)
+            let cjk_path = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
+            let cjk_ok: bool = try {
+                std.sys.Fs.stat(cjk_path)?
+                true
+            } catch {
+                _ => false
+            }
+            if cjk_ok {
+                fonts.add(DFACE_CJK, cjk_path, 0u8)
+                fonts.add(DFACE_CJK_BOLD, cjk_path, 0u8)
+            }
+            r.set_fonts(move fonts)
+            let st = match preset {
+                .Some(s) => s,
+                .None => init_state(initial_path),
+            }
+            flush_outbox(mut st, job_ch)
+            let opened = false
+            let clean = true
+            defer { if !clean { r.abort_turn() } }
+            let running = true
+            while running {
+                clean = false
+                let alive = r.next(mut st, shell_main, draw_main, update_app)
+                if !opened {
+                    if r.is_open(ui.app.MAIN) {
+                        opened = true
+                        let uploaded_icons = no_class_icons()
+                        if r.with_window(ui.app.MAIN, |mut sh| {
+                            uploaded_icons = upload_class_icons(mut sh)
+                        }) {
+                            st.class_icons = uploaded_icons
+                            r.invalidate(ui.app.MAIN)
+                        }
+                    } else if !alive {
+                        clean = true
+                        break
+                    }
+                }
+                if !alive {
+                    clean = true
+                    break
+                }
+                if opened {
+                    sync_ui_scale(mut r, mut st, ui.app.MAIN)
+                }
+                flush_outbox(mut st, job_ch)
+                let more = true
+                while more {
+                    let next: std.Result<WorkerResult, std.sync.TryRecvError> = result_ch.try_recv()
+                    match move next {
+                        .Ok(res) => {
+                            let _ = r.send(mut st, ui.app.MAIN, AppMsg.Worker(res.clone()), update_app)
+                        }
+                        .Err(.Empty) => more = false,
+                        .Err(.Closed) => more = false,
+                    }
+                }
+                flush_outbox(mut st, job_ch)
+                match st.viewer.timeline.copy_pending {
+                    .Some(text) => {
+                        let wrote = false
+                        let ok_copy = false
+                        r.with_window(ui.app.MAIN, |mut sh| {
+                            wrote = true
+                            ok_copy = sh.clipboard_write(text.clone())
+                        })
+                        st.viewer.timeline.copy_feedback = if wrote && ok_copy { "Copied" } else { "Copy failed" }
+                        st.viewer.timeline.copy_pending = .None
+                        r.invalidate(ui.app.MAIN)
+                    }
+                    .None => {}
+                }
+                clean = true
+            }
+            export_cancel_active(mut st)
+            std.sync.Channel.close(job_ch)
+            stop_flag.notify_all()
+            let _ = std.tasks.Task.join_ok<()>(move worker_task)
+            if opened && clean { 0u8 } else if !opened { 2u8 } else { 0u8 }
+        }
+        std.sync.Channel.close_drain(move result_ch, |move _r: WorkerResult| {})
+        std.sync.Channel.release(move job_ch)
+        code
+}

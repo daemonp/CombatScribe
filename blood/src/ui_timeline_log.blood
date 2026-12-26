@@ -1,0 +1,299 @@
+namespace combat_scribe
+
+@derive(Copy, Eq, Show)
+pub enum LogRowKind {
+    DeathHeader
+    Spacer
+    Event
+    Truncated
+}
+
+pub struct LogRow {
+    pub kind: LogRowKind
+    pub second: Option<u64>
+    pub time: str
+    pub label: str
+    pub color: ui.Color
+    pub max: u64
+}
+
+pub struct DeathWindow {
+    pub start: f64
+    pub end: f64
+    pub player: str
+}
+
+pub const BIG_HIT_THRESHOLD: u64 = 2000u64
+
+pub fn format_encounter_time(seconds: f64) -> str {
+    let total = seconds.to_u64()
+    let mins = total / 60u64
+    let secs = total % 60u64
+    let out = ""
+    out.push_u64(mins)
+    out.push(":")
+    if secs < 10u64 {
+        out.push("0")
+    }
+    out.push_u64(secs)
+    out
+}
+
+pub fn format_death_delta(delta: f64) -> str {
+    if std.f64.abs(delta) < 0.05 {
+        return " 0.0s"
+    }
+    let sign = if delta < 0.0 { "-" } else { "+" }
+    let body = format_fixed1(std.f64.abs(delta))
+    "${sign}${body}s"
+}
+
+pub fn hp_suffix(hp: Option<(u64, u64)>) -> str {
+    match hp {
+        .Some(pair) => " [HP ${format_number(pair.0)}/${format_number(pair.1)}]",
+        .None => "",
+    }
+}
+
+pub fn format_log_entry(entry: LogEntry) -> (ui.Color, str) {
+    match entry {
+        .Damage { source, target, spell, amount, is_crit, target_hp, .. } => {
+            let crit = if is_crit { " (crit)" } else { "" }
+            let hp = hp_suffix(target_hp)
+            (ui.Color.srgb(200u8, 200u8, 200u8, 1.0), "${source}'s ${spell} hits ${target} for ${format_number(amount)}${crit}${hp}")
+        }
+        .Healing { source, target, spell, effective_heal, overheal, is_crit, target_hp, .. } => {
+            let crit = if is_crit { " (crit)" } else { "" }
+            let oh = if overheal > 0u64 {
+                " (${format_number(overheal)} OH)"
+            } else {
+                ""
+            }
+            let hp = hp_suffix(target_hp)
+            (color_timeline_hps(), "${source}'s ${spell} heals ${target} for ${format_number(effective_heal)}${crit}${oh}${hp}")
+        }
+        .Death { player, .. } => (color_timeline_death(), "${player} died"),
+        .Dispel { caster, target, spell, .. } => (color_timeline_dispel(), "${caster} dispels ${spell} on ${target}"),
+        .Resurrect { caster, target, .. } => (color_timeline_resurrect(), "${caster} resurrects ${target}"),
+        .Interrupt { caster, target, spell, .. } => (color_timeline_interrupt(), "${caster} interrupts ${target} with ${spell}"),
+        .AuraGain { player, aura, stacks, .. } => (ui.Color.srgb(180u8, 140u8, 255u8, 1.0), "${player} gains ${aura} (${stacks})"),
+        .AuraFade { player, aura, .. } => (ui.Color.srgb(140u8, 100u8, 200u8, 1.0), "${aura} fades from ${player}"),
+        .Avoidance { .. } => (color_text_muted(), ""),
+    }
+}
+
+pub fn is_key_event(entry: LogEntry, combatants: Map<str, Combatant>) -> bool {
+    match entry {
+        .Death { .. } => true,
+        .Dispel { .. } => true,
+        .Resurrect { .. } => true,
+        .Interrupt { .. } => true,
+        .Damage { target, amount, .. } => amount >= BIG_HIT_THRESHOLD && combatants.contains_str(target),
+        .Healing { .. } => false,
+        .AuraGain { .. } => false,
+        .AuraFade { .. } => false,
+        .Avoidance { .. } => false,
+    }
+}
+
+fn entry_involves(entry: LogEntry, player: str) -> bool {
+    if entry.source() == player {
+        return true
+    }
+    match entry.target() {
+        .Some(t) => t == player,
+        .None => false,
+    }
+}
+
+pub fn build_death_windows(log_data: LogData, encounters: Vec<Encounter>, window_secs: f64) -> Vec<DeathWindow> {
+    let windows: Vec<DeathWindow> = []
+    let ei: u64 = 0
+    while ei < encounters.len() {
+        let enc = encounters[ei]
+        let i: u64 = 0
+        while i < log_data.entries.len() {
+            let entry = log_data.entries[i]
+            match entry {
+                .Death { timestamp, player } => {
+                    if timestamp >= enc.start && timestamp <= enc.end && log_data.combatants.contains_str(player) {
+                        let window_start = std.f64.max(timestamp - window_secs, enc.start)
+                        windows.push(DeathWindow {
+                            start: window_start,
+                            end: timestamp,
+                            player: player.clone(),
+                        })
+                    }
+                }
+                _ => {}
+            }
+            i += 1u64
+        }
+        ei += 1u64
+    }
+    windows
+}
+
+fn find_death_window(windows: Vec<DeathWindow>, ts: f64, entry: LogEntry) -> Option<DeathWindow> {
+    let i: u64 = 0
+    while i < windows.len() {
+        let w = windows[i]
+        if ts >= w.start && ts <= w.end && entry_involves(entry, w.player) {
+            return .Some(DeathWindow { start: w.start, end: w.end, player: w.player.clone() })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn timeline_log_rows(
+    log_data: LogData,
+    filter: EncounterFilter,
+    type_filter: EventLogTypeFilter,
+    mode: EventLogMode,
+    player_filter: Option<str>,
+    death_window_secs: f64,
+) -> Vec<LogRow> {
+    let encounters = log_data.selected_encounters(filter)
+    let death_windows: Vec<DeathWindow> = if mode is .DeathLog {
+        build_death_windows(log_data, encounters, death_window_secs)
+    } else {
+        []
+    }
+    let rows: Vec<LogRow> = []
+    let offset_base: f64 = 0.0
+    let event_count: u64 = 0u64
+    let max_rows: u64 = 5000u64
+    let last_death_label: Option<str> = .None
+    let dash = std.text.from_scalar(0x2014u32)
+    let ei: u64 = 0
+    while ei < encounters.len() {
+        let enc = encounters[ei]
+        let enc_start = enc.start
+        let i: u64 = 0
+        while i < log_data.entries.len() {
+            let entry = log_data.entries[i]
+            let ts = entry.timestamp()
+            if ts < enc_start || ts > enc.end {
+                i += 1u64
+                continue
+            }
+            let relative = ts - enc_start + offset_base
+            if !type_filter.accepts(entry) {
+                i += 1u64
+                continue
+            }
+            let player_ok = match player_filter {
+                .Some(player) => entry_involves(entry, player),
+                .None => true,
+            }
+            if !player_ok {
+                i += 1u64
+                continue
+            }
+            let current_death_ts: Option<f64> = .None
+            if mode is .KeyEvents {
+                if !is_key_event(entry, log_data.combatants) {
+                    i += 1u64
+                    continue
+                }
+            } else if mode is .DeathLog {
+                let found = find_death_window(death_windows, ts, entry)
+                match found {
+                    .Some(w) => {
+                        current_death_ts = .Some(w.end)
+                        let death_label = "${w.player} ${dash} died at ${format_encounter_time(w.end - enc_start + offset_base)}"
+                        let changed = match last_death_label {
+                            .Some(prev) => prev != death_label,
+                            .None => true,
+                        }
+                        if changed {
+                            match last_death_label {
+                                .Some(_) => rows.push(LogRow {
+                                    kind: .Spacer,
+                                    second: .None,
+                                    time: "",
+                                    label: "",
+                                    color: ui.Color.clear(),
+                                    max: 0u64,
+                                }),
+                                .None => {}
+                            }
+                            rows.push(LogRow {
+                                kind: .DeathHeader,
+                                second: .None,
+                                time: "",
+                                label: death_label.clone(),
+                                color: color_timeline_death(),
+                                max: 0u64,
+                            })
+                            last_death_label = .Some(death_label.clone())
+                        }
+                    }
+                    .None => {
+                        i += 1u64
+                        continue
+                    }
+                }
+            }
+            let time = match current_death_ts {
+                .Some(death_ts) => format_death_delta(ts - death_ts),
+                .None => format_encounter_time(relative),
+            }
+            let (color, label) = format_log_entry(entry)
+            let second = std.f64.floor(relative).to_u64()
+            rows.push(LogRow {
+                kind: .Event,
+                second: .Some(second),
+                time: time,
+                label: label.clone(),
+                color: color,
+                max: 0u64,
+            })
+            event_count += 1u64
+            if event_count >= max_rows {
+                rows.push(LogRow {
+                    kind: .Truncated,
+                    second: .None,
+                    time: "",
+                    label: "",
+                    color: ui.Color.clear(),
+                    max: max_rows,
+                })
+                return rows
+            }
+            i += 1u64
+        }
+        offset_base += enc.duration
+        ei += 1u64
+    }
+    rows
+}
+
+pub fn timeline_log_header_text(mode: EventLogMode, death_window_secs: f64) -> str {
+    let dash = std.text.from_scalar(0x2014u32)
+    match mode {
+        .AllEvents => "Event Log ${dash} click chart to jump",
+        .KeyEvents => "Key Events ${dash} deaths, big hits, dispels, interrupts",
+        .DeathLog => "Death Log ${dash} ${death_window_secs.to_u32()}s before each death",
+    }
+}
+
+pub fn timeline_log_text(rows: Vec<LogRow>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < rows.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        let r = rows[i]
+        match r.kind {
+            .DeathHeader => out.push("--- ${r.label} ---"),
+            .Spacer => {}
+            .Event => out.push("${r.time}  ${r.label}"),
+            .Truncated => out.push("... truncated at ${r.max} events"),
+        }
+        i += 1u64
+    }
+    out
+}

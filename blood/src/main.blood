@@ -33,20 +33,28 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         return run_export(args[1], output_dir, zero)
     }
-    std.sys.Stdio.eprintln("Usage: combat-scribe --export <file> [output_dir] [--zero]")
-    1
+    let initial_file: Option<str> = if args.len() >= 1 && !args[0].starts_with("-") {
+        .Some(args[0].clone())
+    } else {
+        .None
+    }
+    provide { ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_ui(initial_file)
+    }
 }
 
 priv fn run_export(path: str, output_dir: Option<str>, zero: bool) -> u8 needs { std.sys.Host } {
     std.sys.Stdio.eprintln("Reading file...")
-    let lines = try {
-        load_file(path)?
+    let loaded = try {
+        load_file_full(path)?
     } catch {
         e => {
             std.sys.Stdio.eprintln("Export failed: ${e.message}")
             return 1
         }
     }
+    let lines = loaded.lines
+    let source_from_zip = loaded.from_zip
     let has_content = for line in lines {
         if !line.trim().is_empty() {
             break true
@@ -100,7 +108,7 @@ priv fn run_export(path: str, output_dir: Option<str>, zero: bool) -> u8 needs {
     }
     let start_ns = std.time.wall_ns()
     let result = try {
-        do_batch_export(lines, sessions, out_dir, zero, .Some(path.clone()))?
+        do_batch_export(lines, sessions, out_dir, zero, .Some(path.clone()), source_from_zip, "")?
     } catch {
         e => {
             std.sys.Stdio.eprintln("Export failed: ${e.message}")
@@ -117,6 +125,9 @@ priv fn run_export(path: str, output_dir: Option<str>, zero: bool) -> u8 needs {
     if result.zeroed {
         std.sys.Stdio.eprintln("")
         std.sys.Stdio.eprintln("Original log file has been zeroed: $path")
+    } else if !result.clear_note.is_empty() {
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.eprintln("${result.clear_note} ($path)")
     }
     0
 }

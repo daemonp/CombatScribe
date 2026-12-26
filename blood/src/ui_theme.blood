@@ -1,0 +1,187 @@
+namespace combat_scribe
+
+pub fn color_bg() -> ui.Color {
+    ui.Color { r: 0.014444, g: 0.015996, b: 0.0185, a: 1.0 }
+}
+
+pub fn color_accent() -> ui.Color {
+    ui.Color { r: 0.102242, g: 0.223228, b: 1.0, a: 1.0 }
+}
+
+pub fn color_surface() -> ui.Color {
+    ui.Color { r: 0.018478, g: 0.020774, b: 0.027212, a: 1.0 }
+}
+
+pub fn color_surface_border() -> ui.Color {
+    ui.Color.srgb(72u8, 80u8, 94u8, 1.0)
+}
+
+pub fn color_text_muted() -> ui.Color {
+    ui.Color.srgb(160u8, 168u8, 180u8, 1.0)
+}
+
+pub fn color_text_secondary() -> ui.Color {
+    ui.Color { r: 0.318547, g: 0.354692, b: 0.406448, a: 1.0 }
+}
+
+pub fn color_white(a: f32) -> ui.Color {
+    ui.Color { r: 1.0, g: 1.0, b: 1.0, a: a }
+}
+
+pub fn color_black(a: f32) -> ui.Color {
+    ui.Color { r: 0.0, g: 0.0, b: 0.0, a: a }
+}
+
+pub fn color_srgb(r: u8, g: u8, b: u8, a: f32) -> ui.Color {
+    ui.Color.srgb(r, g, b, a)
+}
+
+pub fn class_color(class: str) -> ui.Color {
+    match class {
+        "WARRIOR" => ui.Color.srgb(199u8, 156u8, 110u8, 1.0),
+        "PALADIN" => ui.Color.srgb(245u8, 140u8, 186u8, 1.0),
+        "HUNTER" => ui.Color.srgb(171u8, 212u8, 115u8, 1.0),
+        "ROGUE" => ui.Color.srgb(255u8, 245u8, 105u8, 1.0),
+        "PRIEST" => ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+        "SHAMAN" => ui.Color.srgb(0u8, 112u8, 222u8, 1.0),
+        "MAGE" => ui.Color.srgb(105u8, 204u8, 240u8, 1.0),
+        "WARLOCK" => ui.Color.srgb(148u8, 130u8, 201u8, 1.0),
+        "DRUID" => ui.Color.srgb(255u8, 125u8, 10u8, 1.0),
+        _ => ui.Color.srgb(128u8, 128u8, 128u8, 1.0),
+    }
+}
+
+pub fn bar_segment_color(bar_color: ui.Color, alpha: f32) -> ui.Color {
+    ui.Color {
+        r: bar_color.r * 0.61,
+        g: bar_color.g * 0.61,
+        b: bar_color.b * 0.61,
+        a: alpha,
+    }
+}
+
+pub fn format_number(num: u64) -> str {
+    let digits = ""
+    digits.push_u64(num)
+    if num < 1000 {
+        return digits
+    }
+    let out = ""
+    let len = digits.len()
+    let i: u64 = 0
+    while i < len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        let bytes: [u8] = digits
+        out.push_byte(bytes[i] & 127)
+        i += 1
+    }
+    out
+}
+
+pub fn format_number_f64(num: f64) -> str {
+    format_number(std.f64.round(num).to_u64())
+}
+
+pub fn ui_format_duration(seconds: f64) -> str {
+    let total = seconds.to_u64()
+    let mins = total / 60
+    let secs = total % 60
+    if mins > 0 {
+        let out = ""
+        out.push_u64(mins)
+        out.push(":")
+        if secs < 10 {
+            out.push("0")
+        }
+        out.push_u64(secs)
+        out
+    } else {
+        let out = ""
+        out.push_u64(secs)
+        out.push("s")
+        out
+    }
+}
+
+pub fn format_fixed1(x: f64) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, 1)
+    out
+}
+
+pub fn format_pct1(x: f64) -> str {
+    let out = format_fixed1(x)
+    out.push("%")
+    out
+}
+
+pub fn format_seconds_fixed1(x: f64) -> str {
+    let out = format_fixed1(x)
+    out.push("/s")
+    out
+}
+
+pub fn encounter_separator() -> str {
+    "-------------------"
+}
+
+pub fn color_timeline_dps() -> ui.Color {
+    ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+}
+
+pub fn color_timeline_dtps() -> ui.Color {
+    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
+}
+
+pub fn color_timeline_hps() -> ui.Color {
+    ui.Color.srgb(126u8, 160u8, 255u8, 1.0)
+}
+
+pub fn color_timeline_boss_heal() -> ui.Color {
+    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
+}
+
+pub fn color_timeline_death() -> ui.Color {
+    ui.Color.srgb(255u8, 90u8, 100u8, 1.0)
+}
+
+pub fn color_timeline_big_hit() -> ui.Color {
+    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
+}
+
+pub fn color_timeline_alive() -> ui.Color {
+    ui.Color.srgb(90u8, 130u8, 255u8, 1.0)
+}
+
+pub fn color_timeline_dispel() -> ui.Color {
+    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
+}
+
+pub fn color_timeline_resurrect() -> ui.Color {
+    ui.Color.srgb(230u8, 232u8, 236u8, 1.0)
+}
+
+pub fn color_timeline_interrupt() -> ui.Color {
+    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
+}
+
+pub fn color_aura_at(index: u64) -> ui.Color {
+    match index % 6u64 {
+        0u64 => ui.Color.srgb(90u8, 130u8, 255u8, 1.0),
+        1u64 => ui.Color.srgb(126u8, 160u8, 255u8, 1.0),
+        2u64 => ui.Color.srgb(230u8, 232u8, 236u8, 1.0),
+        3u64 => ui.Color.srgb(153u8, 161u8, 171u8, 1.0),
+        4u64 => ui.Color.srgb(138u8, 146u8, 157u8, 1.0),
+        _ => ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+    }
+}
+
+pub fn color_aura_accent() -> ui.Color {
+    ui.Color.srgb(126u8, 160u8, 255u8, 1.0)
+}
+
+pub fn color_zoom_accent() -> ui.Color {
+    ui.Color.srgb(90u8, 130u8, 255u8, 1.0)
+}
