@@ -1,0 +1,1742 @@
+namespace combat_scribe
+
+@derive(Copy, Eq)
+pub enum DetailKind {
+    Damage
+    DamageTaken
+    Mitigation
+    Healing
+    HealingTaken
+    Dispels
+    Interrupts
+    Resurrects
+    Avoidance
+    Buffs
+    Consumables
+    Deaths
+}
+
+pub struct DetailView {
+    pub player: str
+    pub kind: DetailKind
+}
+
+pub enum DetailInk {
+    White
+    Secondary
+    Muted
+    Class(str)
+    ClassPet(str)
+    Source
+    Crimson
+    Crit
+    Crush
+    Death
+    Dispel
+    Interrupt
+    BarValue
+    BuffMuted
+    Category(ConsumableCategory)
+}
+
+pub struct DetailColumn {
+    pub label: str
+    pub share: f32
+}
+
+pub struct DetailCell {
+    pub text: str
+    pub size: f32
+    pub ink: DetailInk
+}
+
+pub struct DetailRow {
+    pub cells: Vec<DetailCell>
+}
+
+pub struct DetailTable {
+    pub columns: Vec<DetailColumn>
+    pub rows: Vec<DetailRow>
+    pub header_size: f32
+    pub pad_y: f32
+    pub header_ink: DetailInk
+}
+
+pub struct DetailBar {
+    pub label: str
+    pub value: str
+    pub pct_label: str
+    pub bar_pct: f64
+    pub bar_ink: DetailInk
+    pub label_ink: DetailInk
+    pub value_ink: DetailInk
+    pub pct_ink: DetailInk
+    pub label_size: f32
+    pub value_size: f32
+    pub pct_size: f32
+}
+
+pub struct OpenerChip {
+    pub title: str
+    pub sub: str
+}
+
+pub enum DetailBlock {
+    Text {
+        pub text: str
+        pub size: f32
+        pub ink: DetailInk
+    }
+    Divider
+    Col {
+        pub gap: f32
+        pub blocks: Vec<DetailBlock>
+        pub pad_left: f32
+    }
+    Table(DetailTable)
+    Bar(DetailBar)
+    Opener {
+        pub chips: Vec<OpenerChip>
+    }
+    LabelCount {
+        pub label: str
+        pub count: str
+        pub size: f32
+        pub ink: DetailInk
+    }
+    HeaderRow {
+        pub left: str
+        pub left_size: f32
+        pub left_ink: DetailInk
+        pub right: str
+        pub right_ink: DetailInk
+    }
+    SideBySide {
+        pub left: Vec<DetailBlock>
+        pub right: Vec<DetailBlock>
+    }
+    CategoryHeader {
+        pub category: ConsumableCategory
+        pub label: str
+        pub count: str
+    }
+    ConsumableItem {
+        pub category: ConsumableCategory
+        pub name: str
+        pub count: str
+    }
+}
+
+pub struct PlayerInfo {
+    pub name: str
+    pub class: str
+    pub spec: Option<str>
+    pub race: Option<str>
+    pub guild: Option<str>
+    pub item_level: Option<u32>
+    pub gear_text: Option<str>
+}
+
+pub struct DetailDoc {
+    pub title: str
+    pub player_info: Option<PlayerInfo>
+    pub blocks: Vec<DetailBlock>
+}
+
+pub fn detail_kind_title(player: str, kind: DetailKind, htype: HealingType) -> str {
+    match kind {
+        .Damage => "${player} - Damage Breakdown",
+        .DamageTaken => "${player} - Damage Taken Breakdown",
+        .Healing => "${player} - ${healing_type_label(htype)} Breakdown",
+        .HealingTaken => "${player} - Healing Taken Breakdown",
+        .Mitigation => "${player} - Tank Mitigation Breakdown",
+        .Dispels => "${player} - Dispel Breakdown",
+        .Interrupts => "${player} - Interrupt Breakdown",
+        .Resurrects => "${player} - Resurrection Breakdown",
+        .Avoidance => "${player} - Avoidance Breakdown",
+        .Buffs => "${player} - Buff Breakdown",
+        .Consumables => "${player} - Consumable Usage",
+        .Deaths => "${player} - Death Recap",
+    }
+}
+
+priv fn build_player_info(data: LogData, player: str) -> Option<PlayerInfo> {
+    match data.combatants.get_view_str(player) {
+        .Some(c) => {
+            let spec: Option<str> = match c.talent_summary {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            let race: Option<str> = if !c.race.is_empty() && c.race != "nil" {
+                .Some(c.race.clone())
+            } else {
+                .None
+            }
+            let guild: Option<str> = match c.guild {
+                .Some(g) => .Some(g.clone()),
+                .None => .None,
+            }
+            let gear_text: Option<str> = {
+                let filled: u64 = 0
+                for slot in c.gear {
+                    if slot is .Some(_) {
+                        filled += 1
+                    }
+                }
+                if filled > 0u64 {
+                    .Some("${filled}/19 gear")
+                } else {
+                    .None
+                }
+            }
+            .Some(PlayerInfo {
+                name: player.clone(),
+                class: c.class.clone(),
+                spec: spec,
+                race: race,
+                guild: guild,
+                item_level: c.item_level,
+                gear_text: gear_text,
+            })
+        }
+        .None => .None,
+    }
+}
+
+pub fn detail_model_players(
+    data: LogData,
+    filter: EncounterFilter,
+    kind: DetailKind,
+    htype: HealingType,
+) -> Vec<str> {
+    data.with_filtered_stats(filter, { stats, _dur =>
+        let players: Vec<(str, u64, u64)> = []
+        let names = stats.keys_view()
+        let i: u64 = 0
+        while i < names.len() {
+            let name = names[i]
+            if data.combatants.contains_str(name) {
+                match stats.get_view_str(name) {
+                    .Some(ps) => {
+                        let k: Option<(u64, u64)> = match kind {
+                            .DamageTaken => if ps.damage_taken > 0u64 {
+                                .Some((ps.damage_taken, 0u64))
+                            } else {
+                                .None
+                            },
+                            .Healing => {
+                                let value = match htype {
+                                    .Healing | .Effective | .HealingTaken => ps.effective_healing,
+                                    .Raw => ps.healing,
+                                    .Overhealing => ps.overhealing,
+                                }
+                                if value > 0u64 { .Some((value, 0u64)) } else { .None }
+                            }
+                            .HealingTaken => if ps.effective_healing_taken > 0u64 || ps.overhealing_taken > 0u64 {
+                                .Some((ps.effective_healing_taken, 0u64))
+                            } else {
+                                .None
+                            },
+                            .Mitigation => {
+                                let s = ps.mitigation_summary()
+                                if s.total_incoming > 0u64 || s.total_swings > 0u64 {
+                                    .Some((s.total_incoming, s.total_swings))
+                                } else {
+                                    .None
+                                }
+                            }
+                            _ => if ps.damage > 0u64 { .Some((ps.damage, 0u64)) } else { .None },
+                        }
+                        match k {
+                            .Some(kv) => players.push((name.clone(), kv.0, kv.1)),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            i += 1
+        }
+        players.sort_by { a, b =>
+            if a.1 > b.1 {
+                .Less
+            } else if a.1 < b.1 {
+                .Greater
+            } else if a.2 > b.2 {
+                .Less
+            } else if a.2 < b.2 {
+                .Greater
+            } else if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let out: Vec<str> = []
+        for p in players {
+            out.push(p.0.clone())
+        }
+        out
+    })
+}
+
+priv fn pct_fixed1(x: f64) -> str {
+    let out = format_fixed1(x)
+    out.push("%")
+    out
+}
+
+priv fn detail_avg_text(opt: Option<u64>) -> str {
+    match opt {
+        .Some(v) => format_number(v),
+        .None => "-",
+    }
+}
+
+priv fn norm_hits(hits: u64, crits: u64) -> u64 {
+    std.u64.saturating_sub(hits, crits)
+}
+
+priv fn norm_amount(total: u64, crit_total: u64) -> u64 {
+    std.u64.saturating_sub(total, crit_total)
+}
+
+priv fn pad2_u64(n: u64) -> str {
+    if n < 10u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+pub fn detail_format_timestamp(ts: f64) -> str {
+    let day_secs = ts % 86400.0
+    let hour = (day_secs / 3600.0).to_u64()
+    let min = ((day_secs % 3600.0) / 60.0).to_u64()
+    let sec = (day_secs % 60.0).to_u64()
+    "${pad2_u64(hour)}:${pad2_u64(min)}:${pad2_u64(sec)}"
+}
+
+priv fn bk_text(text: str, size: f32, ink: DetailInk) -> DetailBlock {
+    DetailBlock.Text { text: text.clone(), size: size, ink: ink.clone() }
+}
+
+priv fn bk_col(gap: f32, move blocks: Vec<DetailBlock>, pad_left: f32) -> DetailBlock {
+    DetailBlock.Col { gap: gap, blocks: move blocks, pad_left: pad_left }
+}
+
+priv fn note_blocks(text: str) -> Vec<DetailBlock> {
+    let blocks: Vec<DetailBlock> = []
+    blocks.push(bk_text(text, 14.0, DetailInk.White))
+    blocks
+}
+
+priv fn dcell(text: str, size: f32, ink: DetailInk) -> DetailCell {
+    DetailCell { text: text.clone(), size: size, ink: ink.clone() }
+}
+
+priv fn dcol(label: str, share: f32) -> DetailColumn {
+    DetailColumn { label: label.clone(), share: share }
+}
+
+priv fn pet_display_spell(spell: str, is_pet: bool, pet_name: Option<str>) -> str {
+    if is_pet {
+        match pet_name {
+            .Some(pn) => "${spell} (${pn})",
+            .None => spell.clone(),
+        }
+    } else {
+        spell.clone()
+    }
+}
+
+priv fn healing_display_value(ab: AbilityStats, htype: HealingType) -> u64 {
+    match htype {
+        .Healing | .Effective | .HealingTaken => ab.effective,
+        .Raw => ab.total,
+        .Overhealing => ab.overheal,
+    }
+}
+
+fn build_ability_detail(
+    data: LogData,
+    filter: EncounterFilter,
+    player: str,
+    kind: DetailKind,
+    htype: HealingType,
+) -> Vec<DetailBlock> {
+    data.with_filtered_stats(filter, { stats, duration =>
+        let ps = match stats.get_view_str(player) {
+            .Some(v) => v,
+            .None => return note_blocks("No data"),
+        }
+        let is_healing = kind is .Healing
+        let total: u64 = if is_healing {
+            match htype {
+                .Healing | .Effective | .HealingTaken => ps.effective_healing,
+                .Raw => ps.healing,
+                .Overhealing => ps.overhealing,
+            }
+        } else {
+            ps.damage
+        }
+        let sorted: Vec<(str, AbilityStats)> = []
+        if is_healing {
+            let names = ps.healing_abilities.keys_view()
+            let i: u64 = 0
+            while i < names.len() {
+                let n = names[i]
+                match ps.healing_abilities.lookup(n.clone()) {
+                    .Some(ab) => sorted.push((n.clone(), ab)),
+                    .None => {}
+                }
+                i += 1
+            }
+        } else {
+            let names = ps.abilities.keys_view()
+            let i: u64 = 0
+            while i < names.len() {
+                let n = names[i]
+                match ps.abilities.lookup(n.clone()) {
+                    .Some(ab) => sorted.push((n.clone(), ab)),
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        sorted.sort_by { a, b =>
+            if a.1.is_pet != b.1.is_pet {
+                if !a.1.is_pet { .Less } else { .Greater }
+            } else if a.1.total > b.1.total {
+                .Less
+            } else if a.1.total < b.1.total {
+                .Greater
+            } else if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let total_hits: u64 = 0
+        let total_crits: u64 = 0
+        let total_crit_amount: u64 = 0
+        for entry in sorted {
+            total_hits += entry.1.hits
+            total_crits += entry.1.crits
+            total_crit_amount += entry.1.crit_total
+        }
+        let crit_rate = if total_hits > 0u64 {
+            total_crits.to_f64() / total_hits.to_f64() * 100.0
+        } else {
+            0.0
+        }
+        let pps = if duration > 0.0 {
+            total.to_f64() / duration
+        } else {
+            0.0
+        }
+        let normal_hits = std.u64.saturating_sub(total_hits, total_crits)
+        let noncrit_amount = std.u64.saturating_sub(total, total_crit_amount)
+        let avg_hit_str = match checked_div_opt(noncrit_amount, normal_hits) {
+            .Some(v) => format_number(v),
+            .None => "-",
+        }
+        let avg_crit_str = match checked_div_opt(total_crit_amount, total_crits) {
+            .Some(v) => format_number(v),
+            .None => "-",
+        }
+        let heal_value_label = match htype {
+            .Healing | .Effective | .HealingTaken => "Effective",
+            .Raw => "Raw",
+            .Overhealing => "Overheal",
+        }
+        let summary_str = if is_healing {
+            let overheal_pct = if ps.healing > 0u64 {
+                ps.overhealing.to_f64() / ps.healing.to_f64() * 100.0
+            } else {
+                0.0
+            }
+            "${heal_value_label}: ${format_number(total)} | Per Second: ${format_number_f64(pps)}/s | Duration: ${ui_format_duration(duration)} | Overheal: ${pct_fixed1(overheal_pct)} | Hits: ${total_hits} | Crits: ${total_crits} | Crit Rate: ${pct_fixed1(crit_rate)} | Avg Hit: ${avg_hit_str} | Avg Crit: ${avg_crit_str}"
+        } else {
+            "Total: ${format_number(total)} | Per Second: ${format_number_f64(pps)}/s | Duration: ${ui_format_duration(duration)} | Hits: ${total_hits} | Crits: ${total_crits} | Crit Rate: ${pct_fixed1(crit_rate)} | Avg Hit: ${avg_hit_str} | Avg Crit: ${avg_crit_str}"
+        }
+        let opener_section: Vec<DetailBlock> = []
+        let event_type: PlayerEventType = if kind is .Damage { .Damage } else { .Healing }
+        let opener = data.opener_sequence(player, event_type, filter)
+        if !opener.is_empty() {
+            opener_section.push(bk_text("Opener (first 10s)", 13.0, DetailInk.Muted))
+            let chips: Vec<OpenerChip> = []
+            let oi: u64 = 0
+            while oi < opener.len() {
+                let o = opener[oi]
+                let crit_marker = if o.is_crit { "!" } else { "" }
+                let delay_str = if o.delay > 0.0 {
+                    " +${format_fixed1(o.delay)}s"
+                } else {
+                    ""
+                }
+                chips.push(OpenerChip {
+                    title: "${oi + 1u64}. ${o.spell}",
+                    sub: "${format_number(o.amount)}${crit_marker}${delay_str}",
+                })
+                oi += 1
+            }
+            opener_section.push(DetailBlock.Opener { chips: chips })
+        }
+        let class_str = data.player_class(player)
+        let max_ability: u64 = 0
+        for entry in sorted {
+            if entry.1.total > max_ability {
+                max_ability = entry.1.total
+            }
+        }
+        let bar_scale = adaptive_scale(max_ability, max_ability)
+        let pet_name: Option<str> = match data.combatants.get_view_str(player) {
+            .Some(c) => match c.pet_name {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let ability_bars: Vec<DetailBlock> = []
+        let mut_seen = false
+        let rank: u64 = 0
+        while rank < sorted.len() {
+            let spell = sorted[rank].0
+            let ab = sorted[rank].1
+            if ab.is_pet && !mut_seen && !is_healing {
+                mut_seen = true
+                ability_bars.push(bk_text("Pet", 11.0, DetailInk.Muted))
+            }
+            let display_val = if is_healing { healing_display_value(ab, htype) } else { ab.total }
+            let aps = per_second(display_val, duration)
+            let pct = percent_of(display_val, total)
+            let bar_pct = scaled_percent(display_val, bar_scale)
+            let value_text = "${format_number(display_val)} - ${format_number_f64(aps)}/s"
+            let display_spell = pet_display_spell(spell, ab.is_pet, pet_name)
+            let bar_ink = if ab.is_pet {
+                DetailInk.ClassPet(class_str.clone())
+            } else {
+                DetailInk.Class(class_str.clone())
+            }
+            ability_bars.push(DetailBlock.Bar(DetailBar {
+                label: "${rank + 1u64}. ${display_spell}",
+                value: value_text,
+                pct_label: pct_fixed1(pct),
+                bar_pct: bar_pct,
+                bar_ink: bar_ink,
+                label_ink: DetailInk.White,
+                value_ink: DetailInk.BarValue,
+                pct_ink: DetailInk.Muted,
+                label_size: 11.0,
+                value_size: 11.0,
+                pct_size: 11.0,
+            }))
+            rank += 1
+        }
+        let bars_section: Vec<DetailBlock> = []
+        bars_section.push(bk_text("Ability Breakdown", 13.0, DetailInk.Muted))
+        bars_section.push(bk_col(2.0, ability_bars, 0.0))
+        let value_label = if is_healing { heal_value_label } else { "Total" }
+        let columns: Vec<DetailColumn> = []
+        columns.push(dcol("Ability", 3.0))
+        columns.push(dcol(value_label, 1.0))
+        if is_healing {
+            columns.push(dcol("OH%", 1.0))
+        }
+        columns.push(dcol("Hits", 1.0))
+        columns.push(dcol("Crits", 1.0))
+        columns.push(dcol("Crit%", 1.0))
+        columns.push(dcol("Avg Hit", 1.0))
+        columns.push(dcol("Avg Crit", 1.0))
+        columns.push(dcol("%", 1.0))
+        let rows: Vec<DetailRow> = []
+        let ri: u64 = 0
+        while ri < sorted.len() {
+            let spell = sorted[ri].0
+            let ab = sorted[ri].1
+            let display_total = if is_healing { healing_display_value(ab, htype) } else { ab.total }
+            let percent = if total > 0u64 {
+                display_total.to_f64() / total.to_f64() * 100.0
+            } else {
+                0.0
+            }
+            let crit_pct = if ab.hits > 0u64 {
+                ab.crits.to_f64() / ab.hits.to_f64() * 100.0
+            } else {
+                0.0
+            }
+            let nh = norm_hits(ab.hits, ab.crits)
+            let nct = norm_amount(display_total, ab.crit_total)
+            let oh_pct: Option<f64> = if is_healing && ab.total > 0u64 {
+                .Some(ab.overheal.to_f64() / ab.total.to_f64() * 100.0)
+            } else {
+                .None
+            }
+            let cells: Vec<DetailCell> = []
+            cells.push(dcell(pet_display_spell(spell, ab.is_pet, pet_name), 12.0, DetailInk.White))
+            cells.push(dcell(format_number(display_total), 12.0, DetailInk.White))
+            if is_healing {
+                let oh_val = match oh_pct {
+                    .Some(v) => v,
+                    .None => 0.0,
+                }
+                cells.push(dcell(pct_fixed1(oh_val), 12.0, DetailInk.Secondary))
+            }
+            cells.push(dcell("${ab.hits}", 12.0, DetailInk.White))
+            cells.push(dcell("${ab.crits}", 12.0, DetailInk.White))
+            cells.push(dcell(pct_fixed1(crit_pct), 12.0, DetailInk.White))
+            cells.push(dcell(detail_avg_text(checked_div_opt(nct, nh)), 12.0, DetailInk.White))
+            cells.push(dcell(detail_avg_text(checked_div_opt(ab.crit_total, ab.crits)), 12.0, DetailInk.White))
+            cells.push(dcell(pct_fixed1(percent), 12.0, DetailInk.White))
+            rows.push(DetailRow { cells: cells })
+            ri += 1
+        }
+        let table_section: Vec<DetailBlock> = []
+        table_section.push(bk_text("Detailed Stats", 13.0, DetailInk.Muted))
+        table_section.push(DetailBlock.Table(DetailTable {
+            columns: columns,
+            rows: rows,
+            header_size: 12.0,
+            pad_y: 2.0,
+            header_ink: DetailInk.White,
+        }))
+        let root: Vec<DetailBlock> = []
+        root.push(bk_text(summary_str, 12.0, DetailInk.Secondary))
+        if !opener_section.is_empty() {
+            root.push(bk_col(0.0, opener_section, 0.0))
+        }
+        root.push(bk_col(4.0, bars_section, 0.0))
+        root.push(DetailBlock.Divider)
+        root.push(bk_col(4.0, table_section, 0.0))
+        let out: Vec<DetailBlock> = []
+        out.push(bk_col(10.0, root, 0.0))
+        out
+    })
+}
+
+fn build_damage_taken_detail(
+    data: LogData,
+    filter: EncounterFilter,
+    player: str,
+) -> Vec<DetailBlock> {
+    data.with_filtered_stats(filter, { stats, duration =>
+        let ps = match stats.get_view_str(player) {
+            .Some(v) => v,
+            .None => return note_blocks("No data"),
+        }
+        let total = ps.damage_taken
+        if total == 0u64 {
+            return note_blocks("No damage taken")
+        }
+        let dtps = per_second(total, duration)
+        let summary = "Total Taken: ${format_number(total)} | Per Second: ${format_number_f64(dtps)}/s | Duration: ${ui_format_duration(duration)}"
+        let root: Vec<DetailBlock> = []
+        root.push(bk_text(summary, 12.0, DetailInk.Secondary))
+        push_damage_taken_sources(mut root, ps, total)
+        let out: Vec<DetailBlock> = []
+        out.push(bk_col(12.0, root, 0.0))
+        out
+    })
+}
+
+fn push_damage_taken_sources(mut root: Vec<DetailBlock>, ps: PlayerStats, total: u64) {
+    let source_totals: Vec<(str, u64)> = []
+    let snames = ps.damage_taken_breakdown.keys_view()
+    let si: u64 = 0
+    while si < snames.len() {
+        let sname = snames[si]
+        match ps.damage_taken_breakdown.get_view_str(sname) {
+            .Some(abilities) => {
+                let sum: u64 = 0
+                for ab in abilities.values_view() {
+                    sum += ab.total
+                }
+                source_totals.push((sname.clone(), sum))
+            }
+            .None => {}
+        }
+        si += 1
+    }
+    source_totals.sort_by { a, b =>
+        if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let columns: Vec<DetailColumn> = []
+    columns.push(dcol("Ability", 3.0))
+    columns.push(dcol("Total", 2.0))
+    columns.push(dcol("Hits", 1.0))
+    columns.push(dcol("Avg Hit", 2.0))
+    columns.push(dcol("Crit", 1.0))
+    columns.push(dcol("Avg Crit", 2.0))
+    columns.push(dcol("Absorb", 2.0))
+    columns.push(dcol("Resist", 2.0))
+    columns.push(dcol("Block", 2.0))
+    columns.push(dcol("Crush", 1.0))
+    columns.push(dcol("Glance", 1.0))
+    columns.push(dcol("%", 1.0))
+    let g: u64 = 0
+    while g < source_totals.len() {
+        let source_name = source_totals[g].0
+        let source_total = source_totals[g].1
+        match ps.damage_taken_breakdown.get_view_str(source_name) {
+            .Some(abilities) => {
+                let src_pct = percent_of(source_total, total)
+                let header = DetailBlock.HeaderRow {
+                    left: source_name.clone(),
+                    left_size: 14.0,
+                    left_ink: DetailInk.Source,
+                    right: "${format_number(source_total)} (${pct_fixed1(src_pct)})",
+                    right_ink: DetailInk.Secondary,
+                }
+                let sorted_abilities: Vec<(str, DamageTakenAbilityStats)> = []
+                let anames = abilities.keys_view()
+                let ai: u64 = 0
+                while ai < anames.len() {
+                    let n = anames[ai]
+                    match abilities.lookup(n.clone()) {
+                        .Some(ab) => sorted_abilities.push((n.clone(), ab)),
+                        .None => {}
+                    }
+                    ai += 1
+                }
+                sorted_abilities.sort_by { a, b =>
+                    if a.1.total > b.1.total {
+                        .Less
+                    } else if a.1.total < b.1.total {
+                        .Greater
+                    } else if a.0 < b.0 {
+                        .Less
+                    } else if a.0 > b.0 {
+                        .Greater
+                    } else {
+                        .Equal
+                    }
+                }
+                let rows: Vec<DetailRow> = []
+                let ri: u64 = 0
+                while ri < sorted_abilities.len() {
+                    let spell = sorted_abilities[ri].0
+                    let ab = sorted_abilities[ri].1
+                    let nh = norm_hits(ab.hits, ab.crits)
+                    let nca = norm_amount(ab.total, ab.crit_total)
+                    let avg_hit = checked_div_opt(nca, nh)
+                    let avg_crit = checked_div_opt(ab.crit_total, ab.crits)
+                    let percent = percent_of(ab.total, total)
+                    let cells: Vec<DetailCell> = []
+                    cells.push(dcell(spell, 12.0, DetailInk.White))
+                    cells.push(dcell(format_number(ab.total), 12.0, DetailInk.White))
+                    cells.push(dcell("${ab.hits}", 12.0, DetailInk.White))
+                    cells.push(dcell(detail_avg_text(avg_hit), 12.0, DetailInk.White))
+                    cells.push(dcell("${ab.crits}", 12.0, DetailInk.White))
+                    cells.push(dcell(detail_avg_text(avg_crit), 12.0, DetailInk.White))
+                    cells.push(dcell(fmt_or_dash(ab.absorbed), 12.0, DetailInk.Secondary))
+                    cells.push(dcell(fmt_or_dash(ab.resisted), 12.0, DetailInk.Secondary))
+                    cells.push(dcell(fmt_or_dash(ab.blocked), 12.0, DetailInk.Secondary))
+                    cells.push(dcell(count_or_dash(ab.crushing_hits), 12.0, DetailInk.Crimson))
+                    cells.push(dcell(count_or_dash(ab.glancing_hits), 12.0, DetailInk.Secondary))
+                    cells.push(dcell(pct_fixed1(percent), 12.0, DetailInk.White))
+                    rows.push(DetailRow { cells: cells })
+                    ri += 1
+                }
+                let group: Vec<DetailBlock> = []
+                group.push(header)
+                group.push(DetailBlock.Table(DetailTable {
+                    columns: columns.clone(),
+                    rows: rows,
+                    header_size: 11.0,
+                    pad_y: 2.0,
+                    header_ink: DetailInk.White,
+                }))
+                root.push(bk_col(4.0, group, 0.0))
+            }
+            .None => {}
+        }
+        g += 1
+    }
+}
+
+priv fn fmt_or_dash(val: u64) -> str {
+    if val > 0u64 {
+        format_number(val)
+    } else {
+        "-"
+    }
+}
+
+priv fn count_or_dash(val: u64) -> str {
+    if val > 0u64 {
+        "${val}"
+    } else {
+        "-"
+    }
+}
+
+fn build_healing_taken_detail(
+    data: LogData,
+    filter: EncounterFilter,
+    player: str,
+) -> Vec<DetailBlock> {
+    data.with_filtered_stats(filter, { stats, duration =>
+        let ps = match stats.get_view_str(player) {
+            .Some(v) => v,
+            .None => return note_blocks("No healing taken"),
+        }
+        let eff_total = ps.effective_healing_taken
+        let oh_total = ps.overhealing_taken
+        if eff_total == 0u64 && oh_total == 0u64 {
+            return note_blocks("No healing taken")
+        }
+        let raw_total = ps.healing_taken
+        let oh_pct = percent_of(oh_total, raw_total)
+        let hps = per_second(eff_total, duration)
+        let summary = "Effective Taken: ${format_number(eff_total)} | Overheal: ${format_number(oh_total)} (${pct_fixed1(oh_pct)}) | Per Second: ${format_number_f64(hps)}/s | Duration: ${ui_format_duration(duration)}"
+        let healers: Vec<(str, u64, u64, u64)> = []
+        let hnames = ps.healing_taken_breakdown.keys_view()
+        let hi: u64 = 0
+        while hi < hnames.len() {
+            let healer = hnames[hi]
+            match ps.healing_taken_breakdown.get_view_str(healer) {
+                .Some(abilities) => {
+                    let eff: u64 = 0
+                    let oh: u64 = 0
+                    let raw: u64 = 0
+                    for ab in abilities.values_view() {
+                        eff += ab.effective
+                        oh += ab.overheal
+                        raw += ab.total
+                    }
+                    healers.push((healer.clone(), eff, oh, raw))
+                }
+                .None => {}
+            }
+            hi += 1
+        }
+        healers.sort_by { a, b =>
+            if a.1 > b.1 {
+                .Less
+            } else if a.1 < b.1 {
+                .Greater
+            } else if a.3 > b.3 {
+                .Less
+            } else if a.3 < b.3 {
+                .Greater
+            } else if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let max_healer: u64 = 0
+        for h in healers {
+            if h.1 > max_healer {
+                max_healer = h.1
+            }
+        }
+        let bar_scale = adaptive_scale(max_healer, max_healer)
+        let healer_bars: Vec<DetailBlock> = []
+        let rank: u64 = 0
+        while rank < healers.len() {
+            let healer = healers[rank].0
+            let h_eff = healers[rank].1
+            let h_oh = healers[rank].2
+            let h_raw = healers[rank].3
+            let h_oh_pct = percent_of(h_oh, h_raw)
+            let h_hps = per_second(h_eff, duration)
+            let share = percent_of(h_eff, eff_total)
+            let bar_pct = scaled_percent(h_eff, bar_scale)
+            let value_text = "${format_number(h_eff)} eff (${pct_fixed1(h_oh_pct)} oh) - ${format_number_f64(h_hps)}/s"
+            healer_bars.push(DetailBlock.Bar(DetailBar {
+                label: "${rank + 1u64}. ${healer}",
+                value: value_text,
+                pct_label: pct_fixed1(share),
+                bar_pct: bar_pct,
+                bar_ink: DetailInk.Class(data.player_class(healer)),
+                label_ink: DetailInk.White,
+                value_ink: DetailInk.BarValue,
+                pct_ink: DetailInk.Muted,
+                label_size: 11.0,
+                value_size: 11.0,
+                pct_size: 11.0,
+            }))
+            rank += 1
+        }
+        let root: Vec<DetailBlock> = []
+        root.push(bk_text(summary, 12.0, DetailInk.Secondary))
+        let bars_section: Vec<DetailBlock> = []
+        bars_section.push(bk_text("Healers", 13.0, DetailInk.Muted))
+        bars_section.push(bk_col(2.0, healer_bars, 0.0))
+        root.push(bk_col(4.0, bars_section, 0.0))
+        root.push(DetailBlock.Divider)
+        let columns: Vec<DetailColumn> = []
+        columns.push(dcol("Ability", 3.0))
+        columns.push(dcol("Effective", 1.5))
+        columns.push(dcol("Overheal", 1.5))
+        columns.push(dcol("OH%", 1.0))
+        columns.push(dcol("Hits", 1.0))
+        columns.push(dcol("Crits", 1.0))
+        columns.push(dcol("Crit%", 1.0))
+        columns.push(dcol("Avg Hit", 1.5))
+        columns.push(dcol("Avg Crit", 1.5))
+        columns.push(dcol("%", 1.0))
+        let hgi: u64 = 0
+        while hgi < healers.len() {
+            let healer_name = healers[hgi].0
+            let h_eff = healers[hgi].1
+            let h_oh = healers[hgi].2
+            let h_raw = healers[hgi].3
+            let h_oh_pct = percent_of(h_oh, h_raw)
+            let share = percent_of(h_eff, eff_total)
+            let header = DetailBlock.HeaderRow {
+                left: healer_name.clone(),
+                left_size: 14.0,
+                left_ink: DetailInk.Class(data.player_class(healer_name)),
+                right: "${format_number(h_eff)} eff (${pct_fixed1(h_oh_pct)} oh, ${pct_fixed1(share)})",
+                right_ink: DetailInk.Secondary,
+            }
+            let rows: Vec<DetailRow> = []
+            match ps.healing_taken_breakdown.get_view_str(healer_name) {
+                .Some(abilities) => {
+                    let sorted_abilities: Vec<(str, AbilityStats)> = []
+                    let anames = abilities.keys_view()
+                    let ai: u64 = 0
+                    while ai < anames.len() {
+                        let n = anames[ai]
+                        match abilities.lookup(n.clone()) {
+                            .Some(ab) => sorted_abilities.push((n.clone(), ab)),
+                            .None => {}
+                        }
+                        ai += 1
+                    }
+                    sorted_abilities.sort_by { a, b =>
+                        if a.1.effective > b.1.effective {
+                            .Less
+                        } else if a.1.effective < b.1.effective {
+                            .Greater
+                        } else if a.1.total > b.1.total {
+                            .Less
+                        } else if a.1.total < b.1.total {
+                            .Greater
+                        } else if a.0 < b.0 {
+                            .Less
+                        } else if a.0 > b.0 {
+                            .Greater
+                        } else {
+                            .Equal
+                        }
+                    }
+                    let ai2: u64 = 0
+                    while ai2 < sorted_abilities.len() {
+                        let spell_name = sorted_abilities[ai2].0
+                        let ab = sorted_abilities[ai2].1
+                        let ab_oh_pct = percent_of(ab.overheal, ab.total)
+                        let crit_pct = percent_of(ab.crits, ab.hits)
+                        let nh = norm_hits(ab.hits, ab.crits)
+                        let nct = norm_amount(ab.total, ab.crit_total)
+                        let avg_hit = checked_div_opt(nct, nh)
+                        let avg_crit = checked_div_opt(ab.crit_total, ab.crits)
+                        let ab_share = percent_of(ab.effective, eff_total)
+                        let cells: Vec<DetailCell> = []
+                        cells.push(dcell(spell_name, 12.0, DetailInk.White))
+                        cells.push(dcell(format_number(ab.effective), 12.0, DetailInk.White))
+                        cells.push(dcell(format_number(ab.overheal), 12.0, DetailInk.Secondary))
+                        cells.push(dcell(pct_fixed1(ab_oh_pct), 12.0, DetailInk.Secondary))
+                        cells.push(dcell("${ab.hits}", 12.0, DetailInk.White))
+                        cells.push(dcell("${ab.crits}", 12.0, DetailInk.White))
+                        cells.push(dcell(pct_fixed1(crit_pct), 12.0, DetailInk.White))
+                        cells.push(dcell(detail_avg_text(avg_hit), 12.0, DetailInk.White))
+                        cells.push(dcell(detail_avg_text(avg_crit), 12.0, DetailInk.White))
+                        cells.push(dcell(pct_fixed1(ab_share), 12.0, DetailInk.White))
+                        rows.push(DetailRow { cells: cells })
+                        ai2 += 1
+                    }
+                }
+                .None => {}
+            }
+            let group: Vec<DetailBlock> = []
+            group.push(header)
+            group.push(DetailBlock.Table(DetailTable {
+                columns: columns.clone(),
+                rows: rows,
+                header_size: 11.0,
+                pad_y: 2.0,
+                header_ink: DetailInk.White,
+            }))
+            root.push(bk_col(4.0, group, 0.0))
+            hgi += 1
+        }
+        let out: Vec<DetailBlock> = []
+        out.push(bk_col(12.0, root, 0.0))
+        out
+    })
+}
+
+priv fn defensive_buffs() -> [str; 37] {
+    [
+        "Shield Block",
+        "Shield Wall",
+        "Last Stand",
+        "Defensive Stance",
+        "Retaliation",
+        "Diamond Flask",
+        "Dire Bear Form",
+        "Bear Form",
+        "Barkskin",
+        "Frenzied Regeneration",
+        "Survival Instincts",
+        "Savage Defense",
+        "Holy Shield",
+        "Redoubt",
+        "Righteous Fury",
+        "Devotion Aura",
+        "Divine Shield",
+        "Divine Protection",
+        "Blessing of Sanctuary",
+        "Blessing of Protection",
+        "Ardent Defender",
+        "Bulwark of the Righteous",
+        "Water Shield",
+        "Lightning Shield",
+        "Stoneskin",
+        "Inspiration",
+        "Ancestral Fortitude",
+        "Power Word: Shield",
+        "Greater Stoneshield",
+        "Stoneshield",
+        "Gift of Arthas",
+        "Lifegiving Gem",
+        "Styleen's Impeding Scarab",
+        "Aegis of Preservation",
+        "Elixir of Superior Defense",
+        "Elixir of Fortitude",
+        "Flask of the Titans",
+    ]
+}
+
+priv fn is_defensive_buff(name: str) -> bool {
+    let list = defensive_buffs()
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn build_mitigation_detail(
+    data: LogData,
+    filter: EncounterFilter,
+    player: str,
+) -> Vec<DetailBlock> {
+    data.with_filtered_stats(filter, { stats, duration =>
+        let ps = match stats.get_view_str(player) {
+            .Some(v) => v,
+            .None => return note_blocks("No mitigation data"),
+        }
+        let summary = ps.mitigation_summary()
+        if summary.total_incoming == 0u64 && summary.total_swings == 0u64 {
+            return note_blocks("No mitigation data")
+        }
+        let dtps = per_second(summary.damage_taken, duration)
+        let summary_line = "Incoming: ${format_number(summary.total_incoming)} | Mitigated: ${format_number(summary.total_mitigated)} (${pct_fixed1(summary.mitigation_pct)}) | Taken: ${format_number(summary.damage_taken)} (${format_number_f64(dtps)}/s) | Avoidance: ${pct_fixed1(summary.avoidance_pct)} | Block: ${pct_fixed1(summary.block_pct)} | Duration: ${ui_format_duration(duration)}"
+        let attack_rows: Vec<DetailRow> = []
+        attack_rows.push(attack_row("Avoided (Dodge + Parry + Miss)", summary.avoided, summary.avoidance_pct, DetailInk.White))
+        attack_rows.push(attack_row("  Dodge", summary.dodges, percent_of(summary.dodges, summary.total_swings), DetailInk.Secondary))
+        attack_rows.push(attack_row("  Parry", summary.parries, percent_of(summary.parries, summary.total_swings), DetailInk.Secondary))
+        attack_rows.push(attack_row("  Miss", summary.misses, percent_of(summary.misses, summary.total_swings), DetailInk.Secondary))
+        let blocked_label = if summary.blocked > 0u64 && summary.partial_blocks > 0u64 {
+            if summary.full_blocks > 0u64 {
+                "Blocked (avg ${format_number(summary.blocked / summary.partial_blocks)} partial)"
+            } else {
+                "Blocked (avg ${format_number(summary.blocked / summary.partial_blocks)})"
+            }
+        } else if summary.blocked > 0u64 && summary.total_blocks > 0u64 {
+            "Blocked (avg ${format_number(summary.blocked / summary.total_blocks)})"
+        } else {
+            "Blocked"
+        }
+        attack_rows.push(attack_row(blocked_label, summary.total_blocks, summary.block_pct, DetailInk.White))
+        if summary.full_absorbs > 0u64 {
+            attack_rows.push(attack_row("Full Absorb", summary.full_absorbs, percent_of(summary.full_absorbs, summary.total_swings), DetailInk.White))
+        }
+        if summary.full_resists > 0u64 {
+            attack_rows.push(attack_row("Full Resist", summary.full_resists, percent_of(summary.full_resists, summary.total_swings), DetailInk.White))
+        }
+        let crit_ink = if summary.crits > 0u64 { DetailInk.Crit } else { DetailInk.White }
+        let crush_ink = if summary.crushing_hits > 0u64 { DetailInk.Crush } else { DetailInk.White }
+        attack_rows.push(attack_row("Hits (Landed)", summary.landed_hits, percent_of(summary.landed_hits, summary.total_swings), DetailInk.White))
+        attack_rows.push(attack_row("Crits", summary.crits, summary.crit_pct, crit_ink))
+        attack_rows.push(attack_row("Crushing Blows", summary.crushing_hits, summary.crush_pct, crush_ink))
+        let attack_columns: Vec<DetailColumn> = []
+        attack_columns.push(dcol("Outcome", 3.0))
+        attack_columns.push(dcol("Count", 1.0))
+        attack_columns.push(dcol("%", 1.0))
+        let attack_title = "Attack Table (${summary.total_swings} swings)"
+        let attack_table: Vec<DetailBlock> = []
+        attack_table.push(bk_text(attack_title, 13.0, DetailInk.Muted))
+        attack_table.push(DetailBlock.Table(DetailTable {
+            columns: attack_columns,
+            rows: attack_rows,
+            header_size: 11.0,
+            pad_y: 2.0,
+            header_ink: DetailInk.White,
+        }))
+        let mit_rows: Vec<DetailRow> = []
+        if summary.armor_mitigated > 0u64 {
+            mit_rows.push(mit_row("Armor / DR", summary.armor_mitigated, percent_of(summary.armor_mitigated, summary.total_incoming), DetailInk.Secondary))
+        }
+        if summary.blocked > 0u64 {
+            mit_rows.push(mit_row("Blocked", summary.blocked, percent_of(summary.blocked, summary.total_incoming), DetailInk.Secondary))
+        }
+        if summary.absorbed > 0u64 {
+            mit_rows.push(mit_row("Absorbed", summary.absorbed, percent_of(summary.absorbed, summary.total_incoming), DetailInk.Secondary))
+        }
+        if summary.resisted > 0u64 {
+            mit_rows.push(mit_row("Resisted", summary.resisted, percent_of(summary.resisted, summary.total_incoming), DetailInk.Secondary))
+        }
+        mit_rows.push(mit_row("Total Mitigated", summary.total_mitigated, summary.mitigation_pct, DetailInk.White))
+        mit_rows.push(mit_row("Damage Taken", summary.damage_taken, percent_of(summary.damage_taken, summary.total_incoming), DetailInk.White))
+        let mit_columns: Vec<DetailColumn> = []
+        mit_columns.push(dcol("Source", 3.0))
+        mit_columns.push(dcol("Amount", 1.5))
+        mit_columns.push(dcol("%", 1.0))
+        let mit_table: Vec<DetailBlock> = []
+        mit_table.push(bk_text("Damage Mitigation", 13.0, DetailInk.Muted))
+        mit_table.push(DetailBlock.Table(DetailTable {
+            columns: mit_columns,
+            rows: mit_rows,
+            header_size: 11.0,
+            pad_y: 2.0,
+            header_ink: DetailInk.White,
+        }))
+        let uptimes_duration = data.compute_buff_uptimes(filter)
+        let uptimes = uptimes_duration.0
+        let buff_duration = uptimes_duration.1
+        let def_buffs: Vec<(str, BuffUptime)> = []
+        match uptimes.get_view_str(player) {
+            .Some(player_buffs) => {
+                let bnames = player_buffs.keys_view()
+                let bi: u64 = 0
+                while bi < bnames.len() {
+                    let bn = bnames[bi]
+                    if is_defensive_buff(bn) {
+                        match player_buffs.lookup(bn.clone()) {
+                            .Some(bu) => def_buffs.push((bn.clone(), bu)),
+                            .None => {}
+                        }
+                    }
+                    bi += 1
+                }
+            }
+            .None => {}
+        }
+        def_buffs.sort_by { a, b =>
+            let af = a.1.fraction
+            let bf = b.1.fraction
+            if af > bf {
+                .Less
+            } else if af < bf {
+                .Greater
+            } else if a.1.gains > b.1.gains {
+                .Less
+            } else if a.1.gains < b.1.gains {
+                .Greater
+            } else if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let buff_section: Vec<DetailBlock> = []
+        buff_section.push(bk_text("Defensive Buff & Cooldown Uptimes", 13.0, DetailInk.Muted))
+        if def_buffs.is_empty() {
+            buff_section.push(bk_text("No defensive buffs logged", 12.0, DetailInk.Muted))
+        } else {
+            let buff_columns: Vec<DetailColumn> = []
+            buff_columns.push(dcol("Buff", 3.0))
+            buff_columns.push(dcol("Uptime", 1.0))
+            buff_columns.push(dcol("Duration", 1.5))
+            buff_columns.push(dcol("Gains", 1.0))
+            let buff_rows: Vec<DetailRow> = []
+            let bi: u64 = 0
+            while bi < def_buffs.len() {
+                let name = def_buffs[bi].0
+                let bu = def_buffs[bi].1
+                let dur_str = if bu.fraction > 0.0 && buff_duration > 0.0 {
+                    ui_format_duration(bu.fraction * buff_duration)
+                } else {
+                    "-"
+                }
+                let cells: Vec<DetailCell> = []
+                cells.push(dcell(name, 12.0, DetailInk.White))
+                cells.push(dcell(pct_fixed1(bu.fraction * 100.0), 12.0, DetailInk.White))
+                cells.push(dcell(dur_str, 12.0, DetailInk.Secondary))
+                cells.push(dcell("${bu.gains}", 12.0, DetailInk.White))
+                buff_rows.push(DetailRow { cells: cells })
+                bi += 1
+            }
+            buff_section.push(DetailBlock.Table(DetailTable {
+                columns: buff_columns,
+                rows: buff_rows,
+                header_size: 11.0,
+                pad_y: 2.0,
+                header_ink: DetailInk.White,
+            }))
+        }
+        let root: Vec<DetailBlock> = []
+        root.push(bk_text(summary_line, 12.0, DetailInk.Secondary))
+        root.push(DetailBlock.SideBySide { left: attack_table, right: mit_table })
+        root.push(DetailBlock.Divider)
+        root.push(bk_col(4.0, buff_section, 0.0))
+        if !ps.damage_taken_breakdown.is_empty() {
+            root.push(DetailBlock.Divider)
+            root.push(bk_text("Incoming Damage by Source", 13.0, DetailInk.Muted))
+            push_damage_taken_sources(mut root, ps, ps.damage_taken)
+        }
+        let out: Vec<DetailBlock> = []
+        out.push(bk_col(12.0, root, 0.0))
+        out
+    })
+}
+
+priv fn attack_row(label: str, count: u64, pct: f64, ink: DetailInk) -> DetailRow {
+    let cells: Vec<DetailCell> = []
+    cells.push(dcell(label, 12.0, ink))
+    cells.push(dcell("${count}", 12.0, ink))
+    cells.push(dcell(pct_fixed1(pct), 12.0, ink))
+    DetailRow { cells: cells }
+}
+
+priv fn mit_row(label: str, amount: u64, pct: f64, ink: DetailInk) -> DetailRow {
+    let cells: Vec<DetailCell> = []
+    cells.push(dcell(label, 12.0, ink))
+    cells.push(dcell(format_number(amount), 12.0, ink))
+    cells.push(dcell(pct_fixed1(pct), 12.0, ink))
+    DetailRow { cells: cells }
+}
+
+priv fn build_spell_target_detail(events: Vec<(str, str)>, label: str, accent: DetailInk) -> Vec<DetailBlock> {
+    let by_spell: Map<str, u64> = Map.new()
+    let spell_order: Vec<str> = []
+    let by_target: Map<str, u64> = Map.new()
+    let target_order: Vec<str> = []
+    let i: u64 = 0
+    while i < events.len() {
+        let spell = events[i].0
+        let target = events[i].1
+        match by_spell.lookup(spell.clone()) {
+            .Some(cur) => {
+                by_spell.insert(spell.clone(), cur + 1u64)
+            }
+            .None => {
+                by_spell.insert(spell.clone(), 1u64)
+                spell_order.push(spell.clone())
+            }
+        }
+        match by_target.lookup(target.clone()) {
+            .Some(cur) => {
+                by_target.insert(target.clone(), cur + 1u64)
+            }
+            .None => {
+                by_target.insert(target.clone(), 1u64)
+                target_order.push(target.clone())
+            }
+        }
+        i += 1
+    }
+    let spell_col: Vec<DetailBlock> = []
+    spell_col.push(bk_text("By Spell", 13.0, accent))
+    let si: u64 = 0
+    while si < spell_order.len() {
+        let name = spell_order[si]
+        let count = match by_spell.lookup(name.clone()) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        spell_col.push(DetailBlock.LabelCount {
+            label: name.clone(),
+            count: "${count}",
+            size: 13.0,
+            ink: DetailInk.White,
+        })
+        si += 1
+    }
+    let sorted_targets: Vec<(str, u64)> = []
+    let ti: u64 = 0
+    while ti < target_order.len() {
+        let name = target_order[ti]
+        let count = match by_target.lookup(name.clone()) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        sorted_targets.push((name.clone(), count))
+        ti += 1
+    }
+    sorted_targets.sort_by { a, b =>
+        if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let target_col: Vec<DetailBlock> = []
+    target_col.push(bk_text("Top Targets", 13.0, accent))
+    let take = if sorted_targets.len() < 5u64 { sorted_targets.len() } else { 5u64 }
+    let tix: u64 = 0
+    while tix < take {
+        let name = sorted_targets[tix].0
+        let count = sorted_targets[tix].1
+        target_col.push(DetailBlock.LabelCount {
+            label: name.clone(),
+            count: "${count}",
+            size: 13.0,
+            ink: DetailInk.White,
+        })
+        tix += 1
+    }
+    let root: Vec<DetailBlock> = []
+    root.push(bk_text("Total ${label}: ${events.len()}", 12.0, DetailInk.Secondary))
+    root.push(bk_col(4.0, spell_col, 0.0))
+    root.push(bk_col(4.0, target_col, 0.0))
+    let out: Vec<DetailBlock> = []
+    out.push(bk_col(10.0, root, 0.0))
+    out
+}
+
+fn build_dispel_detail(data: LogData, filter: EncounterFilter, player: str) -> Vec<DetailBlock> {
+    let dispels = data.filtered_dispels(filter)
+    let events: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < dispels.len() {
+        if dispels[i].caster == player {
+            events.push((dispels[i].spell.clone(), dispels[i].target.clone()))
+        }
+        i += 1
+    }
+    build_spell_target_detail(events, "Dispels", DetailInk.Dispel)
+}
+
+fn build_interrupt_detail(data: LogData, filter: EncounterFilter, player: str) -> Vec<DetailBlock> {
+    let interrupts = data.filtered_interrupts(filter)
+    let events: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < interrupts.len() {
+        if interrupts[i].caster == player {
+            events.push((interrupts[i].spell.clone(), interrupts[i].target.clone()))
+        }
+        i += 1
+    }
+    build_spell_target_detail(events, "Interrupts", DetailInk.Interrupt)
+}
+
+fn build_resurrect_detail(data: LogData, filter: EncounterFilter, player: str) -> Vec<DetailBlock> {
+    let all = data.filtered_resurrects(filter)
+    let resurrects: Vec<ResurrectEvent> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].caster == player {
+            resurrects.push(all[i].clone())
+        }
+        i += 1
+    }
+    let root: Vec<DetailBlock> = []
+    root.push(bk_text("Total Resurrections: ${resurrects.len()}", 12.0, DetailInk.Secondary))
+    if resurrects.is_empty() {
+        let out: Vec<DetailBlock> = []
+        out.push(bk_col(8.0, root, 0.0))
+        return out
+    }
+    let columns: Vec<DetailColumn> = []
+    columns.push(dcol("Target", 2.0))
+    columns.push(dcol("Spell", 2.0))
+    columns.push(dcol("Time", 1.0))
+    let rows: Vec<DetailRow> = []
+    let ri: u64 = 0
+    while ri < resurrects.len() {
+        let r = resurrects[ri]
+        let cells: Vec<DetailCell> = []
+        cells.push(dcell(r.target, 13.0, DetailInk.White))
+        cells.push(dcell(r.spell, 13.0, DetailInk.White))
+        cells.push(dcell(detail_format_timestamp(r.timestamp), 12.0, DetailInk.Secondary))
+        rows.push(DetailRow { cells: cells })
+        ri += 1
+    }
+    root.push(DetailBlock.Table(DetailTable {
+        columns: columns,
+        rows: rows,
+        header_size: 12.0,
+        pad_y: 2.0,
+        header_ink: DetailInk.White,
+    }))
+    let out: Vec<DetailBlock> = []
+    out.push(bk_col(8.0, root, 0.0))
+    out
+}
+
+fn build_avoidance_detail(data: LogData, filter: EncounterFilter, player: str) -> Vec<DetailBlock> {
+    data.with_filtered_stats(filter, { stats, _duration =>
+        let ps = match stats.get_view_str(player) {
+            .Some(v) => v,
+            .None => return note_blocks("No avoidance data"),
+        }
+        let av = ps.avoidance
+        if av.total() == 0u64 && av.misses == 0u64 && av.total_full_mitigation() == 0u64 {
+            return note_blocks("No avoidance data")
+        }
+        let summary = bk_text("Total Attacks Avoided: ${av.total()}", 12.0, DetailInk.Secondary)
+        let avoidance_col: Vec<DetailBlock> = []
+        avoidance_col.push(DetailBlock.LabelCount { label: "Dodges", count: "${av.dodges}", size: 13.0, ink: DetailInk.White })
+        avoidance_col.push(DetailBlock.LabelCount { label: "Parries", count: "${av.parries}", size: 13.0, ink: DetailInk.White })
+        avoidance_col.push(DetailBlock.LabelCount { label: "Blocks", count: "${av.blocks}", size: 13.0, ink: DetailInk.White })
+        avoidance_col.push(DetailBlock.LabelCount { label: "Attacks Missed You", count: "${av.missed_by}", size: 13.0, ink: DetailInk.White })
+        avoidance_col.push(DetailBlock.LabelCount { label: "Your Attacks Missed", count: "${av.misses}", size: 13.0, ink: DetailInk.White })
+        let root: Vec<DetailBlock> = []
+        root.push(summary)
+        root.push(bk_col(4.0, avoidance_col, 0.0))
+        let full_mit = av.total_full_mitigation()
+        if full_mit > 0u64 {
+            root.push(DetailBlock.Divider)
+            root.push(bk_text("Full Mitigation: ${full_mit}", 12.0, DetailInk.Secondary))
+            let mit_col: Vec<DetailBlock> = []
+            if av.full_resists > 0u64 {
+                mit_col.push(DetailBlock.LabelCount { label: "Full Resists", count: "${av.full_resists}", size: 13.0, ink: DetailInk.White })
+            }
+            if av.full_absorbs > 0u64 {
+                mit_col.push(DetailBlock.LabelCount { label: "Full Absorbs", count: "${av.full_absorbs}", size: 13.0, ink: DetailInk.White })
+            }
+            if av.full_blocks > 0u64 {
+                mit_col.push(DetailBlock.LabelCount { label: "Full Blocks", count: "${av.full_blocks}", size: 13.0, ink: DetailInk.White })
+            }
+            root.push(bk_col(4.0, mit_col, 0.0))
+        }
+        let out: Vec<DetailBlock> = []
+        out.push(bk_col(8.0, root, 0.0))
+        out
+    })
+}
+
+fn build_buff_detail(data: LogData, filter: EncounterFilter, player: str) -> Vec<DetailBlock> {
+    let uptimes_dur = data.compute_buff_uptimes(filter)
+    let uptimes = uptimes_dur.0
+    let duration = uptimes_dur.1
+    let sorted: Vec<(str, u64, u64, f64)> = []
+    let player_has_data = match uptimes.get_view_str(player) {
+        .Some(player_data) => {
+            if !player_data.is_empty() {
+                let pnames = player_data.keys_view()
+                let pi: u64 = 0
+                while pi < pnames.len() {
+                    let name = pnames[pi]
+                    match player_data.get_view_str(name) {
+                        .Some(bu) => sorted.push((name.clone(), bu.gains, bu.fades, bu.fraction)),
+                        .None => {}
+                    }
+                    pi += 1
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .None => false,
+    }
+    if !player_has_data {
+        let has_buffs = match data.buffs.get_view_str(player) {
+            .Some(b) => !b.is_empty(),
+            .None => false,
+        }
+        if !has_buffs {
+            return note_blocks("No buff data")
+        }
+    }
+    sorted.sort_by { a, b =>
+        if a.3 > b.3 {
+            .Less
+        } else if a.3 < b.3 {
+            .Greater
+        } else if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let summary = if duration > 0.0 {
+        "Buffs: ${sorted.len()} (encounter: ${ui_format_duration(duration)})"
+    } else {
+        "Buffs: ${sorted.len()}"
+    }
+    let columns: Vec<DetailColumn> = []
+    columns.push(dcol("Buff", 3.0))
+    columns.push(dcol("Gains", 1.0))
+    columns.push(dcol("Fades", 1.0))
+    columns.push(dcol("Uptime", 2.0))
+    let rows: Vec<DetailRow> = []
+    let ri: u64 = 0
+    while ri < sorted.len() {
+        let name = sorted[ri].0
+        let gains = sorted[ri].1
+        let fades = sorted[ri].2
+        let fraction = sorted[ri].3
+        let cells: Vec<DetailCell> = []
+        cells.push(dcell(name, 12.0, DetailInk.White))
+        cells.push(dcell("${gains}", 12.0, DetailInk.White))
+        cells.push(dcell("${fades}", 12.0, DetailInk.White))
+        if fraction > 0.0 {
+            let secs = (fraction * duration).to_u64()
+            let mins = secs / 60u64
+            let rem = secs % 60u64
+            cells.push(dcell("${pct_fixed1(fraction * 100.0)} (${mins}:${pad2_u64(rem)})", 12.0, DetailInk.White))
+        } else {
+            cells.push(dcell("-", 12.0, DetailInk.BuffMuted))
+        }
+        rows.push(DetailRow { cells: cells })
+        ri += 1
+    }
+    let root: Vec<DetailBlock> = []
+    root.push(bk_text(summary, 12.0, DetailInk.Secondary))
+    root.push(DetailBlock.Table(DetailTable {
+        columns: columns,
+        rows: rows,
+        header_size: 12.0,
+        pad_y: 2.0,
+        header_ink: DetailInk.White,
+    }))
+    let out: Vec<DetailBlock> = []
+    out.push(bk_col(8.0, root, 0.0))
+    out
+}
+
+fn build_consumable_detail(data: LogData, filter: EncounterFilter, player: str) -> Vec<DetailBlock> {
+    let all = data.filtered_consumables(filter)
+    let player_cons: Vec<ConsumableUse> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].player == player {
+            player_cons.push(all[i].clone())
+        }
+        i += 1
+    }
+    let root: Vec<DetailBlock> = []
+    root.push(bk_text("Total Consumable Uses: ${player_cons.len()}", 12.0, DetailInk.Secondary))
+    if player_cons.is_empty() {
+        let empty: Vec<DetailBlock> = []
+        empty.push(DetailBlock.LabelCount {
+            label: "No consumables used",
+            count: "",
+            size: 13.0,
+            ink: DetailInk.Muted,
+        })
+        root.push(DetailBlock.Col { gap: 0.0, blocks: empty, pad_left: 0.0 })
+        let out: Vec<DetailBlock> = []
+        out.push(bk_col(8.0, root, 0.0))
+        return out
+    }
+    let cats: Vec<ConsumableCategory> = []
+    let i2: u64 = 0
+    while i2 < player_cons.len() {
+        let cat = player_cons[i2].category
+        let found = false
+        let ci: u64 = 0
+        while ci < cats.len() {
+            if cats[ci] == cat {
+                found = true
+                break
+            }
+            ci += 1
+        }
+        if !found {
+            cats.push(cat)
+        }
+        i2 += 1
+    }
+    cats.sort()
+    let ci: u64 = 0
+    while ci < cats.len() {
+        let cat = cats[ci]
+        let counts: Map<str, u64> = Map.new()
+        let order: Vec<str> = []
+        let j: u64 = 0
+        while j < player_cons.len() {
+            if player_cons[j].category == cat {
+                let name = player_cons[j].consumable
+                match counts.lookup(name.clone()) {
+                    .Some(cur) => {
+                        counts.insert(name.clone(), cur + 1u64)
+                    }
+                    .None => {
+                        counts.insert(name.clone(), 1u64)
+                        order.push(name.clone())
+                    }
+                }
+            }
+            j += 1
+        }
+        let items: Vec<(str, u64)> = []
+        let oi: u64 = 0
+        while oi < order.len() {
+            let name = order[oi]
+            let count = match counts.lookup(name.clone()) {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            items.push((name.clone(), count))
+            oi += 1
+        }
+        items.sort_by { a, b =>
+            if a.1 > b.1 {
+                .Less
+            } else if a.1 < b.1 {
+                .Greater
+            } else if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let cat_total: u64 = 0
+        let it: u64 = 0
+        while it < items.len() {
+            cat_total += items[it].1
+            it += 1
+        }
+        root.push(DetailBlock.Divider)
+        root.push(DetailBlock.CategoryHeader {
+            category: cat,
+            label: category_display_name(cat),
+            count: "(${cat_total})",
+        })
+        let item_blocks: Vec<DetailBlock> = []
+        let ii: u64 = 0
+        while ii < items.len() {
+            item_blocks.push(DetailBlock.ConsumableItem {
+                category: cat,
+                name: items[ii].0.clone(),
+                count: "${items[ii].1}",
+            })
+            ii += 1
+        }
+        root.push(bk_col(2.0, item_blocks, 16.0))
+        ci += 1
+    }
+    let out: Vec<DetailBlock> = []
+    out.push(bk_col(8.0, root, 0.0))
+    out
+}
+
+fn build_death_detail(data: LogData, filter: EncounterFilter, player: str) -> Vec<DetailBlock> {
+    let all = data.filtered_deaths(filter)
+    let deaths: Vec<DeathEvent> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].player == player {
+            deaths.push(all[i].clone())
+        }
+        i += 1
+    }
+    if deaths.is_empty() {
+        return note_blocks("No deaths recorded")
+    }
+    let columns: Vec<DetailColumn> = []
+    columns.push(dcol("Time", 2.0))
+    columns.push(dcol("Killed By", 3.0))
+    columns.push(dcol("Ability", 3.0))
+    columns.push(dcol("Damage", 2.0))
+    let rows: Vec<DetailRow> = []
+    let ri: u64 = 0
+    while ri < deaths.len() {
+        let d = deaths[ri]
+        let killer = match d.killer {
+            .Some(k) => k.clone(),
+            .None => "Unknown",
+        }
+        let killing_blow = match d.killing_blow {
+            .Some(k) => k.clone(),
+            .None => "",
+        }
+        let dmg = match d.damage_amount {
+            .Some(v) => format_number(v),
+            .None => "",
+        }
+        let cells: Vec<DetailCell> = []
+        cells.push(dcell(detail_format_timestamp(d.timestamp), 12.0, DetailInk.Secondary))
+        cells.push(dcell(killer, 13.0, DetailInk.Death))
+        cells.push(dcell(killing_blow, 13.0, DetailInk.White))
+        cells.push(dcell(dmg, 13.0, DetailInk.White))
+        rows.push(DetailRow { cells: cells })
+        ri += 1
+    }
+    let root: Vec<DetailBlock> = []
+    root.push(bk_text("Total Deaths: ${deaths.len()}", 12.0, DetailInk.Secondary))
+    root.push(DetailBlock.Table(DetailTable {
+        columns: columns,
+        rows: rows,
+        header_size: 12.0,
+        pad_y: 3.0,
+        header_ink: DetailInk.Muted,
+    }))
+    let out: Vec<DetailBlock> = []
+    out.push(bk_col(8.0, root, 0.0))
+    out
+}
+
+pub fn build_detail_doc(
+    data: LogData,
+    filter: EncounterFilter,
+    player: str,
+    kind: DetailKind,
+    htype: HealingType,
+) -> DetailDoc {
+    let title = detail_kind_title(player, kind, htype)
+    let player_info = build_player_info(data, player)
+    let blocks = match kind {
+        .Damage | .Healing => build_ability_detail(data, filter, player, kind, htype),
+        .DamageTaken => build_damage_taken_detail(data, filter, player),
+        .HealingTaken => build_healing_taken_detail(data, filter, player),
+        .Mitigation => build_mitigation_detail(data, filter, player),
+        .Dispels => build_dispel_detail(data, filter, player),
+        .Interrupts => build_interrupt_detail(data, filter, player),
+        .Resurrects => build_resurrect_detail(data, filter, player),
+        .Avoidance => build_avoidance_detail(data, filter, player),
+        .Buffs => build_buff_detail(data, filter, player),
+        .Consumables => build_consumable_detail(data, filter, player),
+        .Deaths => build_death_detail(data, filter, player),
+    }
+    DetailDoc {
+        title: title,
+        player_info: player_info,
+        blocks: blocks,
+    }
+}

@@ -2,6 +2,7 @@ namespace combat_scribe
 
 priv const APP_DIR: str = "combatscribe"
 priv const CONFIG_FILE: str = "config.toml"
+priv const UI_SCALE_FILE: str = "ui_scale"
 
 @derive(Default)
 pub struct AppConfig {
@@ -287,6 +288,61 @@ pub fn AppConfig.save(a: AppConfig) needs { std.sys.Env, std.sys.Fs } {
         std.sys.IoError { .. } => false,
     }
     let contents = serialize_config(a)
+    let _ = try {
+        std.sys.write_text(path, contents)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ui_scale_path() -> Option<str> needs { std.sys.Env } {
+    match config_path() {
+        .Some(p) => match std.path.parent_view(p) {
+            .Some(d) => {
+                let dir = d.to_owned()
+                .Some(std.path.join(dir, UI_SCALE_FILE))
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn load_ui_scale_milli() -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    let path = match ui_scale_path() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .None,
+    }
+    let parsed = std.num.parse_i64(std.text.trim(text)) ?? -1
+    if parsed > 0 {
+        .Some(parsed.to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn save_ui_scale_milli(milli: u64) needs { std.sys.Env, std.sys.Fs } {
+    let path = match ui_scale_path() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let dir = match std.path.parent_view(path) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let contents = "${milli}\n"
     let _ = try {
         std.sys.write_text(path, contents)?
         true

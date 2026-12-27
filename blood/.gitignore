@@ -1,5 +1,6 @@
 .blood/
 /combat-scribe
+/combat_scribe
 *.exe
 *.dll
 *.pdb

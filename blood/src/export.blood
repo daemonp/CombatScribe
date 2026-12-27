@@ -17,6 +17,7 @@ pub struct DoneInfo {
     pub line_count: u64
     pub zipped: bool
     pub zeroed: bool
+    pub clear_note: str
 }
 
 pub struct BatchExportResult {
@@ -24,6 +25,19 @@ pub struct BatchExportResult {
     pub files: Vec<str>
     pub total_lines: u64
     pub zeroed: bool
+    pub clear_note: str
+}
+
+@derive(Copy, Eq)
+priv struct FileStamp {
+    len: u64
+    modified_ns: i64
+}
+
+priv struct BackupInfo {
+    backup_path: str
+    backup_len: u64
+    source_stamp: FileStamp
 }
 
 pub fn sanitize_zone_for_filename(session_name: str) -> str {
@@ -114,7 +128,164 @@ priv fn write_output_bytes(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fa
     }
 }
 
-pub fn create_zip_file(source: str, zip_path: str, content: [u8]) -> () needs { std.sys.Fs } fails { ScribeError } {
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn temp_path_near(path: str) -> str needs { std.sys.Clock } {
+    let timestamp = ""
+    timestamp.push_i64(std.time.wall_ns())
+    "${path}.tmp.${timestamp}"
+}
+
+pub fn export_cancel_path(token: u64) -> str needs { std.sys.Env, std.sys.Process } {
+    let pid = ""
+    pid.push_u64(std.sys.Process.pid().to_u64())
+    let tok = ""
+    tok.push_u64(token)
+    std.path.join(std.sys.temp_dir(), "combat-scribe-cancel_path-${pid}-${tok}")
+}
+
+pub fn export_request_cancel(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    try {
+        std.sys.Fs.write(path, b"1")?
+    } catch {
+        _ => {}
+    }
+}
+
+pub fn export_clear_cancel(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() {
+        remove_quiet(path)
+    }
+}
+
+priv fn export_cancelled(cancel_path: str) -> bool needs { std.sys.Fs } {
+    if cancel_path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.stat(cancel_path)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn cleanup_paths(paths: Vec<str>, keep_path: str) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < paths.len() {
+        let p = paths[i]
+        if p != keep_path {
+            remove_quiet(p)
+        }
+        i += 1u64
+    }
+}
+
+priv fn file_stamp(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        _ => .None
+    }
+    match stat_opt {
+        .Some(st) => .Some(FileStamp { len: st.len, modified_ns: st.modified.ns }),
+        .None => .None,
+    }
+}
+
+priv fn stamps_equal(a: FileStamp, b: FileStamp) -> bool {
+    a.len == b.len && a.modified_ns == b.modified_ns
+}
+
+priv fn path_extension_suffix(path: str) -> str {
+    match std.path.extension_view(path) {
+        .Some(ext) => {
+            let out = ""
+            out.push(".")
+            out.push(ext)
+            out
+        }
+        .None => "",
+    }
+}
+
+priv fn backup_file(path: str) -> BackupInfo needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
+    let stamp = match file_stamp(path) {
+        .Some(s) => s,
+        .None => fail ScribeError { message: "Failed to create backup" },
+    }
+    let stem = path_file_stem(path)
+    let parent = path_parent_or_dot(path)
+    let epoch_ns = std.time.wall_ns()
+    let timestamp = ""
+    timestamp.push_i64(epoch_ns / 1_000_000_000)
+    let ext = path_extension_suffix(path)
+    let backup_name = "$stem.original.$timestamp$ext"
+    let backup_path = std.path.join(parent, backup_name)
+    try {
+        std.sys.Fs.copy_file(path, backup_path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create backup" },
+    }
+    let copied_len: u64 = try {
+        std.sys.Fs.stat(backup_path)?.len
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_quiet(backup_path)
+            fail ScribeError { message: "Failed to create backup" }
+        },
+    }
+    if copied_len != stamp.len {
+        remove_quiet(backup_path)
+        fail ScribeError { message: "Failed to create backup" }
+    }
+    BackupInfo {
+        backup_path: backup_path,
+        backup_len: copied_len,
+        source_stamp: stamp,
+    }
+}
+
+priv fn clear_still_safe(path: str, backup: BackupInfo, start_stamp: Option<FileStamp>) -> bool needs { std.sys.Fs } {
+    let current = match file_stamp(path) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if !stamps_equal(current, backup.source_stamp) {
+        return false
+    }
+    match start_stamp {
+        .Some(s) => {
+            if !stamps_equal(current, s) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    match file_stamp(backup.backup_path) {
+        .Some(b) => {
+            if b.len != backup.backup_len {
+                return false
+            }
+        }
+        .None => return false,
+    }
+    true
+}
+
+pub fn create_zip_file(source: str, zip_path: str, content: [u8], cancel_path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
+    if export_cancelled(cancel_path) {
+        fail ScribeError { message: "Export cancelled" }
+    }
     let source_name = match std.path.file_name_view(source) {
         .Some(n) => {
             let s = ""
@@ -130,14 +301,67 @@ pub fn create_zip_file(source: str, zip_path: str, content: [u8]) -> () needs { 
         e => fail ScribeError { message: "Failed to create zip" },
     }
     let bytes = archive.to_bytes()
+    if export_cancelled(cancel_path) {
+        fail ScribeError { message: "Export cancelled" }
+    }
+    let tmp_path = temp_path_near(zip_path)
     try {
-        write_output_bytes(zip_path, bytes)?
+        write_output_bytes(tmp_path, bytes)?
     } catch {
-        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create zip" },
+        std.sys.IoError { .. } => {
+            remove_quiet(tmp_path)
+            fail ScribeError { message: "Failed to create zip" }
+        },
+    }
+    if export_cancelled(cancel_path) {
+        remove_quiet(tmp_path)
+        fail ScribeError { message: "Export cancelled" }
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, zip_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_quiet(tmp_path)
+            fail ScribeError { message: "Failed to create zip" }
+        },
     }
 }
 
-priv fn format_session_content(lines: [str], indices: [u64]) -> (str, u64) fails { ScribeError } {
+priv fn write_zip_temp(source: str, zip_path: str, content: [u8], cancel_path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
+    if export_cancelled(cancel_path) {
+        fail ScribeError { message: "Export cancelled" }
+    }
+    let source_name = match std.path.file_name_view(source) {
+        .Some(n) => {
+            let s = ""
+            s.push(n)
+            s
+        }
+        .None => "log.txt",
+    }
+    let archive = zip.Archive.new()
+    try {
+        archive.put(source_name, content, .Deflated)?
+    } catch {
+        e => fail ScribeError { message: "Failed to create zip" },
+    }
+    let bytes = archive.to_bytes()
+    if export_cancelled(cancel_path) {
+        fail ScribeError { message: "Export cancelled" }
+    }
+    let tmp_path = temp_path_near(zip_path)
+    try {
+        write_output_bytes(tmp_path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_quiet(tmp_path)
+            fail ScribeError { message: "Failed to create zip" }
+        },
+    }
+    tmp_path
+}
+
+priv fn format_session_content(lines: [str], indices: [u64], cancel_path: str) -> (str, u64) needs { std.sys.Fs } fails { ScribeError } {
     let count = indices.len()
     if count == 0 {
         return ("", 0)
@@ -153,6 +377,9 @@ priv fn format_session_content(lines: [str], indices: [u64]) -> (str, u64) fails
     }
     let builder = std.text.Builder.with_capacity(total)
     for k in 0..count {
+        if (k & 1023u64) == 0u64 && export_cancelled(cancel_path) {
+            fail ScribeError { message: "Export cancelled" }
+        }
         if k > 0 {
             builder.push_str("\n")
         }
@@ -168,6 +395,8 @@ pub fn do_batch_export(
     output_dir: str,
     zero_log: bool,
     source_path: Option<str>,
+    source_from_zip: bool,
+    cancel_path: str,
 ) -> BatchExportResult needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
     let raid_indices: Vec<u64> = []
     for i in 0..sessions.len() {
@@ -183,12 +412,38 @@ pub fn do_batch_export(
     } catch {
         std.sys.IoError { .. } => fail ScribeError { message: "Failed to create output directory" },
     }
+    let start_stamp: Option<FileStamp> = match source_path {
+        .Some(path) => file_stamp(path),
+        .None => .None,
+    }
+    let backup_info: Option<BackupInfo> = if zero_log {
+        match source_path {
+            .Some(path) => .Some(backup_file(path)?),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
     let used: Map<str, u64> = Map.new()
     let files: Vec<str> = []
+    let created: Vec<str> = []
     let total_lines: u64 = 0
     for idx in raid_indices {
+        if export_cancelled(cancel_path) {
+            cleanup_paths(created, "")
+            fail ScribeError { message: "Export cancelled" }
+        }
         let session_lines = session_line_indices_at(all_lines, sessions[idx], sessions, idx)
-        let (content, line_count) = format_session_content(all_lines, session_lines)?
+        let pair: (str, u64) = try {
+            format_session_content(all_lines, session_lines, cancel_path)?
+        } catch {
+            e => {
+                cleanup_paths(created, "")
+                fail e
+            },
+        }
+        let content = pair.0
+        let line_count = pair.1
         total_lines += line_count
         let stem = session_filename_stem(sessions[idx])
         let txt_name = collision_safe_name(stem, "txt", mut used)
@@ -199,22 +454,69 @@ pub fn do_batch_export(
         let zip_path = std.path.join(output_dir, zip_name)
         let content_bytes: [u8] = content
         try {
-            create_zip_file(txt_path, zip_path, content_bytes)?
+            create_zip_file(txt_path, zip_path, content_bytes, cancel_path)?
         } catch {
-            e => fail ScribeError { message: "Failed to create zip for session '${sessions[idx].name}': ${e.message}" },
+            e => {
+                cleanup_paths(created, "")
+                if e.message == "Export cancelled" {
+                    fail ScribeError { message: "Export cancelled" }
+                }
+                fail ScribeError { message: "Failed to create zip for session '${sessions[idx].name}': ${e.message}" }
+            },
         }
+        created.push(zip_path.clone())
         files.push(zip_name)
     }
     let zeroed: bool = false
+    let clear_note: str = ""
     if zero_log {
         match source_path {
             .Some(path) => {
-                try {
-                    write_output_bytes(path, b"")?
-                } catch {
-                    std.sys.IoError { .. } => fail ScribeError { message: "Failed to zero log" },
+                if export_cancelled(cancel_path) {
+                    cleanup_paths(created, "")
+                    fail ScribeError { message: "Export cancelled" }
                 }
-                zeroed = true
+                let out_is_source = false
+                let oi: u64 = 0
+                while oi < created.len() {
+                    if created[oi] == path {
+                        out_is_source = true
+                        break
+                    }
+                    oi += 1u64
+                }
+                if source_from_zip {
+                    clear_note = "Original log was not cleared: it was loaded from a ZIP archive."
+                } else if out_is_source {
+                    clear_note = "Original log was not cleared: the export output is the original log."
+                } else {
+                    let safe = match backup_info {
+                        .Some(b) => clear_still_safe(path, b, start_stamp),
+                        .None => false,
+                    }
+                    if safe {
+                        if export_cancelled(cancel_path) {
+                            cleanup_paths(created, path)
+                            fail ScribeError { message: "Export cancelled" }
+                        }
+                        let safe_now = match backup_info {
+                            .Some(b) => clear_still_safe(path, b, start_stamp),
+                            .None => false,
+                        }
+                        if safe_now {
+                            try {
+                                write_output_bytes(path, b"")?
+                            } catch {
+                                std.sys.IoError { .. } => fail ScribeError { message: "Failed to zero log" },
+                            }
+                            zeroed = true
+                        } else {
+                            clear_note = "Original log was not cleared: the file changed during export."
+                        }
+                    } else {
+                        clear_note = "Original log was not cleared: the file changed during export."
+                    }
+                }
             }
             .None => {}
         }
@@ -224,6 +526,7 @@ pub fn do_batch_export(
         files,
         total_lines,
         zeroed,
+        clear_note,
     }
 }
 
@@ -255,7 +558,7 @@ priv fn path_parent_or_dot(path: str) -> str {
             s.push(p)
             s
         }
-        .None => "."
+        .None => ".",
     }
 }
 
@@ -264,7 +567,10 @@ pub fn do_export(
     sessions: [Session],
     selected: Option<str>,
     opts: ExportOptions,
+    source_from_zip: bool,
+    cancel_path: str,
 ) -> DoneInfo needs { std.sys.Fs, std.sys.Clock } fails { ScribeError } {
+    let start_stamp = file_stamp(opts.file_path)
     let selected_idx: Option<u64> = .None
     match selected {
         .Some(sel) => {
@@ -289,20 +595,17 @@ pub fn do_export(
         }
         copied
     }
+    if export_cancelled(cancel_path) {
+        fail ScribeError { message: "Export cancelled" }
+    }
     let (formatted_lines, player_names) = format_log(move lines_to_process)?
+    if export_cancelled(cancel_path) {
+        fail ScribeError { message: "Export cancelled" }
+    }
     let line_count = formatted_lines.len()
+    let backup = backup_file(opts.file_path)?
     let file_stem = path_file_stem(opts.file_path)
     let parent = path_parent_or_dot(opts.file_path)
-    let epoch_ns = std.time.wall_ns()
-    let timestamp = ""
-    timestamp.push_i64(epoch_ns / 1_000_000_000)
-    let backup_name = "$file_stem.original.$timestamp.txt"
-    let backup_path = std.path.join(parent, backup_name)
-    try {
-        std.sys.Fs.copy_file(opts.file_path, backup_path)?
-    } catch {
-        std.sys.IoError { .. } => fail ScribeError { message: "Failed to create backup" },
-    }
     let output_path: str = if opts.rename_output {
         let player_part: str = if opts.session_player_names.is_empty() {
             "Unknown"
@@ -328,34 +631,114 @@ pub fn do_export(
         opts.file_path.clone()
     }
     let content = std.text.join(formatted_lines, "\n")
-    try {
-        write_output_bytes(output_path, content)?
-    } catch {
-        std.sys.IoError { .. } => fail ScribeError { message: "Failed to write output" },
+    let output_tmp = temp_path_near(output_path)
+    let temps: Vec<str> = []
+    let produced: Vec<str> = []
+    if export_cancelled(cancel_path) {
+        fail ScribeError { message: "Export cancelled" }
     }
+    try {
+        write_output_bytes(output_tmp, content)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_quiet(output_tmp)
+            fail ScribeError { message: "Failed to write output" }
+        },
+    }
+    temps.push(output_tmp.clone())
+    let zip_tmp: str = ""
+    let zip_path: str = ""
+    if opts.create_zip {
+        let zpath_opt: Option<str> = try {
+            .Some(std.path.with_extension(output_path, "txt.zip")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match zpath_opt {
+            .Some(p) => {
+                zip_path = p
+                let zt: str = try {
+                    write_zip_temp(output_path, zip_path, content, cancel_path)?
+                } catch {
+                    e => {
+                        cleanup_paths(temps, "")
+                        fail e
+                    },
+                }
+                zip_tmp = zt.clone()
+                temps.push(zt)
+            }
+            .None => {
+                cleanup_paths(temps, "")
+                fail ScribeError { message: "Failed to create zip" }
+            }
+        }
+    }
+    if export_cancelled(cancel_path) {
+        cleanup_paths(temps, "")
+        fail ScribeError { message: "Export cancelled" }
+    }
+    if output_path == opts.file_path && !clear_still_safe(opts.file_path, backup, start_stamp) {
+        cleanup_paths(temps, "")
+        fail ScribeError { message: "Original log changed during export; refusing to overwrite it" }
+    }
+    try {
+        std.sys.Fs.rename(output_tmp, output_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            cleanup_paths(temps, "")
+            fail ScribeError { message: "Failed to write output" }
+        },
+    }
+    produced.push(output_path.clone())
     let zipped: bool = false
     if opts.create_zip {
-        let zip_path = try {
-            std.path.with_extension(output_path, "txt.zip")?
-        } catch {
-            std.NotFound { .. } => fail ScribeError { message: "Failed to create zip" },
-        }
-        let content_bytes: [u8] = content
         try {
-            create_zip_file(output_path, zip_path, content_bytes)?
+            std.sys.Fs.rename(zip_tmp, zip_path)?
         } catch {
-            e => fail ScribeError { message: "Failed to create zip: ${e.message}" },
+            std.sys.IoError { .. } => {
+                cleanup_paths(produced, opts.file_path)
+                cleanup_paths(temps, "")
+                fail ScribeError { message: "Failed to create zip" }
+            },
         }
+        produced.push(zip_path.clone())
         zipped = true
     }
     let zeroed: bool = false
+    let clear_note: str = ""
     if opts.zero_log {
-        try {
-            write_output_bytes(opts.file_path, b"")?
-        } catch {
-            std.sys.IoError { .. } => fail ScribeError { message: "Failed to zero log" },
+        if source_from_zip {
+            clear_note = "Original log was not cleared: it was loaded from a ZIP archive."
+        } else if output_path == opts.file_path {
+            clear_note = "Original log was not cleared: the export output is the original log."
+        } else {
+            let safe = clear_still_safe(opts.file_path, backup, start_stamp)
+            if safe {
+                if export_cancelled(cancel_path) {
+                    cleanup_paths(produced, opts.file_path)
+                    cleanup_paths(temps, "")
+                    fail ScribeError { message: "Export cancelled" }
+                }
+                let safe_now = clear_still_safe(opts.file_path, backup, start_stamp)
+                if safe_now {
+                    try {
+                        write_output_bytes(opts.file_path, b"")?
+                    } catch {
+                        std.sys.IoError { .. } => fail ScribeError { message: "Failed to zero log" },
+                    }
+                    zeroed = true
+                } else {
+                    clear_note = "Original log was not cleared: the file changed during export."
+                }
+            } else {
+                clear_note = "Original log was not cleared: the file changed during export."
+            }
         }
-        zeroed = true
+    } else if export_cancelled(cancel_path) {
+        cleanup_paths(produced, opts.file_path)
+        cleanup_paths(temps, "")
+        fail ScribeError { message: "Export cancelled" }
     }
     DoneInfo {
         output_path,
@@ -363,5 +746,6 @@ pub fn do_export(
         line_count,
         zipped,
         zeroed,
+        clear_note,
     }
 }
