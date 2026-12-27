@@ -925,7 +925,7 @@ priv fn meter_row_input(key: str, player: str, kind: DetailKind, panel_ix: u8, l
     }
 }
 
-fn draw_viewer_header(mut v: ui.View<AppMsg>, vs: ViewerState) {
+fn draw_viewer_header(mut v: ui.View<AppMsg>, vs: ViewerState, scale_milli: u64) {
     v.row("viewer-header", ui.Box {
         w: .Fill,
         h: .Fixed { pt: 34.0 },
@@ -951,6 +951,8 @@ fn draw_viewer_header(mut v: ui.View<AppMsg>, vs: ViewerState) {
             }
             v.on_input(|move e| tip_input("save-view", move e))
             d_link(mut v, "viewer-scale-down", "A-", AppMsg.ScaleDown)
+            let scale_text = "${d_fmt_u64(scale_milli / 10u64)}%"
+            d_link(mut v, "viewer-scale-value", scale_text, AppMsg.ScaleReset)
             d_link(mut v, "viewer-scale-up", "A+", AppMsg.ScaleUp)
             d_link(mut v, "viewer-quit", "QUIT", AppMsg.Viewer(.Quit))
         }
@@ -1105,7 +1107,9 @@ fn draw_rail_row(mut v: ui.View<AppMsg>, entry: FightRailEntry, selected: bool, 
 }
 
 fn draw_rail(mut v: ui.View<AppMsg>, vs: ViewerState, rail_w: f32, content_h: f32) {
-    let fights_vh = if content_h > RAIL_SESSION_H { content_h - RAIL_SESSION_H } else { 1.0 }
+    let has_session_switch = vs.session_names.len() > 1u64
+    let session_reserve = if has_session_switch { RAIL_SESSION_H } else { RAIL_SESSION_H - 48.0 }
+    let fights_vh = if content_h > session_reserve { content_h - session_reserve } else { 1.0 }
     v.col("rail", ui.Box {
         w: .Fixed { pt: rail_w },
         h: .Fill,
@@ -1126,15 +1130,17 @@ fn draw_rail(mut v: ui.View<AppMsg>, vs: ViewerState, rail_w: f32, content_h: f3
         let meta = "${d_fmt_u64(pulls)} pulls  ${d_fmt_u64(vs.player_count)} players  ${ui_format_duration(dur)}"
         d_text_left(mut v, "session-meta", meta, rail_w, 22.0, 10.5, d_secondary(), DFACE_REG)
         v.spacer("g3", .Fill, .Fixed { pt: 8.0 })
-        anchored_select_trigger(
-            mut v,
-            "change-session",
-            "CHANGE SESSION",
-            rail_w,
-            vs.open_dropdown is .Session,
-            |rect| AppMsg.Viewer(.AnchorDropdown(.Session, rect)),
-        )
-        v.spacer("g4", .Fill, .Fixed { pt: 16.0 })
+        if has_session_switch {
+            anchored_select_trigger(
+                mut v,
+                "change-session",
+                "CHANGE SESSION",
+                rail_w,
+                vs.open_dropdown is .Session,
+                |rect| AppMsg.Viewer(.AnchorDropdown(.Session, rect)),
+            )
+            v.spacer("g4", .Fill, .Fixed { pt: 16.0 })
+        }
         d_text_left(mut v, "fights-label", "FIGHTS", rail_w, 18.0, 9.5, d_quiet(), DFACE_REG)
         v.spacer("g5", .Fill, .Fixed { pt: 6.0 })
         let win = rail_window(vs.rail_entries, fights_vh, vs.rail_scroll)
@@ -1210,11 +1216,11 @@ fn draw_fight_chart(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, chart_
             gap: 16.0,
         }) { mut v =>
             d_text(mut v, "chart-label", "FIGHT CURVE", 9.5, d_quiet(), DFACE_REG)
-            d_text(mut v, "dps-legend", "DPS", 10.0, d_primary(), DFACE_REG)
-            d_text(mut v, "hps-legend", "HPS", 10.0, d_accent_text(), DFACE_REG)
+            d_text(mut v, "dps-legend", "DPS", 10.0, d_readable(color_timeline_dps()), DFACE_REG)
+            d_text(mut v, "hps-legend", "HPS", 10.0, d_readable(color_timeline_hps()), DFACE_REG)
             v.spacer("chart-sp", .Fill, .Hug)
-            d_text(mut v, "dps-peak", vs.chart_dps_peak, 10.0, d_primary(), DFACE_REG)
-            d_text(mut v, "hps-peak", vs.chart_hps_peak, 10.0, d_accent_text(), DFACE_REG)
+            d_text(mut v, "dps-peak", vs.chart_dps_peak, 10.0, d_readable(color_timeline_dps()), DFACE_REG)
+            d_text(mut v, "hps-peak", vs.chart_hps_peak, 10.0, d_readable(color_timeline_hps()), DFACE_REG)
         }
         v.canvas_static("chart-canvas", ui.Size { w: main_w, h: chart_h }, |mut c| {
             let w = main_w
@@ -1228,12 +1234,12 @@ fn draw_fight_chart(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, chart_
             let plot_h = h - 9.0
             let st_dps = ui.canvas.StrokeStyle {
                 width: 1.5,
-                ink: d_primary(),
+                ink: color_timeline_dps(),
                 caps: ui.CAP_ROUND,
             }
             let st_hps = ui.canvas.StrokeStyle {
                 width: 1.5,
-                ink: d_accent_text(),
+                ink: color_timeline_hps(),
                 caps: ui.CAP_ROUND,
             }
             chart_paint_curve(vs.chart_dps, w, plot_h, 3.0, st_dps, mut c)
@@ -1429,17 +1435,24 @@ fn draw_meter_panel_header(mut v: ui.View<AppMsg>, panel: MeterPanel, key: str, 
         let avail = if sum_w > 1.0 { sum_w - 1.0 } else { 1.0 }
         let size_full: f32 = 14.0
         let size_low: f32 = 12.0
-        let tw_full = v.measure_text(panel.header_text, ui.Font.aligned(size_full, DFACE_REG, .Right))
-        let tw_low = v.measure_text(panel.header_text, ui.Font.aligned(size_low, DFACE_REG, .Right))
-        if tw_low <= avail {
-            let size = if tw_full <= avail { size_full } else { size_low }
-            let st = v.style(ui.Style {
-                font: ui.Font.aligned(size, DFACE_REG, .Right),
-                color: .Some(d_secondary()),
-                text_trim: .Cap,
-            })
-            v.text_box("panel-summary", panel.header_text, .Fixed { pt: sum_w }, .Fixed { pt: h - 2.0 }, st)
+        let tw_full = v.measure_text(panel.header_text, ui_font_aligned(size_full, DFACE_REG, .Right, panel.header_text))
+        let tw_low = v.measure_text(panel.header_text, ui_font_aligned(size_low, DFACE_REG, .Right, panel.header_text))
+        let size = if tw_full <= avail {
+            size_full
+        } else {
+            size_low
         }
+        let shown = if tw_full <= avail || tw_low <= avail {
+            panel.header_text
+        } else {
+            d_ellipsis(mut v, panel.header_text, size_low, DFACE_REG, .Right, avail)
+        }
+        let st = v.style(ui.Style {
+            font: ui_font_aligned(size, DFACE_REG, .Right, shown),
+            color: .Some(d_secondary()),
+            text_trim: .Cap,
+        })
+        v.text_box("panel-summary", shown, .Fixed { pt: sum_w }, .Fixed { pt: h - 2.0 }, st)
     }
 }
 
@@ -1652,7 +1665,7 @@ fn draw_meter_row(
                     draw_class_icon(mut v, "icon", row.class, isz, icons)
                 }
             }
-            let name_ink = if selected { d_primary() } else { d_body() }
+            let name_ink = d_readable(class_color(row.class))
             d_text_left(mut v, "name", row.name, cols.name_w, 22.0, 12.0, name_ink, DFACE_REG)
             if mitigation {
                 let detail = if row.value_text.is_empty() { row.detail_text.clone() } else { row.value_text.clone() }
@@ -1975,7 +1988,7 @@ fn draw_meters_main(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons, 
     }
 }
 
-pub fn draw_viewer(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
+pub fn draw_viewer(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons, scale_milli: u64) {
     let vp = v.vp()
     let met = shell_metrics(vp.w, vp.h)
     let page_h = if vp.h > met.pad_y * 2.0 { vp.h - met.pad_y * 2.0 } else { 0.0 }
@@ -1995,7 +2008,7 @@ pub fn draw_viewer(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
             pad: ui.Insets { left: met.pad_x, top: met.pad_y, right: met.pad_x, bottom: met.pad_y },
             gap: 0.0,
         }) { mut v =>
-            draw_viewer_header(mut v, vs)
+            draw_viewer_header(mut v, vs, scale_milli)
             v.spacer("header-tabs-gap", .Fill, .Fixed { pt: 6.0 })
             draw_viewer_tabs(mut v, vs)
             v.spacer("tabs-content-gap", .Fill, .Fixed { pt: 12.0 })
@@ -2034,6 +2047,7 @@ pub fn draw_viewer(mut v: ui.View<AppMsg>, vs: ViewerState, icons: ClassIcons) {
         draw_dropdown_overlay(mut v, vs)
         draw_lists_overlay(mut v, vs)
         draw_consume_mode_menu(mut v, vs)
+        draw_timeline_player_overlay(mut v, vs)
         draw_tooltip_overlay(mut v, vs, icons)
     }
 }

@@ -14,8 +14,9 @@ pub enum TimelineMsg {
     SetLogMode(EventLogMode)
     SetDeathWindow(DeathLogWindow)
     ToggleLogType(EventLogTypeKind)
-    TogglePlayerPicker
-    SetPlayer(Option<str>)
+    AnchorPlayerPicker(ui.Rect)
+    ClosePlayerPicker
+    PickPlayer(u64)
     CopyLog
     JumpToSecond(u64)
     ToggleAura(str)
@@ -25,6 +26,7 @@ pub enum TimelineMsg {
     ApplyAuraPreset(u64)
     ClearAuras
     AuraHover(Option<f64>)
+    DispelHover(Option<f64>)
     LogScroll(f32, f32)
 }
 
@@ -49,6 +51,7 @@ pub struct TimelineTabState {
     pub event_log_types: EventLogTypeFilter
     pub event_log_player: Option<str>
     pub event_log_player_open: bool
+    pub player_picker_anchor: Option<ui.Rect>
     pub death_log_window: DeathLogWindow
     pub tracked_auras: Set<str>
     pub aura_picker_open: bool
@@ -56,6 +59,7 @@ pub struct TimelineTabState {
     pub aura_search_focused: bool
     pub copy_feedback: str
     pub aura_hover_second: Option<f64>
+    pub dispel_hover_second: Option<f64>
     pub zoom_range: Option<(f64, f64)>
     pub zoom_drag_start: Option<f64>
     pub zoom_drag_end: Option<f64>
@@ -87,6 +91,7 @@ pub fn timeline_state_new() -> TimelineTabState {
         event_log_types: EventLogTypeFilter.default(),
         event_log_player: .None,
         event_log_player_open: false,
+        player_picker_anchor: .None,
         death_log_window: .Seconds10,
         tracked_auras: Set.new(),
         aura_picker_open: false,
@@ -94,6 +99,7 @@ pub fn timeline_state_new() -> TimelineTabState {
         aura_search_focused: false,
         copy_feedback: "",
         aura_hover_second: .None,
+        dispel_hover_second: .None,
         zoom_range: .None,
         zoom_drag_start: .None,
         zoom_drag_end: .None,
@@ -185,6 +191,9 @@ pub fn timeline_clear_transient_state(mut vs: ViewerState) {
     vs.timeline.aura_search = ""
     vs.timeline.aura_search_focused = false
     vs.timeline.event_log_player_open = false
+    vs.timeline.player_picker_anchor = .None
+    vs.timeline.aura_hover_second = .None
+    vs.timeline.dispel_hover_second = .None
     vs.timeline.zoom_drag_start = .None
     vs.timeline.zoom_drag_end = .None
 }
@@ -210,6 +219,7 @@ pub fn timeline_escape(mut vs: ViewerState) -> bool {
     }
     if vs.timeline.event_log_player_open {
         vs.timeline.event_log_player_open = false
+        vs.timeline.player_picker_anchor = .None
         return true
     }
     if vs.timeline.zoom_drag_start is .Some(_) || vs.timeline.zoom_drag_end is .Some(_) {
@@ -307,14 +317,37 @@ pub fn update_timeline_state(mut vs: ViewerState, move msg: TimelineMsg) {
             vs.timeline.rows_ready = false
             vs.timeline.log_scroll = 0.0
         }
-        .TogglePlayerPicker => {
-            vs.timeline.event_log_player_open = !vs.timeline.event_log_player_open
+        .AnchorPlayerPicker(rect) => {
+            if vs.timeline.event_log_player_open {
+                vs.timeline.event_log_player_open = false
+                vs.timeline.player_picker_anchor = .None
+            } else {
+                vs.timeline.event_log_player_open = true
+                vs.timeline.player_picker_anchor = .Some(rect)
+                vs.timeline.aura_picker_open = false
+                vs.open_dropdown = .None
+            }
         }
-        .SetPlayer(player) => {
-            vs.timeline.event_log_player = player
+        .ClosePlayerPicker => {
             vs.timeline.event_log_player_open = false
-            vs.timeline.rows_ready = false
-            vs.timeline.log_scroll = 0.0
+            vs.timeline.player_picker_anchor = .None
+        }
+        .PickPlayer(ix) => {
+            let labels = tl_player_labels(vs)
+            let picked: Option<str> = if ix == 0u64 {
+                .None
+            } else if ix < labels.len() {
+                .Some(labels[ix].clone())
+            } else {
+                .None
+            }
+            if ix < labels.len() {
+                vs.timeline.event_log_player = picked
+                vs.timeline.event_log_player_open = false
+                vs.timeline.player_picker_anchor = .None
+                vs.timeline.rows_ready = false
+                vs.timeline.log_scroll = 0.0
+            }
         }
         .CopyLog => {
             timeline_ensure_state(mut vs)
@@ -369,6 +402,7 @@ pub fn update_timeline_state(mut vs: ViewerState, move msg: TimelineMsg) {
             vs.timeline.auras_dirty = true
         }
         .AuraHover(second) => vs.timeline.aura_hover_second = second,
+        .DispelHover(second) => vs.timeline.dispel_hover_second = second,
         .LogScroll(dy, view_h) => {
             let total = vs.timeline.rows.len()
             let vh = if view_h > 0.0 { view_h } else { TIMELINE_LOG_VIEW_H }
@@ -424,8 +458,38 @@ fn tl_legend_toggle<Msg>(
     active: bool,
     move msg: Msg,
 ) {
-    let ink = if active { color } else { d_quiet() }
-    tl_button(mut v, key, label, 9.5, ink, 0.0, 0.0, 0.0, ui.Color.clear(), .None, move msg)
+    let shown = d_upper(label)
+    let ink = if active { d_readable_to(color, 5.5) } else { d_quiet() }
+    v.col("legend-${key}", ui.Box {
+        w: .Hug,
+        h: .Hug,
+        gap: 2.0,
+        align: .Start,
+    }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui_font_sized(9.5, DFACE_REG, shown),
+            color: .Some(ink),
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(ui.Color.clear()),
+            pressed_bg: .Some(ui.Color.clear()),
+            hover_color: .Some(d_primary()),
+            pressed_color: .Some(ink),
+            border_w: 0.0,
+            radius: 2.0,
+            pad: ui.Insets.zero(),
+            corners: .Sharp,
+        })
+        v.button_styled("label", shown, st, move msg)
+        let ul_st = v.style(ui.Style {
+            bg: .Some(if active { ink } else { ui.Color.clear() }),
+            corners: .Sharp,
+        })
+        v.rect("legend-mark", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 1.5 },
+            style: ul_st,
+        })
+    }
 }
 
 fn tl_info_strip<Msg>(mut v: ui.View<Msg>, key: str, content: str, size: f32, border: ui.Color) {
@@ -484,7 +548,7 @@ fn tl_log_row<Msg>(mut v: ui.View<Msg>, idx: u64, row: LogRow, clicked: Option<u
                 .Some(_) => true,
                 .None => false,
             }
-            let ink = if is_death { d_red() } else { d_body() }
+            let ink = if is_death { d_red() } else { d_readable(row.color) }
             v.row("row-${idx}", ui.Box {
                 w: .Fill,
                 h: .Fixed { pt: TIMELINE_LOG_ROW_H },
@@ -505,7 +569,7 @@ fn tl_log_row<Msg>(mut v: ui.View<Msg>, idx: u64, row: LogRow, clicked: Option<u
                 d_text_left(mut v, "time", row.time, 58.0, 22.0, 10.0, d_quiet(), DFACE_REG)
                 let label_ink = if highlighted { d_primary() } else { ink }
                 let label_size: f32 = if highlighted { 11.0 } else { 10.5 }
-                d_text_fill_left(mut v, "label", row.label, 16.0, label_size, label_ink, DFACE_REG)
+                d_text_fill_left(mut v, "label", row.label, 22.0, label_size, label_ink, DFACE_REG)
             }
         }
     }
@@ -534,11 +598,50 @@ fn tl_flat_filter_button<Msg>(
     v.button_styled(key, shown, st, move msg)
 }
 
+fn tl_player_labels(vs: ViewerState) -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("All Players")
+    let keys = vs.log_data.combatants.keys_view()
+    let player_keys: Vec<str> = []
+    let ki: u64 = 0
+    while ki < keys.len() {
+        player_keys.push(keys[ki].clone())
+        ki += 1u64
+    }
+    player_keys.sort_by({ a, b => std.text.cmp(a, b) })
+    let pk: u64 = 0
+    while pk < player_keys.len() {
+        names.push(player_keys[pk].clone())
+        pk += 1u64
+    }
+    names
+}
+
+fn tl_player_selected(vs: ViewerState) -> Option<u64> {
+    match vs.timeline.event_log_player {
+        .None => .Some(0u64),
+        .Some(cur) => {
+            let labels = tl_player_labels(vs)
+            let i: u64 = 1u64
+            let out: Option<u64> = .None
+            while i < labels.len() {
+                if labels[i] == cur {
+                    out = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+            out
+        }
+    }
+}
+
 fn tl_draw_filter_bar(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32) {
+    let bar_gap: f32 = if main_w < 620.0 { 6.0 } else { 12.0 }
     v.row("timeline-filter-bar", ui.Box {
         w: .Fill,
         h: .Fixed { pt: 32.0 },
-        gap: 12.0,
+        gap: bar_gap,
         align: .Center,
     }) { mut v =>
         let modes = [EventLogMode.AllEvents, EventLogMode.KeyEvents, EventLogMode.DeathLog]
@@ -577,111 +680,23 @@ fn tl_draw_filter_bar(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32) {
             ti += 1u64
         }
         v.spacer("filter-spacer", .Fill, .Hug)
-        if main_w > 620.0 {
-            let player_label = match vs.timeline.event_log_player {
-                .Some(name) => name.clone(),
-                .None => "All Players",
-            }
-            tl_flat_filter_button(mut v, "log-player-picker", "${player_label} v", d_accent_text(), vs.timeline.event_log_player_open, AppMsg.Viewer(.Timeline(.TogglePlayerPicker)))
+        let player_label = match vs.timeline.event_log_player {
+            .Some(name) => name.clone(),
+            .None => "All Players",
         }
+        let player_w = d_trigger_width(player_label, if main_w > 620.0 { 220.0 } else { 128.0 })
+        anchored_select_trigger(
+            mut v,
+            "log-player-picker",
+            player_label,
+            player_w,
+            vs.timeline.event_log_player_open,
+            |rect| AppMsg.Viewer(.Timeline(.AnchorPlayerPicker(rect))),
+        )
         tl_flat_filter_button(mut v, "log-copy", "Copy", d_accent_text(), false, AppMsg.Viewer(.Timeline(.CopyLog)))
         if !vs.timeline.copy_feedback.is_empty() {
             let feedback_ink = if vs.timeline.copy_feedback == "Copy failed" { d_red() } else { d_secondary() }
             d_text(mut v, "copy-feedback", vs.timeline.copy_feedback.clone(), 10.0, feedback_ink, DFACE_REG)
-        }
-    }
-}
-
-fn tl_picker_menu_items(mut v: ui.View<AppMsg>, vs: ViewerState) {
-    let names: Vec<str> = []
-    names.push("All Players")
-    let keys = vs.log_data.combatants.keys_view()
-    let player_keys: Vec<str> = []
-    let ki: u64 = 0
-    while ki < keys.len() {
-        player_keys.push(keys[ki].clone())
-        ki += 1u64
-    }
-    player_keys.sort_by({ a, b => std.text.cmp(a, b) })
-    let pk: u64 = 0
-    while pk < player_keys.len() {
-        names.push(player_keys[pk].clone())
-        pk += 1u64
-    }
-    let menu_st = v.style(ui.Style {
-        bg: .Some(d_surface()),
-        border_w: 1.0,
-        border: .Some(d_border()),
-        radius: 2.0,
-        pad: ui.Insets.all(6.0),
-        clip_children: true,
-    })
-    v.col("log-player-menu", ui.Box {
-        w: .Fixed { pt: 280.0 },
-        h: .Fixed { pt: 220.0 },
-        gap: 0.0,
-        style: menu_st,
-    }) { mut v =>
-        v.scroll("log-player-scroll", ui.Box {
-            w: .Fill,
-            h: .Fill,
-        }) { mut v =>
-            v.col("log-player-items", ui.Box {
-                w: .Fill,
-                h: .Hug,
-                gap: 0.0,
-            }) { mut v =>
-                let ni: u64 = 0
-                while ni < names.len() {
-                    let name = names[ni]
-                    let is_all = name == "All Players"
-                    let selected = if is_all {
-                        vs.timeline.event_log_player is .None
-                    } else {
-                        match vs.timeline.event_log_player {
-                            .Some(cur) => cur == name,
-                            .None => false,
-                        }
-                    }
-                    v.row("log-player-${ni}", ui.Box {
-                        w: .Fill,
-                        h: .Fixed { pt: 30.0 },
-                        gap: 4.0,
-                        align: .Center,
-                    }) { mut v =>
-                        if selected {
-                            let mark_st = v.style(ui.Style { bg: .Some(d_accent()), corners: .Sharp })
-                            v.rect("mark", ui.Box {
-                                w: .Fixed { pt: 2.0 },
-                                h: .Fixed { pt: 18.0 },
-                                style: mark_st,
-                            })
-                        } else {
-                            v.spacer("mark-empty", .Fixed { pt: 2.0 }, .Fixed { pt: 18.0 })
-                        }
-                        let msg = if is_all {
-                            AppMsg.Viewer(.Timeline(.SetPlayer(.None)))
-                        } else {
-                            AppMsg.Viewer(.Timeline(.SetPlayer(.Some(name.clone()))))
-                        }
-                        let item_ink = if selected { d_primary() } else { d_body() }
-                        let st = v.style(ui.Style {
-                            font: ui_font_aligned(10.5, DFACE_REG, .Left, name),
-                            color: .Some(item_ink),
-                            hover_color: .Some(d_primary()),
-                            pressed_color: .Some(d_primary()),
-                            bg: .Some(ui.Color.clear()),
-                            hover_bg: .Some(ui.Color.clear()),
-                            pressed_bg: .Some(ui.Color.clear()),
-                            corners: .Sharp,
-                            pad: ui.Insets.zero(),
-                            text_trim: .Cap,
-                        })
-                        v.button_box("item", name, .Fill, .Fixed { pt: 30.0 }, st, msg)
-                    }
-                    ni += 1u64
-                }
-            }
         }
     }
 }
@@ -1102,9 +1117,9 @@ pub fn draw_timeline_tab(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, m
                                 chart_w,
                                 lanes,
                                 td.duration,
-                                vs.timeline.aura_hover_second,
+                                vs.timeline.dispel_hover_second,
                                 vs.timeline.zoom_range,
-                                |o| AppMsg.Viewer(.Timeline(.AuraHover(o))),
+                                |o| AppMsg.Viewer(.Timeline(.DispelHover(o))),
                             )
                         }
                         if vis.show_alive {
@@ -1129,6 +1144,17 @@ pub fn draw_timeline_tab(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, m
                             )
                         }
                     }
+                }
+            }
+            if vis.show_dispels {
+                match vs.timeline.dispel_hover_second {
+                    .Some(sec) => {
+                        let text = dispel_hover_text(td, sec)
+                        if !text.is_empty() {
+                            tl_info_strip(mut v, "timeline-dispel-hover", text, 10.0, d_rule())
+                        }
+                    }
+                    .None => {}
                 }
             }
             v.spacer("tl-gap5", .Fill, .Fixed { pt: 6.0 })
@@ -1198,26 +1224,6 @@ pub fn draw_timeline_tab(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, m
                 })
             }
         }
-        if vs.timeline.event_log_player_open {
-            let pos_st = v.style(ui.Style {
-                overlay: true,
-                blocks_input: false,
-                pad: ui.Insets { left: if main_w > 296.0 { main_w - 296.0 } else { 12.0 }, top: 70.0, right: 0.0, bottom: 0.0 },
-            })
-            v.stack("timeline-player-overlay", ui.Box {
-                w: .Fill,
-                h: .Fill,
-                style: v.style(ui.Style { overlay: true, blocks_input: false }),
-            }) { mut v =>
-                v.col("timeline-player-pos", ui.Box {
-                    w: .Fill,
-                    h: .Fill,
-                    style: pos_st,
-                }) { mut v =>
-                    tl_picker_menu_items(mut v, vs)
-                }
-            }
-        }
         if vs.timeline.aura_picker_open {
             let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
             v.stack("timeline-picker-overlay", ui.Box {
@@ -1249,4 +1255,24 @@ pub fn draw_timeline_tab(mut v: ui.View<AppMsg>, vs: ViewerState, main_w: f32, m
             }
         }
     }
+}
+
+pub fn draw_timeline_player_overlay(mut v: ui.View<AppMsg>, vs: ViewerState) {
+    if !vs.timeline.event_log_player_open {
+        return
+    }
+    let labels = tl_player_labels(vs)
+    let sel = tl_player_selected(vs)
+    anchored_select_menu(
+        mut v,
+        "timeline-player-menu",
+        vs.timeline.player_picker_anchor,
+        280.0,
+        360.0,
+        labels,
+        sel,
+        |i| AppMsg.Viewer(.Timeline(.PickPlayer(i))),
+        AppMsg.Viewer(.Timeline(.ClosePlayerPicker)),
+        AppMsg.Viewer(.Timeline(.ClosePlayerPicker)),
+    )
 }

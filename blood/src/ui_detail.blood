@@ -23,18 +23,18 @@ priv fn detail_ink_color(ink: DetailInk) -> ui.Color {
         .White => d_primary(),
         .Secondary => d_secondary(),
         .Muted => d_quiet(),
-        .Class(_) => d_body(),
-        .ClassPet(_) => d_secondary(),
-        .Source => d_body(),
-        .Crimson => d_body(),
-        .Crit => d_primary(),
-        .Crush => d_body(),
+        .Class(c) => d_readable(class_color(c)),
+        .ClassPet(c) => d_readable(class_color(c)),
+        .Source => d_readable(ui.Color.srgb(200u8, 160u8, 100u8, 1.0)),
+        .Crimson => d_readable(ui.Color.srgb(200u8, 100u8, 100u8, 1.0)),
+        .Crit => d_readable(ui.Color.srgb(230u8, 180u8, 70u8, 1.0)),
+        .Crush => d_readable(ui.Color.srgb(220u8, 90u8, 90u8, 1.0)),
         .Death => d_red(),
-        .Dispel => d_body(),
-        .Interrupt => d_body(),
+        .Dispel => d_readable(ui.Color.srgb(64u8, 224u8, 208u8, 1.0)),
+        .Interrupt => d_readable(ui.Color.srgb(255u8, 153u8, 51u8, 1.0)),
         .BarValue => d_primary(),
         .BuffMuted => d_quiet(),
-        .Category(_) => d_body(),
+        .Category(c) => d_readable(detail_category_color(c)),
     }
 }
 
@@ -44,12 +44,12 @@ priv fn detail_bar_color(ink: DetailInk) -> ui.Color {
         .ClassPet(c) => class_color(c),
         .Category(c) => detail_category_color(c),
         .Death => d_red(),
-        .Dispel => ui.Color.srgb(79u8, 190u8, 178u8, 1.0),
-        .Interrupt => ui.Color.srgb(190u8, 140u8, 70u8, 1.0),
-        .Source => ui.Color.srgb(180u8, 150u8, 100u8, 1.0),
-        .Crimson => ui.Color.srgb(180u8, 110u8, 110u8, 1.0),
-        .Crush => ui.Color.srgb(170u8, 120u8, 130u8, 1.0),
-        .Crit => d_accent(),
+        .Dispel => ui.Color.srgb(64u8, 224u8, 208u8, 1.0),
+        .Interrupt => ui.Color.srgb(255u8, 153u8, 51u8, 1.0),
+        .Source => ui.Color.srgb(200u8, 160u8, 100u8, 1.0),
+        .Crimson => ui.Color.srgb(200u8, 100u8, 100u8, 1.0),
+        .Crush => ui.Color.srgb(220u8, 90u8, 90u8, 1.0),
+        .Crit => ui.Color.srgb(230u8, 180u8, 70u8, 1.0),
         _ => d_accent(),
     }
 }
@@ -453,7 +453,7 @@ priv fn draw_player_info(mut v: ui.View<AppMsg>, info: PlayerInfo, icons: ClassI
         align: .Center,
     }) { mut v =>
         draw_detail_class_icon(mut v, "detail-class-icon", info.class, 22.0, icons)
-        d_text(mut v, "detail-player-name", info.name, 13.0, d_primary(), DFACE_REG)
+        d_text(mut v, "detail-player-name", info.name, 13.0, d_readable(class_color(info.class)), DFACE_REG)
         match info.spec {
             .Some(s) => d_text(mut v, "detail-spec", s, 11.0, d_secondary(), DFACE_REG),
             .None => {}
@@ -498,8 +498,15 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
     let label_color = detail_ink_color(bar.label_ink)
     let value_color = detail_ink_color(bar.value_ink)
     let pct_color = detail_ink_color(bar.pct_ink)
+    let pet_bar = match bar.bar_ink {
+        .ClassPet(_) => true,
+        _ => false,
+    }
+    let target_ratio: f32 = if pet_bar { 1.65 } else { 2.3 }
+    let fill_color = bar_segment_color(bar_color, d_bar_fill_alpha(bar_color, target_ratio))
+    let fill_bg = color_composite(d_track(), fill_color, fill_color.a)
     let fill_st = v.style(ui.Style {
-        bg: .Some(bar_color),
+        bg: .Some(fill_color),
         corners: .Sharp,
     })
     let pct_st = v.style(ui.Style {
@@ -546,9 +553,9 @@ priv fn draw_detail_bar_row(mut v: ui.View<AppMsg>, key: str, bar: DetailBar, he
                 align: .Center,
                 pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
             }) { mut v =>
-                bar_text(mut v, "bar-label", bar.label, bar.label_size, label_color, DFACE_REG, .Left, .Hug, .Hug)
+                bar_text(mut v, "bar-label", bar.label, bar.label_size, label_color, d_track(), fill_bg, DFACE_REG, .Left, .Hug, .Hug)
                 v.spacer("bar-spacer", .Fill, .Hug)
-                bar_text(mut v, "bar-value", bar.value, bar.value_size, value_color, DFACE_REG, .Left, .Hug, .Hug)
+                bar_text(mut v, "bar-value", bar.value, bar.value_size, value_color, d_track(), fill_bg, DFACE_REG, .Left, .Hug, .Hug)
             }
         }
         v.text_box("bar-pct", bar.pct_label, .Fixed { pt: 54.0 }, .Hug, pct_st)
@@ -851,13 +858,13 @@ priv fn draw_category_header_row(mut v: ui.View<AppMsg>, key: str, category: Con
             h: .Fixed { pt: 6.0 },
             style: dot_st,
         })
-        d_text(mut v, "cat-label", label, 12.0, d_body(), DFACE_REG)
-        d_text(mut v, "cat-count", count, 10.5, d_secondary(), DFACE_REG)
+        d_text(mut v, "cat-label", label, 12.0, d_readable(cat_color), DFACE_REG)
+        d_text(mut v, "cat-count", count, 10.5, d_quiet(), DFACE_REG)
     }
 }
 
 priv fn draw_consumable_item_row(mut v: ui.View<AppMsg>, key: str, category: ConsumableCategory, name: str, count: str, height: f32, inner_w: f32, pad_left: f32, clip_st: ui.StyleId) {
-    let _ = category
+    let item_ink = d_readable(detail_category_color(category))
     let usable = if inner_w > 4.0 { inner_w - 4.0 } else { 1.0 }
     let lw = usable * 0.75
     let cw = usable * 0.25
@@ -871,7 +878,7 @@ priv fn draw_consumable_item_row(mut v: ui.View<AppMsg>, key: str, category: Con
     }) { mut v =>
         let n_st = v.style(ui.Style {
             font: ui_font_sized(11.5, DFACE_REG, name),
-            color: .Some(d_body()),
+            color: .Some(item_ink),
             text_trim: .Cap,
         })
         v.text_box("item-name", name, .Fixed { pt: lw }, .Hug, n_st)
@@ -1067,188 +1074,5 @@ pub fn draw_detail_panel(mut v: ui.View<AppMsg>, state: DetailState, icons: Clas
             .Wheel { dy, .. } => .Send(AppMsg.Viewer(.DetailScroll { dy: dy, view_h: e.rect.h })),
             _ => .Pass,
         })
-    }
-}
-
-priv fn select_clamp_pt(v: f32, lo: f32, hi: f32) -> f32 {
-    if hi < lo {
-        return lo
-    }
-    if !std.f32.is_finite(v) {
-        return lo
-    }
-    if v < lo {
-        lo
-    } else if v > hi {
-        hi
-    } else {
-        v
-    }
-}
-
-priv fn select_pt_from_f32(value: f32) -> i64 {
-    let v = if std.f32.is_finite(value) { value } else { 0.0 }
-    (v * 64.0).to_i64()
-}
-
-priv fn select_f32_from_pt(value: i64) -> f32 {
-    (value.to_f64() / 64.0).to_f32()
-}
-
-priv fn select_anchor_rect_pt(r: ui.Rect) -> ui.PtRect {
-    ui.PtRect.new(select_pt_from_f32(r.x), select_pt_from_f32(r.y), select_pt_from_f32(r.w), select_pt_from_f32(r.h))
-}
-
-pub fn viewer_select_menu<Msg: std.Clone>(
-    mut v: ui.View<Msg>,
-    key: str,
-    anchor: Option<ui.Rect>,
-    fallback_width: f32,
-    max_height: f32,
-    labels: [str],
-    selected: Option<u64>,
-    pick: |u64| -> Msg,
-    move close: Msg,
-) {
-    let raw_anchor = match anchor {
-        .Some(r) => r,
-        .None => return,
-    }
-    let vp_w = v.vp().w
-    let vp_h = v.vp().h
-    let margin: f32 = 8.0
-    let offset: f32 = 4.0
-    let row_h: f32 = 40.0
-    let row_gap: f32 = 2.0
-    let pad: f32 = 6.0
-    let max_win_w = if vp_w > margin * 2.0 { vp_w - margin * 2.0 } else { 1.0 }
-    let max_win_h = if vp_h > margin * 2.0 { vp_h - margin * 2.0 } else { 1.0 }
-    let anchor_rect = clamp_rect_viewport(raw_anchor, vp_w, vp_h)
-    let desired_w = if anchor_rect.w > 1.0 {
-        anchor_rect.w
-    } else if fallback_width > 1.0 {
-        fallback_width
-    } else {
-        200.0
-    }
-    let menu_w = select_clamp_pt(std.f32.min(desired_w, max_win_w), 1.0, max_win_w)
-    let count = labels.len()
-    let content_h = if count > 0u64 {
-        row_h * count.to_f32() + row_gap * (count - 1u64).to_f32()
-    } else {
-        0.0
-    }
-    let total_h = content_h + pad * 2.0
-    let height_cap = if max_height > 1.0 {
-        std.f32.min(total_h, max_height)
-    } else {
-        total_h
-    }
-    let want_h = select_clamp_pt(std.f32.min(height_cap, max_win_h), 1.0, max_win_h)
-    let vp_rect = ui.PtRect.new(0i64, 0i64, select_pt_from_f32(vp_w), select_pt_from_f32(vp_h))
-    let spec = ui.AnchorSpec {
-        anchor: select_anchor_rect_pt(anchor_rect),
-        offset_main: select_pt_from_f32(offset),
-        offset_cross: 0i64,
-        margin: select_pt_from_f32(margin),
-        placement: .BottomStart,
-        flip: true,
-        shift: true,
-    }
-    let first = ui.resolve_anchor(spec, select_pt_from_f32(menu_w), select_pt_from_f32(want_h), vp_rect)
-    let avail_h = if first.available_h > 0i64 {
-        select_f32_from_pt(first.available_h)
-    } else {
-        want_h
-    }
-    let menu_h = select_clamp_pt(std.f32.min(want_h, avail_h), 1.0, max_win_h)
-    let resolved = ui.resolve_anchor(spec, select_pt_from_f32(menu_w), select_pt_from_f32(menu_h), vp_rect)
-    let max_x = if vp_w - margin - menu_w > margin { vp_w - margin - menu_w } else { margin }
-    let max_y = if vp_h - margin - menu_h > margin { vp_h - margin - menu_h } else { margin }
-    let x = select_clamp_pt(select_f32_from_pt(resolved.x), margin, max_x)
-    let y = select_clamp_pt(select_f32_from_pt(resolved.y), margin, max_y)
-    let list_h = if menu_h > pad * 2.0 { menu_h - pad * 2.0 } else { 1.0 }
-    let overlay_bg = v.style(ui.Style {
-        overlay: true
-        blocks_input: true
-        bg: .Some(ui.Color.clear())
-    })
-    let backdrop_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        overlay: true
-        blocks_input: true
-    })
-    let menu_st = v.style(ui.Style {
-        overlay: true
-        blocks_input: true
-        bg: .Some(color_surface())
-        border_w: 1.0
-        border: .Some(color_surface_border())
-        radius: 6.0
-        pad: ui.Insets.all(pad)
-        shadow_blur: 10.0
-        shadow_dy: 4.0
-        shadow_alpha: 0.22
-        clip_children: true
-    })
-    let pos_st = v.style(ui.Style {
-        overlay: true
-        blocks_input: false
-        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
-    })
-    v.stack(key, ui.Box {
-        style: overlay_bg,
-        w: .Fill,
-        h: .Fill,
-    }) { mut v =>
-        let close_key = close.clone()
-        v.rect("backdrop", ui.Box {
-            style: backdrop_st,
-            w: .Fill,
-            h: .Fill,
-        })
-        v.on_input(|move e| match e.kind {
-            .Down { .. } => .Send(move close),
-            _ => .Pass,
-        })
-        v.col("pos", ui.Box {
-            style: pos_st,
-            w: .Fill,
-            h: .Fill,
-        }) { mut v =>
-            v.col("menu", ui.Box {
-                style: menu_st,
-                w: .Fixed { pt: menu_w },
-                h: .Fixed { pt: menu_h },
-                gap: 0.0,
-            }) { mut v =>
-                v.key(ui.KeyIn.Escape, ui.Mods {}, move close_key)
-                v.scroll("list", ui.Box {
-                    w: .Fill,
-                    h: .Fixed { pt: list_h },
-                }) { mut v =>
-                    v.col("list-content", ui.Box {
-                        w: .Fill,
-                        h: .Fixed { pt: content_h },
-                        gap: row_gap,
-                    }) { mut v =>
-                        for i in 0..count {
-                            let is_sel = selected is .Some(ix) && ix == i
-                            let label = labels[i]
-                            let item_st = v.style(ui.Style {
-                                font: ui.Font.aligned(ui_type_pt(11.5), if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left),
-                                color: .Some(color_white(1.0)),
-                                bg: .Some(if is_sel { color_surface_border().with_alpha(1.0) } else { ui.Color.clear() }),
-                                hover_bg: .Some(color_white(0.06)),
-                                pressed_bg: .Some(color_white(0.03)),
-                                radius: 4.0,
-                                pad: ui.Insets.xy(10.0, 6.0),
-                            })
-                            v.button_box("item-${i}", label, .Fill, .Fixed { pt: row_h }, item_st, pick(i))
-                        }
-                    }
-                }
-            }
-        }
     }
 }

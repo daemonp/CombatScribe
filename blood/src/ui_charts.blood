@@ -493,6 +493,24 @@ pub fn aura_hover_text(td: TimelineData, layout: Vec<AuraLaneGroup>, second: f64
     std.text.join(parts, "  |  ")
 }
 
+pub fn dispel_hover_text(td: TimelineData, second: f64) -> str {
+    let bucket = std.f64.floor(second).to_u64()
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < td.dispel_marks.len() {
+        let m = td.dispel_marks[i]
+        if std.f64.floor(m.offset).to_u64() == bucket {
+            parts.push("${m.caster} dispels ${m.spell} on ${m.target}")
+        }
+        i += 1u64
+    }
+    if parts.is_empty() {
+        return ""
+    }
+    let body = std.text.join(parts, "; ")
+    "${format_encounter_time(second)}  |  ${body}"
+}
+
 pub fn chart_column_count(plot_w: f32, series_count: u64) -> u64 {
     let px = std.f32.round(plot_w).to_u64()
     let base = if px < 1u64 { 1u64 } else { px }
@@ -1078,7 +1096,11 @@ pub fn draw_waterfall_chart<Msg>(
                         .Some(c) => c,
                         .None => g.color,
                     }
-                    draw_text_at(mut v, "pl-${gi}-${li}", 4.0, lane_y + 3.0, lane.label, 9.0, d_secondary())
+                    let lane_label_ink = match lane.color {
+                        .Some(c) => d_readable(c),
+                        .None => d_secondary(),
+                    }
+                    draw_text_at(mut v, "pl-${gi}-${li}", 4.0, lane_y + 3.0, lane.label, 9.0, lane_label_ink)
                     match lane.count {
                         .Some(c) => {
                             let count_text = ""

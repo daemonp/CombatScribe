@@ -31,7 +31,7 @@ pub fn d_secondary() -> ui.Color {
 }
 
 pub fn d_quiet() -> ui.Color {
-    color_srgb(160u8, 168u8, 180u8, 1.0)
+    color_srgb(138u8, 146u8, 157u8, 1.0)
 }
 
 pub fn d_accent() -> ui.Color {
@@ -536,20 +536,129 @@ pub fn ui_prepare_fonts() -> (str, str, str) needs { std.sys.Env, std.sys.Fs } {
     (reg, bold, cond)
 }
 
-pub fn d_readable(ink: ui.Color) -> ui.Color {
-    let l = 0.2126 * ink.r + 0.7152 * ink.g + 0.0722 * ink.b
-    let bg = color_bg()
-    let lbg = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
-    let req = 4.5 * (lbg + 0.05) - 0.05
-    if l >= req || l >= 1.0 {
+pub fn color_luminance(c: ui.Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+pub fn color_contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let la = color_luminance(a)
+    let lb = color_luminance(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn d_bar_fill_alpha(bar_color: ui.Color, target_ratio: f32) -> f32 {
+    let ls = 0.61 * color_luminance(bar_color)
+    let lt = color_luminance(d_track())
+    if ls <= lt + 0.0001 {
+        return 1.0
+    }
+    let lc = target_ratio * (lt + 0.05) - 0.05
+    if lc <= lt {
+        return 0.0
+    }
+    d_clamp_f32((lc - lt) / (ls - lt), 0.0, 1.0)
+}
+
+pub fn color_composite(bg: ui.Color, fg: ui.Color, alpha: f32) -> ui.Color {
+    let a = d_clamp_f32(alpha, 0.0, 1.0)
+    ui.Color {
+        r: fg.r * a + bg.r * (1.0 - a),
+        g: fg.g * a + bg.g * (1.0 - a),
+        b: fg.b * a + bg.b * (1.0 - a),
+        a: 1.0,
+    }
+}
+
+pub fn d_readable_ratio(ink: ui.Color, bg: ui.Color, ratio: f32) -> ui.Color {
+    let lbg = color_luminance(bg)
+    let l = color_luminance(ink)
+    if l >= lbg {
+        if (l + 0.05) / (lbg + 0.05) >= ratio {
+            return ink
+        }
+    } else if (lbg + 0.05) / (l + 0.05) >= ratio {
         return ink
     }
-    let t = (req - l) / (1.0 - l)
-    ui.Color {
-        r: ink.r + (1.0 - ink.r) * t,
-        g: ink.g + (1.0 - ink.g) * t,
-        b: ink.b + (1.0 - ink.b) * t,
-        a: ink.a,
+    if l >= lbg {
+        let req = ratio * (lbg + 0.05) - 0.05
+        if req >= 1.0 {
+            return ui.Color { r: 1.0, g: 1.0, b: 1.0, a: ink.a }
+        }
+        let t = (req - l) / (1.0 - l)
+        return ui.Color {
+            r: ink.r + (1.0 - ink.r) * t,
+            g: ink.g + (1.0 - ink.g) * t,
+            b: ink.b + (1.0 - ink.b) * t,
+            a: ink.a,
+        }
+    }
+    let target = (lbg + 0.05) / ratio - 0.05
+    if target <= 0.0 {
+        return ui.Color { r: 0.0, g: 0.0, b: 0.0, a: ink.a }
+    }
+    let k = target / l
+    ui.Color { r: ink.r * k, g: ink.g * k, b: ink.b * k, a: ink.a }
+}
+
+pub fn d_readable(ink: ui.Color) -> ui.Color {
+    d_readable_ratio(ink, color_bg(), 4.5)
+}
+
+pub fn d_readable_to(ink: ui.Color, ratio: f32) -> ui.Color {
+    d_readable_ratio(ink, color_bg(), ratio)
+}
+
+pub fn d_readable_over(ink: ui.Color, bg_a: ui.Color, bg_b: ui.Color) -> ui.Color {
+    let la = color_luminance(bg_a)
+    let lb = color_luminance(bg_b)
+    let worst = if la >= lb { bg_a } else { bg_b }
+    d_readable_ratio(ink, worst, 4.5)
+}
+
+pub fn d_ellipsis<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, align: ui.TextAlign, max_w: f32) -> str {
+    if max_w <= 0.0 {
+        return ""
+    }
+    let font = ui_font_aligned(size, face, align, text)
+    if v.measure_text(text, font) <= max_w {
+        return text.clone()
+    }
+    let bytes: [u8] = text
+    let mut_best = ""
+    let i = 0u64
+    while i < bytes.len() {
+        let b0 = bytes[i]
+        let need: u64 = if (b0 & 0x80u8) == 0u8 {
+            1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            1u64
+        }
+        if i + need > bytes.len() {
+            break
+        }
+        i += need
+        let b = std.text.Builder.with_capacity(i + 3u64)
+        b.push_str_range(text, 0u64, i)
+        b.push_str("...")
+        let cand = b.finish()
+        if v.measure_text(cand, font) <= max_w {
+            mut_best = cand
+        } else {
+            break
+        }
+    }
+    if mut_best.is_empty() {
+        "..."
+    } else {
+        mut_best
     }
 }
 

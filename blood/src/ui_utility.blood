@@ -798,6 +798,7 @@ priv fn draw_utility_row(
     row: ListsMeterRow,
     panel_w: f32,
     icons: ClassIcons,
+    index: u64,
 ) {
     let (value, detail) = utility_split_value(row.value_text)
     let row_h = utility_row_height(detail)
@@ -811,7 +812,7 @@ priv fn draw_utility_row(
     let name_w = if panel_w > fixed + 24.0 { panel_w - fixed } else { 24.0 }
     let clickable = !(row.detail is .None)
     let hop = utility_row_click(row.name, row.detail)
-    v.col("meter-row-wrap", ui.Box {
+    v.col("meter-row-wrap-${index}", ui.Box {
         w: .Fill,
         h: .Fixed { pt: row_h },
         gap: 0.0,
@@ -825,7 +826,7 @@ priv fn draw_utility_row(
             v.spacer("mark", .Fixed { pt: 2.0 }, .Fixed { pt: 22.0 })
             d_text_right(mut v, "rank", "${row.rank}.", rank_w, 26.0, 10.0, d_quiet(), DFACE_REG)
             draw_class_icon(mut v, "icon", row.class, 18.0, icons)
-            d_text_left(mut v, "name", row.name, name_w, 26.0, 11.5, d_body(), DFACE_REG)
+            d_text_left(mut v, "name", row.name, name_w, 26.0, 11.5, d_readable(row.name_color), DFACE_REG)
             draw_utility_bar(mut v, row, bar_w)
             d_text_right(mut v, "value", value, value_w, 26.0, 11.5, d_primary(), DFACE_REG)
         }
@@ -886,17 +887,26 @@ priv fn draw_utility_panel(
                 |rect| AppMsg.Viewer(.Lists(.AnchorDropdown(picker_kind, rect))),
             )
             let avail = if sum_w > 1.0 { sum_w - 1.0 } else { 1.0 }
-            let tw_full = v.measure_text(panel.header_text, ui.Font.aligned(14.0, DFACE_REG, .Right))
-            let tw_low = v.measure_text(panel.header_text, ui.Font.aligned(12.0, DFACE_REG, .Right))
-            if tw_low <= avail {
-                let size = if tw_full <= avail { 14.0 } else { 12.0 }
-                let sum_st = v.style(ui.Style {
-                    font: ui.Font.aligned(size, DFACE_REG, .Right),
-                    color: .Some(d_secondary()),
-                    text_trim: .Cap,
-                })
-                v.text_box("panel-summary", panel.header_text, .Fixed { pt: sum_w }, .Fixed { pt: 26.0 }, sum_st)
+            let size_full: f32 = 14.0
+            let size_low: f32 = 12.0
+            let tw_full = v.measure_text(panel.header_text, ui_font_aligned(size_full, DFACE_REG, .Right, panel.header_text))
+            let tw_low = v.measure_text(panel.header_text, ui_font_aligned(size_low, DFACE_REG, .Right, panel.header_text))
+            let size = if tw_full <= avail {
+                size_full
+            } else {
+                size_low
             }
+            let shown = if tw_full <= avail || tw_low <= avail {
+                panel.header_text
+            } else {
+                d_ellipsis(mut v, panel.header_text, size_low, DFACE_REG, .Right, avail)
+            }
+            let sum_st = v.style(ui.Style {
+                font: ui_font_aligned(size, DFACE_REG, .Right, shown),
+                color: .Some(d_secondary()),
+                text_trim: .Cap,
+            })
+            v.text_box("panel-summary", shown, .Fixed { pt: sum_w }, .Fixed { pt: 30.0 }, sum_st)
         }
         v.row("utility-col-head", ui.Box {
             w: .Fill,
@@ -935,7 +945,7 @@ priv fn draw_utility_panel(
                     }) { mut v =>
                         let i: u64 = 0
                         while i < panel.rows.len() {
-                            draw_utility_row(mut v, panel.rows[i], panel_w, icons)
+                            draw_utility_row(mut v, panel.rows[i], panel_w, icons, i)
                             i += 1u64
                         }
                     }

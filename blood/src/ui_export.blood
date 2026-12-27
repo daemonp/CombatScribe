@@ -395,9 +395,9 @@ priv fn export_primary_style(mut v: ui.View<AppMsg>, opacity: f32) -> ui.StyleId
     v.style(ui.Style {
         font: ui.Font.aligned(ui_type_pt(11.5), DFACE_REG, .Center),
         color: .Some(d_primary()),
-        bg: .Some(d_accent()),
-        hover_bg: .Some(ui.Color.srgb(126u8, 160u8, 255u8, 1.0)),
-        pressed_bg: .Some(ui.Color.srgb(71u8, 107u8, 230u8, 1.0)),
+        bg: .Some(ui.Color.srgb(42u8, 84u8, 198u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(55u8, 104u8, 220u8, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(30u8, 66u8, 170u8, 1.0)),
         border_w: 0.0,
         radius: 2.0,
         pad: ui.Insets.xy(20.0, 10.0),

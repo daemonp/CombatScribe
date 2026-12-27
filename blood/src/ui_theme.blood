@@ -17,7 +17,7 @@ pub fn color_surface_border() -> ui.Color {
 }
 
 pub fn color_text_muted() -> ui.Color {
-    ui.Color.srgb(160u8, 168u8, 180u8, 1.0)
+    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
 }
 
 pub fn color_text_secondary() -> ui.Color {
@@ -128,53 +128,53 @@ pub fn encounter_separator() -> str {
 }
 
 pub fn color_timeline_dps() -> ui.Color {
-    ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    ui.Color.srgb(242u8, 191u8, 51u8, 1.0)
 }
 
 pub fn color_timeline_dtps() -> ui.Color {
-    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
+    ui.Color.srgb(230u8, 64u8, 64u8, 1.0)
 }
 
 pub fn color_timeline_hps() -> ui.Color {
-    ui.Color.srgb(126u8, 160u8, 255u8, 1.0)
+    ui.Color.srgb(64u8, 217u8, 89u8, 1.0)
 }
 
 pub fn color_timeline_boss_heal() -> ui.Color {
-    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
+    ui.Color.srgb(191u8, 77u8, 217u8, 1.0)
 }
 
 pub fn color_timeline_death() -> ui.Color {
-    ui.Color.srgb(255u8, 90u8, 100u8, 1.0)
+    ui.Color.srgb(255u8, 38u8, 38u8, 1.0)
 }
 
 pub fn color_timeline_big_hit() -> ui.Color {
-    ui.Color.srgb(138u8, 146u8, 157u8, 1.0)
+    ui.Color.srgb(255u8, 128u8, 38u8, 1.0)
 }
 
 pub fn color_timeline_alive() -> ui.Color {
-    ui.Color.srgb(90u8, 130u8, 255u8, 1.0)
+    ui.Color.srgb(102u8, 153u8, 230u8, 1.0)
 }
 
 pub fn color_timeline_dispel() -> ui.Color {
-    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
+    ui.Color.srgb(64u8, 224u8, 208u8, 1.0)
 }
 
 pub fn color_timeline_resurrect() -> ui.Color {
-    ui.Color.srgb(230u8, 232u8, 236u8, 1.0)
+    ui.Color.srgb(68u8, 255u8, 68u8, 1.0)
 }
 
 pub fn color_timeline_interrupt() -> ui.Color {
-    ui.Color.srgb(153u8, 161u8, 171u8, 1.0)
+    ui.Color.srgb(255u8, 153u8, 51u8, 1.0)
 }
 
 pub fn color_aura_at(index: u64) -> ui.Color {
     match index % 6u64 {
-        0u64 => ui.Color.srgb(90u8, 130u8, 255u8, 1.0),
-        1u64 => ui.Color.srgb(126u8, 160u8, 255u8, 1.0),
-        2u64 => ui.Color.srgb(230u8, 232u8, 236u8, 1.0),
-        3u64 => ui.Color.srgb(153u8, 161u8, 171u8, 1.0),
-        4u64 => ui.Color.srgb(138u8, 146u8, 157u8, 1.0),
-        _ => ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+        0u64 => ui.Color.srgb(181u8, 140u8, 255u8, 1.0),
+        1u64 => ui.Color.srgb(255u8, 140u8, 140u8, 1.0),
+        2u64 => ui.Color.srgb(140u8, 230u8, 255u8, 1.0),
+        3u64 => ui.Color.srgb(255u8, 209u8, 89u8, 1.0),
+        4u64 => ui.Color.srgb(140u8, 255u8, 166u8, 1.0),
+        _ => ui.Color.srgb(255u8, 140u8, 209u8, 1.0),
     }
 }
 

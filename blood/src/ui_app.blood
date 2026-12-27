@@ -44,6 +44,7 @@ pub enum AppMsg {
     ScaleUp
     ScaleDown
     ScaleReset
+    DismissPickerError
 }
 
 pub struct AppState {
@@ -215,6 +216,24 @@ priv fn ui_scale_effective(chosen: u64, phys_w: f32, phys_h: f32) -> u64 {
     steps[0]
 }
 
+priv fn close_transient_overlays(mut st: AppState) {
+    st.viewer.open_dropdown = .None
+    st.viewer.hover_tip = .None
+    st.viewer.hover_tip_anchor = .None
+    st.viewer.lists.open = .None
+    st.viewer.lists.anchor = .None
+    st.viewer.consumes.mode_menu_open = false
+    st.viewer.consumes.mode_menu_anchor = .None
+    st.viewer.timeline.aura_picker_open = false
+    st.viewer.timeline.aura_search = ""
+    st.viewer.timeline.aura_search_focused = false
+    st.viewer.timeline.event_log_player_open = false
+    st.viewer.timeline.player_picker_anchor = .None
+    st.viewer.timeline.hover = .None
+    st.viewer.timeline.aura_hover_second = .None
+    st.viewer.timeline.dispel_hover_second = .None
+}
+
 priv fn sync_ui_scale<WinId: std.Eq, Msg>(
     mut r: ui.app.Runner<WinId, Msg>,
     mut st: AppState,
@@ -269,6 +288,7 @@ priv fn sync_ui_scale<WinId: std.Eq, Msg>(
         st.applied_scale_milli = target
         st.ui_scale_logical_w = nw.to_f32()
         st.ui_scale_logical_h = nh.to_f32()
+        close_transient_overlays(mut st)
         r.invalidate(id)
     }
 }
@@ -329,6 +349,10 @@ fn handle_escape(mut st: AppState) needs { std.sys.Fs } {
     if !(st.screen is .Viewing) {
         return
     }
+    if !st.picker_error_message.is_empty() && !st.export.show_modal {
+        st.picker_error_message = ""
+        return
+    }
     if !(st.viewer.open_dropdown is .None) {
         st.viewer.open_dropdown = .None
         return
@@ -367,8 +391,8 @@ fn handle_digit(mut st: AppState, ix: u64) {
         2u64 => .Some(.Utility),
         3u64 => .Some(.DeathLog),
         4u64 => .Some(.Timeline),
-        6u64 => .Some(.Consumes),
-        7u64 => .Some(.Events),
+        5u64 => .Some(.Consumes),
+        6u64 => .Some(.Events),
         _ => .None,
     }
     match tab {
@@ -554,6 +578,9 @@ pub fn update_app(mut st: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>)
         .ScaleUp => set_scale_choice(mut st, ui_scale_step_up(st.ui_scale_milli)),
         .ScaleDown => set_scale_choice(mut st, ui_scale_step_down(st.ui_scale_milli)),
         .ScaleReset => set_scale_choice(mut st, 1000u64),
+        .DismissPickerError => {
+            st.picker_error_message = ""
+        }
     }
 }
 
@@ -575,6 +602,10 @@ pub fn bind_scale_keys(mut v: ui.View<AppMsg>) {
     v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { cmd: true }, AppMsg.ScaleDown)
     v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleDown)
     v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 95u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 95u32 }, ui.Mods { cmd: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 95u32 }, ui.Mods { ctrl: true, shift: true }, AppMsg.ScaleDown)
+    v.key(ui.KeyIn.Char { ch: 95u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.ScaleDown)
     v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { ctrl: true }, AppMsg.ScaleReset)
     v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { cmd: true }, AppMsg.ScaleReset)
 }
@@ -604,7 +635,6 @@ fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
             v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods {}, AppMsg.Digit(4u64))
             v.key(ui.KeyIn.Char { ch: 53u32 }, ui.Mods {}, AppMsg.Digit(5u64))
             v.key(ui.KeyIn.Char { ch: 54u32 }, ui.Mods {}, AppMsg.Digit(6u64))
-            v.key(ui.KeyIn.Char { ch: 55u32 }, ui.Mods {}, AppMsg.Digit(7u64))
         }
         if s.screen is .Viewing {
             if s.viewer.detail.view is .Some(_) {
@@ -615,7 +645,7 @@ fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
         match s.screen {
             .Empty => draw_empty_screen(mut v),
             .Loading => draw_loading_screen(mut v, s.loading_phase, s.file_name),
-            .Viewing => draw_viewer(mut v, s.viewer, s.class_icons),
+            .Viewing => draw_viewer(mut v, s.viewer, s.class_icons, s.applied_scale_milli),
             .Error => draw_error_screen(mut v, s.error_message),
         }
         if s.screen is .Viewing && !s.picker_error_message.is_empty() {
@@ -658,16 +688,19 @@ fn draw_picker_error_banner(mut v: ui.View<AppMsg>, message: str) {
         v.col("picker-error-pos", ui.Box {
             w: .Fill,
             h: .Fill,
-            align: .Start,
-            justify: .Center,
+            align: .Center,
+            justify: .Start,
             pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 },
         }) { mut v =>
             v.row("picker-error-box", ui.Box {
                 w: .Hug,
                 h: .Hug,
+                gap: 12.0,
+                align: .Center,
                 style: box_st,
             }) { mut v =>
                 d_text(mut v, "picker-error-text", message, 13.0, d_red(), DFACE_REG)
+                d_link(mut v, "picker-error-close", "X", AppMsg.DismissPickerError)
             }
         }
         v.decorative()

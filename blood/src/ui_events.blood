@@ -236,7 +236,7 @@ priv fn event_text_is_death(text: str) -> bool {
 
 fn draw_event_row(mut v: ui.View<AppMsg>, row: ListsEventRow, idx: u64) {
     let is_death = event_text_is_death(row.text)
-    let ink = if is_death { d_red() } else { d_body() }
+    let ink = if is_death { d_red() } else { d_readable(row.color) }
     v.row("event-row-${idx}", ui.Box {
         w: .Fill,
         h: .Fixed { pt: EVENT_ROW_H },

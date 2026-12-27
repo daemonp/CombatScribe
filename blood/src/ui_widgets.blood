@@ -37,17 +37,6 @@ pub fn divider<Msg>(mut v: ui.View<Msg>, key: str) {
     }
 }
 
-pub fn panel<Msg>(mut v: ui.View<Msg>, key: str, gap: f32, body: |mut ui.View<Msg>| -> ()) {
-    v.col(key, ui.Box {
-        w: .Fill,
-        h: .Hug,
-        min_w: 0.0,
-        gap: gap,
-    }) { mut v =>
-        body(mut v)
-    }
-}
-
 pub fn header_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
     d_link(mut v, key, label, move msg)
 }
@@ -59,70 +48,6 @@ pub fn header_button_disabled<Msg>(mut v: ui.View<Msg>, label: str) {
         color: .Some(d_quiet()),
     })
     v.label_styled(shown, st)
-}
-
-pub fn primary_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, move msg: Msg) {
-    let st = v.style(ui.Style {
-        font: ui_font_sized(size, DFACE_BOLD, label),
-        color: .Some(ui.Color.srgb(11u8, 13u8, 16u8, 1.0)),
-        bg: .Some(d_accent()),
-        hover_bg: .Some(d_accent_text()),
-        pressed_bg: .Some(ui.Color.srgb(71u8, 107u8, 230u8, 1.0)),
-        border_w: 0.0,
-        radius: 2.0,
-        pad: ui.Insets.xy(18.0, 7.0),
-    })
-    v.button_styled(key, label, st, move msg)
-}
-
-pub fn secondary_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, move msg: Msg) {
-    let st = v.style(ui.Style {
-        font: ui_font_sized(size, DFACE_REG, label),
-        color: .Some(d_body()),
-        bg: .Some(d_bg()),
-        hover_bg: .Some(ui.Color.srgb(48u8, 52u8, 60u8, 1.0)),
-        pressed_bg: .Some(d_surface()),
-        border_w: 1.0,
-        border: .Some(d_border()),
-        radius: 2.0,
-        pad: ui.Insets.xy(16.0, 7.0),
-    })
-    v.button_styled(key, label, st, move msg)
-}
-
-pub fn ghost_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, color: ui.Color, move msg: Msg) {
-    let shown = d_upper(label)
-    let _ = size
-    let ink = d_readable(color)
-    let st = v.style(ui.Style {
-        font: ui_font_sized(10.5, DFACE_REG, shown),
-        color: .Some(ink),
-        bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui.Color.clear()),
-        pressed_bg: .Some(ui.Color.clear()),
-        hover_color: .Some(d_primary()),
-        pressed_color: .Some(ink),
-        corners: .Sharp,
-        pad: ui.Insets.zero(),
-    })
-    v.button_styled(key, shown, st, move msg)
-}
-
-pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
-    let shown = d_upper(label)
-    let ink = if active { d_primary() } else { d_secondary() }
-    let st = v.style(ui.Style {
-        font: ui_font_sized(11.5, DFACE_REG, shown),
-        color: .Some(ink),
-        bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui.Color.clear()),
-        pressed_bg: .Some(ui.Color.clear()),
-        hover_color: .Some(d_primary()),
-        pressed_color: .Some(d_primary()),
-        corners: .Sharp,
-        pad: ui.Insets.zero(),
-    })
-    v.button_styled(key, shown, st, move msg)
 }
 
 priv fn clamp_pt(v: f32, lo: f32, hi: f32) -> f32 {
@@ -172,12 +97,14 @@ pub fn bar_text<Msg>(
     text: str,
     size: f32,
     color: ui.Color,
+    bg_a: ui.Color,
+    bg_b: ui.Color,
     face: u8,
     align: ui.TextAlign,
     w: ui.Sizing,
     h: ui.Sizing,
 ) {
-    let ink = d_readable(color)
+    let ink = d_readable_over(d_readable(color), bg_a, bg_b)
     let st = v.style(ui.Style {
         font: ui_font_aligned(size, face, align, text),
         color: .Some(ink),
