@@ -60,6 +60,10 @@ export function parseAnchorStart(key: string): number | null {
   return Number.isFinite(start) ? start : null;
 }
 
+export async function deleteRaidRecord(bucket: R2Bucket, raidId: string): Promise<void> {
+  await bucket.delete(raidRecordKey(raidId));
+}
+
 export async function getRaidRecord(
   bucket: R2Bucket,
   raidId: string,
@@ -130,12 +134,13 @@ function parseAnchorMetadata(obj: R2Object): AnchorMeta | null {
   const meta = obj.customMetadata ?? {};
   if (meta.v !== "1" || meta.raid !== m[1]) return null;
   const startMs = Number(meta.start);
-  if (!Number.isFinite(startMs) || !/^[0-9a-f]{64}$/.test(meta.fp ?? "")) return null;
+  const fp = meta.fp ?? "";
+  if (!Number.isFinite(startMs) || !(fp === "" || /^[0-9a-f]{64}$/.test(fp))) return null;
   return {
     raidId: m[1],
     startMs,
     zone: cleanMetaText(meta.zone ?? ""),
-    fingerprint: meta.fp ?? "",
+    fingerprint: fp,
   };
 }
 
@@ -405,7 +410,7 @@ async function aggregateSession(
       const pDur = Number(meta.dur);
       const boss = cleanMetaText(meta.boss ?? "");
       const pZone = cleanMetaText(meta.zone ?? "");
-      const pFp = meta.fp ?? "";
+      const pFp = typeof meta.fp === "string" ? meta.fp : "";
       if (!Number.isFinite(pStart) || pStart <= 0 || boss.length === 0) continue;
       labeled++;
       if (startMs === 0 || pStart < startMs) {

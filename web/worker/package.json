@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/dev.mjs",
+    "sync-assets": "node scripts/sync-parser-assets.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/",
     "test:parser": "node --test ../parser/test/"

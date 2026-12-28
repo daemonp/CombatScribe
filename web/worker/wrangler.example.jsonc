@@ -2,6 +2,10 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "combatscribe-live",
   "main": "src/index.ts",
+  // Hashed report/home scripts, styles, parser worker and wasm live in public/.
+  "assets": {
+    "directory": "./public"
+  },
   "compatibility_date": "2026-12-28",
   // Replace with your Cloudflare account id when deploying.
   "account_id": "REPLACE_WITH_YOUR_CLOUDFLARE_ACCOUNT_ID",

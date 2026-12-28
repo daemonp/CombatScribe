@@ -16,6 +16,8 @@ export interface PullSummary {
   hasStart: boolean;
   hasEnd: boolean;
   validEncounter: boolean;
+  // False for legacy/owner uploads that sent no uploader summary headers.
+  summaryComplete: boolean;
 }
 
 // Zero-based CSV field split respecting double quotes, matching helper/util.blood.
@@ -160,6 +162,7 @@ class SummaryAccumulator {
         hasStart: this.hasStart,
         hasEnd: this.hasEnd,
         validEncounter: false,
+        summaryComplete: true,
       };
     }
     return {
@@ -171,6 +174,7 @@ class SummaryAccumulator {
       hasStart: this.hasStart,
       hasEnd: this.hasEnd,
       validEncounter: this.encounter.boss.length > 0,
+      summaryComplete: true,
     };
   }
 }
@@ -345,13 +349,309 @@ export function fitMetadata(meta: Record<string, string>): Record<string, string
 }
 
 export function pullMetadata(summary: PullSummary, fingerprint: string): Record<string, string> {
+  const complete = summary.summaryComplete !== false;
   return fitMetadata({
     v: "1",
     zone: cleanMetaText(summary.zone),
     boss: cleanMetaText(summary.boss),
-    res: summary.result,
-    start: String(summary.startMs),
-    dur: String(summary.durationMs),
+    res: complete ? summary.result : "",
+    start: summary.startMs > 0 ? String(summary.startMs) : "",
+    dur: complete ? String(summary.durationMs) : "",
+    end: complete && summary.hasEnd ? "1" : "",
     fp: fingerprint,
   });
+}
+
+export interface UploadSummaryHeaders {
+  result: "kill" | "wipe";
+  durationMs: number;
+  hasEnd: true;
+  fingerprint: string;
+}
+
+export class UploadHeaderError extends Error {
+  readonly status = 400;
+}
+
+export const MAX_UPLOAD_DURATION_MS = 24 * 60 * 60 * 1000;
+
+const HEADER_RESULT = "X-Pull-Result";
+const HEADER_DURATION = "X-Pull-Duration-Ms";
+const HEADER_END = "X-Pull-End";
+const HEADER_FINGERPRINT = "X-Pull-Fingerprint";
+
+// Uploader-declared summary. All four headers must be present and valid
+// together; an absent set returns null so the caller can apply the owner
+// compatibility rule. Values are strictly bounded and never echoed in errors.
+export function parseUploadSummaryHeaders(headers: Headers): UploadSummaryHeaders | null {
+  const resRaw = headers.get(HEADER_RESULT);
+  const durRaw = headers.get(HEADER_DURATION);
+  const endRaw = headers.get(HEADER_END);
+  const fpRaw = headers.get(HEADER_FINGERPRINT);
+  const present = [resRaw, durRaw, endRaw, fpRaw].filter((v) => v !== null).length;
+  if (present === 0) return null;
+  if (present !== 4) {
+    throw new UploadHeaderError("pull summary headers must be sent together");
+  }
+  for (const [name, value] of [
+    [HEADER_RESULT, resRaw!],
+    [HEADER_DURATION, durRaw!],
+    [HEADER_END, endRaw!],
+    [HEADER_FINGERPRINT, fpRaw!],
+  ] as const) {
+    if (value.length === 0 || value.length > 128) {
+      throw new UploadHeaderError(`invalid ${name} header`);
+    }
+  }
+  if (resRaw !== "kill" && resRaw !== "wipe") {
+    throw new UploadHeaderError("X-Pull-Result must be kill or wipe");
+  }
+  if (!/^(0|[1-9][0-9]{0,8})$/.test(durRaw!)) {
+    throw new UploadHeaderError("X-Pull-Duration-Ms must be a non-negative integer");
+  }
+  const durationMs = Number(durRaw);
+  if (!Number.isSafeInteger(durationMs) || durationMs > MAX_UPLOAD_DURATION_MS) {
+    throw new UploadHeaderError("X-Pull-Duration-Ms is out of range");
+  }
+  if (endRaw !== "1") {
+    throw new UploadHeaderError("X-Pull-End must be 1");
+  }
+  if (!/^[0-9a-f]{64}$/.test(fpRaw!)) {
+    throw new UploadHeaderError("X-Pull-Fingerprint must be 64 lowercase hex characters");
+  }
+  return {
+    result: resRaw as "kill" | "wipe",
+    durationMs,
+    hasEnd: true,
+    fingerprint: fpRaw!,
+  };
+}
+
+// Upload validation decompresses only this fixed-size prefix of the log.
+// Context lines (COMBATANT_INFO / SPELL_SUMMON) can be hundreds of KiB, so the
+// cap is generous but fixed and independent of the full pull size.
+export const MAX_UPLOAD_PREFIX_BYTES = 1024 * 1024;
+
+export class LogPrefixError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function isForeverFirstLine(line: string): boolean {
+  return /^\s*\d{1,2}\/\d{1,2}\/\d{4}(?:\s|$)/.test(line);
+}
+
+// Reads only the upload prefix: validates gzip + UTF-8 + Forever first line and
+// finds the first ENCOUNTER_START (with the latest preceding ZONE_CHANGE).
+// Decompression stops as soon as that line is complete (or at the fixed cap).
+export interface UploadPrefixScanner {
+  /** Feed compressed bytes; resolves true when ENCOUNTER_START has been found. */
+  push(chunk: Uint8Array): Promise<boolean>;
+  /** Signal end of compressed input and drain the prefix. */
+  finish(): Promise<void>;
+  /** Final summary (valid only after push returned true or finish resolved). */
+  result(): PullSummary;
+  /** Release native decompressor resources. */
+  release(): Promise<void>;
+}
+
+export function createUploadPrefixScanner(): UploadPrefixScanner {
+  let decompressor: DecompressionStream;
+  try {
+    decompressor = new DecompressionStream("gzip");
+  } catch {
+    // Keep errors lazy so callers see the same 400 path as other bad gzip.
+    throw new LogPrefixError(400, "invalid gzip");
+  }
+  const writer = decompressor.writable.getWriter();
+  const reader = decompressor.readable.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let pending: Uint8Array = new Uint8Array(0);
+  let zone = "";
+  let boss = "";
+  let startMs = 0;
+  let hasStart = false;
+  let sawNonEmpty = false;
+  let totalBytes = 0;
+  let stopped = false;
+  let released = false;
+  let failure: LogPrefixError | null = null;
+  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+  const TIMEOUT = Symbol("timeout");
+  const readAvailable = async (): Promise<ReadableStreamReadResult<Uint8Array> | typeof TIMEOUT> => {
+    if (!pendingRead) pendingRead = reader.read();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<typeof TIMEOUT>((resolve) => {
+      timer = setTimeout(() => resolve(TIMEOUT), 0);
+    });
+    const result = await Promise.race([pendingRead, timeout]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (result === TIMEOUT) return TIMEOUT;
+    pendingRead = null;
+    return result;
+  };
+  const processLine = (lineBytes: Uint8Array): boolean => {
+    let end = lineBytes.length;
+    if (end > 0 && lineBytes[end - 1] === 0x0d) end--;
+    let line: string;
+    try {
+      line = decoder.decode(lineBytes.subarray(0, end));
+    } catch {
+      throw new LogPrefixError(400, "log is not valid UTF-8");
+    }
+    if (line.trim().length === 0) return false;
+    if (!sawNonEmpty) {
+      sawNonEmpty = true;
+      if (!isForeverFirstLine(line)) {
+        throw new LogPrefixError(400, "log is not a WoW Forever combat log");
+      }
+    }
+    const ev = eventName(line);
+    if (ev === "ZONE_CHANGE") {
+      const z = nthField(line, 2);
+      if (z !== null) {
+        const name = unquoteCsv(z);
+        if (name.length > 0) zone = name;
+      }
+    } else if (ev === "ENCOUNTER_START") {
+      boss = unquoteCsv(nthField(line, 2) ?? "");
+      startMs = lineTimestampMs(line);
+      hasStart = true;
+      return true;
+    }
+    return false;
+  };
+  const processPending = (): boolean => {
+    let offset = 0;
+    for (;;) {
+      let nl = -1;
+      for (let i = offset; i < pending.length; i++) {
+        if (pending[i] === 0x0a) { nl = i; break; }
+      }
+      if (nl < 0) break;
+      const lineBytes = pending.subarray(offset, nl);
+      offset = nl + 1;
+      if (processLine(lineBytes)) {
+        pending = pending.subarray(offset);
+        return true;
+      }
+    }
+    if (offset > 0) pending = pending.subarray(offset);
+    return false;
+  };
+  const consumeChunk = (chunk: Uint8Array): boolean => {
+    if (!chunk || chunk.byteLength === 0) return false;
+    const remaining = MAX_UPLOAD_PREFIX_BYTES - totalBytes;
+    if (chunk.byteLength > remaining) {
+      const part = chunk.subarray(0, Math.max(0, remaining));
+      totalBytes += part.length;
+      pending = concatBytes(pending, part);
+      if (processPending()) {
+        stopped = true;
+        return true;
+      }
+      throw new LogPrefixError(400, "log prefix is too large to find ENCOUNTER_START");
+    }
+    totalBytes += chunk.byteLength;
+    pending = concatBytes(pending, chunk);
+    if (processPending()) {
+      stopped = true;
+      return true;
+    }
+    return false;
+  };
+  const handleRead = (step: ReadableStreamReadResult<Uint8Array>): boolean => {
+    if (step.done) {
+      if (pending.length > 0 && processLine(pending)) stopped = true;
+      pending = new Uint8Array(0);
+      return true;
+    }
+    return consumeChunk(step.value);
+  };
+  const drainAvailable = async (): Promise<void> => {
+    for (;;) {
+      const step = await readAvailable();
+      if (step === TIMEOUT) return;
+      if (handleRead(step)) return;
+    }
+  };
+
+  return {
+    async push(chunk: Uint8Array): Promise<boolean> {
+      if (failure) throw failure;
+      if (stopped) return true;
+      try {
+        for (let off = 0; off < chunk.length && !stopped; off += 512) {
+          await writer.write(chunk.subarray(off, Math.min(chunk.length, off + 512)));
+          await drainAvailable();
+        }
+      } catch (err) {
+        if (err instanceof LogPrefixError) failure = err;
+        else failure = new LogPrefixError(400, "invalid gzip");
+        throw failure;
+      }
+      return stopped;
+    },
+    async finish(): Promise<void> {
+      if (failure) throw failure;
+      if (stopped) return;
+      try {
+        await writer.close();
+        for (;;) {
+          const step = await reader.read();
+          if (handleRead(step)) break;
+        }
+      } catch (err) {
+        if (err instanceof LogPrefixError) failure = err;
+        else failure = new LogPrefixError(400, "invalid gzip");
+        throw failure;
+      }
+    },
+    result(): PullSummary {
+      if (failure) throw failure;
+      if (totalBytes === 0 && !hasStart) throw new LogPrefixError(400, "log is empty");
+      if (!sawNonEmpty && !hasStart) throw new LogPrefixError(400, "log is empty");
+      return {
+        zone,
+        boss,
+        result: "",
+        startMs,
+        durationMs: 0,
+        hasStart,
+        hasEnd: false,
+        validEncounter: hasStart && boss.length > 0 && startMs > 0,
+        summaryComplete: false,
+      };
+    },
+    async release(): Promise<void> {
+      if (released) return;
+      released = true;
+      try { await reader.cancel(); } catch { /* ignore */ }
+      try { await writer.abort(); } catch { /* ignore */ }
+    },
+  };
+}
+
+export async function parseUploadPrefix(compressed: Uint8Array): Promise<PullSummary> {
+  if (compressed.length === 0) throw new LogPrefixError(400, "log is empty");
+  const scanner = createUploadPrefixScanner();
+  try {
+    const stopped = await scanner.push(compressed);
+    if (!stopped) await scanner.finish();
+    return scanner.result();
+  } finally {
+    await scanner.release();
+  }
 }

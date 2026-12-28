@@ -1,6 +1,6 @@
 // Client script for the report page. Log-derived strings are only ever
 // written with textContent (including SVG text) or as numeric geometry.
-// Compiled into the Worker bundle and injected with the CSP nonce.
+// Built into a hashed static script asset and loaded by the report HTML shell.
 export const REPORT_SCRIPT = String.raw`
 (function () {
   "use strict";
@@ -118,8 +118,10 @@ export const REPORT_SCRIPT = String.raw`
   var state = {
     pulls: [],
     etags: new Map(),
+    meta: new Map(),
     parsed: new Map(),
     failed: new Map(),
+    capabilityError: (window.CslParser && typeof window.CslParser.capabilityError === "function") ? window.CslParser.capabilityError() : "This browser does not support the browser parser.",
     classes: new Map(),
     selected: null,
     following: true,
@@ -135,6 +137,7 @@ export const REPORT_SCRIPT = String.raw`
     detailName: null,
     lastDetailName: null,
     detailReturnFocus: null,
+    pendingDetailBack: false,
     pullTab: "meters",
     hashInitialized: false,
     lastUploadedMs: null,
@@ -653,9 +656,16 @@ export const REPORT_SCRIPT = String.raw`
     } catch (e) { /* history unavailable */ }
   }
 
+  function focusSelectedParse() {
+    if (window.CslParser && typeof state.selected === "number") {
+      window.CslParser.focusPull(state.selected, state.etags.get(state.selected) || "");
+    }
+  }
+
   function selectView(view, following, pushHistory) {
     state.selected = view;
     state.following = following;
+    focusSelectedParse();
     closeDetail(true);
     setHoverIndex(-1);
     if (pushHistory) syncHash(false);
@@ -669,6 +679,7 @@ export const REPORT_SCRIPT = String.raw`
     if (state.selected === view) return;
     state.selected = view;
     state.following = false;
+    focusSelectedParse();
     closeDetail(true);
     setHoverIndex(-1);
     render();
@@ -800,9 +811,20 @@ export const REPORT_SCRIPT = String.raw`
       node.outcomeEl.hidden = true;
       node.attemptEl.textContent = fail.permanent ? "Parse failed" : "Retrying";
     } else {
-      node.li.className = "pull-loading";
-      node.nameEl.textContent = "Loading encounter…";
-      node.outcomeEl.hidden = true;
+      var meta = state.meta.get(n);
+      if (meta && (meta.boss || meta.result || meta.durationMs !== null)) {
+        node.li.className = "";
+        node.nameEl.textContent = cleanStr(meta.boss) || "Encounter";
+        var metaOutcome = meta.result === "kill" ? "Kill" : (meta.result === "wipe" ? "Wipe" : "Unknown");
+        node.outcomeEl.hidden = false;
+        node.outcomeEl.textContent = metaOutcome;
+        node.outcomeEl.className = "pull-outcome " + (meta.result === "kill" ? "kill" : (meta.result === "wipe" ? "wipe" : "neutral"));
+        if (meta.durationMs !== null) node.durEl.textContent = fmtDuration(meta.durationMs / 1000);
+      } else {
+        node.li.className = "pull-loading";
+        node.nameEl.textContent = "Loading encounter…";
+        node.outcomeEl.hidden = true;
+      }
     }
     node.btn.setAttribute("aria-current", n === state.selected ? "true" : "false");
   }
@@ -1833,6 +1855,11 @@ export const REPORT_SCRIPT = String.raw`
     state.chartModel = null;
     state.chartData = data || null;
     state.hoverIndex = -1;
+    var timelinePull = selectedPullNumber();
+    timelineChartEl.setAttribute(
+      "data-timeline-loaded",
+      timelinePull === null || lazyFor(timelinePull).timelineLoaded ? "1" : "0",
+    );
     if (!data && !isGroupView()) {
       if (timelineSubEl) timelineSubEl.textContent = "";
       timelineChartEl.appendChild(el("div", "No timeline data for this pull.", "chart-empty"));
@@ -3458,7 +3485,7 @@ export const REPORT_SCRIPT = String.raw`
     petsEl.appendChild(list);
   }
 
-  // ── Lazy contract endpoints (with offline/legacy fallbacks) ─────────────
+  // ── Local parser lazy views (cached per pull/etag/parser version) ──────
 
   function lazyFor(n) {
     var entry = state.lazy.get(n);
@@ -3466,18 +3493,29 @@ export const REPORT_SCRIPT = String.raw`
     return entry;
   }
 
-  function fetchJsonOrNull(url) {
-    return fetch(url, { cache: "no-store" }).then(function (res) {
-      if (!res.ok) return null;
-      return res.json().catch(function () { return null; });
-    }).catch(function () { return null; });
+  function parseLazyRequest(n, view, query) {
+    var parser = window.CslParser;
+    if (!parser) return Promise.reject(new Error("browser parser unavailable"));
+    return parser.parseLazy({
+      raidId: raidId,
+      n: n,
+      etag: state.etags.get(n) || "",
+      url: apiBase + "/pulls/" + n + "/raw?view=" + encodeURIComponent(view),
+      view: view,
+      query: query || "",
+      priority: 0
+    });
+  }
+
+  function parseLazyOrNull(n, view, query) {
+    return parseLazyRequest(n, view, query).catch(function () { return null; });
   }
 
   function loadPullTimeline(n) {
     var entry = lazyFor(n);
     if (entry.timelineLoaded) return Promise.resolve(entry.timeline || null);
     if (entry.timelinePromise) return entry.timelinePromise;
-    entry.timelinePromise = fetchJsonOrNull(apiBase + "/pulls/" + n + "/timeline").then(function (data) {
+    entry.timelinePromise = parseLazyOrNull(n, "timeline", "").then(function (data) {
       entry.timelineLoaded = true;
       entry.timeline = data;
       return data;
@@ -3489,7 +3527,7 @@ export const REPORT_SCRIPT = String.raw`
     var entry = lazyFor(n);
     if (entry.aurasLoaded) return Promise.resolve(entry.auras || null);
     if (entry.aurasPromise) return entry.aurasPromise;
-    entry.aurasPromise = fetchJsonOrNull(apiBase + "/pulls/" + n + "/auras").then(function (data) {
+    entry.aurasPromise = parseLazyOrNull(n, "auras", "").then(function (data) {
       entry.aurasLoaded = true;
       entry.auras = data;
       return data;
@@ -3502,8 +3540,7 @@ export const REPORT_SCRIPT = String.raw`
     if (!entry.eventsCache) entry.eventsCache = new Map();
     var key = query || "";
     if (entry.eventsCache.has(key)) return Promise.resolve(entry.eventsCache.get(key));
-    var url = apiBase + "/pulls/" + n + "/events" + (query ? "?" + query : "");
-    return fetchJsonOrNull(url).then(function (data) {
+    return parseLazyOrNull(n, "events", query || "").then(function (data) {
       entry.eventsCache.set(key, data);
       return data;
     });
@@ -3514,23 +3551,15 @@ export const REPORT_SCRIPT = String.raw`
     if (!entry.eventsResultCache) entry.eventsResultCache = new Map();
     var key = query || "";
     if (entry.eventsResultCache.has(key)) return Promise.resolve(entry.eventsResultCache.get(key));
-    var url = apiBase + "/pulls/" + n + "/events" + (query ? "?" + query : "");
-    return fetch(url, { cache: "no-store" }).then(function (res) {
-      if (!res.ok) {
-        return res.json().catch(function () { return {}; }).then(function (body) {
-          var msg = body && typeof body.error === "string" ? body.error : "HTTP " + res.status;
-          var out = { data: null, error: msg, status: res.status };
-          entry.eventsResultCache.set(key, out);
-          return out;
-        });
-      }
-      return res.json().then(function (data) {
-        var out = { data: data, error: "", status: 200 };
-        entry.eventsResultCache.set(key, out);
-        return out;
-      });
-    }).catch(function () {
-      var out = { data: null, error: "Could not reach server", status: 0 };
+    return parseLazyRequest(n, "events", query || "").then(function (data) {
+      var out = { data: data, error: "", status: 200 };
+      entry.eventsResultCache.set(key, out);
+      return out;
+    }, function (err) {
+      if (err && err.cancelled) return { data: null, error: "parse cancelled", status: 0 };
+      var msg = err && err.message ? err.message : "request failed";
+      var status = err && typeof err.status === "number" ? err.status : 0;
+      var out = { data: null, error: msg, status: status };
       entry.eventsResultCache.set(key, out);
       return out;
     });
@@ -3541,8 +3570,7 @@ export const REPORT_SCRIPT = String.raw`
     if (!entry.deathsCache) entry.deathsCache = new Map();
     var key = query || "";
     if (entry.deathsCache.has(key)) return Promise.resolve(entry.deathsCache.get(key));
-    var url = apiBase + "/pulls/" + n + "/deaths" + (query ? "?" + query : "");
-    return fetchJsonOrNull(url).then(function (data) {
+    return parseLazyOrNull(n, "deaths", query || "").then(function (data) {
       entry.deathsCache.set(key, data);
       return data;
     });
@@ -3555,25 +3583,14 @@ export const REPORT_SCRIPT = String.raw`
     if (entry.detailCache.has(player)) {
       return Promise.resolve({ data: entry.detailCache.get(player), error: entry.detailState.get(player) || "" });
     }
-    var url = apiBase + "/pulls/" + n + "/detail?player=" + encodeURIComponent(player);
     if (entry.detailPending && entry.detailPending[player]) return entry.detailPending[player];
     if (!entry.detailPending) entry.detailPending = {};
-    var promise = fetch(url, { cache: "no-store" }).then(function (res) {
-      if (!res.ok) {
-        return res.json().catch(function () { return {}; }).then(function (body) {
-          var msg = body && typeof body.error === "string" ? body.error : "HTTP " + res.status;
-          entry.detailCache.set(player, null);
-          entry.detailState.set(player, msg);
-          return { data: null, error: msg };
-        });
-      }
-      return res.json().then(function (data) {
-        entry.detailCache.set(player, data);
-        entry.detailState.set(player, "");
-        return { data: data, error: "" };
-      });
-    }).catch(function () {
-      var msg = "Could not reach server";
+    var promise = parseLazyRequest(n, "detail", "player=" + encodeURIComponent(player)).then(function (data) {
+      entry.detailCache.set(player, data);
+      entry.detailState.set(player, "");
+      return { data: data, error: "" };
+    }, function (err) {
+      var msg = err && err.message ? err.message : "request failed";
       entry.detailCache.set(player, null);
       entry.detailState.set(player, msg);
       return { data: null, error: msg };
@@ -4282,7 +4299,8 @@ export const REPORT_SCRIPT = String.raw`
     detailBody.textContent = "";
     if (!fromHistory) {
       if (history.state && history.state.csDetail) {
-        try { history.back(); } catch (e) { /* ignore */ }
+        state.pendingDetailBack = true;
+        try { history.back(); } catch (e) { state.pendingDetailBack = false; }
       } else {
         try { history.replaceState(null, "", location.pathname + location.search + (location.hash || "#overview")); } catch (e) { /* ignore */ }
       }
@@ -4308,10 +4326,20 @@ export const REPORT_SCRIPT = String.raw`
   });
   window.addEventListener("popstate", function (ev) {
     if (ev.state && ev.state.csDetail) {
+      state.pendingDetailBack = false;
       if (!state.detailName && state.lastDetailName) {
         openDetail(state.lastDetailName, true, state.lastDetailScope || "pull");
       }
       return;
+    }
+    if (state.pendingDetailBack) {
+      state.pendingDetailBack = false;
+      if (state.detailName !== null || detailDialog.open) {
+        // A new detail opened before the close's queued history.back fired.
+        // Re-mark this history entry as the open detail and keep the dialog.
+        try { history.replaceState({ csDetail: true }, "", location.pathname + location.search + location.hash); } catch (e) { /* ignore */ }
+        return;
+      }
     }
     if (state.detailName !== null || detailDialog.open) closeDetail(true);
     if (!state.hashInitialized) return;
@@ -4521,6 +4549,16 @@ export const REPORT_SCRIPT = String.raw`
       } else if (state.failed.has(n)) {
         var fail = state.failed.get(n);
         rows.push([String(n), fail.permanent ? "Unavailable (error)" : "Unavailable (retrying)", "—", "—", "—", "—", "—"]);
+      } else if (state.meta.has(n) && (state.meta.get(n).boss || state.meta.get(n).result || state.meta.get(n).durationMs !== null)) {
+        var mmeta = state.meta.get(n);
+        var mname = cleanStr(mmeta.boss) || ("Encounter " + n);
+        var mresult = mmeta.result === "kill" ? "Kill" : (mmeta.result === "wipe" ? "Wipe" : "Unknown");
+        var mresultNode = el("span", mresult, "outcome-text " + (mmeta.result === "kill" ? "kill" : (mmeta.result === "wipe" ? "wipe" : "neutral")));
+        rows.push([
+          String(n), mname, mresultNode,
+          mmeta.durationMs !== null ? fmtDuration(mmeta.durationMs / 1000) : "—",
+          "…", "…", "…"
+        ]);
       } else {
         rows.push([String(n), "Loading encounter…", "…", "…", "…", "…", "…"]);
       }
@@ -4535,7 +4573,7 @@ export const REPORT_SCRIPT = String.raw`
     }
     for (var ri = 0; ri < trs.length && ri < state.pulls.length; ri++) {
       (function (tr, pullNumber) {
-        if (!byNum.has(pullNumber)) return;
+        if (!byNum.has(pullNumber) && state.failed.has(pullNumber)) return;
         tr.className = "overview-row-clickable";
         tr.addEventListener("click", function () {
           var newest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
@@ -5625,8 +5663,12 @@ export const REPORT_SCRIPT = String.raw`
     clearMeterTooltipIfHidden();
     if (isOverview) {
       pullTabsEl.hidden = true;
-      closeDetail(true);
       renderOverview();
+      if (state.detailName !== null && detailDialog.open) {
+        var overviewDetail = detailSource();
+        if (overviewDetail && findPlayer(overviewDetail.players, state.detailName)) renderDetail();
+        else closeDetail(true);
+      }
       return;
     }
     pullTabsEl.hidden = false;
@@ -5649,7 +5691,11 @@ export const REPORT_SCRIPT = String.raw`
     }
     var data = state.parsed.get(n);
     if (!data) {
-      renderStatePanel("Parsing pull " + n + "…", "Waiting for the worker to finish parsing this pull.", false);
+      if (state.capabilityError) {
+        renderStatePanel("Could not parse pulls", state.capabilityError, true);
+      } else {
+        renderStatePanel("Parsing pull " + n + "…", "Waiting for the worker to finish parsing this pull.", false);
+      }
       pullTabsEl.hidden = true;
       for (var pk in tabPanels) { if (Object.prototype.hasOwnProperty.call(tabPanels, pk)) tabPanels[pk].hidden = true; }
       clearPullPanels();
@@ -5692,6 +5738,7 @@ export const REPORT_SCRIPT = String.raw`
   }
 
   function forgetPullData(n) {
+    if (window.CslParser) window.CslParser.cancelPull(raidId, n);
     state.parsed.delete(n);
     state.failed.delete(n);
     state.lazy.delete(n);
@@ -5700,20 +5747,24 @@ export const REPORT_SCRIPT = String.raw`
   }
 
   function fetchPull(n) {
+    if (typeof n !== "number" || !Number.isInteger(n)) return;
     var etag = state.etags.get(n);
     state.loading = n;
     render();
-    fetch(apiBase + "/pulls/" + n, { cache: "no-store" })
-      .then(function (res) {
-        if (!res.ok) {
-          return res.json().catch(function () { return {}; }).then(function (body) {
-            var err = new Error(body && typeof body.error === "string" ? body.error : "HTTP " + res.status);
-            err.status = res.status;
-            throw err;
-          });
-        }
-        return res.json();
-      })
+    var parser = window.CslParser;
+    var promise;
+    if (!parser) {
+      promise = Promise.reject(new Error("browser parser unavailable"));
+    } else {
+      promise = parser.parseMain({
+        raidId: raidId,
+        n: n,
+        etag: etag || "",
+        url: apiBase + "/pulls/" + n + "/raw",
+        priority: state.selected === n ? 0 : 1
+      });
+    }
+    promise
       .then(function (data) {
         if (state.etags.get(n) !== etag || state.pulls.indexOf(n) === -1) return;
         state.parsed.set(n, data);
@@ -5721,6 +5772,7 @@ export const REPORT_SCRIPT = String.raw`
         rebuildClasses();
       })
       .catch(function (err) {
+        if (err && err.cancelled) return;
         if (state.etags.get(n) !== etag || state.pulls.indexOf(n) === -1) return;
         var status = err && err.status;
         var prev = state.failed.get(n);
@@ -5739,7 +5791,7 @@ export const REPORT_SCRIPT = String.raw`
         }
       })
       .then(function () {
-        state.loading = null;
+        if (state.loading === n) state.loading = null;
         render();
         pump();
       });
@@ -5760,11 +5812,19 @@ export const REPORT_SCRIPT = String.raw`
   }
 
   function pump() {
-    if (state.loading !== null) return;
+    if (state.loading !== null) {
+      if (typeof state.selected === "number" && state.loading !== state.selected && window.CslParser) {
+        window.CslParser.focusPull(state.selected, state.etags.get(state.selected) || "");
+      }
+      return;
+    }
+    if (typeof state.selected === "number" && window.CslParser) {
+      window.CslParser.focusPull(state.selected, state.etags.get(state.selected) || "");
+    }
     var now = Date.now();
     var nextRetry = Infinity;
     var queue = [];
-    if (state.selected !== null) queue.push(state.selected);
+    if (typeof state.selected === "number") queue.push(state.selected);
     for (var i = state.pulls.length - 1; i >= 0; i--) {
       if (state.pulls[i] !== state.selected) queue.push(state.pulls[i]);
     }
@@ -5818,7 +5878,16 @@ export const REPORT_SCRIPT = String.raw`
             var parsedUploaded = Date.parse(p.uploaded);
             if (Number.isFinite(parsedUploaded)) uploadedMs = parsedUploaded;
           }
-          entries.push({ pull: p.pull, etag: typeof p.etag === "string" ? p.etag : "", uploadedMs: uploadedMs });
+          entries.push({
+            pull: p.pull,
+            etag: typeof p.etag === "string" ? p.etag : "",
+            uploadedMs: uploadedMs,
+            boss: typeof p.boss === "string" ? p.boss : "",
+            result: p.result === "kill" || p.result === "wipe" ? p.result : "",
+            startMs: typeof p.startMs === "number" && isFinite(p.startMs) ? p.startMs : null,
+            durationMs: typeof p.durationMs === "number" && isFinite(p.durationMs) && p.durationMs >= 0 ? p.durationMs : null,
+            zone: typeof p.zone === "string" ? p.zone : ""
+          });
           if (uploadedMs !== null && (latestUploaded === null || uploadedMs > latestUploaded)) {
             latestUploaded = uploadedMs;
           }
@@ -5826,6 +5895,9 @@ export const REPORT_SCRIPT = String.raw`
       }
     }
     entries.sort(function (a, b) { return a.pull - b.pull; });
+    var nextMeta = new Map();
+    for (var mi = 0; mi < entries.length; mi++) nextMeta.set(entries[mi].pull, entries[mi]);
+    state.meta = nextMeta;
     var newList = entries.map(function (e) { return e.pull; });
     var prevNewest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
     var newNewest = newList.length > 0 ? newList[newList.length - 1] : null;
@@ -5893,6 +5965,8 @@ export const REPORT_SCRIPT = String.raw`
         var changed = applyList(body);
         if (state.pulls.length === 0) {
           setStatus("No pulls yet.", false);
+        } else if (state.capabilityError) {
+          setStatus(state.capabilityError, true);
         } else {
           setStatus("Pulls: " + state.pulls.length + " · checking every 5s", false);
         }

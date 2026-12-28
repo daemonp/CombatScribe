@@ -489,8 +489,17 @@ export const HOME_SCRIPT = String.raw`
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
-  async function uploadOne(u, n, gz) {
+  async function uploadOne(u, n, gz, pull, fingerprint) {
     var attempt = 0;
+    var durationMs = Math.max(0, Math.floor(Number(pull && pull.durationMs) || 0));
+    var headers = {
+      "Content-Type": "application/gzip",
+      "X-Edit-Key": u.editKey,
+      "X-Pull-Result": pull && pull.result === "kill" ? "kill" : "wipe",
+      "X-Pull-Duration-Ms": String(durationMs),
+      "X-Pull-End": "1",
+      "X-Pull-Fingerprint": fingerprint
+    };
     for (;;) {
       if (state.cancelled) throw { cancelled: true };
       var controller = new AbortController();
@@ -500,10 +509,7 @@ export const HOME_SCRIPT = String.raw`
       try {
         res = await fetch("/api/raids/" + u.raidId + "/pulls/" + n, {
           method: "PUT",
-          headers: {
-            "Content-Type": "application/gzip",
-            "X-Edit-Key": u.editKey
-          },
+          headers: headers,
           body: gz,
           signal: controller.signal
         });
@@ -631,7 +637,8 @@ export const HOME_SCRIPT = String.raw`
             updateProgress(uState.completed, uState.total);
             continue;
           }
-          await uploadOne(u, n, gz);
+          var fingerprint = await sha256HexBytes(raw);
+          await uploadOne(u, n, gz, pull, fingerprint);
           u.uploaded++;
           u.nextPull = pi + 1;
           uState.completed++;

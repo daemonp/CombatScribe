@@ -1,0 +1,1303 @@
+
+var CslPullCut = (function () {
+  "use strict";
+  var MAX_RAW_BYTES = 33554432;
+  var MAX_GZIP_BYTES = 8388608;
+  var MAX_SUMMONS = 64;
+  var MAX_COMBATANTS = 256;
+  var ENC = new TextEncoder();
+  var DEC = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+
+  function isSpaceByte(c) {
+    return c === 32 || c === 9 || c === 13 || c === 10;
+  }
+
+  function eventName(line) {
+    var comma = line.indexOf(",");
+    if (comma < 0) return null;
+    var end = comma;
+    while (end > 0 && isSpaceByte(line.charCodeAt(end - 1))) end--;
+    var start = end;
+    while (start > 0 && !isSpaceByte(line.charCodeAt(start - 1))) start--;
+    if (start >= end) return null;
+    return line.slice(start, end);
+  }
+
+  function nthField(line, target) {
+    var field = 0;
+    var start = 0;
+    var inQuotes = false;
+    for (var i = 0; i < line.length; i++) {
+      var c = line.charCodeAt(i);
+      if (c === 34) {
+        inQuotes = !inQuotes;
+      } else if (c === 44 && !inQuotes) {
+        if (field === target) return line.slice(start, i);
+        field++;
+        start = i + 1;
+      }
+    }
+    if (field === target) return line.slice(start);
+    return null;
+  }
+
+  function unquoteCsv(field) {
+    if (field === null) return "";
+    if (field.length >= 2 && field.charCodeAt(0) === 34 && field.charCodeAt(field.length - 1) === 34) {
+      return field.slice(1, -1).split('""').join('"');
+    }
+    return field;
+  }
+
+  function timestampPrefix(line) {
+    var comma = line.indexOf(",");
+    if (comma < 0) return "";
+    var p = comma;
+    while (p > 0 && isSpaceByte(line.charCodeAt(p - 1))) p--;
+    while (p > 0 && !isSpaceByte(line.charCodeAt(p - 1))) p--;
+    var end = p;
+    while (end > 0 && isSpaceByte(line.charCodeAt(end - 1))) end--;
+    return line.slice(0, end);
+  }
+
+  function createContext() {
+    return { header: null, zone: null, summons: [], combatants: [], seq: 0 };
+  }
+
+  function pickLatest(entries, cap) {
+    var seen = [];
+    var picked = [];
+    var i = entries.length;
+    while (i > 0 && picked.length < cap) {
+      i--;
+      var e = entries[i];
+      if (seen.indexOf(e.key) === -1) {
+        seen.push(e.key);
+        picked.push(e);
+      }
+    }
+    picked.reverse();
+    return picked;
+  }
+
+  function observe(ctx, line, ev) {
+    if (ev === "COMBAT_LOG_VERSION") {
+      ctx.header = line;
+      return;
+    }
+    if (ev === "ZONE_CHANGE") {
+      ctx.zone = line;
+      return;
+    }
+    if (ev === "SPELL_SUMMON") {
+      var key = nthField(line, 5);
+      if (key === null) return;
+      ctx.seq++;
+      ctx.summons.push({ key: key, line: line, seq: ctx.seq });
+      if (ctx.summons.length > MAX_SUMMONS) ctx.summons = pickLatest(ctx.summons, MAX_SUMMONS);
+      return;
+    }
+    if (ev === "COMBATANT_INFO") {
+      var ckey = nthField(line, 1);
+      if (ckey === null) return;
+      ctx.seq++;
+      ctx.combatants.push({ key: ckey, line: line, seq: ctx.seq });
+      if (ctx.combatants.length > MAX_COMBATANTS) ctx.combatants = pickLatest(ctx.combatants, MAX_COMBATANTS);
+    }
+  }
+
+  function buildPrefix(ctx, firstLine) {
+    var out = "";
+    if (ctx.header !== null) {
+      out += ctx.header + "\n";
+    } else {
+      var ts = timestampPrefix(firstLine);
+      if (ts.length > 0) out += ts + "  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n";
+    }
+    if (ctx.zone !== null) out += ctx.zone + "\n";
+    var summons = pickLatest(ctx.summons, MAX_SUMMONS);
+    var combatants = pickLatest(ctx.combatants, MAX_COMBATANTS);
+    var si = 0;
+    var ci = 0;
+    while (si < summons.length || ci < combatants.length) {
+      var takeSummon = si < summons.length && ci < combatants.length
+        ? summons[si].seq <= combatants[ci].seq
+        : si < summons.length;
+      if (takeSummon) {
+        out += summons[si].line + "\n";
+        si++;
+      } else {
+        out += combatants[ci].line + "\n";
+        ci++;
+      }
+    }
+    return out;
+  }
+
+  function timestampMs(line) {
+    var m = /^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?/.exec(line);
+    if (!m) return 0;
+    var month = Number(m[1]);
+    var day = Number(m[2]);
+    var year = Number(m[3]);
+    var hour = Number(m[4]);
+    var min = Number(m[5]);
+    var sec = Number(m[6]);
+    var frac = (m[7] || "").padEnd(3, "0").slice(0, 3);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) return 0;
+    return Date.UTC(year, month - 1, day, hour, min, sec, Number(frac || "0"));
+  }
+
+  function concatBytes(parts, total) {
+    if (parts.length === 1) return parts[0];
+    var out = new Uint8Array(total);
+    var off = 0;
+    for (var i = 0; i < parts.length; i++) {
+      out.set(parts[i], off);
+      off += parts[i].length;
+    }
+    return out;
+  }
+
+  // Cut pulls from a byte stream. onPull receives the exact helper raw pull
+  // bytes and metadata; onOversized receives skipped oversized pull metadata.
+  function createCutter(handlers) {
+    var ctx = createContext();
+    var active = false;
+    var oversized = false;
+    var parts = [];
+    var totalBytes = 0;
+    var prefix = "";
+    var prefixBytes = 0;
+    var pull = null;
+    var zoneName = "";
+    var fileOffset = 0;
+    var pending = new Uint8Array(0);
+    var fileHasNonEmpty = false;
+    var firstNonEmpty = "";
+    var pullCount = 0;
+    var ended = false;
+
+    function finishPull(endOffset) {
+      if (!active) return;
+      active = false;
+      var meta = pull;
+      var wasOversized = oversized || totalBytes > MAX_RAW_BYTES;
+      oversized = false;
+      var raw = wasOversized ? null : concatBytes(parts, totalBytes);
+      parts = [];
+      totalBytes = 0;
+      var p = prefix;
+      prefix = "";
+      prefixBytes = 0;
+      pull = null;
+      if (!meta) return;
+      meta.endOffset = endOffset;
+      meta.prefix = p;
+      if (wasOversized) {
+        if (handlers.onOversized) handlers.onOversized(meta);
+        return;
+      }
+      meta.bytes = raw;
+      meta.size = raw.length;
+      if (handlers.onPull) handlers.onPull(meta);
+    }
+
+    function appendLine(line, lineStart, lineEnd) {
+      var ev = eventName(line) || "";
+      if (ev === "ENCOUNTER_START") {
+        if (active) finishPull(lineStart);
+        active = true;
+        oversized = false;
+        parts = [];
+        totalBytes = 0;
+        prefix = buildPrefix(ctx, line);
+        prefixBytes = ENC.encode(prefix).length;
+        var encLine = ENC.encode(line + "\n");
+        pull = {
+          startOffset: lineStart,
+          endOffset: lineEnd,
+          lastEnd: lineEnd,
+          startId: (nthField(line, 1) || "").trim(),
+          zone: zoneName,
+          boss: unquoteCsv(nthField(line, 2)),
+          result: "",
+          startMs: timestampMs(line),
+          endMs: 0,
+          durationMs: 0,
+          hasEnd: false,
+          complete: false,
+          prefix: prefix,
+          prefixBytes: prefixBytes,
+        };
+        pullCount++;
+        pull.number = pullCount;
+        if (prefixBytes + encLine.length > MAX_RAW_BYTES) {
+          oversized = true;
+          parts = [];
+          totalBytes = 0;
+        } else {
+          parts = [ENC.encode(prefix)];
+          totalBytes = prefixBytes;
+          parts.push(encLine);
+          totalBytes += encLine.length;
+        }
+        return;
+      }
+      if (active) {
+        if (ev === "ENCOUNTER_END") {
+          if (!oversized) {
+            var endLineBytes = ENC.encode(line + "\n");
+            if (totalBytes + endLineBytes.length > MAX_RAW_BYTES) {
+              oversized = true;
+              parts = [];
+              totalBytes = 0;
+            } else {
+              parts.push(endLineBytes);
+              totalBytes += endLineBytes.length;
+            }
+          }
+          var endId = (nthField(line, 1) || "").trim();
+          var startName = pull ? pull.boss : "";
+          var endName = unquoteCsv(nthField(line, 2));
+          var successRaw = nthField(line, 5);
+          var success = successRaw === null ? NaN : Number(successRaw.trim());
+          if (pull && !pull.hasEnd) {
+            var startFieldId = pull.startId;
+            var matchId = endId.length > 0 && endId === startFieldId;
+            var matchName = endId.length === 0 && endName.length > 0 && endName === startName;
+            if ((matchId || matchName) && (endName.length > 0 || startName.length > 0) && Number.isFinite(success)) {
+              var durRaw = nthField(line, 6);
+              var dur = durRaw === null ? NaN : Number(durRaw.trim());
+              if (!Number.isFinite(dur) || dur < 0) dur = 0;
+              var eMs = timestampMs(line);
+              if (dur === 0 && eMs > 0 && eMs >= pull.startMs) dur = eMs - pull.startMs;
+              pull.hasEnd = true;
+              pull.complete = true;
+              pull.result = success !== 0 ? "kill" : "wipe";
+              pull.durationMs = Math.floor(dur);
+              pull.endMs = eMs > 0 ? eMs : pull.startMs + pull.durationMs;
+            }
+          }
+          finishPull(lineEnd);
+          return;
+        }
+        if (!oversized) {
+          var lb = ENC.encode(line + "\n");
+          if (totalBytes + lb.length > MAX_RAW_BYTES) {
+            oversized = true;
+            parts = [];
+            totalBytes = 0;
+          } else {
+            parts.push(lb);
+            totalBytes += lb.length;
+          }
+        }
+        observe(ctx, line, ev);
+        if (ev === "ZONE_CHANGE") {
+          var zf = nthField(line, 2);
+          if (zf !== null) {
+            var zn = unquoteCsv(zf);
+            if (zn.length > 0) {
+              zoneName = zn;
+              if (pull) pull.zone = zn;
+            }
+          }
+        }
+        if (pull) pull.lastEnd = lineEnd;
+        return;
+      }
+      observe(ctx, line, ev);
+      if (ev === "ZONE_CHANGE") {
+        var zf2 = nthField(line, 2);
+        if (zf2 !== null) {
+          var zn2 = unquoteCsv(zf2);
+          if (zn2.length > 0) zoneName = zn2;
+        }
+      }
+    }
+
+    function handleRawLine(bytes, lineStart, lineEnd, hasNewline) {
+      var len = bytes.length;
+      if (len > 0 && bytes[len - 1] === 13) len--;
+      var lineBytes = len === bytes.length ? bytes : bytes.subarray(0, len);
+      var line = DEC.decode(lineBytes);
+      if (!fileHasNonEmpty && line.trim().length > 0) {
+        fileHasNonEmpty = true;
+        firstNonEmpty = line;
+      }
+      // The last line at EOF is still handled like the helper's flush.
+      appendLine(line, lineStart, lineEnd);
+      void hasNewline;
+    }
+
+    function push(chunk) {
+      if (ended) throw new Error("cutter already finished");
+      if (!chunk || chunk.length === 0) return;
+      var data;
+      var base;
+      if (pending.length > 0) {
+        data = new Uint8Array(pending.length + chunk.length);
+        data.set(pending, 0);
+        data.set(chunk, pending.length);
+        base = fileOffset - pending.length;
+      } else {
+        data = chunk;
+        base = fileOffset;
+      }
+      fileOffset += chunk.length;
+      var start = 0;
+      for (var i = 0; i < data.length; i++) {
+        if (data[i] === 10) {
+          var lineBytes = data.subarray(start, i);
+          var lineStart = base + start;
+          var lineEnd = base + i + 1;
+          handleRawLine(lineBytes, lineStart, lineEnd, true);
+          start = i + 1;
+        }
+      }
+      pending = start < data.length ? data.slice(start) : new Uint8Array(0);
+    }
+
+    function finish() {
+      if (ended) return;
+      ended = true;
+      if (pending.length > 0) {
+        var lineStart = fileOffset - pending.length;
+        handleRawLine(pending, lineStart, fileOffset, false);
+        pending = new Uint8Array(0);
+      }
+      if (active) finishPull(pull ? pull.lastEnd || pull.startOffset : fileOffset);
+    }
+
+    return {
+      push: push,
+      finish: finish,
+      firstNonEmpty: function () { return firstNonEmpty; },
+      fileHasNonEmpty: function () { return fileHasNonEmpty; },
+    };
+  }
+
+  // Rebuild helper-identical pull bytes from a file byte range and prefix.
+  function normalizeSlice(sliceBytes) {
+    var out = [];
+    var total = 0;
+    var start = 0;
+    for (var i = 0; i < sliceBytes.length; i++) {
+      if (sliceBytes[i] === 10) {
+        var len = i - start;
+        if (len > 0 && sliceBytes[i - 1] === 13) len--;
+        var line = DEC.decode(sliceBytes.subarray(start, start + len));
+        var enc = ENC.encode(line + "\n");
+        out.push(enc);
+        total += enc.length;
+        start = i + 1;
+      }
+    }
+    if (start < sliceBytes.length) {
+      var rem = sliceBytes.subarray(start);
+      if (rem.length > 0 && rem[rem.length - 1] === 13) rem = rem.subarray(0, rem.length - 1);
+      var last = DEC.decode(rem);
+      var lastEnc = ENC.encode(last + "\n");
+      out.push(lastEnc);
+      total += lastEnc.length;
+    }
+    return concatBytes(out, total);
+  }
+
+  function buildRawPullBytes(prefix, sliceBytes) {
+    var pb = ENC.encode(prefix);
+    var body = normalizeSlice(sliceBytes);
+    var out = new Uint8Array(pb.length + body.length);
+    out.set(pb, 0);
+    out.set(body, pb.length);
+    return out;
+  }
+
+  function normalizeZone(zone) {
+    return zone || "Unknown zone";
+  }
+
+  function groupSessions(pulls, maxGapMs) {
+    var sessions = [];
+    var current = null;
+    var prevEnd = 0;
+    for (var i = 0; i < pulls.length; i++) {
+      var p = pulls[i];
+      if (!p.complete || !p.result) continue;
+      var same = current && current.zone === p.zone && p.startMs > 0 && prevEnd > 0 &&
+        p.startMs >= prevEnd && p.startMs - prevEnd <= maxGapMs;
+      if (!same) {
+        current = {
+          zone: p.zone,
+          startMs: p.startMs,
+          endMs: p.endMs || p.startMs + (p.durationMs || 0),
+          bosses: [],
+          kills: 0,
+          wipes: 0,
+          totalDurationMs: 0,
+          totalBytes: 0,
+          pulls: [],
+          skipped: [],
+        };
+        sessions.push(current);
+      }
+      if (current.bosses.indexOf(p.boss) === -1) current.bosses.push(p.boss);
+      if (p.result === "kill") current.kills++;
+      else if (p.result === "wipe") current.wipes++;
+      current.totalDurationMs += p.durationMs || 0;
+      current.totalBytes += p.size || 0;
+      current.pulls.push(p);
+      current.endMs = Math.max(current.endMs, p.endMs || p.startMs + (p.durationMs || 0));
+      if (p.startMs > 0) current.startMs = current.startMs > 0 ? Math.min(current.startMs, p.startMs) : p.startMs;
+      prevEnd = p.endMs || p.startMs + (p.durationMs || 0);
+    }
+    return sessions;
+  }
+
+  function isForeverFirstLine(line) {
+    var trimmed = (line || "").replace(/^\s+/, "");
+    if (!/^\s*\d{1,2}\/\d{1,2}\/\d{4}\s/.test(line || "")) return false;
+    return trimmed.length > 0;
+  }
+
+  function looksLikeVanilla(line) {
+    return /^\s*\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}/.test(line || "");
+  }
+
+  return {
+    MAX_RAW_BYTES: MAX_RAW_BYTES,
+    MAX_GZIP_BYTES: MAX_GZIP_BYTES,
+    eventName: eventName,
+    nthField: nthField,
+    unquoteCsv: unquoteCsv,
+    timestampPrefix: timestampPrefix,
+    createContext: createContext,
+    observe: observe,
+    buildPrefix: buildPrefix,
+    createCutter: createCutter,
+    buildRawPullBytes: buildRawPullBytes,
+    normalizeSlice: normalizeSlice,
+    groupSessions: groupSessions,
+    timestampMs: timestampMs,
+    isForeverFirstLine: isForeverFirstLine,
+    looksLikeVanilla: looksLikeVanilla,
+  };
+})();
+
+
+(function () {
+  "use strict";
+  var LIMITS = {"maxSessionGapMs":14400000,"maxRawMib":32,"maxGzipMib":8};
+  var MAX_GZIP = CslPullCut.MAX_GZIP_BYTES;
+  var MAX_RAW = CslPullCut.MAX_RAW_BYTES;
+  var RETRY_BASE_MS = 500;
+  var RETRY_CAP_MS = 5000;
+  var MAX_RETRIES = 5;
+
+  var openUploadBtn = document.getElementById("open-upload");
+  var closeUploadBtn = document.getElementById("close-upload");
+  var uploadPanel = document.getElementById("upload-panel");
+  var dropZone = document.getElementById("drop-zone");
+  var pickFileBtn = document.getElementById("pick-file");
+  var fileInput = document.getElementById("file-input");
+  var closedEl = document.getElementById("upload-closed");
+  var uploadStatusEl = document.getElementById("upload-status");
+  var uploadErrorEl = document.getElementById("upload-error");
+  var skipNotesEl = document.getElementById("skip-notes");
+  var previewEl = document.getElementById("preview");
+  var fileNameEl = document.getElementById("file-name");
+  var previewSummaryEl = document.getElementById("preview-summary");
+  var uploadSessionsEl = document.getElementById("upload-sessions");
+  var startBtn = document.getElementById("start-upload");
+  var cancelBtn = document.getElementById("cancel-upload");
+  var resumeBtn = document.getElementById("resume-upload");
+  var progressWrap = document.getElementById("progress-wrap");
+  var progressEl = document.getElementById("upload-progress");
+  var progressLabel = document.getElementById("progress-label");
+  var shareLinksEl = document.getElementById("share-links");
+  var shareListEl = document.getElementById("share-list");
+  var sessionsLoading = document.getElementById("sessions-loading");
+  var sessionsError = document.getElementById("sessions-error");
+  var sessionsEmpty = document.getElementById("sessions-empty");
+  var sessionsList = document.getElementById("sessions-list");
+  var sessionsMoreWrap = document.getElementById("sessions-more-wrap");
+  var sessionsMoreBtn = document.getElementById("sessions-more");
+  var retrySessionsBtn = document.getElementById("retry-sessions");
+  var sessionsSub = document.getElementById("sessions-sub");
+
+  var state = {
+    uploadsOpen: true,
+    file: null,
+    sessions: [],
+    pulls: [],
+    selected: {},
+    busy: false,
+    cancelled: false,
+    upload: null,
+    analyzing: false,
+    uploadPanelOpen: false,
+    cursor: null,
+    loadingSessions: false,
+    firstPageLoaded: false,
+    totalShown: 0
+  };
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function show(node, visible) {
+    node.hidden = !visible;
+  }
+
+  function setUploadStatus(text, busy) {
+    uploadStatusEl.textContent = text || "";
+    uploadStatusEl.className = busy ? "upload-status busy" : "upload-status";
+  }
+
+  function setUploadError(text) {
+    if (!text) {
+      uploadErrorEl.textContent = "";
+      show(uploadErrorEl, false);
+      return;
+    }
+    uploadErrorEl.textContent = text;
+    show(uploadErrorEl, true);
+  }
+
+  function setSkipNotes(notes) {
+    clear(skipNotesEl);
+    if (!notes || notes.length === 0) {
+      show(skipNotesEl, false);
+      return;
+    }
+    var title = el("strong", "", "Skipped pulls: ");
+    skipNotesEl.appendChild(title);
+    for (var i = 0; i < notes.length; i++) {
+      if (i > 0) skipNotesEl.appendChild(document.createTextNode(" "));
+      var span = el("span", "", notes[i]);
+      skipNotesEl.appendChild(span);
+      if (i < notes.length - 1) skipNotesEl.appendChild(document.createTextNode(" "));
+    }
+    show(skipNotesEl, true);
+  }
+
+  function fmtDuration(ms) {
+    var total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var s = total % 60;
+    if (h > 0) return h + "h " + String(m).padStart(2, "0") + "m";
+    return m + ":" + String(s).padStart(2, "0");
+  }
+
+  function fmtSize(bytes) {
+    var n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+    if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+    return n + " B";
+  }
+
+  // Log timestamps are wall-clock components with no timezone. The server
+  // encodes them as UTC components; format with timeZone UTC so every viewer
+  // sees the exact time written in the log.
+  function fmtDate(ms) {
+    var d = new Date(Number(ms) || 0);
+    if (!isFinite(d.getTime())) return "Unknown date";
+    try {
+      return d.toLocaleString(undefined, {
+        timeZone: "UTC",
+        year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"
+      });
+    } catch (e) {
+      return d.toISOString().slice(0, 16).replace("T", " ");
+    }
+  }
+
+  function randomHex(byteCount) {
+    var bytes = new Uint8Array(byteCount);
+    crypto.getRandomValues(bytes);
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+    return out;
+  }
+
+  function bytesToHex(buf) {
+    var bytes = new Uint8Array(buf);
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+    return out;
+  }
+
+  async function sha256HexBytes(bytes) {
+    var digest = await crypto.subtle.digest("SHA-256", bytes);
+    return bytesToHex(digest);
+  }
+
+  function saveEditKey(raidId, key) {
+    try {
+      localStorage.setItem("csl-edit-key:" + raidId, key);
+    } catch (e) {
+      // localStorage may be unavailable; upload still works while page is open
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Session list
+  // ---------------------------------------------------------------------
+
+  function renderSessionCard(s) {
+    var item = el("li", "session-item");
+    var card = el("a", "session-card");
+    card.href = "/r/" + s.raidId;
+    var top = el("div", "session-top");
+    var zone = el("span", "session-zone", s.zone || "Unknown zone");
+    var date = el("span", "session-date", fmtDate(s.startMs));
+    top.appendChild(zone);
+    top.appendChild(date);
+    card.appendChild(top);
+
+    var bosses = el("div", "session-bosses", (s.bosses && s.bosses.length > 0 ? s.bosses.join(", ") : "Unknown boss"));
+    card.appendChild(bosses);
+
+    var meta = el("div", "session-meta");
+    meta.appendChild(el("span", s.kills > 0 ? "kill" : "kill zero", (s.kills || 0) + (s.kills === 1 ? " kill" : " kills")));
+    meta.appendChild(el("span", s.wipes > 0 ? "wipe" : "wipe zero", (s.wipes || 0) + (s.wipes === 1 ? " wipe" : " wipes")));
+    meta.appendChild(el("span", "", "Fight time " + fmtDuration(s.totalFightMs)));
+    meta.appendChild(el("span", "session-open", "Open report"));
+    card.appendChild(meta);
+    item.appendChild(card);
+    return item;
+  }
+
+  function setSessionsError(on) {
+    show(sessionsError, on);
+    if (on) {
+      show(sessionsLoading, false);
+      show(sessionsEmpty, false);
+    }
+  }
+
+  async function loadSessions(reset) {
+    if (state.loadingSessions) return;
+    state.loadingSessions = true;
+    if (reset) {
+      state.cursor = null;
+      state.totalShown = 0;
+      clear(sessionsList);
+      show(sessionsEmpty, false);
+      show(sessionsMoreWrap, false);
+      show(sessionsLoading, true);
+      sessionsLoading.textContent = "Loading sessions...";
+    }
+    setSessionsError(false);
+    try {
+      var url = "/api/sessions";
+      if (!reset && state.cursor) url += "?cursor=" + encodeURIComponent(state.cursor);
+      var res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var body = await res.json();
+      var sessions = Array.isArray(body.sessions) ? body.sessions : [];
+      for (var i = 0; i < sessions.length; i++) {
+        sessionsList.appendChild(renderSessionCard(sessions[i]));
+      }
+      state.totalShown += sessions.length;
+      state.cursor = typeof body.nextCursor === "string" && body.nextCursor.length > 0 ? body.nextCursor : null;
+      show(sessionsLoading, false);
+      show(sessionsEmpty, reset && state.totalShown === 0);
+      show(sessionsMoreWrap, !!state.cursor);
+      sessionsMoreBtn.disabled = false;
+      sessionsMoreBtn.textContent = "Load more sessions";
+      sessionsSub.textContent = state.totalShown === 0 ? "Newest first" : "Newest first · " + state.totalShown + " shown";
+      state.firstPageLoaded = true;
+    } catch (err) {
+      show(sessionsLoading, false);
+      state.firstPageLoaded = true;
+      setSessionsError(true);
+    } finally {
+      state.loadingSessions = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // File analysis
+  // ---------------------------------------------------------------------
+
+  function resetUploadState() {
+    state.file = null;
+    state.sessions = [];
+    state.pulls = [];
+    state.selected = {};
+    state.upload = null;
+    state.cancelled = false;
+    state.busy = false;
+    clear(uploadSessionsEl);
+    clear(shareListEl);
+    clear(skipNotesEl);
+    show(skipNotesEl, false);
+    show(previewEl, false);
+    show(shareLinksEl, false);
+    show(progressWrap, false);
+    show(cancelBtn, false);
+    show(resumeBtn, false);
+    startBtn.disabled = false;
+    setUploadStatus("", false);
+    setUploadError("");
+  }
+
+  function expandUploadPanel(open) {
+    state.uploadPanelOpen = !!open;
+    show(uploadPanel, !!open);
+    openUploadBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function setDropDisabled(disabled) {
+    if (disabled) dropZone.className = "drop-zone disabled";
+    else dropZone.className = "drop-zone";
+    dropZone.setAttribute("aria-disabled", disabled ? "true" : "false");
+    pickFileBtn.disabled = disabled;
+    fileInput.disabled = disabled;
+  }
+
+  async function readPullBytes(file, p) {
+    var ab = await file.slice(p.startOffset, p.endOffset).arrayBuffer();
+    return CslPullCut.buildRawPullBytes(p.prefix, new Uint8Array(ab));
+  }
+
+  async function gzipBytes(bytes) {
+    var stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+    var ab = await new Response(stream).arrayBuffer();
+    return new Uint8Array(ab);
+  }
+
+  function addSkipNote(notes, p, message) {
+    var boss = p && p.boss ? " (" + p.boss + ")" : "";
+    notes.push("pull " + (p && p.number ? p.number : "?") + boss + ": " + message);
+  }
+
+  async function analyzeFile(file) {
+    resetUploadState();
+    if (!state.uploadsOpen) {
+      setUploadError("Public uploads are currently closed.");
+      return;
+    }
+    expandUploadPanel(true);
+    if (!file.name.toLowerCase().endsWith(".txt")) {
+      setUploadError("Only .txt combat log files are accepted.");
+      return;
+    }
+    state.file = file;
+    state.analyzing = true;
+    fileNameEl.textContent = file.name;
+    setUploadStatus("Reading " + file.name + " (" + fmtSize(file.size) + ") as a stream...", true);
+    var pulls = [];
+    var oversizedNotes = [];
+    var cutter = CslPullCut.createCutter({
+      onPull: function (p) {
+        var meta = {
+          number: p.number,
+          boss: p.boss,
+          result: p.result,
+          startMs: p.startMs,
+          endMs: p.endMs,
+          durationMs: p.durationMs,
+          zone: p.zone,
+          complete: p.complete,
+          prefix: p.prefix,
+          startOffset: p.startOffset,
+          endOffset: p.endOffset,
+          size: p.size
+        };
+        pulls.push(meta);
+        p.bytes = null;
+      },
+      onOversized: function (p) {
+        addSkipNote(oversizedNotes, p, "larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
+      }
+    });
+    try {
+      var reader = file.stream().getReader();
+      for (;;) {
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        cutter.push(chunk.value);
+      }
+      cutter.finish();
+    } catch (err) {
+      state.analyzing = false;
+      setUploadStatus("", false);
+      setUploadError("Could not read this file.");
+      return;
+    }
+    state.analyzing = false;
+    var firstLine = cutter.firstNonEmpty();
+    if (!CslPullCut.isForeverFirstLine(firstLine)) {
+      if (CslPullCut.looksLikeVanilla(firstLine)) {
+        setUploadError("This looks like a Turtle WoW / vanilla combat log. Only WoW: Forever logs are supported.");
+      } else {
+        setUploadError("This is not a WoW: Forever combat log.");
+      }
+      setUploadStatus("", false);
+      return;
+    }
+    var sessions = CslPullCut.groupSessions(pulls, LIMITS.maxSessionGapMs);
+    setSkipNotes(oversizedNotes);
+    state.pulls = pulls;
+    if (sessions.length === 0) {
+      setUploadStatus("", false);
+      setUploadError("No boss pulls found. Only pulls with ENCOUNTER_START and ENCOUNTER_END are uploaded.");
+      return;
+    }
+    state.sessions = sessions;
+    state.selected = {};
+    var totalPulls = 0;
+    var totalBytes = 0;
+    for (var i = 0; i < sessions.length; i++) {
+      state.selected[i] = true;
+      totalPulls += sessions[i].pulls.length;
+      totalBytes += sessions[i].totalBytes;
+    }
+    previewSummaryEl.textContent = sessions.length + (sessions.length === 1 ? " session" : " sessions") +
+      ", " + totalPulls + (totalPulls === 1 ? " pull" : " pulls") + ", " + fmtSize(totalBytes);
+    renderUploadPreview();
+    show(previewEl, true);
+    setUploadStatus("Found " + sessions.length + (sessions.length === 1 ? " session" : " sessions") + ". Review and upload.", false);
+    await checkDuplicates();
+  }
+
+  function renderUploadPreview() {
+    clear(uploadSessionsEl);
+    for (var i = 0; i < state.sessions.length; i++) {
+      (function (index) {
+        var s = state.sessions[index];
+        var li = el("li", "upload-session");
+        var label = el("label");
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = !!state.selected[index];
+        cb.setAttribute("aria-label", "Upload " + (s.zone || "Unknown zone") + " session");
+        cb.addEventListener("change", function () {
+          state.selected[index] = cb.checked;
+          updateStartButton();
+        });
+        s._checkbox = cb;
+        label.appendChild(cb);
+        var main = el("span", "upload-session-main");
+        var title = el("span", "upload-session-title", (s.zone || "Unknown zone") + " · " + fmtDate(s.startMs));
+        main.appendChild(title);
+        var meta = el("span", "upload-session-meta");
+        meta.appendChild(el("span", s.kills > 0 ? "kill" : "kill zero", s.kills + (s.kills === 1 ? " kill" : " kills")));
+        meta.appendChild(el("span", s.wipes > 0 ? "wipe" : "wipe zero", s.wipes + (s.wipes === 1 ? " wipe" : " wipes")));
+        meta.appendChild(el("span", "", fmtDuration(s.totalDurationMs) + " fight time"));
+        meta.appendChild(el("span", "", s.pulls.length + (s.pulls.length === 1 ? " pull" : " pulls")));
+        meta.appendChild(el("span", "", fmtSize(s.totalBytes)));
+        main.appendChild(meta);
+        main.appendChild(el("span", "upload-session-bosses", s.bosses.join(", ")));
+        label.appendChild(main);
+        li.appendChild(label);
+        var warn = el("div", "upload-session-warn");
+        warn.hidden = true;
+        s._warnEl = warn;
+        li.appendChild(warn);
+        uploadSessionsEl.appendChild(li);
+      })(i);
+    }
+    updateStartButton();
+  }
+
+  function updateStartButton() {
+    var any = false;
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (state.selected[i]) any = true;
+    }
+    startBtn.disabled = state.busy || !any || !!state.upload;
+  }
+
+  async function checkDuplicates() {
+    for (var i = 0; i < state.sessions.length; i++) {
+      var s = state.sessions[i];
+      var p = s.pulls[0];
+      if (!p) continue;
+      try {
+        var bytes = await readPullBytes(state.file, p);
+        var fp = await sha256HexBytes(bytes);
+        s.fingerprint = fp;
+        var res = await fetch("/api/sessions/check?fp=" + encodeURIComponent(fp), { cache: "no-store" });
+        if (!res.ok) continue;
+        var body = await res.json();
+        if (body && body.duplicate && typeof body.raidId === "string" && /^[0-9a-f]{32}$/.test(body.raidId)) {
+          s.duplicateRaidId = body.raidId;
+          if (s._warnEl) {
+            clear(s._warnEl);
+            s._warnEl.appendChild(document.createTextNode("This session was already uploaded. "));
+            var a = el("a", "", "Open the existing report");
+            a.href = "/r/" + body.raidId;
+            s._warnEl.appendChild(a);
+            show(s._warnEl, true);
+          }
+        }
+      } catch (e) {
+        // duplicate check is best effort; upload still proceeds
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Upload
+  // ---------------------------------------------------------------------
+
+  function updateProgress(completed, total) {
+    var pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+    progressEl.max = 100;
+    progressEl.value = pct;
+    progressLabel.textContent = completed + " of " + total + " pulls done (" + pct + "%)";
+  }
+
+  function retryDelay(attempt, retryAfter) {
+    if (retryAfter) {
+      var sec = Number(retryAfter);
+      if (isFinite(sec) && sec >= 0) return Math.min(60000, Math.max(500, Math.floor(sec * 1000)));
+    }
+    return Math.min(RETRY_CAP_MS, RETRY_BASE_MS * Math.pow(2, attempt));
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  async function uploadOne(u, n, gz, pull, fingerprint) {
+    var attempt = 0;
+    var durationMs = Math.max(0, Math.floor(Number(pull && pull.durationMs) || 0));
+    var headers = {
+      "Content-Type": "application/gzip",
+      "X-Edit-Key": u.editKey,
+      "X-Pull-Result": pull && pull.result === "kill" ? "kill" : "wipe",
+      "X-Pull-Duration-Ms": String(durationMs),
+      "X-Pull-End": "1",
+      "X-Pull-Fingerprint": fingerprint
+    };
+    for (;;) {
+      if (state.cancelled) throw { cancelled: true };
+      var controller = new AbortController();
+      state.abort = controller;
+      var res = null;
+      var netErr = null;
+      try {
+        res = await fetch("/api/raids/" + u.raidId + "/pulls/" + n, {
+          method: "PUT",
+          headers: headers,
+          body: gz,
+          signal: controller.signal
+        });
+      } catch (err) {
+        if (state.cancelled) throw { cancelled: true };
+        netErr = err;
+      }
+      state.abort = null;
+      if (res) {
+        if (res.status === 201) {
+          await res.text();
+          return;
+        }
+        var body = null;
+        try { body = await res.json(); } catch (e) { body = null; }
+        var msg = body && typeof body.error === "string" ? body.error : "Upload failed (HTTP " + res.status + ")";
+        if (res.status === 429 || res.status >= 500) {
+          if (attempt >= MAX_RETRIES) throw new Error(msg);
+          var wait = retryDelay(attempt, res.headers.get("Retry-After"));
+          attempt++;
+          setUploadStatus("Server busy (" + res.status + "), retrying in " + Math.ceil(wait / 1000) + "s...", true);
+          await sleep(wait);
+          continue;
+        }
+        throw new Error(msg);
+      }
+      if (netErr) {
+        if (attempt >= MAX_RETRIES) {
+          throw new Error("Network error while uploading. Check your connection and resume.");
+        }
+        var waitNet = retryDelay(attempt, null);
+        attempt++;
+        setUploadStatus("Network error, retrying in " + Math.ceil(waitNet / 1000) + "s...", true);
+        await sleep(waitNet);
+        continue;
+      }
+    }
+  }
+
+  function addShareLink(s, raidId) {
+    var li = el("li");
+    li.appendChild(el("span", "", (s.zone || "Unknown zone") + ": "));
+    var a = el("a");
+    a.href = "/r/" + raidId;
+    a.appendChild(document.createTextNode(location.origin));
+    a.appendChild(document.createElement("wbr"));
+    a.appendChild(document.createTextNode("/r/" + raidId));
+    li.appendChild(a);
+    shareListEl.appendChild(li);
+    show(shareLinksEl, true);
+  }
+
+  function setUploadControlsBusy(busy) {
+    state.busy = busy;
+    dropZone.setAttribute("aria-disabled", busy ? "true" : "false");
+    pickFileBtn.disabled = busy || !state.uploadsOpen;
+    fileInput.disabled = busy || !state.uploadsOpen;
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (state.sessions[i]._checkbox) state.sessions[i]._checkbox.disabled = busy || !!state.upload;
+    }
+    startBtn.disabled = busy || !!state.upload;
+    closeUploadBtn.disabled = busy;
+    show(cancelBtn, busy);
+    if (busy) show(resumeBtn, false);
+  }
+
+  async function runUpload() {
+    if (state.busy) return;
+    if (!state.upload) {
+      var selected = [];
+      for (var i = 0; i < state.sessions.length; i++) {
+        if (state.selected[i]) {
+          var s = state.sessions[i];
+          s._upload = { raidId: null, editKey: null, nextPull: 0, uploaded: 0, done: false };
+          selected.push(s);
+        }
+      }
+      if (selected.length === 0) {
+        setUploadError("Select at least one session to upload.");
+        return;
+      }
+      var total = 0;
+      for (var j = 0; j < selected.length; j++) total += selected[j].pulls.length;
+      state.upload = { sessions: selected, completed: 0, total: total };
+    }
+    setUploadError("");
+    state.cancelled = false;
+    setUploadControlsBusy(true);
+    show(progressWrap, true);
+    updateProgress(state.upload.completed, state.upload.total);
+    var uState = state.upload;
+    var pendingShareLinks = [];
+    try {
+      for (var si = 0; si < uState.sessions.length; si++) {
+        var sess = uState.sessions[si];
+        var u = sess._upload;
+        if (u.done) continue;
+        if (state.cancelled) throw { cancelled: true };
+        if (!u.raidId) {
+          u.raidId = randomHex(16);
+          u.editKey = randomHex(16);
+          saveEditKey(u.raidId, u.editKey);
+        }
+        for (var pi = u.nextPull; pi < sess.pulls.length; pi++) {
+          if (state.cancelled) throw { cancelled: true };
+          var pull = sess.pulls[pi];
+          var n = pi + 1;
+          var overall = uState.completed + 1;
+          setUploadStatus("Uploading " + (sess.zone || "session") + " · pull " + (pi + 1) + " of " + sess.pulls.length + " (overall " + overall + "/" + uState.total + ")", true);
+          var raw = await readPullBytes(state.file, pull);
+          if (state.cancelled) throw { cancelled: true };
+          if (raw.length > MAX_RAW) {
+            addSkipNoteToList(pull, "larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
+            u.nextPull = pi + 1;
+            uState.completed++;
+            updateProgress(uState.completed, uState.total);
+            continue;
+          }
+          var gz = await gzipBytes(raw);
+          if (state.cancelled) throw { cancelled: true };
+          if (gz.length > MAX_GZIP) {
+            addSkipNoteToList(pull, "compressed size exceeds the " + LIMITS.maxGzipMib + " MiB limit, skipped");
+            u.nextPull = pi + 1;
+            uState.completed++;
+            updateProgress(uState.completed, uState.total);
+            continue;
+          }
+          var fingerprint = await sha256HexBytes(raw);
+          await uploadOne(u, n, gz, pull, fingerprint);
+          u.uploaded++;
+          u.nextPull = pi + 1;
+          uState.completed++;
+          updateProgress(uState.completed, uState.total);
+        }
+        u.done = true;
+        if (u.uploaded > 0) pendingShareLinks.push({ sess: sess, raidId: u.raidId });
+      }
+      setUploadStatus("Upload complete. The sessions are now in the public list.", false);
+      setUploadControlsBusy(false);
+      show(cancelBtn, false);
+      show(resumeBtn, false);
+      startBtn.disabled = true;
+      await loadSessions(true);
+      for (var pl = 0; pl < pendingShareLinks.length; pl++) {
+        addShareLink(pendingShareLinks[pl].sess, pendingShareLinks[pl].raidId);
+      }
+    } catch (err) {
+      if (err && err.cancelled) {
+        setUploadControlsBusy(false);
+        show(cancelBtn, false);
+        show(resumeBtn, true);
+        startBtn.disabled = true;
+        setUploadStatus("Upload cancelled. You can resume while this page stays open.", false);
+        return;
+      }
+      setUploadControlsBusy(false);
+      show(cancelBtn, false);
+      show(resumeBtn, true);
+      startBtn.disabled = true;
+      var message = err && err.message ? err.message : "Upload failed.";
+      if (/closed/i.test(message)) message = "Public uploads are currently closed.";
+      setUploadError(message);
+      setUploadStatus("Upload paused. Fix the problem and resume.", false);
+    }
+  }
+
+  function addSkipNoteToList(pull, message) {
+    var notes = [];
+    var existing = skipNotesEl.hidden ? [] : null;
+    if (!existing) {
+      var spans = skipNotesEl.querySelectorAll("span");
+      for (var i = 0; i < spans.length; i++) notes.push(spans[i].textContent);
+    }
+    var boss = pull && pull.boss ? " (" + pull.boss + ")" : "";
+    notes.push("pull " + (pull && pull.number ? pull.number : "?") + boss + ": " + message);
+    setSkipNotes(notes);
+  }
+
+  // ---------------------------------------------------------------------
+  // Events
+  // ---------------------------------------------------------------------
+
+  async function onFileChosen(file) {
+    if (!file || state.busy || state.analyzing) return;
+    fileInput.value = "";
+    await analyzeFile(file);
+  }
+
+  openUploadBtn.addEventListener("click", function () {
+    if (!state.uploadsOpen || state.busy) return;
+    expandUploadPanel(true);
+    pickFileBtn.focus();
+  });
+  closeUploadBtn.addEventListener("click", function () {
+    if (state.busy) return;
+    expandUploadPanel(false);
+    openUploadBtn.focus();
+  });
+  function dragHasFiles(ev) {
+    var dt = ev.dataTransfer;
+    if (!dt) return false;
+    if (dt.types) {
+      for (var i = 0; i < dt.types.length; i++) {
+        if (dt.types[i] === "Files") return true;
+      }
+      return false;
+    }
+    return !!(dt.files && dt.files.length > 0);
+  }
+  window.addEventListener("dragenter", function (ev) {
+    if (!dragHasFiles(ev)) return;
+    ev.preventDefault();
+    if (!state.uploadsOpen || state.busy) return;
+    if (!state.uploadPanelOpen) expandUploadPanel(true);
+    dropZone.className = "drop-zone dragging";
+  });
+  window.addEventListener("dragover", function (ev) {
+    if (!dragHasFiles(ev)) return;
+    ev.preventDefault();
+    if (!state.uploadsOpen || state.busy) return;
+    if (!state.uploadPanelOpen) expandUploadPanel(true);
+  });
+  window.addEventListener("drop", function (ev) {
+    if (!dragHasFiles(ev)) return;
+    ev.preventDefault();
+    dropZone.className = "drop-zone";
+    if (state.busy || !state.uploadsOpen) return;
+    if (!state.uploadPanelOpen) expandUploadPanel(true);
+    var files = ev.dataTransfer && ev.dataTransfer.files;
+    if (files && files[0]) onFileChosen(files[0]);
+  });
+  dropZone.addEventListener("click", function (ev) {
+    if (state.busy || !state.uploadsOpen) return;
+    if (ev.target === pickFileBtn) return;
+    fileInput.click();
+  });
+  dropZone.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    if (ev.target === pickFileBtn) return;
+    ev.preventDefault();
+    if (!state.busy && state.uploadsOpen) fileInput.click();
+  });
+  pickFileBtn.addEventListener("click", function (ev) {
+    ev.stopPropagation();
+    if (!state.busy && state.uploadsOpen) fileInput.click();
+  });
+  fileInput.addEventListener("change", function () {
+    if (fileInput.files && fileInput.files[0]) onFileChosen(fileInput.files[0]);
+  });
+  ["dragenter", "dragover"].forEach(function (name) {
+    dropZone.addEventListener(name, function (ev) {
+      ev.preventDefault();
+      if (state.busy || !state.uploadsOpen) return;
+      dropZone.className = "drop-zone dragging";
+    });
+  });
+  dropZone.addEventListener("dragleave", function (ev) {
+    ev.preventDefault();
+    if (state.busy || !state.uploadsOpen) return;
+    dropZone.className = "drop-zone";
+  });
+  dropZone.addEventListener("drop", function (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    dropZone.className = "drop-zone";
+    if (state.busy || !state.uploadsOpen) return;
+    var files = ev.dataTransfer && ev.dataTransfer.files;
+    if (files && files[0]) onFileChosen(files[0]);
+  });
+  startBtn.addEventListener("click", function () { runUpload(); });
+  cancelBtn.addEventListener("click", function () {
+    if (!state.busy) return;
+    state.cancelled = true;
+    if (state.abort) {
+      try { state.abort.abort(); } catch (e) { /* ignore */ }
+    }
+    setUploadStatus("Cancelling...", true);
+  });
+  resumeBtn.addEventListener("click", function () { runUpload(); });
+  sessionsMoreBtn.addEventListener("click", function () {
+    if (state.loadingSessions) return;
+    sessionsMoreBtn.disabled = true;
+    sessionsMoreBtn.textContent = "Loading...";
+    loadSessions(false);
+  });
+  retrySessionsBtn.addEventListener("click", function () { loadSessions(true); });
+
+  async function init() {
+    try {
+      var res = await fetch("/api/config", { cache: "no-store" });
+      if (res.ok) {
+        var cfg = await res.json();
+        state.uploadsOpen = cfg && cfg.uploadsOpen !== false;
+      }
+    } catch (e) {
+      state.uploadsOpen = true;
+    }
+    show(closedEl, !state.uploadsOpen);
+    setDropDisabled(!state.uploadsOpen);
+    openUploadBtn.disabled = !state.uploadsOpen;
+    if (!state.uploadsOpen) setUploadStatus("Public uploads are currently closed.", false);
+    loadSessions(true);
+  }
+
+  init();
+})();
+

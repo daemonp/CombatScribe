@@ -1,8 +1,8 @@
-// Stylesheet for the report page, injected with the per-response CSP nonce.
+// Stylesheet for the report page, served as a hashed static asset.
 // Follows CombatScribe's Blood UI (PR #4): flat near-black surfaces, sharp
 // corners, OpenMono type, blue selection bars, gold/green raid curves and
 // class-coloured meter fills over a hatched track. No style attributes are
-// used, so the strict nonce-based CSP needs no unsafe-inline.
+// used, so the strict CSP needs no unsafe-inline.
 export const REPORT_CSS = String.raw`
 @font-face {
   font-family: "OpenMono";

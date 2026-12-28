@@ -2,9 +2,10 @@ namespace combat_scribe
 
 // Extended for combatscribe-live: exposes one pull as JSON.
 //
-// The 20 unchanged parser modules are copied from ../../blood/src at build
-// time by build.sh/stage-src.sh. This file and modern_parser.blood (mechanical
-// parse cursor split) differ from upstream; see parser/SOURCE.md.
+// The 20 parser modules beside this file are byte-for-byte copies from
+// CombatScribe commit a8034e608bea53064f596a56d177f3c4edf35566. This file and
+// modern_parser.blood (mechanical parse cursor split) differ from upstream;
+// see parser/SOURCE.md.
 
 const HEX_DIGITS: str = "0123456789abcdef"
 
@@ -1133,69 +1134,38 @@ priv fn events_next_impl(mut st: StreamState, mut out: [u8], max_events: u32) ->
 }
 
 priv fn finish_impl(mut st: StreamState, mut out: [u8]) -> i32 {
-    if st.error != 0 {
-        return st.error
+    let rc0 = ensure_data(mut st)
+    if rc0 != 0 {
+        return rc0
     }
-    if st.pending.len() > 0 {
-        let rc = process_pending_line(mut st, false)
-        if rc != 0 {
-            return rc
-        }
-    }
-    if st.built.is_none() {
-        let parser_opt: Option<ParseCursor> = st.parser.take()
-        let parser = match parser_opt {
-            .Some(p) => p,
+    let key = "main"
+    if st.built.is_none() || st.built_key != key {
+        let data_opt: Option<LogData> = st.data.take()
+        match data_opt {
+            .Some(data) => {
+                let enc_idx = live_selected_encounter_index(data)
+                let built = build_pull_json(data, enc_idx, st.year)
+                st.data = .Some(data)
+                let json: str = try {
+                    built.into_str()?
+                } catch {
+                    std.Malformed { .. } => {
+                        st.error = -4
+                        return -4
+                    },
+                }
+                st.built = .Some(json)
+                st.built_key = key
+            }
             .None => {
                 st.error = -2
                 return -2
-            },
-        }
-        let data = parser.finish()
-        if data.encounters.is_empty() {
-            st.error = -2
-            return -2
-        }
-        let enc_idx: u64 = 0
-        for i in 0..data.encounters.len() {
-            if data.encounters[i].logged {
-                enc_idx = i
-                break
             }
         }
-        let built = build_pull_json(data, enc_idx, st.year)
-        let json: str = try {
-            built.into_str()?
-        } catch {
-            std.Malformed { .. } => {
-                st.error = -4
-                return -4
-            },
-        }
-        st.built = .Some(json)
     }
-    if st.built is .Some(text) {
-        if text.len() > out.len() {
-            if out.len() >= 8 {
-                let need = text.len()
-                let i: u64 = 0
-                while i < 8 {
-                    let pos = i
-                    std.bytes.put_byte(mut out, mut pos, ((need >> (i * 8)) & 0xff).to_u8())
-                    i += 1
-                }
-            }
-            return -3
-        }
-        let i: u64 = 0
-        while i < text.len() {
-            let pos = i
-            std.bytes.put_byte(mut out, mut pos, text.byte(i))
-            i += 1
-        }
-        text.len().to_i32()
-    } else {
-        -4
+    match st.built {
+        .Some(text) => write_text_out(text, mut out)
+        .None => -4
     }
 }
 

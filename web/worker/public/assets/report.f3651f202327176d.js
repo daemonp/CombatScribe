@@ -1,0 +1,6839 @@
+
+(function () {
+  "use strict";
+  var CONFIG = {
+    wasmUrl: "/assets/scribe_parser.42ffe4876eaced76.wasm",
+    workerUrl: "/assets/parse_worker.58e02566dbe922be.js",
+    version: "scribe-42ffe4876eac-58e02566",
+    maxRawBytes: 33554432,
+    maxGzipBytes: 8388608,
+    cacheLimitBytes: 67108864
+  };
+  var META_STORE = "meta";
+  var DATA_STORE = "data";
+  var DB_NAME = "csl-parser-cache-v1";
+  var cacheLimitBytes = CONFIG.cacheLimitBytes;
+  var cacheEnabled = true;
+  var cacheChain = Promise.resolve();
+  var dbPromise = null;
+
+  function capabilityError() {
+    if (typeof WebAssembly !== "object" || typeof WebAssembly.instantiate !== "function") {
+      return "This browser does not support WebAssembly, so pull logs cannot be parsed here.";
+    }
+    if (typeof DecompressionStream !== "function") {
+      return "This browser does not support DecompressionStream, so pull logs cannot be decompressed here.";
+    }
+    if (typeof Worker !== "function") {
+      return "This browser does not support Web Workers, so pull logs cannot be parsed here.";
+    }
+    return "";
+  }
+
+  function makeError(message, status, code) {
+    var err = new Error(message || "pull could not be parsed");
+    err.status = typeof status === "number" ? status : 0;
+    err.code = code || "";
+    return err;
+  }
+
+  function cancelledError() {
+    var err = makeError("parse cancelled", 0, "cancelled");
+    err.cancelled = true;
+    return err;
+  }
+
+  function cacheSerialize(fn) {
+    var run = function () {
+      try {
+        return Promise.resolve(fn());
+      } catch (e) {
+        return Promise.resolve(null);
+      }
+    };
+    var p = cacheChain.then(run, run);
+    cacheChain = p.then(function () {}, function () {});
+    return p;
+  }
+
+  function openDb() {
+    if (!cacheEnabled) return Promise.resolve(null);
+    if (typeof indexedDB === "undefined" || !indexedDB) return Promise.resolve(null);
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise(function (resolve) {
+      var settled = false;
+      function done(value) {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      }
+      var req;
+      try {
+        req = indexedDB.open(DB_NAME, 1);
+      } catch (e) {
+        done(null);
+        return;
+      }
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        try {
+          if (!db.objectStoreNames.contains(META_STORE)) db.createObjectStore(META_STORE, { keyPath: "key" });
+          if (!db.objectStoreNames.contains(DATA_STORE)) db.createObjectStore(DATA_STORE, { keyPath: "key" });
+        } catch (e) {
+          // ignore
+        }
+      };
+      req.onsuccess = function () {
+        var db = req.result;
+        try {
+          db.onversionchange = function () {
+            try { db.close(); } catch (e) { /* ignore */ }
+            dbPromise = null;
+          };
+        } catch (e) {
+          // ignore
+        }
+        done(db);
+      };
+      req.onerror = function () { done(null); };
+      req.onblocked = function () { done(null); };
+      setTimeout(function () { done(null); }, 2500);
+    });
+    return dbPromise;
+  }
+
+  function cacheGet(key) {
+    if (!cacheEnabled) return Promise.resolve(null);
+    return cacheSerialize(function () {
+      return openDb().then(function (db) {
+        if (!db) return null;
+        return new Promise(function (resolve) {
+          var out = null;
+          try {
+            var tx = db.transaction([META_STORE, DATA_STORE], "readwrite");
+            var metaStore = tx.objectStore(META_STORE);
+            var dataStore = tx.objectStore(DATA_STORE);
+            var mreq = metaStore.get(key);
+            var dreq = dataStore.get(key);
+            mreq.onsuccess = function () {
+              var meta = mreq.result;
+              if (meta) {
+                meta.lastUsed = Date.now();
+                try { metaStore.put(meta); } catch (e) { /* ignore */ }
+              }
+            };
+            dreq.onsuccess = function () {
+              var rec = dreq.result;
+              if (rec && typeof rec.data === "string") out = rec.data;
+            };
+            tx.oncomplete = function () { resolve(out); };
+            tx.onerror = function () { resolve(null); };
+            tx.onabort = function () { resolve(null); };
+          } catch (e) {
+            resolve(null);
+          }
+        });
+      }).catch(function () { return null; });
+    }).then(function (value) { return value === undefined ? null : value; }, function () { return null; });
+  }
+
+  function cachePut(key, data, info) {
+    if (!cacheEnabled) return Promise.resolve(false);
+    if (typeof data !== "string") return Promise.resolve(false);
+    var size = data.length;
+    if (size > cacheLimitBytes) return Promise.resolve(false);
+    return cacheSerialize(function () {
+      return openDb().then(function (db) {
+        if (!db) return false;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction([META_STORE, DATA_STORE], "readwrite");
+            var metaStore = tx.objectStore(META_STORE);
+            var dataStore = tx.objectStore(DATA_STORE);
+            var allReq = metaStore.getAll();
+            allReq.onsuccess = function () {
+              var all = allReq.result || [];
+              var entries = [];
+              var total = 0;
+              for (var i = 0; i < all.length; i++) {
+                var e = all[i];
+                if (!e || typeof e.key !== "string" || e.key === key) continue;
+                total += Number(e.size) || 0;
+                entries.push(e);
+              }
+              entries.sort(function (a, b) {
+                return (Number(a.lastUsed) || 0) - (Number(b.lastUsed) || 0);
+              });
+              var idx = 0;
+              while (total + size > cacheLimitBytes && idx < entries.length) {
+                var victim = entries[idx++];
+                metaStore.delete(victim.key);
+                dataStore.delete(victim.key);
+                total -= Number(victim.size) || 0;
+              }
+              metaStore.put({
+                key: key,
+                size: size,
+                lastUsed: Date.now(),
+                raidId: info && info.raidId ? info.raidId : "",
+                pull: info && info.pull ? info.pull : 0,
+                etag: info && info.etag ? info.etag : "",
+                version: CONFIG.version,
+                view: info && info.view ? info.view : ""
+              });
+              dataStore.put({ key: key, data: data });
+            };
+            tx.oncomplete = function () { resolve(true); };
+            tx.onerror = function () { resolve(false); };
+            tx.onabort = function () { resolve(false); };
+          } catch (e) {
+            resolve(false);
+          }
+        });
+      }).catch(function () { return false; });
+    }).then(function (value) { return value === true; }, function () { return false; });
+  }
+
+  function cacheClear() {
+    return cacheSerialize(function () {
+      return openDb().then(function (db) {
+        if (!db) return false;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction([META_STORE, DATA_STORE], "readwrite");
+            tx.objectStore(META_STORE).clear();
+            tx.objectStore(DATA_STORE).clear();
+            tx.oncomplete = function () { resolve(true); };
+            tx.onerror = function () { resolve(false); };
+            tx.onabort = function () { resolve(false); };
+          } catch (e) {
+            resolve(false);
+          }
+        });
+      }).catch(function () { return false; });
+    });
+  }
+
+  function cacheEntries() {
+    return cacheSerialize(function () {
+      return openDb().then(function (db) {
+        if (!db) return [];
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction(META_STORE, "readonly");
+            var req = tx.objectStore(META_STORE).getAll();
+            req.onsuccess = function () {
+              var out = [];
+              var all = req.result || [];
+              for (var i = 0; i < all.length; i++) {
+                out.push({
+                  key: all[i].key,
+                  size: all[i].size,
+                  lastUsed: all[i].lastUsed,
+                  raidId: all[i].raidId,
+                  pull: all[i].pull,
+                  etag: all[i].etag,
+                  version: all[i].version,
+                  view: all[i].view
+                });
+              }
+              resolve(out);
+            };
+            tx.onerror = function () { resolve([]); };
+            tx.onabort = function () { resolve([]); };
+          } catch (e) {
+            resolve([]);
+          }
+        });
+      }).catch(function () { return []; });
+    });
+  }
+
+  function cacheKeyFor(params) {
+    var view = params.view || "main";
+    var extra = (view === "detail" || view === "events" || view === "deaths") ? ":" + (params.query || "") : "";
+    return params.raidId + "/" + params.n + "/" + (params.etag || "") + "/" + CONFIG.version + "/" + view + extra;
+  }
+
+  var worker = null;
+  var current = null;
+  var queue = [];
+  var nextId = 1;
+  var inflight = new Map();
+
+  function createWorker() {
+    var w = new Worker(CONFIG.workerUrl);
+    w.onmessage = function (ev) { onWorkerMessage(w, ev.data || {}); };
+    w.onerror = function (ev) {
+      var msg = ev && ev.message ? ev.message : "parser worker failed";
+      onWorkerFailure(w, makeError(msg, 500, "worker"));
+    };
+    w.onmessageerror = function () {
+      onWorkerFailure(w, makeError("parser worker message failed", 500, "worker"));
+    };
+    return w;
+  }
+
+  function finishJob(job, err, value) {
+    if (job.finished) return;
+    job.finished = true;
+    if (current === job) current = null;
+    if (err) job.reject(err);
+    else job.resolve(value);
+    schedule();
+  }
+
+  function cancelJob(job) {
+    if (!job || job.finished) return;
+    job.cancelled = true;
+    if (job.state === "pending") {
+      var idx = queue.indexOf(job);
+      if (idx !== -1) queue.splice(idx, 1);
+      finishJob(job, cancelledError(), null);
+      return;
+    }
+    if (job.state === "running" && current === job) {
+      try { if (worker) worker.postMessage({ type: "cancel", id: job.id }); } catch (e) { /* ignore */ }
+      if (worker) {
+        try { worker.terminate(); } catch (e) { /* ignore */ }
+        worker = null;
+      }
+      finishJob(job, cancelledError(), null);
+    }
+  }
+
+  function schedule() {
+    if (current || queue.length === 0) return;
+    queue.sort(function (a, b) {
+      return (a.priority - b.priority) || (a.id - b.id);
+    });
+    var job = queue.shift();
+    if (!job || job.finished) {
+      schedule();
+      return;
+    }
+    if (!worker) {
+      try {
+        worker = createWorker();
+      } catch (e) {
+        finishJob(job, makeError("Parser worker could not start", 500, "worker"), null);
+        return;
+      }
+    }
+    current = job;
+    job.state = "running";
+    try {
+      worker.postMessage({
+        type: "parse",
+        id: job.id,
+        url: job.params.url,
+        view: job.params.view || "main",
+        query: job.params.query || "",
+        raidId: job.params.raidId,
+        n: job.params.n,
+        etag: job.params.etag || "",
+        wasmUrl: CONFIG.wasmUrl,
+        maxRawBytes: CONFIG.maxRawBytes,
+        maxGzipBytes: CONFIG.maxGzipBytes
+      });
+    } catch (e) {
+      if (worker) {
+        try { worker.terminate(); } catch (e2) { /* ignore */ }
+        worker = null;
+      }
+      finishJob(job, makeError("Could not start the parser worker", 500, "worker"), null);
+    }
+  }
+
+  function onWorkerMessage(w, msg) {
+    if (!current || w !== worker) return;
+    var job = current;
+    if (msg.type !== "result" || msg.id !== job.id) return;
+    if (msg.ok) {
+      finishJob(job, null, msg.data);
+    } else {
+      var info = msg.error || {};
+      var err = makeError(info.message, info.status, info.code);
+      if (info.code === "cancelled") err.cancelled = true;
+      finishJob(job, err, null);
+    }
+  }
+
+  function onWorkerFailure(w, err) {
+    if (w !== worker) return;
+    var job = current;
+    worker = null;
+    if (job) finishJob(job, err, null);
+  }
+
+  function enqueueWorker(params, key) {
+    return new Promise(function (resolve, reject) {
+      var view = params.view || "main";
+      var extra = (view === "detail" || view === "events" || view === "deaths") ? ":" + (params.query || "") : "";
+      var job = {
+        id: nextId++,
+        key: key,
+        params: params,
+        priority: typeof params.priority === "number" ? params.priority : 1,
+        resolve: resolve,
+        reject: reject,
+        state: "pending",
+        cancelled: false,
+        finished: false
+      };
+      queue.push(job);
+      schedule();
+    });
+  }
+
+  function requestCached(params) {
+    var cap = capabilityError();
+    if (cap) return Promise.reject(makeError(cap, 422, "unsupported"));
+    var key = cacheKeyFor(params);
+    if (inflight.has(key)) return inflight.get(key);
+    var promise = cacheGet(key).then(function (cached) {
+      if (cached !== null) {
+        try {
+          return JSON.parse(cached);
+        } catch (e) {
+          // corrupt cache entry: treat as a miss and overwrite it later
+        }
+      }
+      return enqueueWorker(params, key).then(function (dataText) {
+        var parsed;
+        try {
+          parsed = JSON.parse(dataText);
+        } catch (e) {
+          throw makeError("parser produced invalid JSON", 500);
+        }
+        return cachePut(key, dataText, {
+          raidId: params.raidId,
+          pull: params.n,
+          etag: params.etag || "",
+          view: (params.view || "main") + ((params.view === "detail" || params.view === "events" || params.view === "deaths") ? ":" + (params.query || "") : "")
+        }).then(function () { return parsed; });
+      });
+    });
+    inflight.set(key, promise);
+    var cleanup = function () {
+      if (inflight.get(key) === promise) inflight.delete(key);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
+
+  function parseMain(params) {
+    var p = {};
+    for (var k in params) if (Object.prototype.hasOwnProperty.call(params, k)) p[k] = params[k];
+    p.view = "main";
+    p.query = "";
+    if (typeof p.priority !== "number") p.priority = 0;
+    return requestCached(p);
+  }
+
+  function parseLazy(params) {
+    var p = {};
+    for (var k in params) if (Object.prototype.hasOwnProperty.call(params, k)) p[k] = params[k];
+    if (!p.view) p.view = "timeline";
+    if (typeof p.priority !== "number") p.priority = 0;
+    return requestCached(p);
+  }
+
+  function focusPull(n, etag) {
+    if (n === null && !etag) return;
+    var jobs = queue.slice();
+    for (var i = 0; i < jobs.length; i++) {
+      var job = jobs[i];
+      if (n !== null && job.params.n !== n) cancelJob(job);
+      else if (etag !== undefined && job.params.etag && etag !== null && job.params.etag !== etag) cancelJob(job);
+    }
+    if (current) {
+      if (n !== null && current.params.n !== n) cancelJob(current);
+      else if (etag !== undefined && current.params.etag && etag !== null && current.params.etag !== etag) cancelJob(current);
+    }
+  }
+
+  function cancelPull(raidId, n) {
+    var jobs = queue.slice();
+    for (var i = 0; i < jobs.length; i++) {
+      if (jobs[i].params.n === n && (!raidId || jobs[i].params.raidId === raidId)) cancelJob(jobs[i]);
+    }
+    if (current && current.params.n === n && (!raidId || current.params.raidId === raidId)) cancelJob(current);
+  }
+
+  function setCacheLimitForTest(bytes) {
+    if (typeof bytes === "number" && bytes >= 0) cacheLimitBytes = Math.floor(bytes);
+    return cacheLimitBytes;
+  }
+
+  function setCacheEnabled(enabled) {
+    cacheEnabled = !!enabled;
+    return cacheEnabled;
+  }
+
+  function getCacheLimit() { return cacheLimitBytes; }
+  function getCacheEnabled() { return cacheEnabled; }
+
+  window.CslParser = {
+    version: CONFIG.version,
+    wasmUrl: CONFIG.wasmUrl,
+    workerUrl: CONFIG.workerUrl,
+    capabilityError: capabilityError,
+    parseMain: parseMain,
+    parseLazy: parseLazy,
+    focusPull: focusPull,
+    cancelPull: cancelPull,
+    cache: {
+      get: cacheGet,
+      put: cachePut,
+      clear: cacheClear,
+      entries: cacheEntries,
+      keyFor: cacheKeyFor,
+      setLimit: setCacheLimitForTest,
+      getLimit: getCacheLimit,
+      setEnabled: setCacheEnabled,
+      isEnabled: getCacheEnabled
+    }
+  };
+  window.CslParserRuntime = window.CslParser;
+})();
+
+
+(function () {
+  "use strict";
+  var RAID_RE = /^[0-9a-f]{32}$/;
+  var match = /^\/r\/([^/]+)$/.exec(location.pathname);
+  var raidId = match && RAID_RE.test(match[1]) ? match[1] : null;
+  var RETRY_DELAYS = [2000,4000,8000,16000,32000,60000,60000,60000,60000,60000,60000,60000];
+
+  var statusEl = document.getElementById("status");
+  var pullCountEl = document.getElementById("pull-count");
+  var railSessionTitleEl = document.getElementById("rail-session-title");
+  var railSessionMetaEl = document.getElementById("rail-session-meta");
+  var pullsEl = document.getElementById("pulls");
+  var summaryEl = document.getElementById("summary");
+  var lastUpdatedEl = document.getElementById("last-updated");
+  var damageEl = document.getElementById("damage");
+  var healingEl = document.getElementById("healing");
+  var damageSubEl = document.getElementById("damage-sub");
+  var healingSubEl = document.getElementById("healing-sub");
+  var deathsEl = document.getElementById("deaths");
+  var deathsSubEl = document.getElementById("deaths-sub");
+  var petsEl = document.getElementById("pets");
+  var petsSubEl = document.getElementById("pets-sub");
+  var timelineSubEl = document.getElementById("timeline-sub");
+  var timelineChartEl = document.getElementById("timeline-chart");
+  var timelineReadoutEl = document.getElementById("timeline-readout");
+  var legendEl = document.getElementById("timeline-legend");
+  var overviewTimelineSubEl = document.getElementById("overview-timeline-sub");
+  var overviewTimelineChartEl = document.getElementById("overview-timeline-chart");
+  var overviewTimelineReadoutEl = document.getElementById("overview-timeline-readout");
+  var overviewTimelineLegendEl = document.getElementById("overview-timeline-legend");
+  var overviewLegendButtons = Array.from(overviewTimelineLegendEl.querySelectorAll("button[data-overview-series]"));
+  var healEffectiveBtn = document.getElementById("heal-effective");
+  var healRawBtn = document.getElementById("heal-raw");
+  var detailDialog = document.getElementById("detail-dialog");
+  var detailTitle = document.getElementById("detail-title");
+  var detailClass = document.getElementById("detail-class");
+  var detailIcon = document.getElementById("detail-icon");
+  var detailBody = document.getElementById("detail-body");
+  var detailCloseBtn = document.getElementById("detail-close");
+  var overviewViewEl = document.getElementById("overview-view");
+  var pullViewEl = document.getElementById("pull-view");
+  var overviewPullsEl = document.getElementById("overview-pulls");
+  var overviewProgressEl = document.getElementById("overview-progress");
+  var overviewDamageEl = document.getElementById("overview-damage");
+  var overviewDamageSubEl = document.getElementById("overview-damage-sub");
+  var overviewHealingEl = document.getElementById("overview-healing");
+  var overviewHealingSubEl = document.getElementById("overview-healing-sub");
+  var overviewDeathsEl = document.getElementById("overview-deaths");
+  var overviewDeathsSubEl = document.getElementById("overview-deaths-sub");
+  var pullTabsEl = document.getElementById("pull-tabs");
+  var utilityBodyEl = document.getElementById("utility-body");
+  var buffsBodyEl = document.getElementById("buffs-body");
+  var consumablesBodyEl = document.getElementById("consumables-body");
+  var deathlogBodyEl = document.getElementById("deathlog-body");
+  var eventsBodyEl = document.getElementById("events-body");
+  var timelinePartialEl = document.getElementById("timeline-partial");
+  var curveChartEl = document.getElementById("fight-curve-chart");
+  var curvePeaksEl = document.getElementById("curve-peaks");
+  var curveDurationEl = document.getElementById("curve-duration");
+  var fightCurveEl = document.getElementById("fight-curve");
+  var lowerPanelsEl = document.getElementById("lower-panels");
+  var tooltipEl = document.getElementById("meter-tooltip");
+  var auraPickerEl = document.getElementById("aura-picker");
+  var auraListEl = document.getElementById("aura-list");
+  var auraPresetsEl = document.getElementById("aura-presets");
+  var auraSearchEl = document.getElementById("aura-search");
+  var timelineTrackersEl = document.getElementById("timeline-trackers");
+  var timelineFiltersEl = document.getElementById("timeline-log-filters");
+  var timelineLogEl = document.getElementById("timeline-log");
+  var zoomBarEl = document.getElementById("timeline-zoom-bar");
+  var zoomTextEl = document.getElementById("timeline-zoom-text");
+  var zoomResetBtn = document.getElementById("timeline-zoom-reset");
+  var tabButtons = Array.from(pullTabsEl.querySelectorAll("button[data-tab]"));
+  var tabPanels = {
+    meters: document.getElementById("tab-meters"),
+    utility: document.getElementById("tab-utility"),
+    deathlog: document.getElementById("tab-deathlog"),
+    timeline: document.getElementById("tab-timeline"),
+    consumes: document.getElementById("tab-consumes"),
+    events: document.getElementById("tab-events"),
+    buffs: document.getElementById("tab-buffs")
+  };
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var MAJOR_BUFFS = [
+    "rallying cry of the dragonslayer", "spirit of zandalar", "songflower serenade",
+    "warchief's blessing", "mol'dar's moxie", "fengus' ferocity", "slip'kik's savvy",
+    "power word: fortitude", "prayer of fortitude", "arcane intellect", "arcane brilliance",
+    "mark of the wild", "gift of the wild", "blessing of might", "blessing of wisdom",
+    "blessing of kings", "blessing of salvation", "blessing of sanctuary",
+    "divine spirit", "prayer of spirit", "shadow protection", "prayer of shadow protection",
+    "thorns", "aspect of the hawk", "aspect of the mongoose", "trueshot aura",
+    "moonkin aura", "leader of the pack", "flask of the titans", "flask of supreme power",
+    "flask of distilled wisdom", "flask of chromatic resistance"
+  ];
+  var CLASS_ICON = {
+    WARRIOR: "warrior",
+    PALADIN: "paladin",
+    HUNTER: "hunter",
+    ROGUE: "rogue",
+    PRIEST: "priest",
+    SHAMAN: "shaman",
+    MAGE: "mage",
+    WARLOCK: "warlock",
+    DRUID: "druid"
+  };
+  var SERIES_KEYS = ["dps", "hps", "dtps", "bossHeals"];
+
+  if (!raidId) {
+    setStatus("Invalid report URL.", true);
+    return;
+  }
+
+  var apiBase = "/api/raids/" + raidId;
+  var state = {
+    pulls: [],
+    etags: new Map(),
+    meta: new Map(),
+    parsed: new Map(),
+    failed: new Map(),
+    capabilityError: (window.CslParser && typeof window.CslParser.capabilityError === "function") ? window.CslParser.capabilityError() : "This browser does not support the browser parser.",
+    classes: new Map(),
+    selected: null,
+    following: true,
+    loading: null,
+    retryTimer: null,
+    retryAt: 0,
+    polling: false,
+    healingMode: "effective",
+    visibility: { dps: true, hps: true, dtps: true, deaths: true, bossHeals: true, bigHit: true, alive: true, dispels: true },
+    chartModel: null,
+    chartData: null,
+    hoverIndex: -1,
+    detailName: null,
+    lastDetailName: null,
+    detailReturnFocus: null,
+    pendingDetailBack: false,
+    pullTab: "meters",
+    hashInitialized: false,
+    lastUploadedMs: null,
+    pollFailed: false,
+    overviewVisibility: { dps: true, hps: true, dtps: true, deaths: true },
+    overviewChartModel: null,
+    overviewHover: null,
+    overviewTimelineSig: "",
+    damageType: "damage",
+    healingType: "healing",
+    detailScope: "pull",
+    lazy: new Map(),
+    curveData: null,
+    timelineUi: {
+      zoom: null,
+      dragStart: null,
+      dragEnd: null,
+      tracked: new Set(),
+      auraSearch: "",
+      logMode: "all",
+      logTypes: { damage: true, healing: true, death: true, dispel: true, interrupt: true, resurrect: false, aura: false },
+      logPlayer: "all",
+      logOffset: 0,
+      logLimit: 100,
+      logRows: [],
+      logTotal: 0,
+      logHasMore: false,
+      logSignature: "",
+      events: [],
+      auras: null,
+      hoverSecond: null,
+      clickedSecond: null
+    },
+    eventsUi: { mode: "all", types: { damage: true, healing: true, death: true, dispel: true, interrupt: true, resurrect: true }, player: "all", offset: 0, limit: 100, rows: [], total: 0, hasMore: false, signature: "" },
+    deathsUi: { mode: "player", window: 10, player: "all", rows: [], total: 0, hasMore: false, data: null, expanded: null, signature: "" },
+    consumesUi: { mode: "raid", selected: null }
+  };
+  var GROUPS = { all: "All Combat", kills: "All Kills", wipes: "All Wipes" };
+  var pullNodes = new Map();
+
+  function setStatus(text, isError) {
+    statusEl.textContent = text;
+    statusEl.className = isError ? "err" : "";
+  }
+
+  function isOverviewView() { return state.selected === null; }
+  function isGroupView() { return typeof state.selected === "string"; }
+  function selectedPullNumber() { return typeof state.selected === "number" ? state.selected : null; }
+  function selectedGroupKey() { return typeof state.selected === "string" ? state.selected : null; }
+  function viewKey() { return state.selected === null ? "overview" : String(state.selected); }
+
+  function el(tag, text, className) {
+    var node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function svgEl(tag) {
+    return document.createElementNS(SVG_NS, tag);
+  }
+
+  function toNum(value) {
+    var n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function nonNeg(value) {
+    var n = toNum(value);
+    return n > 0 ? n : 0;
+  }
+
+  function fmt(n) {
+    var v = Number(n);
+    if (!Number.isFinite(v)) v = 0;
+    return Math.round(v).toLocaleString();
+  }
+
+  function fmtOne(n) {
+    var v = Number(n);
+    if (!Number.isFinite(v)) v = 0;
+    return v.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  }
+
+  function fmtPerSecond(value, duration) {
+    var rate = duration > 0 ? (Number(value) || 0) / duration : 0;
+    return fmtOne(rate);
+  }
+
+  function fmtDuration(seconds) {
+    var s = Math.max(0, Number(seconds) || 0);
+    var total = Math.floor(s);
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var sec = total % 60;
+    if (h > 0) return h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0");
+    if (m > 0) return m + ":" + String(sec).padStart(2, "0");
+    return total + "s";
+  }
+
+  function fmtClock(seconds) {
+    var s = Math.max(0, Number(seconds) || 0);
+    var total = Math.floor(s);
+    var m = Math.floor(total / 60);
+    var sec = total % 60;
+    return m + ":" + String(sec).padStart(2, "0");
+  }
+
+  function fmtClockFine(seconds) {
+    var s = Math.max(0, Number(seconds) || 0);
+    var m = Math.floor(s / 60);
+    var sec = s - m * 60;
+    return m + ":" + sec.toFixed(1).padStart(4, "0");
+  }
+
+  function fmtSecondsValue(seconds) {
+    var s = Math.max(0, Number(seconds) || 0);
+    return fmtOne(s) + "s";
+  }
+
+  function fmtPct(part, whole) {
+    if (!(whole > 0)) return 0;
+    return (part / whole) * 100;
+  }
+
+  function retryDelay(attempt) {
+    var i = Math.max(1, Math.floor(Number(attempt) || 1)) - 1;
+    return RETRY_DELAYS[Math.min(i, RETRY_DELAYS.length - 1)];
+  }
+
+  function normalizeClass(cls) {
+    var upper = typeof cls === "string" ? cls.toUpperCase() : "";
+    return CLASS_ICON[upper] ? upper : "";
+  }
+
+  function classCss(cls) {
+    var c = normalizeClass(cls);
+    return "cls-" + (c ? c.toLowerCase() : "unknown");
+  }
+
+  function iconUrl(cls) {
+    var c = normalizeClass(cls);
+    return "/assets/class-icons/" + (c ? CLASS_ICON[c] : "unknown") + ".png";
+  }
+
+  function cleanStr(value) {
+    return typeof value === "string" ? value : "";
+  }
+
+  function cleanOptStr(value) {
+    return typeof value === "string" && value.length > 0 ? value : null;
+  }
+
+  function cleanOptNum(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  }
+
+  function safeArray(value) {
+    return Array.isArray(value) ? value : [];
+  }
+
+  function safeMitigation(m) {
+    var src = m && typeof m === "object" ? m : {};
+    var out = {};
+    var keys = ["damageTaken", "armorMitigated", "blocked", "absorbed", "resisted", "totalMitigated", "totalIncoming", "landedHits", "crits", "crushingHits", "partialBlocks", "fullBlocks", "totalBlocks", "dodges", "parries", "misses", "fullAbsorbs", "fullResists", "avoided", "totalSwings"];
+    for (var i = 0; i < keys.length; i++) out[keys[i]] = nonNeg(src[keys[i]]);
+    var pctKeys = ["mitigationPct", "avoidancePct", "blockPct", "critPct", "crushPct"];
+    for (var j = 0; j < pctKeys.length; j++) out[pctKeys[j]] = toNum(src[pctKeys[j]]);
+    out.defensiveBuffs = safeBuffsFrom(src.defensiveBuffs);
+    return out;
+  }
+
+  function safeAvoidance(a) {
+    var src = a && typeof a === "object" ? a : {};
+    var out = {};
+    var keys = ["dodges", "parries", "blocks", "missedBy", "misses", "fullResists", "fullAbsorbs", "fullBlocks", "total", "totalFullMitigation"];
+    for (var i = 0; i < keys.length; i++) out[keys[i]] = nonNeg(src[keys[i]]);
+    return out;
+  }
+
+  function safeBuffsFrom(list) {
+    var out = [];
+    var arr = Array.isArray(list) ? list : [];
+    for (var i = 0; i < arr.length; i++) {
+      var e = arr[i];
+      if (!Array.isArray(e) || typeof e[0] !== "string") continue;
+      out.push([e[0], Math.max(0, Math.min(1, toNum(e[1]))), nonNeg(e[2]), nonNeg(e[3])]);
+    }
+    return out;
+  }
+
+  function safePartial(data) {
+    var src = data && data.partial && typeof data.partial === "object" ? data.partial : {};
+    var out = {};
+    var keys = Object.keys(src);
+    for (var i = 0; i < keys.length; i++) {
+      if (typeof src[keys[i]] === "string" && src[keys[i]].length > 0) out[keys[i]] = src[keys[i]];
+    }
+    return out;
+  }
+
+  function safeUtility(data) {
+    var u = data && data.utility && typeof data.utility === "object" ? data.utility : null;
+    if (!u) return null;
+    var out = { uniqueBuffs: nonNeg(u.uniqueBuffs) };
+    var pairKeys = ["dispels", "interrupts", "deaths", "resurrections", "absorbs", "buffs"];
+    for (var i = 0; i < pairKeys.length; i++) {
+      var list = Array.isArray(u[pairKeys[i]]) ? u[pairKeys[i]] : [];
+      var rows = [];
+      for (var j = 0; j < list.length; j++) {
+        var r = list[j];
+        if (!Array.isArray(r) || typeof r[0] !== "string") continue;
+        rows.push([r[0], nonNeg(r[1])]);
+      }
+      out[pairKeys[i]] = rows;
+    }
+    var av = Array.isArray(u.avoidance) ? u.avoidance : [];
+    out.avoidance = [];
+    for (var k = 0; k < av.length; k++) {
+      var a = av[k];
+      if (!Array.isArray(a) || typeof a[0] !== "string") continue;
+      var vals = [a[0]];
+      for (var v = 1; v <= 9; v++) vals.push(nonNeg(a[v]));
+      out.avoidance.push(vals);
+    }
+    return out;
+  }
+
+  function safeConsumableUses(data) {
+    var out = [];
+    var arr = data && Array.isArray(data.consumableUses) ? data.consumableUses : [];
+    for (var i = 0; i < arr.length; i++) {
+      var e = arr[i];
+      if (!Array.isArray(e) || typeof e[1] !== "string" || typeof e[2] !== "string" || typeof e[3] !== "string") continue;
+      out.push([nonNeg(e[0]), e[1], e[2], e[3]]);
+    }
+    return out;
+  }
+
+  function safePlayers(data) {
+    var out = [];
+    var list = data && Array.isArray(data.players) ? data.players : [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (!p || typeof p.name !== "string") continue;
+      var abilities = [];
+      var rawAbilities = safeArray(p.abilities);
+      for (var a = 0; a < rawAbilities.length; a++) {
+        var ab = rawAbilities[a];
+        if (!Array.isArray(ab) || typeof ab[0] !== "string") continue;
+        abilities.push([
+          ab[0],
+          nonNeg(ab[1]),
+          nonNeg(ab[2]),
+          nonNeg(ab[3]),
+          nonNeg(ab[4]),
+          ab[5] ? 1 : 0
+        ]);
+      }
+      var friendlyAbilities = [];
+      var rawFriendly = safeArray(p.friendlyAbilities);
+      for (var fa = 0; fa < rawFriendly.length; fa++) {
+        var fab = rawFriendly[fa];
+        if (!Array.isArray(fab) || typeof fab[0] !== "string") continue;
+        friendlyAbilities.push([
+          fab[0],
+          nonNeg(fab[1]),
+          nonNeg(fab[2]),
+          nonNeg(fab[3]),
+          nonNeg(fab[4]),
+          fab[5] ? 1 : 0
+        ]);
+      }
+      var healingAbilities = [];
+      var rawHealing = safeArray(p.healingAbilities);
+      for (var h = 0; h < rawHealing.length; h++) {
+        var ha = rawHealing[h];
+        if (!Array.isArray(ha) || typeof ha[0] !== "string") continue;
+        healingAbilities.push([
+          ha[0],
+          nonNeg(ha[1]),
+          nonNeg(ha[2]),
+          nonNeg(ha[3]),
+          nonNeg(ha[4]),
+          nonNeg(ha[5]),
+          nonNeg(ha[6])
+        ]);
+      }
+      var takenBy = [];
+      var rawTakenBy = safeArray(p.damageTakenBy);
+      for (var s = 0; s < rawTakenBy.length; s++) {
+        var src = rawTakenBy[s];
+        if (!Array.isArray(src) || typeof src[0] !== "string") continue;
+        var srcAbs = [];
+        var rawSrcAbs = safeArray(src[1]);
+        for (var k = 0; k < rawSrcAbs.length; k++) {
+          var ta = rawSrcAbs[k];
+          if (!Array.isArray(ta) || typeof ta[0] !== "string") continue;
+          srcAbs.push([
+            ta[0],
+            nonNeg(ta[1]),
+            nonNeg(ta[2]),
+            nonNeg(ta[3]),
+            nonNeg(ta[4]),
+            nonNeg(ta[5]),
+            nonNeg(ta[6]),
+            nonNeg(ta[7]),
+            nonNeg(ta[8]),
+            nonNeg(ta[9])
+          ]);
+        }
+        takenBy.push([src[0], srcAbs]);
+      }
+      out.push({
+        name: p.name,
+        cls: cleanStr(p.class),
+        damage: nonNeg(p.damage),
+        healing: nonNeg(p.healing),
+        effectiveHealing: nonNeg(p.effectiveHealing),
+        overhealing: nonNeg(p.overhealing),
+        deaths: nonNeg(p.deaths),
+        damageTaken: nonNeg(p.damageTaken),
+        friendlyDamage: nonNeg(p.friendlyDamage),
+        petDamage: nonNeg(p.petDamage),
+        healingTaken: nonNeg(p.healingTaken),
+        effectiveHealingTaken: nonNeg(p.effectiveHealingTaken),
+        overhealingTaken: nonNeg(p.overhealingTaken),
+        mitigation: safeMitigation(p.mitigation),
+        avoidance: safeAvoidance(p.avoidance),
+        abilities: abilities,
+        friendlyAbilities: friendlyAbilities,
+        healingAbilities: healingAbilities,
+        damageTakenBy: takenBy
+      });
+    }
+    return out;
+  }
+
+  function safeDeaths(data) {
+    var out = [];
+    var list = data && Array.isArray(data.deaths) ? data.deaths : [];
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i];
+      if (!d || typeof d.player !== "string") continue;
+      var t = Number(d.t);
+      if (!Number.isFinite(t)) continue;
+      var recap = [];
+      var rawRecap = safeArray(d.recap);
+      for (var r = 0; r < rawRecap.length && r < 40; r++) {
+        var ev = rawRecap[r];
+        if (!Array.isArray(ev) || typeof ev[2] !== "string" || typeof ev[3] !== "string") continue;
+        var evt = Number(ev[0]);
+        if (!Number.isFinite(evt)) continue;
+        recap.push([
+          evt,
+          ev[1] ? 1 : 0,
+          ev[2],
+          ev[3],
+          nonNeg(ev[4]),
+          ev[5] ? 1 : 0
+        ]);
+      }
+      out.push({
+        player: d.player,
+        t: Math.max(0, t),
+        killer: cleanOptStr(d.killer),
+        ability: cleanOptStr(d.ability),
+        amount: cleanOptNum(d.amount),
+        recap: recap
+      });
+    }
+    out.sort(function (a, b) { return a.t - b.t || a.player.localeCompare(b.player); });
+    return out;
+  }
+
+  function safeTimedEvents(data, key) {
+    var out = [];
+    var list = data && Array.isArray(data[key]) ? data[key] : [];
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (!Array.isArray(e) || e.length < 4) continue;
+      if (typeof e[1] !== "string" || typeof e[2] !== "string" || typeof e[3] !== "string") continue;
+      var t = Number(e[0]);
+      if (!Number.isFinite(t)) continue;
+      out.push([Math.max(0, t), e[1], e[2], e[3]]);
+    }
+    out.sort(function (a, b) { return a[0] - b[0]; });
+    return out;
+  }
+
+  function safeAbsorbs(data) {
+    var out = [];
+    var list = data && Array.isArray(data.absorbs) ? data.absorbs : [];
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (!Array.isArray(e) || typeof e[0] !== "string") continue;
+      var amount = nonNeg(e[1]);
+      if (amount > 0) out.push([e[0], amount]);
+    }
+    return out;
+  }
+
+  function safeBuffs(data) {
+    var out = [];
+    var list = data && Array.isArray(data.buffs) ? data.buffs : [];
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (!Array.isArray(e) || typeof e[0] !== "string" || typeof e[1] !== "string") continue;
+      var frac = Math.max(0, Math.min(1, toNum(e[2])));
+      out.push([e[0], e[1], frac, nonNeg(e[3]), nonNeg(e[4])]);
+    }
+    return out;
+  }
+
+  function safeConsumables(data) {
+    var out = [];
+    var list = data && Array.isArray(data.consumables) ? data.consumables : [];
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (!Array.isArray(e) || typeof e[0] !== "string" || typeof e[1] !== "string" || typeof e[2] !== "string") continue;
+      out.push([e[0], e[1], e[2], nonNeg(e[3])]);
+    }
+    return out;
+  }
+
+  function displayZoneText(zone) {
+    var text = cleanStr(zone).trim();
+    if (!text) return "";
+    var words = text.split(/\s+/);
+    var minor = ["of", "the", "and", "in", "on", "at", "to", "for", "a", "an"];
+    for (var i = 0; i < words.length; i++) {
+      var w = words[i];
+      if (!w) continue;
+      var lower = w.toLowerCase();
+      if (i > 0 && minor.indexOf(lower) !== -1) words[i] = lower;
+      else words[i] = w.charAt(0).toUpperCase() + w.slice(1);
+    }
+    return words.join(" ");
+  }
+
+  function classFor(player) {
+    if (player.cls) return player.cls;
+    var known = state.classes.get(player.name);
+    return known || "";
+  }
+
+  function durationOf(data) {
+    var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+    var duration = Number(enc.duration);
+    if (!Number.isFinite(duration) || duration < 0) duration = 0;
+    return duration;
+  }
+
+  function pullBossKey(data) {
+    var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+    return cleanStr(enc.name) + "\u0000" + cleanStr(enc.zone);
+  }
+
+  // Each pull is parsed alone, so attempts come from the raid's pull order:
+  // position among pulls with the same encounter name and zone. The number is
+  // withheld until every earlier pull parsed, and only shown when that boss
+  // has at least two pulls in the raid.
+  function attemptForPull(n) {
+    var data = state.parsed.get(n);
+    if (!data) return null;
+    for (var i = 0; i < state.pulls.length; i++) {
+      var m = state.pulls[i];
+      if (m < n && !state.parsed.has(m)) return null;
+    }
+    var key = pullBossKey(data);
+    var rank = 1;
+    var same = 0;
+    for (var j = 0; j < state.pulls.length; j++) {
+      var p = state.pulls[j];
+      var pd = state.parsed.get(p);
+      if (!pd) continue;
+      if (pullBossKey(pd) === key) {
+        same += 1;
+        if (p < n) rank += 1;
+      }
+    }
+    if (same <= 1) return null;
+    return rank;
+  }
+
+  // ── Selection, URL hash and pull navigation ─────────────────────────────
+
+  function viewFromHash() {
+    var h = location.hash || "";
+    if (h === "#all" || h === "#kills" || h === "#wipes") return h.slice(1);
+    var m = /^#pull=(\d+)$/.exec(h);
+    if (m) {
+      var n = Number(m[1]);
+      return n >= 1 && n <= 999 ? n : null;
+    }
+    return null;
+  }
+
+  function hashForView(view) {
+    if (view === null) return "#overview";
+    if (typeof view === "string") {
+      if (view === "all") return "#all";
+      if (view === "kills") return "#kills";
+      if (view === "wipes") return "#wipes";
+    }
+    return "#pull=" + view;
+  }
+
+  function syncHash(replace) {
+    var target = hashForView(state.selected);
+    if (location.hash === target) return;
+    var url = location.pathname + location.search + target;
+    try {
+      if (replace) history.replaceState(null, "", url);
+      else history.pushState({}, "", url);
+    } catch (e) { /* history unavailable */ }
+  }
+
+  function focusSelectedParse() {
+    if (window.CslParser && typeof state.selected === "number") {
+      window.CslParser.focusPull(state.selected, state.etags.get(state.selected) || "");
+    }
+  }
+
+  function selectView(view, following, pushHistory) {
+    state.selected = view;
+    state.following = following;
+    focusSelectedParse();
+    closeDetail(true);
+    setHoverIndex(-1);
+    if (pushHistory) syncHash(false);
+    else syncHash(true);
+    render();
+    pump();
+  }
+
+  function applyHashView(view) {
+    if (typeof view === "number" && state.pulls.indexOf(view) === -1) view = null;
+    if (state.selected === view) return;
+    state.selected = view;
+    state.following = false;
+    focusSelectedParse();
+    closeDetail(true);
+    setHoverIndex(-1);
+    render();
+    pump();
+  }
+
+  var overviewNode = null;
+  var groupNodes = {};
+
+  function ensureOverviewNode() {
+    if (overviewNode) return overviewNode;
+    var li = document.createElement("li");
+    li.className = "pull-overview-item";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "overview-button";
+    btn.className = "rail-group rail-overview";
+    btn.setAttribute("data-view", "overview");
+    var nameEl = el("span", "Run overview", "pull-name");
+    var metaEl = el("span", "", "pull-meta");
+    var outcomeEl = el("span", "All pulls", "pull-outcome neutral");
+    var attemptEl = el("span", "", "pull-attempt");
+    var durEl = el("span", "", "pull-dur");
+    metaEl.appendChild(outcomeEl);
+    metaEl.appendChild(attemptEl);
+    metaEl.appendChild(durEl);
+    btn.appendChild(nameEl);
+    btn.appendChild(metaEl);
+    btn.addEventListener("click", function () {
+      selectView(null, false, true);
+    });
+    li.appendChild(btn);
+    if (pullsEl.firstChild) pullsEl.insertBefore(li, pullsEl.firstChild);
+    else pullsEl.appendChild(li);
+    overviewNode = { li: li, btn: btn, nameEl: nameEl, metaEl: metaEl, outcomeEl: outcomeEl, attemptEl: attemptEl, durEl: durEl };
+    return overviewNode;
+  }
+
+  function ensureGroupNodes() {
+    var keys = ["all", "kills", "wipes"];
+    var overview = ensureOverviewNode();
+    var anchor = overview.li;
+    for (var i = 0; i < keys.length; i++) {
+      (function (key) {
+        if (groupNodes[key]) {
+          anchor = groupNodes[key].li;
+          return;
+        }
+        var li = document.createElement("li");
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "rail-group";
+        btn.setAttribute("data-view", key);
+        var nameEl = el("span", GROUPS[key], "pull-name");
+        var metaEl = el("span", "", "pull-meta");
+        var detailEl = el("span", "", "pull-attempt");
+        var durEl = el("span", "", "pull-dur");
+        metaEl.appendChild(detailEl);
+        metaEl.appendChild(durEl);
+        btn.appendChild(nameEl);
+        btn.appendChild(metaEl);
+        btn.addEventListener("click", function () {
+          selectView(key, false, true);
+        });
+        li.appendChild(btn);
+        if (anchor.nextSibling) pullsEl.insertBefore(li, anchor.nextSibling);
+        else pullsEl.appendChild(li);
+        anchor = li;
+        groupNodes[key] = { li: li, btn: btn, nameEl: nameEl, metaEl: metaEl, detailEl: detailEl, durEl: durEl };
+      })(keys[i]);
+    }
+  }
+
+  function makePullNode(n) {
+    var li = document.createElement("li");
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "rail-pull";
+    btn.setAttribute("data-pull", String(n));
+    var nameEl = el("span", "Loading encounter…", "pull-name");
+    var metaEl = el("span", "", "pull-meta");
+    var outcomeEl = el("span", "", "pull-outcome neutral");
+    var attemptEl = el("span", "", "pull-attempt");
+    var durEl = el("span", "", "pull-dur");
+    var deathsEl = el("span", "", "pull-deaths");
+    metaEl.appendChild(outcomeEl);
+    metaEl.appendChild(attemptEl);
+    metaEl.appendChild(durEl);
+    metaEl.appendChild(deathsEl);
+    btn.appendChild(nameEl);
+    btn.appendChild(metaEl);
+    btn.addEventListener("click", function () {
+      var isNewest = state.pulls.length > 0 && n === state.pulls[state.pulls.length - 1];
+      selectView(n, isNewest, true);
+    });
+    li.appendChild(btn);
+    pullsEl.appendChild(li);
+    return { li: li, btn: btn, nameEl: nameEl, metaEl: metaEl, outcomeEl: outcomeEl, attemptEl: attemptEl, durEl: durEl, deathsEl: deathsEl };
+  }
+
+  function updatePullNode(node, n) {
+    var data = state.parsed.get(n);
+    var fail = state.failed.get(n);
+    node.li.className = "";
+    node.outcomeEl.hidden = false;
+    node.outcomeEl.className = "pull-outcome neutral";
+    node.attemptEl.textContent = "";
+    node.durEl.textContent = "";
+    node.deathsEl.textContent = "";
+    if (data) {
+      var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+      var name = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Encounter");
+      var isBoss = enc.boss !== false;
+      var isKill = !!enc.kill;
+      var outcome = isKill ? "Kill" : (isBoss ? "Wipe" : "Encounter");
+      node.nameEl.textContent = name;
+      node.outcomeEl.textContent = outcome;
+      node.outcomeEl.className = "pull-outcome " + (isKill ? "kill" : (isBoss ? "wipe" : "neutral"));
+      var attempt = attemptForPull(n);
+      if (attempt !== null) {
+        node.attemptEl.textContent = "Attempt " + fmt(attempt);
+      }
+      node.durEl.textContent = fmtDuration(Number(enc.duration));
+      var deaths = Array.isArray(data.deaths) ? safeDeaths(data).length : 0;
+      if (deaths > 0) node.deathsEl.textContent = deaths === 1 ? "1 death" : deaths + " deaths";
+    } else if (fail) {
+      node.li.className = "pull-failed";
+      node.nameEl.textContent = fail.permanent ? "Unavailable (error)" : "Unavailable (retrying)";
+      node.outcomeEl.hidden = true;
+      node.attemptEl.textContent = fail.permanent ? "Parse failed" : "Retrying";
+    } else {
+      var meta = state.meta.get(n);
+      if (meta && (meta.boss || meta.result || meta.durationMs !== null)) {
+        node.li.className = "";
+        node.nameEl.textContent = cleanStr(meta.boss) || "Encounter";
+        var metaOutcome = meta.result === "kill" ? "Kill" : (meta.result === "wipe" ? "Wipe" : "Unknown");
+        node.outcomeEl.hidden = false;
+        node.outcomeEl.textContent = metaOutcome;
+        node.outcomeEl.className = "pull-outcome " + (meta.result === "kill" ? "kill" : (meta.result === "wipe" ? "wipe" : "neutral"));
+        if (meta.durationMs !== null) node.durEl.textContent = fmtDuration(meta.durationMs / 1000);
+      } else {
+        node.li.className = "pull-loading";
+        node.nameEl.textContent = "Loading encounter…";
+        node.outcomeEl.hidden = true;
+      }
+    }
+    node.btn.setAttribute("aria-current", n === state.selected ? "true" : "false");
+  }
+
+  function railZoneTitle(parsed) {
+    var zones = [];
+    var seen = new Set();
+    var bossTotal = {};
+    var bossKilled = {};
+    var playerSet = new Set();
+    var totalDuration = 0;
+    for (var i = 0; i < parsed.length; i++) {
+      var data = parsed[i].data;
+      var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+      var zone = cleanStr(enc.zone);
+      if (zone && !seen.has(zone)) { seen.add(zone); zones.push(displayZoneText(zone)); }
+      var boss = cleanStr(enc.name) || "Encounter";
+      bossTotal[boss] = true;
+      if (enc.kill) bossKilled[boss] = true;
+      totalDuration += durationOf(data);
+      var players = safePlayers(data);
+      for (var p = 0; p < players.length; p++) playerSet.add(players[p].name);
+    }
+    var zoneText = zones.length > 0 ? zones.join(", ") : "Combat Log";
+    var killed = Object.keys(bossKilled).length;
+    var totalBosses = Object.keys(bossTotal).length;
+    var title = totalBosses > 0 ? zoneText + " (" + killed + "/" + totalBosses + ")" : zoneText;
+    var meta = state.pulls.length + (state.pulls.length === 1 ? " pull  " : " pulls  ") +
+      playerSet.size + (playerSet.size === 1 ? " player  " : " players  ") + fmtDuration(totalDuration);
+    return { title: title, meta: meta };
+  }
+
+  function renderPulls() {
+    var overview = ensureOverviewNode();
+    ensureGroupNodes();
+    var loadedCount = 0;
+    var failedPerm = 0;
+    var kills = 0;
+    var wipes = 0;
+    var parsed = [];
+    for (var oi = 0; oi < state.pulls.length; oi++) {
+      var op = state.pulls[oi];
+      var od = state.parsed.get(op);
+      if (od) {
+        loadedCount += 1;
+        parsed.push({ n: op, data: od });
+        var oenc = od.encounter && typeof od.encounter === "object" ? od.encounter : {};
+        if (oenc.kill) kills += 1;
+        else wipes += 1;
+      } else if (state.failed.has(op) && state.failed.get(op).permanent) {
+        failedPerm += 1;
+      }
+    }
+    overview.outcomeEl.hidden = true;
+    overview.outcomeEl.textContent = "";
+    overview.attemptEl.hidden = true;
+    overview.attemptEl.textContent = "";
+    overview.durEl.textContent = state.pulls.length === 0 ? "No pulls"
+      : (kills + (kills === 1 ? " kill" : " kills") + " · " + wipes + (wipes === 1 ? " wipe" : " wipes"));
+    overview.btn.setAttribute("aria-current", state.selected === null ? "true" : "false");
+    var loadedDur = 0;
+    for (var gi = 0; gi < parsed.length; gi++) loadedDur += durationOf(parsed[gi].data);
+    var groupInfo = {
+      all: { count: parsed.length, dur: loadedDur },
+      kills: { count: kills, dur: 0 },
+      wipes: { count: wipes, dur: 0 }
+    };
+    for (var gj = 0; gj < parsed.length; gj++) {
+      var genc = parsed[gj].data.encounter && typeof parsed[gj].data.encounter === "object" ? parsed[gj].data.encounter : {};
+      if (genc.kill) groupInfo.kills.dur += durationOf(parsed[gj].data);
+      else groupInfo.wipes.dur += durationOf(parsed[gj].data);
+    }
+    var gkeys = ["all", "kills", "wipes"];
+    for (var gk = 0; gk < gkeys.length; gk++) {
+      var gn = groupNodes[gkeys[gk]];
+      var info = groupInfo[gkeys[gk]];
+      var countText = gkeys[gk] === "all" ? String(info.count) : "(" + info.count + ")";
+      gn.detailEl.textContent = gkeys[gk] === "all" ? (info.count + (info.count === 1 ? " pull" : " pulls")) : countText + " —";
+      gn.durEl.textContent = gkeys[gk] === "all" ? fmtDuration(info.dur) : fmtDuration(info.dur);
+      gn.btn.setAttribute("aria-current", state.selected === gkeys[gk] ? "true" : "false");
+    }
+    var railInfo = railZoneTitle(parsed);
+    if (railSessionTitleEl) railSessionTitleEl.textContent = railInfo.title;
+    if (railSessionMetaEl) railSessionMetaEl.textContent = railInfo.meta;
+    var present = new Set(state.pulls);
+    var keys = Array.from(pullNodes.keys());
+    for (var k = 0; k < keys.length; k++) {
+      var old = keys[k];
+      if (!present.has(old)) {
+        var oldNode = pullNodes.get(old);
+        if (oldNode.li.parentNode) oldNode.li.parentNode.removeChild(oldNode.li);
+        pullNodes.delete(old);
+      }
+    }
+    for (var i = 0; i < state.pulls.length; i++) {
+      var n = state.pulls[i];
+      var node = pullNodes.get(n);
+      if (!node) {
+        node = makePullNode(n);
+        pullNodes.set(n, node);
+      }
+      updatePullNode(node, n);
+    }
+    if (pullCountEl) pullCountEl.textContent = state.pulls.length > 0 ? String(state.pulls.length) : "";
+  }
+
+  // ── Header ──────────────────────────────────────────────────────────────
+
+  function renderStatePanel(title, sub, isError) {
+    summaryEl.textContent = "";
+    var panel = el("div", "", "panel state-panel" + (isError ? " err" : ""));
+    panel.appendChild(el("strong", title));
+    if (sub) panel.appendChild(el("span", sub, "sub"));
+    summaryEl.appendChild(panel);
+  }
+
+  function renderSummary(data, n) {
+    var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+    var players = safePlayers(data);
+    var duration = durationOf(data);
+    var raidDamage = 0;
+    var raidEffective = 0;
+    var playerDeaths = 0;
+    var friendlyDamage = 0;
+    for (var i = 0; i < players.length; i++) {
+      raidDamage += players[i].damage;
+      raidEffective += players[i].effectiveHealing;
+      playerDeaths += players[i].deaths;
+      friendlyDamage += players[i].friendlyDamage;
+    }
+    var deathsList = safeDeaths(data);
+    var deathCount = Array.isArray(data.deaths) ? deathsList.length : playerDeaths;
+    var name = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Unknown encounter");
+    var zone = cleanStr(enc.zone);
+    var isKill = !!enc.kill;
+    var isBoss = enc.boss !== false;
+    var outcome = isKill ? "KILL" : (isBoss ? "WIPE" : "ENCOUNTER");
+
+    summaryEl.textContent = "";
+    var hero = el("div", "", "hero panel");
+    var top = el("div", "", "fight-head");
+    var title = document.createElement("h1");
+    title.className = "fight-title";
+    title.textContent = name;
+    top.appendChild(title);
+    top.appendChild(el("span", outcome, "fight-meta " + (isKill ? "kill" : "wipe")));
+    top.appendChild(el("span", fmtDuration(duration), "fight-meta"));
+    top.appendChild(el("span", deathCount === 1 ? "1 death" : deathCount + " deaths", "fight-meta" + (deathCount > 0 ? " wipe" : "")));
+    top.appendChild(el("span", String(players.length) + (players.length === 1 ? " player" : " players"), "fight-meta"));
+    top.appendChild(el("span", "", "fight-spacer"));
+    var totalPulls = state.pulls.length || 1;
+    top.appendChild(el("span", "FIGHT " + n + " OF " + totalPulls, "fight-pos"));
+    hero.appendChild(top);
+    var sub = el("div", "", "hero-sub");
+    sub.appendChild(el("span", zone ? displayZoneText(zone) : "Unknown zone", "zone"));
+    var selectedAttempt = attemptForPull(n);
+    if (selectedAttempt !== null) {
+      sub.appendChild(el("span", "·", "sep"));
+      sub.appendChild(el("span", "Attempt " + fmt(selectedAttempt)));
+    }
+    sub.appendChild(el("span", "·", "sep"));
+    sub.appendChild(el("span", "Pull " + n));
+    hero.appendChild(sub);
+
+    var stats = el("div", "", "stat-grid");
+    stats.appendChild(statBlock("Raid damage", fmt(raidDamage), fmtPerSecond(raidDamage, duration) + " DPS"));
+    stats.appendChild(statBlock("Effective healing", fmt(raidEffective), fmtPerSecond(raidEffective, duration) + " HPS"));
+    stats.appendChild(statBlock("Deaths", fmt(deathCount), fmt(players.length) + " players"));
+    stats.appendChild(statBlock("Duration", fmtDuration(duration), fmtSecondsValue(duration)));
+    if (friendlyDamage > 0) {
+      stats.appendChild(statBlock("Friendly damage", fmt(friendlyDamage), "excluded from damage done"));
+    }
+    hero.appendChild(stats);
+    summaryEl.appendChild(hero);
+  }
+
+  function renderGroupSummary(parsed, key) {
+    var merged = aggregatePulls(parsed);
+    var title = (GROUPS[key] || "All Combat").toUpperCase();
+    summaryEl.textContent = "";
+    var hero = el("div", "", "hero panel");
+    var top = el("div", "", "hero-top");
+    var titleWrap = el("div", "", "hero-title");
+    titleWrap.appendChild(el("h1", title));
+    var sub = el("div", "", "hero-sub");
+    sub.appendChild(el("span", String(parsed.length) + (parsed.length === 1 ? " fight" : " fights")));
+    sub.appendChild(el("span", "·", "sep"));
+    sub.appendChild(el("span", fmtDuration(merged.fightTime)));
+    sub.appendChild(el("span", "·", "sep"));
+    sub.appendChild(el("span", String(merged.players.length) + " players"));
+    titleWrap.appendChild(sub);
+    var right = el("div", "", "hero-right");
+    right.appendChild(el("span", key === "wipes" ? "WIPES" : (key === "kills" ? "KILLS" : "COMBINED"), "outcome-pill " + (key === "wipes" ? "wipe" : "kill")));
+    right.appendChild(el("span", fmtDuration(merged.fightTime), "dur-badge"));
+    top.appendChild(titleWrap);
+    top.appendChild(right);
+    hero.appendChild(top);
+    var stats = el("div", "", "stat-grid");
+    stats.appendChild(statBlock("Raid damage", fmt(merged.damage), fmtPerSecond(merged.damage, merged.fightTime) + " DPS"));
+    stats.appendChild(statBlock("Effective healing", fmt(merged.effectiveHealing), fmtPerSecond(merged.effectiveHealing, merged.fightTime) + " HPS"));
+    stats.appendChild(statBlock("Deaths", fmt(merged.deaths), String(parsed.length) + " pulls"));
+    stats.appendChild(statBlock("Duration", fmtDuration(merged.fightTime), fmtSecondsValue(merged.fightTime)));
+    if (merged.friendlyDamage > 0) stats.appendChild(statBlock("Friendly damage", fmt(merged.friendlyDamage), "excluded from damage done"));
+    hero.appendChild(stats);
+    summaryEl.appendChild(hero);
+  }
+
+  function statBlock(label, value, sub) {
+    var box = el("div", "", "stat");
+    box.appendChild(el("span", label, "stat-label"));
+    box.appendChild(el("span", value, "stat-value"));
+    if (sub) box.appendChild(el("span", sub, "stat-sub"));
+    return box;
+  }
+
+  // ── Meters ──────────────────────────────────────────────────────────────
+
+  function makeShareBar(pct) {
+    var wrap = el("span", "", "share-cell");
+    var svg = svgEl("svg");
+    svg.setAttribute("class", "mini-bar");
+    svg.setAttribute("viewBox", "0 0 100 1");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    var rect = svgEl("rect");
+    rect.setAttribute("class", "mini-fill");
+    rect.setAttribute("x", "0");
+    rect.setAttribute("y", "0");
+    rect.setAttribute("height", "1");
+    rect.setAttribute("width", String(Math.max(0, Math.min(100, pct))));
+    svg.appendChild(rect);
+    wrap.appendChild(svg);
+    wrap.appendChild(el("span", fmtOne(pct) + "%"));
+    return wrap;
+  }
+
+  function mergeAbilityRows(target, rows, keyIndex) {
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (!Array.isArray(r) || typeof r[0] !== "string") continue;
+      var name = r[0];
+      var found = null;
+      for (var j = 0; j < target.length; j++) {
+        if (target[j][0] === name) { found = target[j]; break; }
+      }
+      if (!found) {
+        found = [name];
+        for (var k = 1; k < r.length; k++) found.push(nonNeg(r[k]));
+        if (keyIndex.index === "heal") found.push(false);
+        target.push(found);
+      } else {
+        for (var k2 = 1; k2 < r.length; k2++) {
+          if (k2 === 5 && keyIndex.index === "damage") found[k2] = Math.max(found[k2], r[k2] ? 1 : 0);
+          else found[k2] += nonNeg(r[k2]);
+        }
+      }
+    }
+  }
+
+  function aggregatePulls(parsed) {
+    var byName = new Map();
+    var fightTime = 0, kills = 0, wipes = 0, damage = 0, healing = 0, effectiveHealing = 0, overhealing = 0, deaths = 0, friendlyDamage = 0, damageTaken = 0;
+    var deathsList = [];
+    for (var i = 0; i < parsed.length; i++) {
+      var n = parsed[i].n;
+      var data = parsed[i].data;
+      var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+      var dur = durationOf(data);
+      fightTime += dur;
+      if (enc.kill) kills += 1; else wipes += 1;
+      var players = safePlayers(data);
+      var pullDeaths = safeDeaths(data);
+      for (var dd = 0; dd < pullDeaths.length; dd++) {
+        var dec = pullDeaths[dd];
+        deathsList.push({ player: dec.player, t: dec.t, killer: dec.killer, ability: dec.ability, amount: dec.amount, recap: dec.recap, pull: n, encounter: n });
+      }
+      for (var j = 0; j < players.length; j++) {
+        var p = players[j];
+        var agg = byName.get(p.name);
+        if (!agg) {
+          agg = {
+            name: p.name, cls: p.cls, damage: 0, healing: 0, effectiveHealing: 0,
+            overhealing: 0, deaths: 0, damageTaken: 0, friendlyDamage: 0,
+            petDamage: 0, healingTaken: 0, effectiveHealingTaken: 0, overhealingTaken: 0,
+            mitigation: safeMitigation(null), avoidance: safeAvoidance(null),
+            abilities: [], friendlyAbilities: [], healingAbilities: [], damageTakenBy: [],
+            pullCount: 0
+          };
+          byName.set(p.name, agg);
+        }
+        if (!agg.cls && p.cls) agg.cls = p.cls;
+        agg.pullCount += 1;
+        agg.damage += p.damage;
+        agg.healing += p.healing;
+        agg.effectiveHealing += p.effectiveHealing;
+        agg.overhealing += p.overhealing;
+        agg.deaths += p.deaths;
+        agg.damageTaken += p.damageTaken;
+        agg.friendlyDamage += p.friendlyDamage;
+        agg.petDamage += p.petDamage;
+        agg.healingTaken += p.healingTaken;
+        agg.effectiveHealingTaken += p.effectiveHealingTaken;
+        agg.overhealingTaken += p.overhealingTaken;
+        var mk = Object.keys(p.mitigation);
+        for (var mi = 0; mi < mk.length; mi++) {
+          if (mk[mi] === "defensiveBuffs") continue;
+          agg.mitigation[mk[mi]] += nonNeg(p.mitigation[mk[mi]]);
+        }
+        var ak = Object.keys(p.avoidance);
+        for (var ai = 0; ai < ak.length; ai++) agg.avoidance[ak[ai]] += nonNeg(p.avoidance[ak[ai]]);
+        mergeAbilityRows(agg.abilities, p.abilities, { index: "damage" });
+        mergeAbilityRows(agg.friendlyAbilities, p.friendlyAbilities, { index: "damage" });
+        mergeAbilityRows(agg.healingAbilities, p.healingAbilities, { index: "heal" });
+        for (var s = 0; s < p.damageTakenBy.length; s++) {
+          var src = p.damageTakenBy[s];
+          var targetSrc = null;
+          for (var t = 0; t < agg.damageTakenBy.length; t++) {
+            if (agg.damageTakenBy[t][0] === src[0]) { targetSrc = agg.damageTakenBy[t]; break; }
+          }
+          if (!targetSrc) { targetSrc = [src[0], []]; agg.damageTakenBy.push(targetSrc); }
+          for (var sa = 0; sa < src[1].length; sa++) {
+            var row = src[1][sa];
+            var found = null;
+            for (var e = 0; e < targetSrc[1].length; e++) {
+              if (targetSrc[1][e][0] === row[0]) { found = targetSrc[1][e]; break; }
+            }
+            if (!found) {
+              found = [row[0]];
+              for (var f = 1; f < row.length; f++) found.push(nonNeg(row[f]));
+              targetSrc[1].push(found);
+            } else {
+              for (var g = 1; g < row.length; g++) found[g] += nonNeg(row[g]);
+            }
+          }
+        }
+      }
+      for (var pi = 0; pi < players.length; pi++) {
+        damage += players[pi].damage;
+        healing += players[pi].healing;
+        effectiveHealing += players[pi].effectiveHealing;
+        overhealing += players[pi].overhealing;
+        damageTaken += players[pi].damageTaken;
+        friendlyDamage += players[pi].friendlyDamage;
+      }
+      deaths += pullDeaths.length;
+    }
+    var aggPlayers = Array.from(byName.values());
+    return {
+      players: aggPlayers,
+      fightTime: fightTime,
+      kills: kills,
+      wipes: wipes,
+      damage: damage,
+      healing: healing,
+      effectiveHealing: effectiveHealing,
+      overhealing: overhealing,
+      damageTaken: damageTaken,
+      friendlyDamage: friendlyDamage,
+      deaths: deaths,
+      deathsList: deathsList
+    };
+  }
+
+  function selectedParsedForMeters() {
+    if (isGroupView()) {
+      var key = selectedGroupKey();
+      var out = [];
+      for (var i = 0; i < state.pulls.length; i++) {
+        var n = state.pulls[i];
+        var d = state.parsed.get(n);
+        if (!d) continue;
+        var enc = d.encounter && typeof d.encounter === "object" ? d.encounter : {};
+        if (key === "kills" && !enc.kill) continue;
+        if (key === "wipes" && enc.kill) continue;
+        out.push({ n: n, data: d });
+      }
+      return out;
+    }
+    if (isOverviewView()) return parsedPullsInOrder();
+    var num = selectedPullNumber();
+    var cur = num !== null ? state.parsed.get(num) : null;
+    return cur ? [{ n: num, data: cur }] : [];
+  }
+
+  function currentMeterPlayers(parsed) {
+    if (isGroupView() || isOverviewView()) {
+      var agg = aggregatePulls(parsed);
+      return { players: agg.players, duration: agg.fightTime, prefix: isOverviewView() ? overviewPartialPrefix(overviewProgress()) : "" };
+    }
+    if (parsed.length === 0) return { players: [], duration: 0, prefix: "" };
+    return { players: safePlayers(parsed[0].data), duration: durationOf(parsed[0].data), prefix: "" };
+  }
+
+  function renderMeterRow(container, opts) {
+    var interactive = opts.interactive !== false;
+    var row = document.createElement(interactive ? "button" : "div");
+    if (interactive) row.type = "button";
+    row.className = "meter-row " + classCss(opts.cls) + (opts.hasOh ? " has-oh" : "") + (interactive ? "" : " meter-row-static");
+    row.setAttribute("data-player", opts.name);
+    row.setAttribute("data-kind", opts.metric || "damage");
+    var ariaParts = [opts.name];
+    if (opts.totalText) ariaParts.push(opts.totalText + (opts.modeSuffix || ""));
+    if (opts.psText) ariaParts.push(opts.psText);
+    if (opts.pctText) ariaParts.push(opts.pctText);
+    if (opts.hasOh && opts.ohText) ariaParts.push("overheal " + opts.ohText);
+    row.setAttribute("aria-label", ariaParts.join(", "));
+    row.appendChild(el("span", String(opts.rank) + ".", "rank"));
+    var img = document.createElement("img");
+    img.className = "class-icon";
+    img.src = iconUrl(opts.cls);
+    img.alt = "";
+    img.width = 20;
+    img.height = 20;
+    img.draggable = false;
+    row.appendChild(img);
+    row.appendChild(el("span", opts.name, "pname"));
+
+    var bar = el("span", "", "meter-bar");
+    var svg = svgEl("svg");
+    svg.setAttribute("class", "meter-bg");
+    svg.setAttribute("viewBox", "0 0 100 1");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    var mainPct = Math.max(0, Math.min(100, opts.mainPct));
+    if (mainPct > 0) {
+      var main = svgEl("rect");
+      main.setAttribute("class", "bar-main");
+      main.setAttribute("x", "0");
+      main.setAttribute("y", "0");
+      main.setAttribute("height", "1");
+      main.setAttribute("width", String(mainPct));
+      svg.appendChild(main);
+    }
+    var ohPct = Math.max(0, Math.min(100 - mainPct, opts.ohPct || 0));
+    if (ohPct > 0) {
+      var oh = svgEl("rect");
+      oh.setAttribute("class", "bar-oh");
+      oh.setAttribute("x", String(mainPct));
+      oh.setAttribute("y", "0");
+      oh.setAttribute("height", "1");
+      oh.setAttribute("width", String(ohPct));
+      svg.appendChild(oh);
+    }
+    bar.appendChild(svg);
+    row.appendChild(bar);
+
+    var total = el("span", "", "meter-total");
+    total.appendChild(document.createTextNode(opts.totalText || ""));
+    if (opts.modeSuffix) total.appendChild(el("span", opts.modeSuffix, "meter-mode-suffix"));
+    row.appendChild(total);
+    row.appendChild(el("span", opts.psText || "", "meter-ps"));
+    row.appendChild(el("span", opts.pctText || "", "meter-pct"));
+    if (opts.hasOh) row.appendChild(el("span", opts.ohText || "", "meter-oh"));
+
+    if (interactive) {
+      row.addEventListener("click", function () {
+        openDetail(opts.name, false, opts.scope || "pull");
+      });
+      row.addEventListener("mouseenter", function () { showMeterTooltip(row, opts, "hover"); });
+      row.addEventListener("focus", function () {
+        setTimeout(function () {
+          if (document.activeElement === row) showMeterTooltip(row, opts, "focus");
+        }, 0);
+      });
+      row.addEventListener("mouseleave", hideMeterTooltip);
+      row.addEventListener("blur", hideMeterTooltip);
+      row.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") hideMeterTooltip();
+      });
+    }
+    container.appendChild(row);
+  }
+
+  function sortMeter(players, valueOf) {
+    return players.filter(function (p) { return valueOf(p) > 0; }).sort(function (a, b) {
+      return valueOf(b) - valueOf(a) || a.name.localeCompare(b.name);
+    });
+  }
+
+  function scaled(value, scale) {
+    if (!(scale > 0)) return 0;
+    return Math.max(0, Math.min(100, (value / scale) * 100));
+  }
+
+  function renderMeterCols(containerId, kind) {
+    var elc = document.querySelector('.meter-cols[data-cols="' + containerId + '"]');
+    if (!elc) return;
+    elc.textContent = "";
+    elc.className = "meter-cols cols-" + kind;
+    elc.appendChild(el("span", "", "c-mark"));
+    elc.appendChild(el("span", "R", "c-rank"));
+    elc.appendChild(el("span", "CL", "c-icon"));
+    elc.appendChild(el("span", "PLAYER", "c-name"));
+    elc.appendChild(el("span", "", "c-bar"));
+    elc.appendChild(el("span", "TOTAL", "c-total"));
+    elc.appendChild(el("span", "/S", "c-ps"));
+    elc.appendChild(el("span", "%", "c-pct"));
+    if (kind === "healing") elc.appendChild(el("span", "OH%", "c-oh"));
+  }
+  function al(parent, tag, text, cls) { parent.appendChild(el(tag, text, cls)); }
+
+  function meterSubText(prefix, total, duration, modeLabel) {
+    return (prefix || "") + fmt(total) + " " + modeLabel + " · " + fmtPerSecond(total, duration) + (modeLabel === "DPS" ? " DPS" : modeLabel === "HPS" ? " HPS" : " /s");
+  }
+
+  function renderDamageMeter(targetEl, subEl, players, duration, interactive, prefix, scope) {
+    targetEl.textContent = "";
+    var dtype = state.damageType || "damage";
+    if (dtype === "mitigation") {
+      return renderMitigationMeter(targetEl, subEl, players, duration, interactive, prefix, scope);
+    }
+    var valueOf = function (p) {
+      if (dtype === "personal") return Math.max(0, p.damage - p.petDamage);
+      if (dtype === "taken") return p.damageTaken;
+      return p.damage;
+    };
+    var rows = sortMeter(players, valueOf);
+    var total = 0;
+    for (var i = 0; i < rows.length; i++) total += valueOf(rows[i]);
+    subEl.textContent = (prefix || "") + fmt(total) + " total · " + fmtPerSecond(total, duration) + " DPS";
+    renderMeterCols(targetEl.id, "damage");
+    if (rows.length === 0) {
+      targetEl.appendChild(el("div", "No damage recorded.", "meter-empty"));
+      return;
+    }
+    var scale = rows[0] ? (valueOf(rows[0]) > 0 ? valueOf(rows[0]) / 0.75 : 1) : 1;
+    for (var r = 0; r < rows.length; r++) {
+      var p = rows[r];
+      var value = valueOf(p);
+      renderMeterRow(targetEl, {
+        rank: r + 1,
+        name: p.name,
+        cls: classFor(p),
+        totalText: fmt(value),
+        modeSuffix: "",
+        psText: fmtPerSecond(value, duration) + "/s",
+        pctText: fmtOne(fmtPct(value, total)) + "%",
+        hasOh: false,
+        mainPct: scaled(value, scale),
+        ohPct: 0,
+        interactive: interactive,
+        metric: dtype,
+        scope: scope || "pull",
+        player: p,
+        duration: duration,
+        total: total
+      });
+    }
+  }
+
+  function renderMitigationMeter(targetEl, subEl, players, duration, interactive, prefix, scope) {
+    var valueOf = function (p) { return p.mitigation.totalMitigated; };
+    var rows = sortMeter(players, valueOf);
+    var total = 0, taken = 0;
+    for (var i = 0; i < rows.length; i++) { total += rows[i].mitigation.totalMitigated; taken += rows[i].mitigation.damageTaken; }
+    subEl.textContent = (prefix || "") + fmt(total) + " mitigated · " + fmt(taken) + " taken";
+    renderMeterCols(targetEl.id, "mitigation");
+    if (rows.length === 0) {
+      targetEl.appendChild(el("div", "No mitigation recorded.", "meter-empty"));
+      return;
+    }
+    var scale = rows[0] ? (valueOf(rows[0]) > 0 ? valueOf(rows[0]) / 0.75 : 1) : 1;
+    for (var r = 0; r < rows.length; r++) {
+      var p = rows[r];
+      var value = valueOf(p);
+      renderMeterRow(targetEl, {
+        rank: r + 1,
+        name: p.name,
+        cls: classFor(p),
+        totalText: fmt(value),
+        modeSuffix: " mitigated",
+        psText: "",
+        pctText: fmtOne(p.mitigation.mitigationPct) + "%",
+        hasOh: false,
+        mainPct: scaled(value, scale),
+        ohPct: 0,
+        interactive: interactive,
+        metric: "mitigation",
+        scope: scope || "pull",
+        player: p,
+        duration: duration,
+        total: total
+      });
+    }
+  }
+
+  function renderHealingMeter(targetEl, subEl, players, duration, interactive, prefix, scope) {
+    targetEl.textContent = "";
+    var mode = state.healingMode;
+    var taken = state.healingType === "taken";
+    var valueOf = function (p) {
+      if (taken) return mode === "raw" ? (p.healingTaken > 0 ? p.healingTaken : p.effectiveHealingTaken + p.overhealingTaken) : p.effectiveHealingTaken;
+      return mode === "raw" ? (p.healing > 0 ? p.healing : p.effectiveHealing + p.overhealing) : p.effectiveHealing;
+    };
+    var effOf = function (p) { return taken ? p.effectiveHealingTaken : p.effectiveHealing; };
+    var ohOf = function (p) { return taken ? p.overhealingTaken : p.overhealing; };
+    var rawOf = function (p) { return taken ? p.healingTaken : p.healing; };
+    var rows = players.filter(function (p) {
+      if (mode === "raw") return valueOf(p) > 0;
+      return effOf(p) > 0 || ohOf(p) > 0;
+    }).sort(function (a, b) {
+      var va = valueOf(a), vb = valueOf(b);
+      if (vb !== va) return vb - va;
+      if (ohOf(b) !== ohOf(a)) return ohOf(b) - ohOf(a);
+      return a.name.localeCompare(b.name);
+    });
+    var totalEffective = 0, totalRaw = 0, totalOverheal = 0;
+    for (var i = 0; i < rows.length; i++) {
+      totalEffective += effOf(rows[i]);
+      totalRaw += rawOf(rows[i]) > 0 ? rawOf(rows[i]) : effOf(rows[i]) + ohOf(rows[i]);
+      totalOverheal += ohOf(rows[i]);
+    }
+    var primaryTotal = mode === "raw" ? totalRaw : totalEffective;
+    var ohPctTotal = fmtPct(totalOverheal, totalRaw);
+    subEl.textContent = (prefix || "") +
+      (mode === "raw" ? fmt(totalRaw) + " raw" : fmt(totalEffective) + " effective") +
+      " · " + fmtPerSecond(primaryTotal, duration) + " HPS · " +
+      fmt(totalOverheal) + " overheal (" + fmtOne(ohPctTotal) + "%)";
+    renderMeterCols(targetEl.id, "healing");
+    if (rows.length === 0) {
+      targetEl.appendChild(el("div", "No healing recorded.", "meter-empty"));
+      return;
+    }
+    var maxPrimary = 0, maxCombined = 0;
+    for (var m = 0; m < rows.length; m++) {
+      var p = rows[m];
+      var val = valueOf(p);
+      if (val > maxPrimary) maxPrimary = val;
+      var combined = mode === "effective" ? (effOf(p) + ohOf(p)) : val;
+      if (combined > maxCombined) maxCombined = combined;
+    }
+    var defaultScale = maxPrimary > 0 ? maxPrimary / 0.75 : 1;
+    var scale = maxPrimary > 0 ? Math.max(defaultScale, maxCombined) : (maxCombined > 0 ? maxCombined / 0.75 : 1);
+    for (var r = 0; r < rows.length; r++) {
+      var pl = rows[r];
+      var value = valueOf(pl);
+      var mainPct = scaled(mode === "effective" ? effOf(pl) : value, scale);
+      var ohPct = mode === "effective" ? scaled(ohOf(pl), scale) : 0;
+      var rowOhPct = fmtPct(ohOf(pl), effOf(pl) + ohOf(pl));
+      renderMeterRow(targetEl, {
+        rank: r + 1,
+        name: pl.name,
+        cls: classFor(pl),
+        totalText: fmt(value),
+        modeSuffix: "",
+        psText: fmtPerSecond(value, duration) + "/s",
+        pctText: fmtOne(fmtPct(value, primaryTotal)) + "%",
+        hasOh: true,
+        ohText: fmtOne(rowOhPct) + "%",
+        mainPct: mainPct,
+        ohPct: ohPct,
+        interactive: interactive,
+        metric: taken ? "healingTaken" : "healing",
+        scope: scope || "pull",
+        player: pl,
+        duration: duration,
+        total: primaryTotal
+      });
+    }
+  }
+
+  function renderMetersForSelection() {
+    if (isOverviewView()) {
+      renderOverviewMeters();
+      return;
+    }
+    var parsed = selectedParsedForMeters();
+    var cur = currentMeterPlayers(parsed);
+    var scope = isGroupView() ? "combined" : "pull";
+    if (parsed.length === 0) {
+      damageEl.textContent = "";
+      healingEl.textContent = "";
+      damageSubEl.textContent = "Waiting for pulls to load…";
+      healingSubEl.textContent = "Waiting for pulls to load…";
+      damageEl.appendChild(el("div", "No pulls loaded yet.", "meter-empty"));
+      healingEl.appendChild(el("div", "No pulls loaded yet.", "meter-empty"));
+      return;
+    }
+    renderDamageMeter(damageEl, damageSubEl, cur.players, cur.duration, true, cur.prefix, scope);
+    renderHealingMeter(healingEl, healingSubEl, cur.players, cur.duration, true, cur.prefix, scope);
+  }
+
+  function renderMeters(data, players, duration) {
+    renderMetersForSelection();
+  }
+
+  // Tooltips for meter rows
+  function hideMeterTooltip() {
+    if (tooltipEl) {
+      tooltipEl.hidden = true;
+      tooltipEl.textContent = "";
+    }
+  }
+
+  function showMeterTooltip(anchor, opts, reason) {
+    if (!tooltipEl) return;
+    var p = opts.player;
+    if (!p) return;
+    tooltipEl.textContent = "";
+    tooltipEl.appendChild(el("div", p.name, "tooltip-title"));
+    var metric = opts.metric || "damage";
+    var subText = "";
+    if (metric === "damage" || metric === "personal") {
+      var dval = metric === "personal" ? Math.max(0, p.damage - p.petDamage) : p.damage;
+      subText = fmt(dval) + " · " + fmtPerSecond(dval, opts.duration) + " DPS · " + fmtPct(dval, opts.total || dval).toFixed(1) + "%";
+    } else if (metric === "taken") {
+      subText = fmt(p.damageTaken) + " taken · " + fmtPerSecond(p.damageTaken, opts.duration) + " DTPS";
+    } else if (metric === "mitigation") {
+      subText = fmt(p.mitigation.totalMitigated) + " mitigated · " + fmtOne(p.mitigation.mitigationPct) + "% · " + fmt(p.mitigation.avoided) + " avoided";
+    } else {
+      var eff = metric === "healingTaken" ? p.effectiveHealingTaken : p.effectiveHealing;
+      var raw = metric === "healingTaken" ? p.healingTaken : p.healing;
+      subText = fmt(eff) + " effective · " + fmt(raw) + " raw";
+    }
+    tooltipEl.appendChild(el("div", subText, "tooltip-sub"));
+    if (metric === "damage" || metric === "personal") {
+      var abilities = p.abilities.slice().sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); });
+      for (var i = 0; i < abilities.length && i < 8; i++) {
+        var a = abilities[i];
+        var row = el("div", "", "tooltip-row");
+        row.appendChild(el("span", a[0] + (a[5] ? " (pet)" : ""), "t-name"));
+        row.appendChild(el("span", fmt(a[1]) + " · " + fmtOne(fmtPct(a[1], p.damage)) + "%", "t-val"));
+        tooltipEl.appendChild(row);
+      }
+      if (p.friendlyDamage > 0) {
+        tooltipEl.appendChild(el("div", "Friendly damage: " + fmt(p.friendlyDamage) + " (teammates, kept separate)", "tooltip-muted"));
+      }
+    } else if (metric === "healing" || metric === "healingTaken") {
+      var habs = p.healingAbilities.slice().sort(function (a, b) { return b[2] - a[2] || a[0].localeCompare(b[0]); });
+      for (var h = 0; h < habs.length && h < 8; h++) {
+        var ha = habs[h];
+        var hrow = el("div", "", "tooltip-row");
+        hrow.appendChild(el("span", ha[0], "t-name"));
+        hrow.appendChild(el("span", fmt(ha[2]) + " eff · " + fmt(ha[3]) + " oh", "t-val"));
+        tooltipEl.appendChild(hrow);
+      }
+      if (metric === "healingTaken") {
+        tooltipEl.appendChild(el("div", "Healing received from teammates", "tooltip-muted"));
+      }
+    } else if (metric === "taken") {
+      var sources = p.damageTakenBy.slice().sort(function (a, b) {
+        var ta = 0, tb = 0;
+        for (var x = 0; x < a[1].length; x++) ta += a[1][x][1];
+        for (var y = 0; y < b[1].length; y++) tb += b[1][y][1];
+        return tb - ta || a[0].localeCompare(b[0]);
+      });
+      for (var s = 0; s < sources.length && s < 6; s++) {
+        var srcRow = el("div", "", "tooltip-row");
+        var sum = 0;
+        for (var q = 0; q < sources[s][1].length; q++) sum += sources[s][1][q][1];
+        srcRow.appendChild(el("span", sources[s][0], "t-name"));
+        srcRow.appendChild(el("span", fmt(sum), "t-val"));
+        tooltipEl.appendChild(srcRow);
+      }
+    } else if (metric === "mitigation") {
+      var m = p.mitigation;
+      var items = [["Armor", m.armorMitigated], ["Blocked", m.blocked], ["Absorbed", m.absorbed], ["Resisted", m.resisted], ["Dodges", m.dodges], ["Parries", m.parries], ["Misses", m.misses]];
+      for (var mi = 0; mi < items.length; mi++) {
+        if (!(items[mi][1] > 0)) continue;
+        var mrow = el("div", "", "tooltip-row");
+        mrow.appendChild(el("span", items[mi][0], "t-name"));
+        mrow.appendChild(el("span", fmt(items[mi][1]), "t-val"));
+        tooltipEl.appendChild(mrow);
+      }
+    }
+    tooltipEl.appendChild(el("div", "Click for full player detail", "tooltip-muted"));
+    var rect = anchor.getBoundingClientRect();
+    if (tooltipEl.parentNode !== anchor) anchor.appendChild(tooltipEl);
+    tooltipEl.className = "tooltip-card" + (rect.bottom > window.innerHeight * 0.62 ? " above" : "");
+    tooltipEl.hidden = false;
+  }
+  window.addEventListener("scroll", hideMeterTooltip, true);
+  window.addEventListener("resize", hideMeterTooltip);
+
+  // ── Timeline chart ──────────────────────────────────────────────────────
+
+  function niceMax(value) {
+    if (!(value > 0)) return 1;
+    var exp = Math.floor(Math.log(value) / Math.LN10);
+    var pow = Math.pow(10, exp);
+    var f = value / pow;
+    var nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
+    return nf * pow;
+  }
+
+  function fmtAxis(value) {
+    if (value >= 1000000) return (value / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+    if (value >= 1000) return (value / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+    return String(Math.round(value));
+  }
+
+  function clearHoverReadout() {
+    if (!timelineReadoutEl) return;
+    timelineReadoutEl.textContent = "Hover or focus the chart and use the arrow keys to read per-second values.";
+    timelineReadoutEl.className = "readout idle";
+  }
+
+  function setHoverIndex(index) {
+    state.hoverIndex = index;
+    updateHover();
+  }
+
+  function updateHover() {
+    var model = state.chartModel;
+    var idx = state.hoverIndex;
+    if (!model || !model.svg) {
+      clearHoverReadout();
+      return;
+    }
+    if (idx < 0 || idx >= model.points.length) {
+      model.hoverLine.setAttribute("visibility", "hidden");
+      for (var h = 0; h < model.hoverDots.length; h++) {
+        model.hoverDots[h].dot.setAttribute("visibility", "hidden");
+      }
+      clearHoverReadout();
+      return;
+    }
+    var p = model.points[idx];
+    var x = model.xAt(p.t);
+    model.hoverLine.setAttribute("x1", x.toFixed(2));
+    model.hoverLine.setAttribute("x2", x.toFixed(2));
+    model.hoverLine.setAttribute("visibility", "visible");
+    var parts = [];
+    parts.push("Time " + fmtClock(p.t) + (p.width > 1 ? "–" + fmtClock(p.t + p.width) : ""));
+    for (var i = 0; i < model.hoverDots.length; i++) {
+      var entry = model.hoverDots[i];
+      if (!state.visibility[entry.key]) {
+        entry.dot.setAttribute("visibility", "hidden");
+        continue;
+      }
+      var y = model.yAt(p[entry.key], model.yMax);
+      entry.dot.setAttribute("cx", x.toFixed(2));
+      entry.dot.setAttribute("cy", y.toFixed(2));
+      entry.dot.setAttribute("visibility", "visible");
+      if (entry.key === "dps") parts.push("DPS " + fmtOne(p.dps));
+      else if (entry.key === "hps") parts.push("HPS " + fmtOne(p.hps));
+      else if (entry.key === "dtps") parts.push("DTPS " + fmtOne(p.dtps));
+    }
+    if (state.visibility.deaths && model.deaths.length > 0) {
+      var names = [];
+      for (var d = 0; d < model.deaths.length; d++) {
+        var death = model.deaths[d];
+        if (death.t >= p.t && death.t < p.t + p.width) names.push(death.player);
+      }
+      if (names.length > 0) parts.push("Deaths: " + names.join(", "));
+    }
+    timelineReadoutEl.textContent = parts.join("  |  ");
+    timelineReadoutEl.className = "readout";
+  }
+
+  function eventLabel(ev) {
+    if (!ev || typeof ev !== "object") return "";
+    var type = cleanStr(ev.type);
+    if (type === "damage") {
+      var t = cleanStr(ev.target);
+      var s = cleanStr(ev.source);
+      var sp = cleanStr(ev.spell);
+      var text = (s ? s + "'s " : "") + (sp || "Attack") + " hits " + (t || "unknown") + " for " + fmt(nonNeg(ev.amount));
+      if (ev.crit) text += " (crit)";
+      if (nonNeg(ev.overheal) > 0) text += " (" + fmt(ev.overheal) + " overheal)";
+      if (!ev.crit && ev.glancing) text += " (glancing)";
+      if (ev.crushing) text += " (crushing)";
+      if (cleanStr(ev.school)) text += " " + ev.school;
+      if (Array.isArray(ev.hp) && ev.hp.length >= 2) text += " [HP " + fmt(ev.hp[0]) + "/" + fmt(ev.hp[1]) + "]";
+      if (ev.friendly) text += " (teammate)";
+      return text;
+    }
+    if (type === "healing") {
+      var hs = cleanStr(ev.source);
+      var ht = cleanStr(ev.target);
+      var hsp = cleanStr(ev.spell) || "Heal";
+      var htext = (hs ? hs + "'s " : "") + hsp + " heals " + (ht || "unknown") + " for " + fmt(nonNeg(ev.effective !== undefined ? ev.effective : ev.amount));
+      if (nonNeg(ev.overheal) > 0) htext += " (" + fmt(ev.overheal) + " overheal)";
+      if (ev.crit) htext += " (crit)";
+      if (Array.isArray(ev.hp) && ev.hp.length >= 2) htext += " [HP " + fmt(ev.hp[0]) + "/" + fmt(ev.hp[1]) + "]";
+      return htext;
+    }
+    if (type === "death") return (cleanStr(ev.player) || "Unknown") + " died" + (cleanStr(ev.killer) ? " (killed by " + ev.killer + (cleanStr(ev.ability) ? " · " + ev.ability : "") + ")" : "");
+    if (type === "dispels" || type === "dispel") return (cleanStr(ev.source) || "Unknown") + " dispels " + (cleanStr(ev.spell) || "an effect") + " on " + (cleanStr(ev.target) || "unknown");
+    if (type === "interrupt") return (cleanStr(ev.source) || "Unknown") + " interrupts " + (cleanStr(ev.target) || "unknown") + " with " + (cleanStr(ev.spell) || "an ability");
+    if (type === "resurrect") return (cleanStr(ev.source) || "Unknown") + " resurrects " + (cleanStr(ev.target) || "unknown");
+    if (type === "aura_gain") return (cleanStr(ev.source) || "Unknown") + " gains " + (cleanStr(ev.spell) || "an aura") + (nonNeg(ev.stacks) > 0 ? " (" + fmt(ev.stacks) + ")" : "");
+    if (type === "aura_fade") return (cleanStr(ev.source) || "Unknown") + "'s " + (cleanStr(ev.spell) || "aura") + " fades";
+    return cleanStr(ev.label) || cleanStr(ev.spell) || type;
+  }
+
+  function legacyTimelinePoints(data) {
+    var tl = data && data.timeline && typeof data.timeline === "object" ? data.timeline : null;
+    var buckets = tl && Array.isArray(tl.buckets) ? tl.buckets : [];
+    var duration = durationOf(data);
+    var step = Math.max(1, Math.floor(toNum(tl && tl.step) || 1));
+    var rawN = duration > 0 ? Math.floor(duration) + 1 : 1;
+    var deaths = safeDeaths(data);
+    var players = safePlayers(data);
+    var points = [];
+    for (var i = 0; i < buckets.length; i++) {
+      var b = buckets[i];
+      if (!Array.isArray(b)) continue;
+      var t = Math.max(0, toNum(b[0]));
+      var width = Math.min(step, rawN - t);
+      if (!(width > 0)) width = step;
+      var dmg = nonNeg(b[1]);
+      var heal = nonNeg(b[2]);
+      var taken = nonNeg(b[3]);
+      var dead = 0;
+      for (var d = 0; d < deaths.length; d++) if (deaths[d].t <= t) dead += 1;
+      points.push({
+        t: t, width: width, damage: dmg, healing: heal, taken: taken,
+        bossHealing: 0, alive: Math.max(0, players.length - dead),
+        dps: dmg / width, hps: heal / width, dtps: taken / width, bossHeals: 0
+      });
+    }
+    return { points: points, duration: duration, step: step, deaths: deaths, events: [] };
+  }
+
+  function timelineModelFor(data) {
+    var n = selectedPullNumber();
+    if (n !== null) {
+      var entry = state.lazy.get(n);
+      var tl = entry && entry.timeline ? entry.timeline : null;
+      if (tl && Array.isArray(tl.buckets)) {
+        var duration = nonNeg(tl.duration) || durationOf(data);
+        var pts = [];
+        for (var i = 0; i < tl.buckets.length; i++) {
+          var b = tl.buckets[i];
+          if (!Array.isArray(b)) continue;
+          var t = nonNeg(b[0]);
+          var dmg = nonNeg(b[1]);
+          var taken = nonNeg(b[2]);
+          var heal = nonNeg(b[3]);
+          var bossHeal = nonNeg(b[4]);
+          pts.push({
+            t: t, width: 1, damage: dmg, healing: heal, taken: taken,
+            bossHealing: bossHeal, bossHeals: bossHeal, alive: nonNeg(b[5]),
+            dps: dmg, hps: heal, dtps: taken
+          });
+        }
+        return { points: pts, duration: duration, step: 1, deaths: safeDeaths(data), events: Array.isArray(tl.events) ? tl.events : [], max: tl.max || null, contract: true };
+      }
+    }
+    if (isGroupView()) {
+      var parsed = selectedParsedForMeters();
+      var merged = [];
+      var offset = 0;
+      var allDeaths = [];
+      var totalPlayers = {};
+      for (var pi = 0; pi < parsed.length; pi++) {
+        var one = legacyTimelinePoints(parsed[pi].data);
+        for (var pj = 0; pj < one.points.length; pj++) {
+          var pp = one.points[pj];
+          merged.push({ t: offset + pp.t, width: pp.width, damage: pp.damage, healing: pp.healing, taken: pp.taken, bossHealing: 0, alive: pp.alive, dps: pp.dps, hps: pp.hps, dtps: pp.dtps, bossHeals: 0 });
+        }
+        var ps = safePlayers(parsed[pi].data);
+        for (var pk = 0; pk < ps.length; pk++) totalPlayers[ps[pk].name] = true;
+        for (var pd = 0; pd < one.deaths.length; pd++) allDeaths.push({ player: one.deaths[pd].player, t: offset + one.deaths[pd].t });
+        offset += durationOf(parsed[pi].data);
+      }
+      return { points: merged, duration: offset, step: 1, deaths: allDeaths, events: [] };
+    }
+    return legacyTimelinePoints(data);
+  }
+
+  function clearHoverReadout() {
+    if (!timelineReadoutEl) return;
+    timelineReadoutEl.textContent = "Hover or focus the chart and use the arrow keys to read per-second values.";
+    timelineReadoutEl.className = "readout idle";
+  }
+
+  function setHoverIndex(index) {
+    state.hoverIndex = index;
+    updateHover();
+  }
+
+  function updateHover() {
+    var model = state.chartModel;
+    var idx = state.hoverIndex;
+    if (!model || !model.svg) {
+      clearHoverReadout();
+      return;
+    }
+    if (idx < 0 || idx >= model.points.length) {
+      model.hoverLine.setAttribute("visibility", "hidden");
+      for (var h = 0; h < model.hoverDots.length; h++) {
+        model.hoverDots[h].dot.setAttribute("visibility", "hidden");
+      }
+      clearHoverReadout();
+      return;
+    }
+    var p = model.points[idx];
+    var x = model.xAt(p.t);
+    model.hoverLine.setAttribute("x1", x.toFixed(2));
+    model.hoverLine.setAttribute("x2", x.toFixed(2));
+    model.hoverLine.setAttribute("visibility", "visible");
+    var parts = [];
+    parts.push("Time " + fmtClock(p.t) + (p.width > 1 ? "–" + fmtClock(p.t + p.width) : ""));
+    if (state.visibility.dps) parts.push("DPS " + fmtOne(p.dps));
+    if (state.visibility.hps) parts.push("HPS " + fmtOne(p.hps));
+    if (state.visibility.dtps) parts.push("DTPS " + fmtOne(p.dtps));
+    if (state.visibility.bossHeals && p.bossHeals > 0) parts.push("Boss HPS " + fmtOne(p.bossHeals));
+    for (var i = 0; i < model.hoverDots.length; i++) {
+      var entry = model.hoverDots[i];
+      if (!state.visibility[entry.key]) {
+        entry.dot.setAttribute("visibility", "hidden");
+        continue;
+      }
+      var val = entry.key === "bossHeals" ? p.bossHeals : p[entry.key];
+      var y = model.yAt(val, model.yMax);
+      entry.dot.setAttribute("cx", x.toFixed(2));
+      entry.dot.setAttribute("cy", y.toFixed(2));
+      entry.dot.setAttribute("visibility", "visible");
+    }
+    if (state.visibility.deaths && model.deaths.length > 0) {
+      var names = [];
+      for (var d = 0; d < model.deaths.length; d++) {
+        var death = model.deaths[d];
+        if (death.t >= p.t && death.t < p.t + p.width) names.push(death.player);
+      }
+      if (names.length > 0) parts.push("Deaths: " + names.join(", "));
+    }
+    timelineReadoutEl.textContent = parts.join("  |  ");
+    timelineReadoutEl.className = "readout";
+  }
+
+  function renderTimeline(data) {
+    timelineChartEl.textContent = "";
+    state.chartModel = null;
+    state.chartData = data || null;
+    state.hoverIndex = -1;
+    var timelinePull = selectedPullNumber();
+    timelineChartEl.setAttribute(
+      "data-timeline-loaded",
+      timelinePull === null || lazyFor(timelinePull).timelineLoaded ? "1" : "0",
+    );
+    if (!data && !isGroupView()) {
+      if (timelineSubEl) timelineSubEl.textContent = "";
+      timelineChartEl.appendChild(el("div", "No timeline data for this pull.", "chart-empty"));
+      clearHoverReadout();
+      renderTimelineExtras(null);
+      return;
+    }
+    var n = selectedPullNumber();
+    if (n !== null) {
+      var entry = lazyFor(n);
+      if (!entry.timelineLoaded) {
+        loadPullTimeline(n).then(function (tl) {
+          if (!tl || selectedPullNumber() !== n) return;
+          renderTimeline(state.parsed.get(n));
+        });
+      }
+      if (!entry.aurasLoaded) {
+        loadPullAuras(n).then(function (a) {
+          if (!a || selectedPullNumber() !== n) return;
+          renderAuraList();
+          renderAuraTrackers();
+        });
+      }
+    }
+    var model = timelineModelFor(data);
+    var points = model.points;
+    var duration = model.duration;
+    var deaths = model.deaths;
+    if (!data) data = { players: [], deaths: [], tombstone: true };
+    if (!model.contract && !(data.timeline && data.timeline.buckets && data.timeline.buckets.length > 0) && !isGroupView()) {
+      if (timelineSubEl) timelineSubEl.textContent = fmtDuration(duration);
+      timelineChartEl.appendChild(el("div", "No timeline data for this pull.", "chart-empty"));
+      clearHoverReadout();
+      renderTimelineExtras(data);
+      return;
+    }
+    var step = model.step || 1;
+    var sumDamage = 0, sumHealing = 0, sumTaken = 0;
+    for (var pi0 = 0; pi0 < points.length; pi0++) {
+      sumDamage += points[pi0].damage;
+      sumHealing += points[pi0].healing;
+      sumTaken += points[pi0].taken;
+    }
+    var players = safePlayers(data);
+    if (isGroupView() && model.points.length > 0) {
+      var pset = new Set();
+      var gparsed = selectedParsedForMeters();
+      for (var gp = 0; gp < gparsed.length; gp++) {
+        var gps = safePlayers(gparsed[gp].data);
+        for (var gq = 0; gq < gps.length; gq++) pset.add(gps[gq].name);
+      }
+      players = Array.from(pset).map(function (nm) { return { name: nm }; });
+    }
+    if (timelineSubEl) {
+      timelineSubEl.textContent =
+        fmtDuration(duration) + " · " + fmt(players.length) + " players · " +
+        fmtPerSecond(sumDamage, duration) + " DPS avg · " +
+        fmtPerSecond(sumHealing, duration) + " HPS avg · " +
+        fmt(deaths.length) + (deaths.length === 1 ? " death" : " deaths");
+    }
+    var zoom = state.timelineUi.zoom;
+    var lo = zoom ? zoom[0] : 0;
+    var hi = zoom ? zoom[1] : duration;
+    if (!(hi > lo)) { lo = 0; hi = Math.max(duration, 1); }
+    var span = hi - lo;
+    var w = timelineChartEl.clientWidth;
+    if (!(w > 220)) w = 720;
+    var h = timelineChartEl.clientHeight;
+    if (!(h > 120)) h = 230;
+    var left = w < 420 ? 44 : 56;
+    var right = 14;
+    var top = 16;
+    var bottom = 24;
+    var plotW = Math.max(10, w - left - right);
+    var plotH = Math.max(10, h - top - bottom);
+    var maxRate = 0;
+    var seriesList = ["dps", "hps", "dtps", "bossHeals"];
+    for (var s = 0; s < seriesList.length; s++) {
+      var key = seriesList[s];
+      if (!state.visibility[key]) continue;
+      for (var p = 0; p < points.length; p++) {
+        if (points[p][key] > maxRate) maxRate = points[p][key];
+      }
+    }
+    var yMax = niceMax(maxRate);
+    var xAt = function (seconds) {
+      var frac = Math.max(0, Math.min(1, (seconds - lo) / span));
+      return left + frac * plotW;
+    };
+    var yAt = function (value, max) {
+      return top + plotH - (max > 0 ? Math.min(1, value / max) : 0) * plotH;
+    };
+
+    var svg = svgEl("svg");
+    svg.setAttribute("class", "chart-svg");
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("height", "100%");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("role", "img");
+    svg.setAttribute("tabindex", "0");
+    svg.setAttribute("aria-label", "Encounter timeline chart. Hover or use the left and right arrow keys to read per-second values, drag to zoom, and toggle series in the legend above.");
+
+    for (var g = 0; g <= 4; g++) {
+      var gy = top + plotH - (g / 4) * plotH;
+      var line = svgEl("line");
+      line.setAttribute("class", "chart-grid");
+      line.setAttribute("x1", String(left));
+      line.setAttribute("x2", String(w - right));
+      line.setAttribute("y1", gy.toFixed(2));
+      line.setAttribute("y2", gy.toFixed(2));
+      svg.appendChild(line);
+      var lab = svgEl("text");
+      lab.setAttribute("class", "chart-axis-text");
+      lab.setAttribute("x", String(left - 8));
+      lab.setAttribute("y", gy.toFixed(2));
+      lab.setAttribute("text-anchor", "end");
+      lab.setAttribute("dominant-baseline", "middle");
+      lab.textContent = fmtAxis((yMax * g) / 4);
+      svg.appendChild(lab);
+    }
+
+    if (span > 0) {
+      var interval = span > 300 ? 60 : span > 120 ? 30 : span > 30 ? 15 : span > 12 ? 5 : 2;
+      var firstTick = Math.ceil(lo / interval) * interval;
+      for (var tick = firstTick; tick <= hi + 0.001; tick += interval) {
+        var tx = xAt(tick);
+        var anchor = "middle";
+        if (tx - left < 18) anchor = "start";
+        else if (w - right - tx < 18) anchor = "end";
+        var xlab = svgEl("text");
+        xlab.setAttribute("class", "chart-axis-text");
+        xlab.setAttribute("x", tx.toFixed(2));
+        xlab.setAttribute("y", String(h - 7));
+        xlab.setAttribute("text-anchor", anchor);
+        xlab.textContent = fmtClock(tick);
+        svg.appendChild(xlab);
+      }
+    }
+
+    var seriesOrder = ["bossHeals", "dtps", "hps", "dps"];
+    for (var si = seriesOrder.length - 1; si >= 0; si--) {
+      var seriesKey = seriesOrder[si];
+      if (!state.visibility[seriesKey] || points.length === 0) continue;
+      var group = svgEl("g");
+      group.setAttribute("class", "s-" + seriesKey);
+      var lineParts = [];
+      var hasPoint = false;
+      for (var pi = 0; pi < points.length; pi++) {
+        var pt = points[pi];
+        if (pt.t + pt.width < lo || pt.t > hi) continue;
+        var px = xAt(pt.t);
+        var val = seriesKey === "bossHeals" ? pt.bossHeals : pt[seriesKey];
+        var py = yAt(val, yMax);
+        lineParts.push((hasPoint ? "L" : "M") + px.toFixed(2) + " " + py.toFixed(2));
+        hasPoint = true;
+      }
+      if (!hasPoint) {
+        lineParts.push("M" + left.toFixed(2) + " " + (top + plotH).toFixed(2) + " L" + (w - right).toFixed(2) + " " + (top + plotH).toFixed(2));
+      }
+      var linePath = svgEl("path");
+      linePath.setAttribute("class", "series-line");
+      linePath.setAttribute("d", lineParts.join(" "));
+      group.appendChild(linePath);
+      svg.appendChild(group);
+    }
+
+    if (state.visibility.bigHit && model.events && model.events.length > 0) {
+      for (var bi = 0; bi < model.events.length; bi++) {
+        var bev = model.events[bi];
+        if (!Array.isArray(bev) || bev[1] !== "bigHit") continue;
+        var bx = xAt(nonNeg(bev[0]));
+        if (bx < left || bx > w - right) continue;
+        var tickMark = svgEl("line");
+        tickMark.setAttribute("class", "bighit-tick");
+        tickMark.setAttribute("x1", bx.toFixed(2));
+        tickMark.setAttribute("x2", bx.toFixed(2));
+        tickMark.setAttribute("y1", String(top));
+        tickMark.setAttribute("y2", String(top + 8));
+        tickMark.setAttribute("stroke", "#ff8038");
+        tickMark.setAttribute("stroke-width", "1");
+        var tickTitle = svgEl("title");
+        tickTitle.textContent = String(bev[2] || "Big hit");
+        tickMark.appendChild(tickTitle);
+        svg.appendChild(tickMark);
+      }
+    }
+
+    if (state.visibility.deaths) {
+      for (var di = 0; di < deaths.length; di++) {
+        var death = deaths[di];
+        if (death.t < lo || death.t > hi) continue;
+        var dx = xAt(death.t);
+        var dline = svgEl("line");
+        dline.setAttribute("class", "death-line");
+        dline.setAttribute("x1", dx.toFixed(2));
+        dline.setAttribute("x2", dx.toFixed(2));
+        dline.setAttribute("y1", String(top));
+        dline.setAttribute("y2", String(top + plotH));
+        svg.appendChild(dline);
+        var ddot = svgEl("circle");
+        ddot.setAttribute("class", "death-dot");
+        ddot.setAttribute("cx", dx.toFixed(2));
+        ddot.setAttribute("cy", String(top));
+        ddot.setAttribute("r", "3");
+        svg.appendChild(ddot);
+      }
+    }
+
+    var hoverLine = svgEl("line");
+    hoverLine.setAttribute("class", "hover-line");
+    hoverLine.setAttribute("x1", String(left));
+    hoverLine.setAttribute("x2", String(left));
+    hoverLine.setAttribute("y1", String(top));
+    hoverLine.setAttribute("y2", String(top + plotH));
+    hoverLine.setAttribute("visibility", "hidden");
+    svg.appendChild(hoverLine);
+    var hoverDots = [];
+    for (var hk = 0; hk < SERIES_KEYS.length; hk++) {
+      var dot = svgEl("circle");
+      var dotKey = SERIES_KEYS[hk];
+      dot.setAttribute("class", "hover-dot");
+      dot.setAttribute("r", "3.2");
+      dot.setAttribute("cx", "0");
+      dot.setAttribute("cy", "0");
+      dot.setAttribute("visibility", "hidden");
+      svg.appendChild(dot);
+      hoverDots.push({ key: dotKey, dot: dot });
+    }
+
+    timelineChartEl.appendChild(svg);
+    var chartModel = {
+      svg: svg,
+      points: points,
+      xAt: xAt,
+      yAt: yAt,
+      yMax: yMax,
+      left: left,
+      plotW: plotW,
+      w: w,
+      duration: duration,
+      step: step,
+      lo: lo,
+      span: span,
+      hoverLine: hoverLine,
+      hoverDots: hoverDots,
+      deaths: deaths
+    };
+    state.chartModel = chartModel;
+
+    function secondsAtClientX(clientX) {
+      var rect = svg.getBoundingClientRect();
+      if (!(rect.width > 0)) return null;
+      var localX = ((clientX - rect.left) / rect.width) * w;
+      var frac = Math.max(0, Math.min(1, (localX - left) / plotW));
+      return lo + frac * span;
+    }
+    function indexAtSecond(seconds) {
+      if (points.length === 0) return 0;
+      var idx = 0;
+      for (var i = 0; i < points.length; i++) {
+        if (points[i].t <= seconds + 0.0001) idx = i;
+        else break;
+      }
+      return Math.max(0, Math.min(points.length - 1, idx));
+    }
+    function hoverAtClientX(clientX) {
+      var seconds = secondsAtClientX(clientX);
+      if (seconds === null) return;
+      var idx = indexAtSecond(seconds);
+      if (idx !== state.hoverIndex) setHoverIndex(idx);
+    }
+
+    svg.addEventListener("pointermove", function (ev) {
+      if (dragState && dragState.active) {
+        var sec = secondsAtClientX(ev.clientX);
+        if (sec !== null) { state.timelineUi.dragEnd = sec; updateZoomBar(); }
+      }
+      hoverAtClientX(ev.clientX);
+    });
+    var dragState = null;
+    svg.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      var sec = secondsAtClientX(ev.clientX);
+      if (sec === null) return;
+      dragState = { active: true, startX: ev.clientX, start: sec };
+      state.timelineUi.dragStart = sec;
+      state.timelineUi.dragEnd = sec;
+      hoverAtClientX(ev.clientX);
+    });
+    svg.addEventListener("pointerup", function (ev) {
+      if (!dragState || !dragState.active) return;
+      var sec = secondsAtClientX(ev.clientX);
+      dragState.active = false;
+      if (sec !== null) {
+        var a = Math.min(dragState.start, sec);
+        var b = Math.max(dragState.start, sec);
+        if (b - a >= 2 && Math.abs(ev.clientX - dragState.startX) > 8) {
+          state.timelineUi.zoom = [a, b];
+          state.timelineUi.dragStart = null;
+          state.timelineUi.dragEnd = null;
+          renderTimeline(state.parsed.get(selectedPullNumber()));
+          return;
+        }
+        state.timelineUi.clickedSecond = Math.floor(sec);
+        state.timelineUi.dragStart = null;
+        state.timelineUi.dragEnd = null;
+        highlightTimelineLogSecond();
+      }
+      dragState = null;
+    });
+    svg.addEventListener("pointerleave", function () {
+      if (dragState && dragState.active) return;
+      setHoverIndex(-1);
+    });
+    svg.addEventListener("blur", function () {
+      setHoverIndex(-1);
+    });
+    svg.addEventListener("keydown", function (ev) {
+      var current = state.hoverIndex;
+      var next = current;
+      if (ev.key === "ArrowRight") next = current < 0 ? 0 : Math.min(points.length - 1, current + 1);
+      else if (ev.key === "ArrowLeft") next = current < 0 ? 0 : Math.max(0, current - 1);
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = points.length - 1;
+      else return;
+      ev.preventDefault();
+      setHoverIndex(next);
+    });
+    clearHoverReadout();
+    renderTimelineExtras(data);
+  }
+
+  // ── Timeline extras: zoom bar, auras, alive, log filters and log ─────────
+
+  function updateZoomBar() {
+    if (!zoomBarEl) return;
+    var zoom = state.timelineUi.zoom;
+    if (!zoom) { zoomBarEl.hidden = true; return; }
+    zoomBarEl.hidden = false;
+    if (zoomTextEl) zoomTextEl.textContent = "Zoomed: " + fmtClock(zoom[0]) + " – " + fmtClock(zoom[1]) + " (" + Math.round(zoom[1] - zoom[0]) + "s)";
+  }
+
+  function currentAuraData() {
+    var n = selectedPullNumber();
+    if (n !== null) {
+      var entry = state.lazy.get(n);
+      if (entry && entry.auras) return entry.auras;
+    }
+    return null;
+  }
+
+  function availableAuraNames(data) {
+    var ad = currentAuraData();
+    if (ad && Array.isArray(ad.available)) return ad.available.filter(function (x) { return typeof x === "string"; });
+    if (data) {
+      var set = [];
+      var seen = new Set();
+      var rows = safeBuffs(data);
+      for (var i = 0; i < rows.length; i++) {
+        if (!seen.has(rows[i][1])) { seen.add(rows[i][1]); set.push(rows[i][1]); }
+      }
+      set.sort(function (a, b) { return a.localeCompare(b); });
+      return set;
+    }
+    return [];
+  }
+
+  function renderAuraList() {
+    if (!auraListEl) return;
+    var data = state.chartData;
+    var names = availableAuraNames(data);
+    auraListEl.textContent = "";
+    var search = String(state.timelineUi.auraSearch || "").toLowerCase();
+    for (var i = 0; i < names.length; i++) {
+      var name = names[i];
+      if (search && name.toLowerCase().indexOf(search) === -1) continue;
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "aura-row";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", state.timelineUi.tracked.has(name) ? "true" : "false");
+      btn.appendChild(el("span", "", "aura-mark"));
+      btn.appendChild(el("span", (state.timelineUi.tracked.has(name) ? "[x] " : "[ ] ") + name));
+      (function (nm) {
+        btn.addEventListener("click", function () {
+          if (state.timelineUi.tracked.has(nm)) state.timelineUi.tracked.delete(nm);
+          else state.timelineUi.tracked.add(nm);
+          renderAuraList();
+          renderAuraTrackers();
+          syncAuraToggle();
+        });
+      })(name);
+      auraListEl.appendChild(btn);
+    }
+    if (auraListEl.childNodes.length === 0) auraListEl.appendChild(el("div", "No matching auras.", "empty"));
+  }
+
+  function syncAuraToggle() {
+    var btn = document.querySelector("button[data-aura-picker]");
+    if (!btn) return;
+    var count = state.timelineUi.tracked.size;
+    btn.textContent = count > 0 ? "Auras (" + count + ")" : "Auras";
+    btn.setAttribute("aria-expanded", auraPickerEl && !auraPickerEl.hidden ? "true" : "false");
+    btn.setAttribute("aria-pressed", (count > 0 || (auraPickerEl && !auraPickerEl.hidden)) ? "true" : "false");
+  }
+
+  function renderAuraTrackers() {
+    if (!timelineTrackersEl) return;
+    timelineTrackersEl.textContent = "";
+    var ad = currentAuraData();
+    var tracked = Array.from(state.timelineUi.tracked);
+    var model = state.chartModel;
+    var duration = model ? model.duration : 0;
+    var zoom = state.timelineUi.zoom;
+    var lo = zoom ? zoom[0] : 0;
+    var span = zoom ? zoom[1] - zoom[0] : Math.max(duration, 1);
+    if (tracked.length > 0) {
+      var colors = ["#b58cff", "#ff8c8c", "#8ce6ff", "#ffd159", "#8cffa6", "#ff8cd1"];
+      var intervalsByName = new Map();
+      if (ad && Array.isArray(ad.intervals)) {
+        for (var i = 0; i < ad.intervals.length; i++) {
+          var it = ad.intervals[i];
+          if (Array.isArray(it) && typeof it[0] === "string" && Array.isArray(it[1])) intervalsByName.set(it[0], it[1]);
+        }
+      }
+      var group = el("div", "", "aura-lane-group");
+      var head = el("div", "", "aura-lane-head");
+      head.appendChild(el("span", "AURAS", "curve-label"));
+      head.appendChild(el("span", tracked.length + " tracked", "panel-sub"));
+      group.appendChild(head);
+      for (var t = 0; t < tracked.length; t++) {
+        var name = tracked[t];
+        var color = colors[t % colors.length];
+        var intervals = intervalsByName.get(name);
+        var lanes = [];
+        if (Array.isArray(intervals)) {
+          var byPlayer = new Map();
+          for (var k = 0; k < intervals.length; k++) {
+            var iv = intervals[k];
+            if (!Array.isArray(iv) || typeof iv[0] !== "string") continue;
+            if (!byPlayer.has(iv[0])) byPlayer.set(iv[0], []);
+            byPlayer.get(iv[0]).push([nonNeg(iv[1]), nonNeg(iv[2])]);
+          }
+          lanes = Array.from(byPlayer.entries()).slice(0, 12);
+        }
+        var nameHead = el("div", "", "aura-lane-head");
+        nameHead.appendChild(el("span", name));
+        nameHead.appendChild(el("span", intervals ? "aura" : "partial", "panel-sub"));
+        group.appendChild(nameHead);
+        if (lanes.length === 0) {
+          var lane = el("div", "", "aura-lane");
+          lane.appendChild(el("span", "No intervals recorded for this aura in the available log window", "aura-lane-label"));
+          if (model) {
+            var m = el("div", "", "aura-lane");
+            m.appendChild(el("span", "0", "aura-lane-label"));
+            group.appendChild(m);
+          }
+        } else {
+          for (var l = 0; l < lanes.length; l++) {
+            var laneDiv = el("div", "", "aura-lane");
+            laneDiv.appendChild(el("span", lanes[l][0], "aura-lane-label"));
+            var laneSvg = svgEl("svg");
+            laneSvg.setAttribute("class", "aura-lane-svg");
+            laneSvg.setAttribute("viewBox", "0 0 100 20");
+            laneSvg.setAttribute("preserveAspectRatio", "none");
+            laneSvg.setAttribute("aria-hidden", "true");
+            for (var iv2 = 0; iv2 < lanes[l][1].length; iv2++) {
+              var pair = lanes[l][1][iv2];
+              var start = Math.max(lo, pair[0]);
+              var end = Math.min(lo + span, pair[1]);
+              if (end <= start) continue;
+              var arect = svgEl("rect");
+              arect.setAttribute("class", "aura-lane-bar");
+              arect.setAttribute("x", (((start - lo) / span) * 100).toFixed(2));
+              arect.setAttribute("width", Math.max(0.4, ((end - start) / span) * 100).toFixed(2));
+              arect.setAttribute("y", "3");
+              arect.setAttribute("height", "14");
+              arect.setAttribute("fill", color);
+              arect.setAttribute("fill-opacity", "0.85");
+              var atitle = svgEl("title");
+              atitle.textContent = lanes[l][0] + ": " + fmtClock(pair[0]) + "–" + fmtClock(pair[1]);
+              arect.appendChild(atitle);
+              laneSvg.appendChild(arect);
+            }
+            laneDiv.appendChild(laneSvg);
+            group.appendChild(laneDiv);
+          }
+        }
+      }
+      timelineTrackersEl.appendChild(group);
+    }
+    if (state.visibility.alive && model && model.points.length > 0) {
+      var aliveGroup = el("div", "", "aura-lane-group");
+      var ahead = el("div", "", "aura-lane-head");
+      ahead.appendChild(el("span", "ALIVE", "curve-label"));
+      var maxAlive = 1;
+      for (var ai = 0; ai < model.points.length; ai++) if (model.points[ai].alive > maxAlive) maxAlive = model.points[ai].alive;
+      ahead.appendChild(el("span", maxAlive + " max", "panel-sub"));
+      aliveGroup.appendChild(ahead);
+      var achart = el("div", "", "alive-chart s-alive");
+      aliveGroup.appendChild(achart);
+      timelineTrackersEl.appendChild(aliveGroup);
+      drawAliveChart(achart, model);
+    }
+    if (state.visibility.dispels && model) {
+      var dispelEvents = [];
+      var evs = model.events || [];
+      for (var de = 0; de < evs.length; de++) {
+        if (Array.isArray(evs[de]) && evs[de][1] === "dispel") dispelEvents.push([nonNeg(evs[de][0]), String(evs[de][2] || "Dispel")]);
+      }
+      if (dispelEvents.length === 0 && state.chartData) {
+        var legacyD = safeTimedEvents(state.chartData, "dispels");
+        for (var ld = 0; ld < legacyD.length; ld++) dispelEvents.push([nonNeg(legacyD[ld][0]), String(legacyD[ld][1] || "") + " dispels on " + String(legacyD[ld][2] || "")]);
+      }
+      if (dispelEvents.length > 0) {
+        var dg = el("div", "", "aura-lane-group");
+        var dh = el("div", "", "aura-lane-head");
+        dh.appendChild(el("span", "DISPELS", "curve-label"));
+        dh.appendChild(el("span", dispelEvents.length + " total", "panel-sub"));
+        dg.appendChild(dh);
+        var dlane = el("div", "", "aura-lane");
+        dlane.appendChild(el("span", "Dispel events", "aura-lane-label"));
+        var dsvg = svgEl("svg");
+        dsvg.setAttribute("class", "aura-lane-svg");
+        dsvg.setAttribute("viewBox", "0 0 100 20");
+        dsvg.setAttribute("preserveAspectRatio", "none");
+        dsvg.setAttribute("aria-hidden", "true");
+        for (var dm = 0; dm < dispelEvents.length && dm < 80; dm++) {
+          var ds = dispelEvents[dm][0];
+          if (ds < lo || ds > lo + span) continue;
+          var drect = svgEl("rect");
+          drect.setAttribute("class", "aura-lane-bar");
+          drect.setAttribute("x", (((ds - lo) / span) * 100).toFixed(2));
+          drect.setAttribute("width", "1.2");
+          drect.setAttribute("y", "3");
+          drect.setAttribute("height", "14");
+          drect.setAttribute("fill", "#40e0d0");
+          var dtitle = svgEl("title");
+          dtitle.textContent = dispelEvents[dm][1];
+          drect.appendChild(dtitle);
+          dsvg.appendChild(drect);
+        }
+        dlane.appendChild(dsvg);
+        dg.appendChild(dlane);
+        timelineTrackersEl.appendChild(dg);
+      }
+    }
+  }
+
+  function drawAliveChart(container, model) {
+    var pts = model.points;
+    var w = container.clientWidth || 720;
+    var h = 40;
+    var maxAlive = 1;
+    for (var i = 0; i < pts.length; i++) if (pts[i].alive > maxAlive) maxAlive = pts[i].alive;
+    var svg = svgEl("svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "Players alive over time, maximum " + maxAlive);
+    var base = svgEl("line");
+    base.setAttribute("class", "chart-grid");
+    base.setAttribute("x1", "0"); base.setAttribute("x2", String(w));
+    base.setAttribute("y1", String(h - 1)); base.setAttribute("y2", String(h - 1));
+    svg.appendChild(base);
+    var d = "";
+    var started = false;
+    for (var p = 0; p < pts.length; p++) {
+      var x = ((pts[p].t - model.lo) / model.span) * w;
+      if (x < 0 || x > w) continue;
+      var y = 2 + (1 - Math.min(1, pts[p].alive / maxAlive)) * (h - 5);
+      d += (started ? " L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
+      started = true;
+    }
+    var path = svgEl("path");
+    path.setAttribute("class", "series-line");
+    path.setAttribute("d", d || "M0 " + (h - 1));
+    svg.appendChild(path);
+    container.appendChild(svg);
+  }
+
+  function renderTimelineExtras(data) {
+    updateZoomBar();
+    if (timelinePartialEl) {
+      var partialNote = "";
+      if (data && data.partial && typeof data.partial.timelineAuras === "string") partialNote = data.partial.timelineAuras;
+      var ad = currentAuraData();
+      if (!partialNote && ad && typeof ad.partial === "string") partialNote = ad.partial;
+      if (partialNote) { timelinePartialEl.textContent = "Partial data: " + partialNote; timelinePartialEl.hidden = false; }
+      else { timelinePartialEl.hidden = true; timelinePartialEl.textContent = ""; }
+    }
+    renderAuraTrackers();
+    renderTimelineFilterBar();
+    renderTimelineLog();
+  }
+
+  function timelinePlayers(data) {
+    var names = [];
+    var seen = new Set();
+    var players = safePlayers(data);
+    for (var i = 0; i < players.length; i++) {
+      if (!seen.has(players[i].name)) { seen.add(players[i].name); names.push(players[i].name); }
+    }
+    names.sort(function (a, b) { return a.localeCompare(b); });
+    return names;
+  }
+
+  function renderTimelineFilterBar() {
+    if (!timelineFiltersEl) return;
+    timelineFiltersEl.textContent = "";
+    var ui = state.timelineUi;
+    var modes = [["all", "All Events"], ["key", "Key Events"], ["death", "Death Log"]];
+    for (var i = 0; i < modes.length; i++) {
+      (function (key, label) {
+        var btn = el("button", label, "filter-btn");
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", ui.logMode === key ? "true" : "false");
+        btn.addEventListener("click", function () {
+          ui.logMode = key; ui.logOffset = 0; ui.logSignature = ""; renderTimelineFilterBar(); renderTimelineLog();
+        });
+        timelineFiltersEl.appendChild(btn);
+      })(modes[i][0], modes[i][1]);
+    }
+    if (ui.logMode === "death") {
+      var windows = [10, 15, 20, 30];
+      for (var w = 0; w < windows.length; w++) {
+        (function (sec) {
+          var btn = el("button", sec + "s", "filter-btn" + (sec === 10 ? " wipe" : ""));
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", String(sec === (ui.deathWindow || 10)));
+          btn.addEventListener("click", function () { ui.deathWindow = sec; ui.logSignature = ""; renderTimelineFilterBar(); renderTimelineLog(); });
+          timelineFiltersEl.appendChild(btn);
+        })(windows[w]);
+      }
+    }
+    var types = [["damage", "Dmg"], ["healing", "Heal"], ["death", "Death"], ["dispel", "Dispel"], ["interrupt", "Intr"]];
+    for (var t = 0; t < types.length; t++) {
+      (function (key, label) {
+        if (ui.logMode === "death" && key === "damage") { /* still filterable */ }
+        var btn = el("button", label, "filter-btn" + (key === "death" ? " wipe" : ""));
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", ui.logTypes[key] ? "true" : "false");
+        btn.addEventListener("click", function () {
+          ui.logTypes[key] = !ui.logTypes[key]; ui.logSignature = ""; renderTimelineFilterBar(); renderTimelineLog();
+        });
+        timelineFiltersEl.appendChild(btn);
+      })(types[t][0], types[t][1]);
+    }
+    var names = timelinePlayers(state.chartData);
+    makePlayerPicker(timelineFiltersEl, names, ui.logPlayer, "Filter event log by player", function (picked) {
+      ui.logPlayer = picked || "all"; ui.logSignature = ""; renderTimelineFilterBar(); renderTimelineLog();
+    });
+    var copyBtn = el("button", "Copy", "filter-btn");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", function () {
+      var rows = state.timelineUi.logRows;
+      if (!rows.length) { setTimelineCopyFeedback("Nothing to copy"); return; }
+      var text = rows.map(function (r) { return r.time + "  " + r.label; }).join("\n");
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { setTimelineCopyFeedback("Copied"); }, function () { setTimelineCopyFeedback("Copy failed"); });
+      } else setTimelineCopyFeedback("Copy failed");
+    });
+    timelineFiltersEl.appendChild(copyBtn);
+    if (state.timelineUi.copyFeedback) timelineFiltersEl.appendChild(el("span", state.timelineUi.copyFeedback, "panel-sub"));
+  }
+
+  function setTimelineCopyFeedback(text) {
+    state.timelineUi.copyFeedback = text;
+    setTimeout(function () { state.timelineUi.copyFeedback = ""; if (selectedPullNumber() !== null) renderTimelineFilterBar(); }, 2500);
+  }
+
+  function legacyEventRows(data) {
+    var out = [];
+    if (!data) return out;
+    var deaths = safeDeaths(data);
+    for (var d = 0; d < deaths.length; d++) {
+      out.push({ t: deaths[d].t, type: "death", label: deaths[d].player + " died" + (deaths[d].killer ? " (killed by " + deaths[d].killer + ")" : ""), raw: { type: "death", player: deaths[d].player, killer: deaths[d].killer } });
+    }
+    var ints = safeTimedEvents(data, "interrupts");
+    for (var i = 0; i < ints.length; i++) out.push({ t: nonNeg(ints[i][0]), type: "interrupt", label: ints[i][1] + " interrupts " + ints[i][2] + " with " + ints[i][3], raw: { type: "interrupt", source: ints[i][1], target: ints[i][2], spell: ints[i][3] } });
+    var disps = safeTimedEvents(data, "dispels");
+    for (var j = 0; j < disps.length; j++) out.push({ t: nonNeg(disps[j][0]), type: "dispel", label: disps[j][1] + " dispels " + disps[j][3] + " on " + disps[j][2], raw: { type: "dispel", source: disps[j][1], target: disps[j][2], spell: disps[j][3] } });
+    var res = safeTimedEvents(data, "resurrects");
+    for (var k = 0; k < res.length; k++) out.push({ t: nonNeg(res[k][0]), type: "resurrect", label: res[k][1] + " resurrects " + res[k][2], raw: { type: "resurrect", source: res[k][1], target: res[k][2] } });
+    out.sort(function (a, b) { return a.t - b.t; });
+    return out;
+  }
+
+  function eventRowFromContract(ev) {
+    return { t: nonNeg(ev.t), type: cleanStr(ev.type), label: eventLabel(ev), raw: ev };
+  }
+
+  function filterEventRows(rows, ui, mode) {
+    var out = [];
+    var typeKeyMap = { damage: "damage", healing: "healing", death: "death", dispel: "dispel", dispels: "dispel", interrupt: "interrupt", resurrect: "resurrect" };
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var tk = typeKeyMap[r.type];
+      if (mode !== "key" && tk && ui.logTypes[tk] === false) continue;
+      if (mode === "key" && !(r.type === "death" || r.type === "dispel" || r.type === "interrupt" || r.type === "resurrect")) continue;
+      if (ui.logPlayer !== "all") {
+        var ev = r.raw || {};
+        var names = [ev.source, ev.target, ev.player];
+        if (names.indexOf(ui.logPlayer) === -1) continue;
+      }
+      out.push(r);
+    }
+    return out;
+  }
+
+  function renderTimelineLog() {
+    if (!timelineLogEl) return;
+    var ui = state.timelineUi;
+    timelineLogEl.textContent = "";
+    var n = selectedPullNumber();
+    if (n === null) {
+      timelineLogEl.appendChild(el("div", "Select a single pull to browse its event log.", "log-empty"));
+      return;
+    }
+    var data = state.parsed.get(n);
+    if (!data) return;
+    var query = buildEventQuery(ui.logMode === "death" ? "all" : ui.logMode, ui.logTypes, ui.logPlayer, 100, 0);
+    if (ui.logMode === "death") {
+      var dquery = "window=" + (ui.deathWindow || 10) + "&limit=50" + (ui.logPlayer !== "all" ? "&player=" + encodeURIComponent(ui.logPlayer) : "");
+      var sigD = n + "|death|" + dquery + "|" + data.etag;
+      if (ui.logSignature !== sigD) {
+        ui.logSignature = sigD;
+        ui.logRows = [];
+        loadPullDeaths(n, dquery).then(function (res) {
+          if (ui.logSignature !== sigD) return;
+          if (!res || !Array.isArray(res.deaths)) { ui.logRows = buildFallbackDeathRows(data, ui); }
+          else {
+            var rows = [];
+            for (var di = 0; di < res.deaths.length; di++) {
+              var dd = res.deaths[di];
+              rows.push({ t: nonNeg(dd.t), type: "death_header", label: (dd.player || "Unknown") + " died" + (dd.killer ? " (killed by " + dd.killer + ")" : ""), header: true });
+              var evs = Array.isArray(dd.events) ? dd.events : [];
+              for (var ei = 0; ei < evs.length; ei++) {
+                var er = eventRowFromContract(evs[ei]);
+                if (er.type === "death") continue;
+                rows.push(er);
+              }
+            }
+            ui.logRows = rows;
+          }
+          renderTimelineLog();
+        });
+      }
+      renderLogRows(timelineLogEl, ui.logRows);
+      return;
+    }
+    var sig = n + "|" + ui.logMode + "|" + query + "|" + (data.etag || "");
+    if (ui.logSignature === sig && ui.logRows.length > 0) { renderLogRows(timelineLogEl, ui.logRows); return; }
+    if (ui.logSignature !== sig) {
+      ui.logSignature = sig;
+      ui.logRows = [];
+      loadPullEvents(n, query).then(function (res) {
+        if (ui.logSignature !== sig) return;
+        if (!res || !Array.isArray(res.events)) {
+          var legacy = legacyEventRows(data);
+          state.timelineUi.logRows = filterEventRows(legacy, state.timelineUi, state.timelineUi.logMode);
+        } else {
+          state.timelineUi.logRows = res.events.map(eventRowFromContract);
+        }
+        renderTimelineLog();
+      });
+    }
+    // Immediate fallback rows while the lazy endpoint is loading
+    if (ui.logRows.length === 0) {
+      var legacyRows = filterEventRows(legacyEventRows(data), ui, ui.logMode);
+      renderLogRows(timelineLogEl, legacyRows);
+    } else {
+      renderLogRows(timelineLogEl, ui.logRows);
+    }
+  }
+
+  function buildFallbackDeathRows(data, ui) {
+    var rows = [];
+    var deaths = safeDeaths(data);
+    for (var i = 0; i < deaths.length; i++) {
+      var d = deaths[i];
+      if (ui.logPlayer !== "all" && d.player !== ui.logPlayer) continue;
+      rows.push({ t: d.t, type: "death_header", label: d.player + " died" + (d.killer ? " (killed by " + d.killer + ")" : ""), header: true });
+      for (var r = 0; r < d.recap.length; r++) {
+        var ev = d.recap[r];
+        rows.push({ t: nonNeg(ev[0]), type: ev[1] ? "healing" : "damage", label: (ev[1] ? "Heal: " : "Damage: ") + ev[2] + " " + ev[3] + " for " + fmt(ev[4]), raw: { source: ev[2], spell: ev[3], type: ev[1] ? "healing" : "damage" } });
+      }
+    }
+    return rows;
+  }
+
+  function buildEventQuery(mode, types, player, limit, offset) {
+    var parts = [];
+    if (mode && mode !== "all") parts.push("mode=" + encodeURIComponent(mode));
+    var typeNames = [];
+    var map = [["damage", "damage"], ["healing", "healing"], ["death", "death"], ["dispel", "dispel"], ["interrupt", "interrupt"]];
+    for (var i = 0; i < map.length; i++) {
+      if (types && types[map[i][0]] === false) continue;
+      if (types && types[map[i][0]] === undefined) continue;
+      typeNames.push(map[i][1]);
+    }
+    if (types && typeNames.length > 0 && typeNames.length < 5) parts.push("type=" + encodeURIComponent(typeNames.join(",")));
+    if (player && player !== "all") parts.push("player=" + encodeURIComponent(player));
+    if (limit) parts.push("limit=" + limit);
+    if (offset) parts.push("offset=" + offset);
+    return parts.join("&");
+  }
+
+  function renderLogRows(container, rows) {
+    container.textContent = "";
+    if (!rows || rows.length === 0) {
+      container.appendChild(el("div", "No events matching filters.", "log-empty"));
+      return;
+    }
+    var head = el("div", "", "log-head-row");
+    head.appendChild(el("span", "TIME", "log-time"));
+    head.appendChild(el("span", "EVENT"));
+    container.appendChild(head);
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var row = el("div", "", "log-row");
+      row.setAttribute("data-second", String(Math.floor(r.t)));
+      if (state.timelineUi.clickedSecond !== null && Math.floor(r.t) === state.timelineUi.clickedSecond) row.setAttribute("aria-current", "true");
+      row.appendChild(el("span", fmtClock(r.t), "log-time"));
+      var label = el("span", r.label, "log-label" + (r.type === "death" || r.type === "death_header" ? " death" : r.type === "healing" ? " healing" : r.type === "interrupt" ? " interrupt" : r.type === "dispel" ? " dispel" : r.type === "resurrect" ? " resurrect" : r.type === "aura_gain" ? " aura_gain" : r.type === "aura_fade" ? " aura_fade" : ""));
+      if (r.type === "death_header") { row.className += " log-death-row"; label.className = "log-label death"; }
+      row.appendChild(label);
+      container.appendChild(row);
+    }
+  }
+
+  function highlightTimelineLogSecond() {
+    if (!timelineLogEl) return;
+    var sec = state.timelineUi.clickedSecond;
+    var rows = timelineLogEl.querySelectorAll(".log-row");
+    var firstMatch = null;
+    for (var i = 0; i < rows.length; i++) {
+      var s = Number(rows[i].getAttribute("data-second"));
+      if (s === sec) {
+        rows[i].setAttribute("aria-current", "true");
+        if (!firstMatch) firstMatch = rows[i];
+      } else rows[i].removeAttribute("aria-current");
+    }
+    if (firstMatch && firstMatch.scrollIntoView) {
+      try { firstMatch.scrollIntoView({ block: "nearest" }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  // ── Overview timeline ───────────────────────────────────────────────────
+
+  var OVERVIEW_DRAW_BUDGET = 1600;
+  var OVERVIEW_READOUT_IDLE = "Hover or focus the chart to read rates by fight. Activate a pull band to open that pull.";
+
+  function overviewTruncate(text, maxChars) {
+    var chars = Array.from(text);
+    if (maxChars < 2) return "";
+    if (chars.length <= maxChars) return text;
+    if (maxChars === 2) return chars[0] + "…";
+    return chars.slice(0, maxChars - 1).join("") + "…";
+  }
+
+  function overviewAllocateWidths(segments, plotW) {
+    var n = segments.length;
+    var widths = new Array(n).fill(0);
+    if (n === 0) return widths;
+    var minPx = Math.min(44, Math.max(9, plotW / Math.max(1, n * 2.0)));
+    if (minPx > plotW / n) minPx = plotW / n;
+    var pending = [];
+    var used = 0;
+    for (var i = 0; i < n; i++) {
+      if (segments[i].kind === "fight" && segments[i].duration > 0) {
+        pending.push(i);
+      } else {
+        widths[i] = minPx;
+        used += minPx;
+      }
+    }
+    if (pending.length === 0) {
+      var eq = plotW / n;
+      for (var e = 0; e < n; e++) widths[e] = eq;
+      return widths;
+    }
+    var remaining = plotW - used;
+    if (!(remaining > 0)) remaining = 0;
+    while (pending.length > 0) {
+      var totalDur = 0;
+      for (var p = 0; p < pending.length; p++) totalDur += segments[pending[p]].duration;
+      if (!(totalDur > 0)) {
+        var share0 = remaining / pending.length;
+        for (var q = 0; q < pending.length; q++) widths[pending[q]] = share0;
+        return widths;
+      }
+      var small = [];
+      for (var r = 0; r < pending.length; r++) {
+        var idx = pending[r];
+        var raw = (segments[idx].duration / totalDur) * remaining;
+        if (raw < minPx) small.push(idx);
+      }
+      if (small.length === 0) {
+        for (var t = 0; t < pending.length; t++) {
+          var ti = pending[t];
+          widths[ti] = (segments[ti].duration / totalDur) * remaining;
+        }
+        return widths;
+      }
+      if (remaining < minPx * small.length) {
+        var fallback = remaining / pending.length;
+        for (var f = 0; f < pending.length; f++) widths[pending[f]] = fallback;
+        return widths;
+      }
+      for (var si = 0; si < small.length; si++) {
+        widths[small[si]] = minPx;
+        remaining -= minPx;
+      }
+      var nextPending = [];
+      for (var pi = 0; pi < pending.length; pi++) {
+        if (small.indexOf(pending[pi]) === -1) nextPending.push(pending[pi]);
+      }
+      pending = nextPending;
+      if (pending.length === 0) return widths;
+    }
+    return widths;
+  }
+
+  function overviewReduceSeries(points, key, targetN) {
+    if (points.length <= targetN) {
+      var all = [];
+      for (var i = 0; i < points.length; i++) {
+        all.push({ t: points[i].t, width: points[i].width, value: points[i][key] });
+      }
+      return all;
+    }
+    var out = [];
+    var groupSize = Math.ceil(points.length / targetN);
+    for (var start = 0; start < points.length; start += groupSize) {
+      var end = Math.min(points.length, start + groupSize);
+      var best = start;
+      for (var j = start + 1; j < end; j++) {
+        if (points[j][key] > points[best][key]) best = j;
+      }
+      out.push({ t: points[best].t, width: points[best].width, value: points[best][key] });
+      if (end === points.length && best !== end - 1) {
+        out.push({ t: points[end - 1].t, width: points[end - 1].width, value: points[end - 1][key] });
+      }
+    }
+    return out;
+  }
+
+  function overviewTimelineCaptionIdle() {
+    overviewTimelineReadoutEl.textContent = OVERVIEW_READOUT_IDLE;
+    overviewTimelineReadoutEl.className = "readout idle";
+  }
+
+  function overviewClearHoverVisuals(model) {
+    if (!model) return;
+    if (model.hoverLine) model.hoverLine.setAttribute("visibility", "hidden");
+    if (model.hoverDots) {
+      for (var i = 0; i < model.hoverDots.length; i++) model.hoverDots[i].dot.setAttribute("visibility", "hidden");
+    }
+  }
+
+  function overviewFindSegment(model, pull) {
+    if (!model) return -1;
+    for (var i = 0; i < model.segments.length; i++) {
+      if (model.segments[i].pull === pull) return i;
+    }
+    return -1;
+  }
+
+  function updateOverviewHover() {
+    var model = state.overviewChartModel;
+    if (!model) {
+      overviewTimelineCaptionIdle();
+      return;
+    }
+    var hover = state.overviewHover;
+    if (!hover) {
+      overviewClearHoverVisuals(model);
+      overviewTimelineCaptionIdle();
+      return;
+    }
+    var si = overviewFindSegment(model, hover.pull);
+    if (si < 0 || model.segments[si].points.length === 0) {
+      state.overviewHover = null;
+      overviewClearHoverVisuals(model);
+      overviewTimelineCaptionIdle();
+      return;
+    }
+    var seg = model.segments[si];
+    var idx = Math.max(0, Math.min(seg.points.length - 1, hover.index));
+    state.overviewHover = { pull: hover.pull, index: idx };
+    var p = seg.points[idx];
+    var x = seg.x0 + Math.max(0, Math.min(1, p.t / seg.timeSpan)) * seg.width;
+    model.hoverLine.setAttribute("x1", x.toFixed(2));
+    model.hoverLine.setAttribute("x2", x.toFixed(2));
+    model.hoverLine.setAttribute("y1", String(model.plotTop));
+    model.hoverLine.setAttribute("y2", String(model.plotTop + model.plotH));
+    model.hoverLine.setAttribute("visibility", "visible");
+    for (var h = 0; h < model.hoverDots.length; h++) {
+      var entry = model.hoverDots[h];
+      if (!state.overviewVisibility[entry.key]) {
+        entry.dot.setAttribute("visibility", "hidden");
+        continue;
+      }
+      var y = model.yAt(p[entry.key], model.yMax);
+      entry.dot.setAttribute("cx", x.toFixed(2));
+      entry.dot.setAttribute("cy", y.toFixed(2));
+      entry.dot.setAttribute("visibility", "visible");
+    }
+    var parts = [];
+    parts.push(seg.boss + (seg.attempt !== null ? " · Attempt " + fmt(seg.attempt) : "") + " · " + seg.outcomeText + " · Pull " + seg.pull);
+    parts.push("Fight time " + fmtClock(p.t) + (p.width > 1 ? "–" + fmtClock(p.t + p.width) : ""));
+    if (state.overviewVisibility.dps) parts.push("DPS " + fmtOne(p.dps));
+    if (state.overviewVisibility.hps) parts.push("HPS " + fmtOne(p.hps));
+    if (state.overviewVisibility.dtps) parts.push("DTPS " + fmtOne(p.dtps));
+    if (state.overviewVisibility.deaths && seg.deaths.length > 0) {
+      var names = [];
+      for (var d = 0; d < seg.deaths.length; d++) {
+        var death = seg.deaths[d];
+        if (death.t >= p.t && death.t < p.t + p.width) names.push(death.player);
+      }
+      if (names.length > 0) parts.push("Deaths: " + names.join(", "));
+    }
+    overviewTimelineReadoutEl.textContent = parts.join("  |  ");
+    overviewTimelineReadoutEl.className = "readout";
+  }
+
+  function overviewTimelineSignature() {
+    var parts = [state.pulls.join(",")];
+    for (var i = 0; i < state.pulls.length; i++) {
+      var n = state.pulls[i];
+      if (state.parsed.has(n)) parts.push(n + ":p:" + (state.etags.get(n) || ""));
+      else if (state.failed.has(n)) {
+        var f = state.failed.get(n);
+        parts.push(n + ":f:" + f.message + ":" + (f.permanent ? "1" : "0"));
+      } else parts.push(n + ":l");
+    }
+    var keys = ["dps", "hps", "dtps", "deaths"];
+    for (var k = 0; k < keys.length; k++) parts.push(keys[k] + "=" + (state.overviewVisibility[keys[k]] ? "1" : "0"));
+    parts.push("size=" + overviewTimelineChartEl.clientWidth + "x" + overviewTimelineChartEl.clientHeight);
+    return parts.join("|");
+  }
+
+  function renderOverviewTimeline() {
+    if (!overviewTimelineChartEl) return;
+    var sig = overviewTimelineSignature();
+    if (sig === state.overviewTimelineSig && (overviewTimelineChartEl.firstChild || state.pulls.length === 0)) {
+      updateOverviewHover();
+      return;
+    }
+    state.overviewTimelineSig = sig;
+    var startedAt = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+    var active = document.activeElement;
+    var focusBand = null;
+    var focusChart = false;
+    if (active && overviewTimelineChartEl.contains(active)) {
+      if (active.getAttribute && active.getAttribute("data-band-pull")) focusBand = active.getAttribute("data-band-pull");
+      else if (active.getAttribute && active.getAttribute("class") === "chart-svg") focusChart = true;
+    }
+    var prevHover = state.overviewHover;
+    overviewTimelineChartEl.textContent = "";
+    overviewTimelineChartEl.removeAttribute("data-detail-points");
+    overviewTimelineChartEl.removeAttribute("data-draw-points");
+    overviewTimelineChartEl.removeAttribute("data-render-ms");
+    state.overviewChartModel = null;
+    var segments = [];
+    for (var i = 0; i < state.pulls.length; i++) {
+      var n = state.pulls[i];
+      var data = state.parsed.get(n);
+      var fail = state.failed.get(n);
+      if (data) {
+        var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+        var boss = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Unknown encounter");
+        var isBoss = enc.boss !== false;
+        var isKill = !!enc.kill;
+        var outcomeText = isKill ? "Kill" : (isBoss ? "Wipe" : "Encounter");
+        var duration = durationOf(data);
+        var tl = data.timeline && typeof data.timeline === "object" ? data.timeline : null;
+        var buckets = tl && Array.isArray(tl.buckets) ? tl.buckets : [];
+        var step = Math.max(1, Math.floor(toNum(tl && tl.step) || 1));
+        var rawN = duration > 0 ? Math.floor(duration) + 1 : 1;
+        var points = [];
+        for (var b = 0; b < buckets.length; b++) {
+          var bucket = buckets[b];
+          if (!Array.isArray(bucket)) continue;
+          var bt = Math.max(0, toNum(bucket[0]));
+          var bw = Math.min(step, rawN - bt);
+          if (!(bw > 0)) bw = step;
+          var dmg = nonNeg(bucket[1]);
+          var heal = nonNeg(bucket[2]);
+          var taken = nonNeg(bucket[3]);
+          points.push({
+            t: bt, width: bw, damage: dmg, healing: heal, taken: taken,
+            dps: dmg / bw, hps: heal / bw, dtps: taken / bw
+          });
+        }
+        var deaths = safeDeaths(data);
+        segments.push({
+          pull: n, kind: "fight", boss: boss, isBoss: isBoss, isKill: isKill,
+          outcomeText: outcomeText, attempt: attemptForPull(n),
+          duration: duration, timeSpan: duration > 0 ? duration : Math.max(step, rawN, 1),
+          step: step, rawN: rawN, points: points, deaths: deaths,
+          x0: 0, x1: 0, width: 0
+        });
+      } else if (fail) {
+        segments.push({
+          pull: n, kind: "failed", boss: "Pull " + n + " failed",
+          outcomeText: "", attempt: null, duration: 0, timeSpan: 1, step: 1, rawN: 1,
+          points: [], deaths: [], x0: 0, x1: 0, width: 0
+        });
+      } else {
+        segments.push({
+          pull: n, kind: "loading", boss: "Loading pull " + n,
+          outcomeText: "", attempt: null, duration: 0, timeSpan: 1, step: 1, rawN: 1,
+          points: [], deaths: [], x0: 0, x1: 0, width: 0
+        });
+      }
+    }
+    if (segments.length === 0) {
+      overviewTimelineSubEl.textContent = "";
+      overviewTimelineChartEl.appendChild(el("div", "No pulls uploaded yet.", "chart-empty"));
+      overviewTimelineCaptionIdle();
+      state.overviewHover = null;
+      overviewTimelineChartEl.setAttribute("data-detail-points", "0");
+      overviewTimelineChartEl.setAttribute("data-draw-points", "0");
+      overviewTimelineChartEl.setAttribute("data-render-ms", "0");
+      return;
+    }
+    var w = overviewTimelineChartEl.clientWidth;
+    if (!(w > 220)) w = 720;
+    var h = overviewTimelineChartEl.clientHeight;
+    if (!(h > 150)) h = 300;
+    var left = w < 420 ? 44 : 56;
+    var right = 14;
+    var bandY = 4;
+    var bandH = 36;
+    var plotTop = bandY + bandH + 12;
+    var bottom = 24;
+    var plotW = Math.max(10, w - left - right);
+    var plotH = Math.max(20, h - plotTop - bottom);
+    var widths = overviewAllocateWidths(segments, plotW);
+    var xCursor = left;
+    var totalFightTime = 0;
+    var fightSegments = [];
+    for (var si = 0; si < segments.length; si++) {
+      var seg = segments[si];
+      seg.width = widths[si];
+      seg.x0 = xCursor;
+      seg.x1 = xCursor + seg.width;
+      xCursor = seg.x1;
+      if (seg.kind === "fight") {
+        fightSegments.push(seg);
+        totalFightTime += seg.duration > 0 ? seg.duration : 0;
+      }
+    }
+    var xAtCumulative = function (seconds) {
+      if (fightSegments.length === 0) return left;
+      var remain = Math.max(0, Math.min(totalFightTime, seconds));
+      for (var k = 0; k < fightSegments.length; k++) {
+        var fs = fightSegments[k];
+        if (!(fs.duration > 0)) continue;
+        if (remain <= fs.duration + 0.0001) {
+          return fs.x0 + (remain / fs.duration) * fs.width;
+        }
+        remain -= fs.duration;
+      }
+      var last = fightSegments[fightSegments.length - 1];
+      return last ? last.x1 : left;
+    };
+    var yAt = function (value, max) {
+      return plotTop + plotH - (max > 0 ? Math.min(1, Math.max(0, value) / max) : 0) * plotH;
+    };
+    var maxRate = 0;
+    for (var s = 0; s < SERIES_KEYS.length; s++) {
+      var sk = SERIES_KEYS[s];
+      if (!state.overviewVisibility[sk]) continue;
+      for (var ss = 0; ss < segments.length; ss++) {
+        var pts0 = segments[ss].points;
+        for (var pp = 0; pp < pts0.length; pp++) {
+          if (pts0[pp][sk] > maxRate) maxRate = pts0[pp][sk];
+        }
+      }
+    }
+    var yMax = niceMax(maxRate);
+    var svg = svgEl("svg");
+    svg.setAttribute("class", "chart-svg");
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("height", "100%");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("role", "group");
+    svg.setAttribute("tabindex", "0");
+    svg.setAttribute("aria-label", "Raid timeline chart. Boss fights are laid end to end with time between pulls removed. Hover or use the left and right arrow keys to read rates by fight, and activate a pull band to open it.");
+
+    for (var g = 0; g <= 4; g++) {
+      var gy = plotTop + plotH - (g / 4) * plotH;
+      var gridLine = svgEl("line");
+      gridLine.setAttribute("class", "chart-grid");
+      gridLine.setAttribute("x1", String(left));
+      gridLine.setAttribute("x2", String(w - right));
+      gridLine.setAttribute("y1", gy.toFixed(2));
+      gridLine.setAttribute("y2", gy.toFixed(2));
+      svg.appendChild(gridLine);
+      var yLab = svgEl("text");
+      yLab.setAttribute("class", "chart-axis-text");
+      yLab.setAttribute("x", String(left - 8));
+      yLab.setAttribute("y", gy.toFixed(2));
+      yLab.setAttribute("text-anchor", "end");
+      yLab.setAttribute("dominant-baseline", "middle");
+      yLab.textContent = fmtAxis((yMax * g) / 4);
+      svg.appendChild(yLab);
+    }
+    if (totalFightTime > 0) {
+      var interval = totalFightTime > 3600 ? 900 : totalFightTime > 1200 ? 300 : totalFightTime > 300 ? 60 : totalFightTime > 120 ? 30 : totalFightTime > 30 ? 15 : 5;
+      var maxTicks = Math.max(2, Math.floor(plotW / 64));
+      while (totalFightTime / interval > maxTicks) interval *= 2;
+      for (var tick = 0; tick <= totalFightTime + 0.001; tick += interval) {
+        var tx = xAtCumulative(tick);
+        var anchor = "middle";
+        if (tx - left < 18) anchor = "start";
+        else if (w - right - tx < 18) anchor = "end";
+        var xLab = svgEl("text");
+        xLab.setAttribute("class", "chart-axis-text");
+        xLab.setAttribute("x", tx.toFixed(2));
+        xLab.setAttribute("y", String(h - 7));
+        xLab.setAttribute("text-anchor", anchor);
+        xLab.textContent = fmtClock(tick);
+        svg.appendChild(xLab);
+      }
+    }
+    for (var bl = 1; bl < segments.length; bl++) {
+      var bLine = svgEl("line");
+      bLine.setAttribute("class", "overview-boundary");
+      bLine.setAttribute("x1", segments[bl].x0.toFixed(2));
+      bLine.setAttribute("x2", segments[bl].x0.toFixed(2));
+      bLine.setAttribute("y1", String(bandY));
+      bLine.setAttribute("y2", String(plotTop + plotH));
+      svg.appendChild(bLine);
+    }
+    var totalExactPoints = 0;
+    for (var te = 0; te < segments.length; te++) totalExactPoints += segments[te].points.length;
+    var totalDrawPoints = 0;
+    var seriesOrder = ["dtps", "hps", "dps"];
+    for (var segIdx = 0; segIdx < segments.length; segIdx++) {
+      var sseg = segments[segIdx];
+      if (sseg.kind !== "fight" || sseg.points.length === 0) continue;
+      var targetN = sseg.points.length;
+      if (totalExactPoints > OVERVIEW_DRAW_BUDGET) {
+        var shareN = Math.floor(OVERVIEW_DRAW_BUDGET * (sseg.duration > 0 ? sseg.duration : sseg.timeSpan) / Math.max(0.0001, totalFightTime || 1));
+        targetN = Math.max(2, Math.min(sseg.points.length, shareN));
+      }
+      sseg.drawMax = { dps: 0, hps: 0, dtps: 0 };
+      for (var so = seriesOrder.length - 1; so >= 0; so--) {
+        var key = seriesOrder[so];
+        if (!state.overviewVisibility[key]) continue;
+        var drawPts = overviewReduceSeries(sseg.points, key, targetN);
+        totalDrawPoints += drawPts.length;
+        var maxVal = 0;
+        for (var dm = 0; dm < drawPts.length; dm++) if (drawPts[dm].value > maxVal) maxVal = drawPts[dm].value;
+        sseg.drawMax[key] = maxVal;
+        var lineParts = [];
+        var areaParts = [];
+        if (drawPts.length === 1) {
+          var x0 = sseg.x0;
+          var x1 = sseg.x1;
+          var y0 = yAt(drawPts[0].value, yMax);
+          lineParts.push("M" + x0.toFixed(2) + " " + y0.toFixed(2));
+          lineParts.push("L" + x1.toFixed(2) + " " + y0.toFixed(2));
+          areaParts.push("M" + x0.toFixed(2) + " " + y0.toFixed(2));
+          areaParts.push("L" + x1.toFixed(2) + " " + y0.toFixed(2));
+          areaParts.push("L" + x1.toFixed(2) + " " + (plotTop + plotH).toFixed(2));
+          areaParts.push("L" + x0.toFixed(2) + " " + (plotTop + plotH).toFixed(2));
+        } else {
+          for (var dp = 0; dp < drawPts.length; dp++) {
+            var dpt = drawPts[dp];
+            var dx = sseg.x0 + Math.max(0, Math.min(1, dpt.t / sseg.timeSpan)) * sseg.width;
+            var dy = yAt(dpt.value, yMax);
+            lineParts.push((dp === 0 ? "M" : "L") + dx.toFixed(2) + " " + dy.toFixed(2));
+            areaParts.push((dp === 0 ? "M" : "L") + dx.toFixed(2) + " " + dy.toFixed(2));
+          }
+          var firstPx = sseg.x0 + Math.max(0, Math.min(1, drawPts[0].t / sseg.timeSpan)) * sseg.width;
+          var lastDp = drawPts[drawPts.length - 1];
+          var lastPx = sseg.x0 + Math.max(0, Math.min(1, lastDp.t / sseg.timeSpan)) * sseg.width;
+          areaParts.push("L" + lastPx.toFixed(2) + " " + (plotTop + plotH).toFixed(2));
+          areaParts.push("L" + firstPx.toFixed(2) + " " + (plotTop + plotH).toFixed(2));
+        }
+        var gEl = svgEl("g");
+        gEl.setAttribute("class", "s-" + key + " overview-segment-series");
+        gEl.setAttribute("data-series", key);
+        gEl.setAttribute("data-pull", String(sseg.pull));
+        var areaPath = svgEl("path");
+        areaPath.setAttribute("class", "series-area");
+        areaPath.setAttribute("d", areaParts.join(" ") + " Z");
+        gEl.appendChild(areaPath);
+        var linePath = svgEl("path");
+        linePath.setAttribute("class", "series-line");
+        linePath.setAttribute("d", lineParts.join(" "));
+        gEl.appendChild(linePath);
+        svg.appendChild(gEl);
+      }
+    }
+    if (state.overviewVisibility.deaths) {
+      for (var ds = 0; ds < segments.length; ds++) {
+        var dseg = segments[ds];
+        if (dseg.kind !== "fight" || dseg.deaths.length === 0) continue;
+        for (var dd = 0; dd < dseg.deaths.length; dd++) {
+          var death = dseg.deaths[dd];
+          var dt = Math.max(0, toNum(death.t));
+          var dx2 = dseg.x0 + Math.max(0, Math.min(1, dt / dseg.timeSpan)) * dseg.width;
+          if (dx2 < dseg.x0 || dx2 > dseg.x1) continue;
+          var dLine = svgEl("line");
+          dLine.setAttribute("class", "death-line");
+          dLine.setAttribute("x1", dx2.toFixed(2));
+          dLine.setAttribute("x2", dx2.toFixed(2));
+          dLine.setAttribute("y1", String(plotTop));
+          dLine.setAttribute("y2", String(plotTop + plotH));
+          svg.appendChild(dLine);
+          var dDot = svgEl("circle");
+          dDot.setAttribute("class", "death-dot");
+          dDot.setAttribute("cx", dx2.toFixed(2));
+          dDot.setAttribute("cy", String(plotTop));
+          dDot.setAttribute("r", "3.5");
+          svg.appendChild(dDot);
+        }
+      }
+    }
+    // Pull bands: labelled, clickable and keyboard accessible.
+    for (var bi = 0; bi < segments.length; bi++) {
+      (function (bseg) {
+        var band = svgEl("g");
+        var cls = bseg.kind === "fight" ? (bseg.isKill ? "kill" : (bseg.isBoss ? "wipe" : "neutral"))
+          : bseg.kind === "failed" ? "placeholder failed" : "placeholder loading";
+        band.setAttribute("class", "overview-band " + cls);
+        band.setAttribute("tabindex", "0");
+        band.setAttribute("role", "button");
+        band.setAttribute("data-band-pull", String(bseg.pull));
+        var aria = "Pull " + bseg.pull + ": ";
+        if (bseg.kind === "fight") {
+          aria += bseg.boss + (bseg.attempt !== null ? ", Attempt " + fmt(bseg.attempt) : "") + ", " + bseg.outcomeText;
+        } else if (bseg.kind === "failed") {
+          aria += "unavailable (failed to load)";
+        } else {
+          aria += "loading";
+        }
+        band.setAttribute("aria-label", aria);
+        var rect = svgEl("rect");
+        rect.setAttribute("class", "band-rect");
+        var bw2 = bseg.width > 4 ? bseg.width - 1 : bseg.width;
+        rect.setAttribute("x", bseg.x0.toFixed(2));
+        rect.setAttribute("y", String(bandY));
+        rect.setAttribute("width", Math.max(1, bw2).toFixed(2));
+        rect.setAttribute("height", String(bandH));
+        rect.setAttribute("rx", "3");
+        band.appendChild(rect);
+        var maxBoss = Math.floor(Math.max(0, bseg.width - 6) / 5.7);
+        var maxMeta = Math.floor(Math.max(0, bseg.width - 5) / 4.0);
+        var bossText = "";
+        var metaText = "";
+        if (bseg.kind === "fight") {
+          bossText = overviewTruncate(bseg.boss, maxBoss);
+          if (maxMeta >= 2) {
+            var attemptPrefix = bseg.attempt !== null ? "Attempt " + fmt(bseg.attempt) + " · " : "";
+            var metaFull = attemptPrefix + bseg.outcomeText;
+            if (Array.from(metaFull).length <= maxMeta) metaText = metaFull;
+            else if (Array.from(bseg.outcomeText).length <= maxMeta) metaText = bseg.outcomeText;
+            else metaText = overviewTruncate(bseg.outcomeText, maxMeta);
+          }
+        } else {
+          bossText = overviewTruncate("Pull " + bseg.pull, maxBoss);
+          var placeholderMeta = bseg.kind === "failed" ? "failed" : "loading";
+          if (maxMeta >= 2) metaText = placeholderMeta;
+        }
+        if (bossText) {
+          var tName = svgEl("text");
+          tName.setAttribute("class", "band-name");
+          tName.setAttribute("x", (bseg.x0 + 4).toFixed(2));
+          tName.setAttribute("y", String(bandY + 14));
+          tName.textContent = bossText;
+          band.appendChild(tName);
+        }
+        if (metaText) {
+          var tMeta = svgEl("text");
+          tMeta.setAttribute("class", "band-meta");
+          tMeta.setAttribute("x", (bseg.x0 + 4).toFixed(2));
+          tMeta.setAttribute("y", String(bandY + 27));
+          tMeta.textContent = metaText;
+          band.appendChild(tMeta);
+        }
+        band.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          var isNewest = state.pulls.length > 0 && bseg.pull === state.pulls[state.pulls.length - 1];
+          selectView(bseg.pull, isNewest, true);
+        });
+        band.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            var isNewest = state.pulls.length > 0 && bseg.pull === state.pulls[state.pulls.length - 1];
+            selectView(bseg.pull, isNewest, true);
+          }
+        });
+        svg.appendChild(band);
+      })(segments[bi]);
+    }
+    var hoverLine = svgEl("line");
+    hoverLine.setAttribute("class", "hover-line");
+    hoverLine.setAttribute("x1", String(left));
+    hoverLine.setAttribute("x2", String(left));
+    hoverLine.setAttribute("y1", String(plotTop));
+    hoverLine.setAttribute("y2", String(plotTop + plotH));
+    hoverLine.setAttribute("visibility", "hidden");
+    svg.appendChild(hoverLine);
+    var hoverDots = [];
+    for (var hk = 0; hk < SERIES_KEYS.length; hk++) {
+      var dot = svgEl("circle");
+      dot.setAttribute("class", "hover-dot");
+      dot.setAttribute("r", "3.6");
+      dot.setAttribute("cx", "0");
+      dot.setAttribute("cy", "0");
+      dot.setAttribute("visibility", "hidden");
+      svg.appendChild(dot);
+      hoverDots.push({ key: SERIES_KEYS[hk], dot: dot });
+    }
+    overviewTimelineChartEl.appendChild(svg);
+    var fitTexts = svg.querySelectorAll(".overview-band text");
+    for (var ft = 0; ft < fitTexts.length; ft++) {
+      var fitText = fitTexts[ft];
+      var bandEl = fitText.parentNode;
+      if (bandEl && bandEl.getAttribute && /(placeholder|failed)/.test(bandEl.getAttribute("class") || "") && (fitText.getAttribute("class") || "").indexOf("band-meta") !== -1) continue;
+      var rectEl = bandEl ? bandEl.querySelector(".band-rect") : null;
+      if (!rectEl) continue;
+      var maxTextW = Math.max(0, Number(rectEl.getAttribute("width")) - 8);
+      var chars = Array.from(fitText.textContent || "");
+      while (chars.length > 0 && fitText.getComputedTextLength() > maxTextW) {
+        if (chars.length <= 2) {
+          chars = [];
+          break;
+        }
+        chars = chars.slice(0, chars.length - 2).concat("…");
+        fitText.textContent = chars.join("");
+      }
+      if (chars.length === 0) fitText.textContent = "";
+    }
+    var loadedSegments = 0;
+    var failedSegments = 0;
+    var loadingSegments = 0;
+    for (var cn = 0; cn < segments.length; cn++) {
+      if (segments[cn].kind === "fight") loadedSegments++;
+      else if (segments[cn].kind === "failed") failedSegments++;
+      else loadingSegments++;
+    }
+    var subParts = [fmt(segments.length) + (segments.length === 1 ? " pull" : " pulls")];
+    if (failedSegments > 0) subParts.push(fmt(failedSegments) + " failed");
+    if (loadingSegments > 0) subParts.push(fmt(loadingSegments) + " loading");
+    overviewTimelineSubEl.textContent = subParts.join(" · ");
+    var flat = [];
+    for (var fs2 = 0; fs2 < segments.length; fs2++) {
+      if (segments[fs2].kind !== "fight") continue;
+      for (var fp = 0; fp < segments[fs2].points.length; fp++) {
+        flat.push({ pull: segments[fs2].pull, index: fp });
+      }
+    }
+    var model = {
+      svg: svg, segments: segments, w: w, h: h, left: left, plotTop: plotTop, plotH: plotH,
+      plotW: plotW, yMax: yMax, yAt: yAt, xAtCumulative: xAtCumulative,
+      duration: totalFightTime, hoverLine: hoverLine, hoverDots: hoverDots,
+      flat: flat, detailPoints: totalExactPoints, drawPoints: totalDrawPoints
+    };
+    state.overviewChartModel = model;
+    overviewTimelineChartEl._model = model;
+
+    function overviewHoverAt(clientX, clientY) {
+      var rect = svg.getBoundingClientRect();
+      if (!(rect.width > 0)) return;
+      var localX = ((clientX - rect.left) / rect.width) * w;
+      var localY = ((clientY - rect.top) / rect.height) * h;
+      if (localY < plotTop - 4 || localY > plotTop + plotH + 4) return;
+      var found = null;
+      for (var k = 0; k < segments.length; k++) {
+        var seg = segments[k];
+        if (seg.kind !== "fight" || seg.points.length === 0) continue;
+        if (localX >= seg.x0 && localX <= seg.x1) { found = seg; break; }
+      }
+      if (!found) {
+        state.overviewHover = null;
+        updateOverviewHover();
+        return;
+      }
+      var frac = Math.max(0, Math.min(1, (localX - found.x0) / Math.max(0.001, found.width)));
+      var seconds = frac * found.timeSpan;
+      var idx = 0;
+      for (var i = 0; i < found.points.length; i++) {
+        var pt = found.points[i];
+        if (seconds >= pt.t && seconds <= pt.t + pt.width) { idx = i; break; }
+        if (pt.t > seconds) { idx = Math.max(0, i - 1); break; }
+        idx = i;
+      }
+      state.overviewHover = { pull: found.pull, index: idx };
+      updateOverviewHover();
+    }
+
+    svg.addEventListener("pointermove", function (ev) {
+      overviewHoverAt(ev.clientX, ev.clientY);
+    });
+    svg.addEventListener("pointerleave", function () {
+      state.overviewHover = null;
+      updateOverviewHover();
+    });
+    svg.addEventListener("blur", function () {
+      if (document.activeElement !== svg) return;
+      state.overviewHover = null;
+      updateOverviewHover();
+    });
+    svg.addEventListener("keydown", function (ev) {
+      if (!(ev.key === "ArrowRight" || ev.key === "ArrowLeft" || ev.key === "Home" || ev.key === "End")) return;
+      if (flat.length === 0) return;
+      var current = -1;
+      if (state.overviewHover) {
+        for (var fi = 0; fi < flat.length; fi++) {
+          if (flat[fi].pull === state.overviewHover.pull && flat[fi].index === state.overviewHover.index) {
+            current = fi;
+            break;
+          }
+        }
+      }
+      var next = current;
+      if (ev.key === "ArrowRight") next = current < 0 ? 0 : Math.min(flat.length - 1, current + 1);
+      else if (ev.key === "ArrowLeft") next = current < 0 ? 0 : Math.max(0, current - 1);
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = flat.length - 1;
+      ev.preventDefault();
+      state.overviewHover = { pull: flat[next].pull, index: flat[next].index };
+      updateOverviewHover();
+    });
+    if (focusBand !== null) {
+      var bandToFocus = null;
+      var bands = svg.querySelectorAll(".overview-band");
+      for (var bf = 0; bf < bands.length; bf++) {
+        if (bands[bf].getAttribute("data-band-pull") === focusBand) { bandToFocus = bands[bf]; break; }
+      }
+      if (bandToFocus) {
+        try { bandToFocus.focus({ preventScroll: true }); } catch (e) { bandToFocus.focus(); }
+      }
+    } else if (focusChart) {
+      try { svg.focus({ preventScroll: true }); } catch (e) { svg.focus(); }
+    }
+    if (prevHover) {
+      state.overviewHover = prevHover;
+      updateOverviewHover();
+      if (!state.overviewHover) overviewClearHoverVisuals(model);
+    } else {
+      overviewClearHoverVisuals(model);
+      overviewTimelineCaptionIdle();
+    }
+    var elapsed = (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - startedAt;
+    overviewTimelineChartEl.setAttribute("data-detail-points", String(totalExactPoints));
+    overviewTimelineChartEl.setAttribute("data-draw-points", String(totalDrawPoints));
+    overviewTimelineChartEl.setAttribute("data-render-ms", elapsed.toFixed(2));
+  }
+
+  function syncOverviewLegend() {
+    for (var i = 0; i < overviewLegendButtons.length; i++) {
+      var key = overviewLegendButtons[i].getAttribute("data-overview-series");
+      overviewLegendButtons[i].setAttribute("aria-pressed", state.overviewVisibility[key] ? "true" : "false");
+    }
+  }
+
+  function bindOverviewLegend() {
+    for (var i = 0; i < overviewLegendButtons.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var key = btn.getAttribute("data-overview-series");
+          if (!(key in state.overviewVisibility)) return;
+          state.overviewVisibility[key] = !state.overviewVisibility[key];
+          syncOverviewLegend();
+          renderOverviewTimeline();
+        });
+      })(overviewLegendButtons[i]);
+    }
+  }
+
+  // ── Deaths and pets ─────────────────────────────────────────────────────
+
+  function renderDeaths(data, players) {
+    deathsEl.textContent = "";
+    var dead = players.filter(function (p) { return p.deaths > 0; }).sort(function (a, b) {
+      return b.deaths - a.deaths || a.name.localeCompare(b.name);
+    });
+    var total = 0;
+    for (var i = 0; i < dead.length; i++) total += dead[i].deaths;
+    deathsSubEl.textContent = total === 0 ? "0 deaths" : fmt(total) + (total === 1 ? " death" : " deaths");
+    if (dead.length === 0) {
+      deathsEl.appendChild(el("div", "No deaths.", "empty"));
+      return;
+    }
+    var list = el("ul", "", "plain-list");
+    for (var k = 0; k < dead.length; k++) {
+      var p = dead[k];
+      var li = document.createElement("li");
+      var cls = classFor(p);
+      var who = el("span", p.name, "who " + classCss(cls));
+      li.appendChild(who);
+      li.appendChild(el("span", (cls ? cls + " · " : "") + p.deaths + (p.deaths === 1 ? " death" : " deaths"), "muted"));
+      list.appendChild(li);
+    }
+    deathsEl.appendChild(list);
+  }
+
+  function renderPets(data) {
+    petsEl.textContent = "";
+    var owners = data && data.petOwners && typeof data.petOwners === "object" ? data.petOwners : {};
+    var names = Object.keys(owners).sort(function (a, b) { return a.localeCompare(b); });
+    petsSubEl.textContent = names.length === 0 ? "No pet owners" : fmt(names.length) + (names.length === 1 ? " owner" : " owners");
+    if (names.length === 0) {
+      petsEl.appendChild(el("div", "No pet owners in this pull.", "empty"));
+      return;
+    }
+    var list = el("ul", "", "plain-list");
+    for (var i = 0; i < names.length; i++) {
+      var li = document.createElement("li");
+      li.appendChild(el("span", names[i], "who"));
+      li.appendChild(el("span", "→ " + String(owners[names[i]]), "muted"));
+      list.appendChild(li);
+    }
+    petsEl.appendChild(list);
+  }
+
+  // ── Local parser lazy views (cached per pull/etag/parser version) ──────
+
+  function lazyFor(n) {
+    var entry = state.lazy.get(n);
+    if (!entry) { entry = {}; state.lazy.set(n, entry); }
+    return entry;
+  }
+
+  function parseLazyRequest(n, view, query) {
+    var parser = window.CslParser;
+    if (!parser) return Promise.reject(new Error("browser parser unavailable"));
+    return parser.parseLazy({
+      raidId: raidId,
+      n: n,
+      etag: state.etags.get(n) || "",
+      url: apiBase + "/pulls/" + n + "/raw?view=" + encodeURIComponent(view),
+      view: view,
+      query: query || "",
+      priority: 0
+    });
+  }
+
+  function parseLazyOrNull(n, view, query) {
+    return parseLazyRequest(n, view, query).catch(function () { return null; });
+  }
+
+  function loadPullTimeline(n) {
+    var entry = lazyFor(n);
+    if (entry.timelineLoaded) return Promise.resolve(entry.timeline || null);
+    if (entry.timelinePromise) return entry.timelinePromise;
+    entry.timelinePromise = parseLazyOrNull(n, "timeline", "").then(function (data) {
+      entry.timelineLoaded = true;
+      entry.timeline = data;
+      return data;
+    });
+    return entry.timelinePromise;
+  }
+
+  function loadPullAuras(n) {
+    var entry = lazyFor(n);
+    if (entry.aurasLoaded) return Promise.resolve(entry.auras || null);
+    if (entry.aurasPromise) return entry.aurasPromise;
+    entry.aurasPromise = parseLazyOrNull(n, "auras", "").then(function (data) {
+      entry.aurasLoaded = true;
+      entry.auras = data;
+      return data;
+    });
+    return entry.aurasPromise;
+  }
+
+  function loadPullEvents(n, query) {
+    var entry = lazyFor(n);
+    if (!entry.eventsCache) entry.eventsCache = new Map();
+    var key = query || "";
+    if (entry.eventsCache.has(key)) return Promise.resolve(entry.eventsCache.get(key));
+    return parseLazyOrNull(n, "events", query || "").then(function (data) {
+      entry.eventsCache.set(key, data);
+      return data;
+    });
+  }
+
+  function loadEventsResult(n, query) {
+    var entry = lazyFor(n);
+    if (!entry.eventsResultCache) entry.eventsResultCache = new Map();
+    var key = query || "";
+    if (entry.eventsResultCache.has(key)) return Promise.resolve(entry.eventsResultCache.get(key));
+    return parseLazyRequest(n, "events", query || "").then(function (data) {
+      var out = { data: data, error: "", status: 200 };
+      entry.eventsResultCache.set(key, out);
+      return out;
+    }, function (err) {
+      if (err && err.cancelled) return { data: null, error: "parse cancelled", status: 0 };
+      var msg = err && err.message ? err.message : "request failed";
+      var status = err && typeof err.status === "number" ? err.status : 0;
+      var out = { data: null, error: msg, status: status };
+      entry.eventsResultCache.set(key, out);
+      return out;
+    });
+  }
+
+  function loadPullDeaths(n, query) {
+    var entry = lazyFor(n);
+    if (!entry.deathsCache) entry.deathsCache = new Map();
+    var key = query || "";
+    if (entry.deathsCache.has(key)) return Promise.resolve(entry.deathsCache.get(key));
+    return parseLazyOrNull(n, "deaths", query || "").then(function (data) {
+      entry.deathsCache.set(key, data);
+      return data;
+    });
+  }
+
+  function loadPullDetail(n, player) {
+    var entry = lazyFor(n);
+    if (!entry.detailCache) entry.detailCache = new Map();
+    if (!entry.detailState) entry.detailState = new Map();
+    if (entry.detailCache.has(player)) {
+      return Promise.resolve({ data: entry.detailCache.get(player), error: entry.detailState.get(player) || "" });
+    }
+    if (entry.detailPending && entry.detailPending[player]) return entry.detailPending[player];
+    if (!entry.detailPending) entry.detailPending = {};
+    var promise = parseLazyRequest(n, "detail", "player=" + encodeURIComponent(player)).then(function (data) {
+      entry.detailCache.set(player, data);
+      entry.detailState.set(player, "");
+      return { data: data, error: "" };
+    }, function (err) {
+      var msg = err && err.message ? err.message : "request failed";
+      entry.detailCache.set(player, null);
+      entry.detailState.set(player, msg);
+      return { data: null, error: msg };
+    }).then(function (result) {
+      delete entry.detailPending[player];
+      return result;
+    });
+    entry.detailPending[player] = promise;
+    return promise;
+  }
+
+  // ── Detail view ─────────────────────────────────────────────────────────
+
+  function findPlayer(players, name) {
+    for (var i = 0; i < players.length; i++) {
+      if (players[i].name === name) return players[i];
+    }
+    return null;
+  }
+
+  function buildTable(columns, rows, tableClass) {
+    var wrap = el("div", "", "table-scroll");
+    var table = el("table", "", "data" + (tableClass ? " " + tableClass : ""));
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    for (var c = 0; c < columns.length; c++) {
+      headRow.appendChild(el("th", columns[c].label, columns[c].cls || ""));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    for (var r = 0; r < rows.length; r++) {
+      var tr = document.createElement("tr");
+      for (var k = 0; k < rows[r].length; k++) {
+        var cell = rows[r][k];
+        var td = el("td", "", (columns[k] && columns[k].cls) || "");
+        if (cell && cell.nodeType === 1) td.appendChild(cell);
+        else if (cell !== undefined && cell !== null) td.textContent = String(cell);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    return wrap;
+  }
+
+  function abilityCell(spell, isPet) {
+    var span = el("span", spell);
+    if (isPet) span.appendChild(el("span", "pet", "pet-tag"));
+    return span;
+  }
+
+  function teammateNames(players) {
+    var set = new Set();
+    for (var i = 0; i < players.length; i++) set.add(players[i].name);
+    return set;
+  }
+
+  function appendRelationTag(node, name, playerName, teammateSet) {
+    if (!name || !teammateSet.has(name)) return node;
+    if (name === playerName) node.appendChild(el("span", "self", "team-tag"));
+    else node.appendChild(el("span", "teammate", "team-tag"));
+    return node;
+  }
+
+  function friendlyNameCell(name, playerName, teammateSet) {
+    var span = el("span", name);
+    return appendRelationTag(span, name, playerName, teammateSet);
+  }
+
+  function detailSection(title, subText, content) {
+    var section = el("section", "", "detail-section");
+    section.appendChild(el("h3", title));
+    if (subText) section.appendChild(el("span", subText, "section-sub"));
+    section.appendChild(content);
+    return section;
+  }
+
+  function buildDamageSection(p, duration) {
+    var abilities = p.abilities.slice().sort(function (a, b) {
+      return b[1] - a[1] || a[0].localeCompare(b[0]);
+    });
+    var total = p.damage;
+    var sub = fmt(total) + " total · " + fmtPerSecond(total, duration) + " DPS · " + fmt(abilities.length) + " abilities";
+    if (abilities.length === 0) return detailSection("Damage by ability", sub, el("div", "No damage recorded.", "detail-empty"));
+    var columns = [
+      { label: "Ability", cls: "ability" },
+      { label: "Total", cls: "num" },
+      { label: "Share", cls: "num" },
+      { label: "Hits", cls: "num" },
+      { label: "Crit %", cls: "num" },
+      { label: "Avg", cls: "num" }
+    ];
+    var rows = [];
+    for (var i = 0; i < abilities.length; i++) {
+      var a = abilities[i];
+      var hits = a[2];
+      var crits = a[3];
+      var critPct = hits > 0 ? (crits / hits) * 100 : 0;
+      var avg = hits > 0 ? Math.round(a[1] / hits) : 0;
+      rows.push([
+        abilityCell(a[0], a[5] === 1),
+        fmt(a[1]),
+        makeShareBar(fmtPct(a[1], total)),
+        fmt(hits),
+        fmtOne(critPct) + "%",
+        fmt(avg)
+      ]);
+    }
+    return detailSection("Damage by ability", sub, buildTable(columns, rows));
+  }
+
+  function buildFriendlyDamageSection(p, duration) {
+    var abilities = p.friendlyAbilities.slice().sort(function (a, b) {
+      return b[1] - a[1] || a[0].localeCompare(b[0]);
+    });
+    var total = p.friendlyDamage;
+    var sub = fmt(total) + " to teammates · excluded from damage done";
+    if (abilities.length === 0) {
+      return detailSection("Friendly damage", sub, el("div", "Friendly player damage recorded.", "detail-empty"));
+    }
+    var columns = [
+      { label: "Ability", cls: "ability" },
+      { label: "Total", cls: "num" },
+      { label: "Share", cls: "num" },
+      { label: "Hits", cls: "num" },
+      { label: "Crit %", cls: "num" },
+      { label: "Avg", cls: "num" }
+    ];
+    var rows = [];
+    for (var i = 0; i < abilities.length; i++) {
+      var a = abilities[i];
+      var hits = a[2];
+      var crits = a[3];
+      rows.push([
+        abilityCell(a[0], a[5] === 1),
+        fmt(a[1]),
+        makeShareBar(fmtPct(a[1], total)),
+        fmt(hits),
+        fmtOne(hits > 0 ? (crits / hits) * 100 : 0) + "%",
+        fmt(hits > 0 ? Math.round(a[1] / hits) : 0)
+      ]);
+    }
+    return detailSection("Friendly damage", sub, buildTable(columns, rows, "friendly-table"));
+  }
+
+  function buildHealingSection(p, duration) {
+    var abilities = p.healingAbilities.slice().sort(function (a, b) {
+      return b[2] - a[2] || b[1] - a[1] || a[0].localeCompare(b[0]);
+    });
+    var rawTotal = 0;
+    var effTotal = 0;
+    var ohTotal = 0;
+    for (var i = 0; i < abilities.length; i++) {
+      rawTotal += abilities[i][1];
+      effTotal += abilities[i][2];
+      ohTotal += abilities[i][3];
+    }
+    var totalEffective = p.effectiveHealing > 0 ? p.effectiveHealing : effTotal;
+    var sub = fmt(totalEffective) + " effective · " + fmt(rawTotal) + " raw · " +
+      fmt(ohTotal) + " overheal · " + fmtPerSecond(totalEffective, duration) + " HPS";
+    if (abilities.length === 0) return detailSection("Healing by ability", sub, el("div", "No healing recorded.", "detail-empty"));
+    var columns = [
+      { label: "Ability", cls: "ability" },
+      { label: "Effective", cls: "num" },
+      { label: "Raw", cls: "num" },
+      { label: "Overheal", cls: "num" },
+      { label: "Share", cls: "num" },
+      { label: "Hits", cls: "num" },
+      { label: "Crit %", cls: "num" },
+      { label: "Avg Eff", cls: "num" }
+    ];
+    var rows = [];
+    for (var k = 0; k < abilities.length; k++) {
+      var a = abilities[k];
+      var effective = a[2];
+      var raw = a[1];
+      var overheal = a[3];
+      var hits = a[4];
+      var crits = a[5];
+      var critPct = hits > 0 ? (crits / hits) * 100 : 0;
+      var avg = hits > 0 ? Math.round(effective / hits) : 0;
+      rows.push([
+        abilityCell(a[0], false),
+        fmt(effective),
+        fmt(raw),
+        fmt(overheal),
+        makeShareBar(fmtPct(effective, totalEffective)),
+        fmt(hits),
+        fmtOne(critPct) + "%",
+        fmt(avg)
+      ]);
+    }
+    return detailSection("Healing by ability", sub, buildTable(columns, rows, "healing-table"));
+  }
+
+  function buildDamageTakenSection(p, duration, teammateSet) {
+    var groups = p.damageTakenBy.slice().sort(function (a, b) {
+      var ta = 0, tb = 0;
+      for (var i = 0; i < a[1].length; i++) ta += a[1][i][1];
+      for (var j = 0; j < b[1].length; j++) tb += b[1][j][1];
+      return tb - ta || a[0].localeCompare(b[0]);
+    });
+    var sectionSub = fmt(p.damageTaken) + " taken · " + fmtPerSecond(p.damageTaken, duration) + "/s · " +
+      fmt(groups.length) + (groups.length === 1 ? " source" : " sources");
+    var body = el("div", "");
+    if (groups.length === 0) {
+      body.appendChild(el("div", "No damage taken recorded.", "detail-empty"));
+      return detailSection("Damage taken by attacker", sectionSub, body);
+    }
+    var columns = [
+      { label: "Ability", cls: "ability" },
+      { label: "Total", cls: "num" },
+      { label: "Hits", cls: "num" },
+      { label: "Avg", cls: "num" },
+      { label: "Crit %", cls: "num" },
+      { label: "Absorb", cls: "num" },
+      { label: "Resist", cls: "num" },
+      { label: "Block", cls: "num" },
+      { label: "Crush", cls: "num" },
+      { label: "Glance", cls: "num" }
+    ];
+    for (var g = 0; g < groups.length; g++) {
+      var srcName = groups[g][0];
+      var abilities = groups[g][1].slice().sort(function (a, b) {
+        return b[1] - a[1] || a[0].localeCompare(b[0]);
+      });
+      var srcTotal = 0;
+      for (var s = 0; s < abilities.length; s++) srcTotal += abilities[s][1];
+      var group = el("div", "", "taken-group");
+      var head = el("div", "", "taken-source");
+      var srcNode = el("span", srcName, "src-name");
+      appendRelationTag(srcNode, srcName, p.name, teammateSet);
+      head.appendChild(srcNode);
+      head.appendChild(el("span", fmt(srcTotal) + " (" + fmtOne(fmtPct(srcTotal, p.damageTaken)) + "%)", "src-total"));
+      group.appendChild(head);
+      var rows = [];
+      for (var r = 0; r < abilities.length; r++) {
+        var a = abilities[r];
+        var total = a[1];
+        var hits = a[2];
+        var crits = a[3];
+        var avg = hits > 0 ? Math.round(total / hits) : 0;
+        var critPct = hits > 0 ? (crits / hits) * 100 : 0;
+        rows.push([
+          abilityCell(a[0], false),
+          fmt(total),
+          fmt(hits),
+          fmt(avg),
+          fmtOne(critPct) + "%",
+          a[5] > 0 ? fmt(a[5]) : "-",
+          a[6] > 0 ? fmt(a[6]) : "-",
+          a[7] > 0 ? fmt(a[7]) : "-",
+          a[8] > 0 ? fmt(a[8]) : "-",
+          a[9] > 0 ? fmt(a[9]) : "-"
+        ]);
+      }
+      group.appendChild(buildTable(columns, rows));
+      body.appendChild(group);
+    }
+    return detailSection("Damage taken by attacker and ability", sectionSub, body);
+  }
+
+  function buildDeathsSection(data, playerName, teammateSet) {
+    var deaths = safeDeaths(data).filter(function (d) { return d.player === playerName; });
+    var sub = fmt(deaths.length) + (deaths.length === 1 ? " death" : " deaths") + " · last 10 seconds collapsed";
+    var section = el("section", "", "detail-section");
+    section.appendChild(el("h3", "Deaths"));
+    section.appendChild(el("span", sub, "section-sub"));
+    if (deaths.length === 0) {
+      section.appendChild(el("div", "No deaths recorded.", "detail-empty"));
+      return section;
+    }
+    for (var i = 0; i < deaths.length; i++) {
+      var d = deaths[i];
+      var details = document.createElement("details");
+      details.className = "death-recap";
+      var summary = document.createElement("summary");
+      summary.appendChild(el("span", fmtClock(d.t), "recap-time"));
+      var killerWrap = el("span", "", "recap-kill");
+      killerWrap.appendChild(el("span", "Killed by ", "recap-label"));
+      if (d.killer !== null) {
+        killerWrap.appendChild(el("span", d.killer, "recap-val"));
+        appendRelationTag(killerWrap, d.killer, playerName, teammateSet);
+      } else {
+        killerWrap.appendChild(el("span", "Unknown", "recap-val"));
+      }
+      summary.appendChild(killerWrap);
+      var blowWrap = el("span", "", "recap-blow");
+      blowWrap.appendChild(el("span", "Blow ", "recap-label"));
+      blowWrap.appendChild(el("span", d.ability !== null ? d.ability : "—", "recap-val"));
+      summary.appendChild(blowWrap);
+      var dmgWrap = el("span", "", "recap-amount");
+      dmgWrap.appendChild(el("span", "Damage ", "recap-label"));
+      dmgWrap.appendChild(el("span", d.amount !== null ? fmt(d.amount) : "—", "recap-val"));
+      summary.appendChild(dmgWrap);
+      details.appendChild(summary);
+      if (d.recap.length === 0) {
+        details.appendChild(el("div", "No damage or healing on this player in the last 10 seconds.", "detail-empty recap-empty"));
+      } else {
+        var columns = [
+          { label: "Time", cls: "num" },
+          { label: "Type", cls: "" },
+          { label: "Source", cls: "" },
+          { label: "Ability", cls: "ability" },
+          { label: "Amount", cls: "num" }
+        ];
+        var rows = [];
+        for (var r = 0; r < d.recap.length && r < 32; r++) {
+          var ev = d.recap[r];
+          var typeNode = el("span", ev[1] ? "Healing" : "Damage", "recap-type " + (ev[1] ? "heal" : "dmg"));
+          var amountNode = el("span", fmt(ev[4]));
+          if (ev[5]) amountNode.appendChild(el("span", "crit", "crit-tag"));
+          rows.push([
+            fmtClockFine(ev[0]),
+            typeNode,
+            friendlyNameCell(ev[2], playerName, teammateSet),
+            ev[3],
+            amountNode
+          ]);
+        }
+        details.appendChild(buildTable(columns, rows, "recap-table"));
+      }
+      section.appendChild(details);
+    }
+    return section;
+  }
+
+  function detailSource() {
+    var n = selectedPullNumber();
+    if (state.detailScope === "combined" || isGroupView() || isOverviewView()) {
+      var parsed = selectedParsedForMeters();
+      var merged = aggregatePulls(parsed);
+      return {
+        scope: "combined",
+        players: merged.players,
+        duration: merged.fightTime,
+        deathsData: { deaths: merged.deathsList },
+        pulls: parsed,
+        merged: merged,
+        data: null,
+        n: null
+      };
+    }
+    var data = n !== null ? state.parsed.get(n) : null;
+    if (!data) return null;
+    return {
+      scope: "pull",
+      players: safePlayers(data),
+      duration: durationOf(data),
+      deathsData: data,
+      pulls: [{ n: n, data: data }],
+      data: data,
+      n: n
+    };
+  }
+
+  function detailLazyData() {
+    var src = detailSource();
+    if (!src || src.scope !== "pull" || src.n === null || !state.detailName) return null;
+    var entry = state.lazy.get(src.n);
+    if (!entry || !entry.detailCache) return null;
+    return entry.detailCache.get(state.detailName) || null;
+  }
+
+  function buildInfoSection(info) {
+    var parts = [];
+    if (info.itemLevel !== null && info.itemLevel !== undefined) parts.push("Item level " + fmt(info.itemLevel));
+    if (info.gearText) parts.push(info.gearText);
+    if (info.guild) parts.push("Guild " + info.guild);
+    if (info.race) parts.push(info.race);
+    if (info.spec) parts.push(info.spec);
+    if (parts.length === 0) return null;
+    var row = el("div", parts.join(" · "), "section-sub");
+    return row;
+  }
+
+  function buildOpenerSection(opener) {
+    if (!opener || typeof opener !== "object") return null;
+    var dmg = safeArray(opener.damage);
+    var heal = safeArray(opener.healing);
+    if (dmg.length === 0 && heal.length === 0) return null;
+    var body = el("div", "", "opener-list");
+    for (var i = 0; i < dmg.length; i++) {
+      var d = dmg[i];
+      var line = el("div", "", "cons-row");
+      line.appendChild(el("span", fmtOne(toNum(d.delay)) + "s", "cons-time"));
+      line.appendChild(el("span", d.spell + (d.crit ? " (crit)" : ""), "cons-use"));
+      line.appendChild(el("span", fmt(d.amount), "cons-player"));
+      body.appendChild(line);
+    }
+    for (var j = 0; j < heal.length; j++) {
+      var h = heal[j];
+      var hline = el("div", "", "cons-row");
+      hline.appendChild(el("span", fmtOne(toNum(h.delay)) + "s", "cons-time"));
+      hline.appendChild(el("span", h.spell + (h.crit ? " (crit)" : ""), "cons-use"));
+      hline.appendChild(el("span", fmt(h.amount), "cons-player"));
+      body.appendChild(hline);
+    }
+    return detailSection("Opener", "First actions in the opening seconds", body);
+  }
+
+  function buildMitigationSection(p) {
+    var m = p.mitigation;
+    if (!(m.totalIncoming > 0) && m.defensiveBuffs.length === 0) return null;
+    var body = el("div", "");
+    var stats = el("div", "incoming " + fmt(m.totalIncoming) + " · mitigated " + fmt(m.totalMitigated) + " (" + fmtOne(m.mitigationPct) + "%) · taken " + fmt(m.damageTaken), "section-sub");
+    body.appendChild(stats);
+    var columns = [
+      { label: "Metric", cls: "ability" },
+      { label: "Value", cls: "num" }
+    ];
+    var rows = [
+      ["Armor mitigated", fmt(m.armorMitigated)],
+      ["Blocked", fmt(m.blocked)],
+      ["Absorbed", fmt(m.absorbed)],
+      ["Resisted", fmt(m.resisted)],
+      ["Landed hits", fmt(m.landedHits) + " (" + fmtOne(m.critPct) + "% crit, " + fmtOne(m.crushPct) + "% crush)"],
+      ["Blocks", fmt(m.totalBlocks) + " (" + fmtOne(m.blockPct) + "%)"],
+      ["Dodges / Parries / Misses", fmt(m.dodges) + " / " + fmt(m.parries) + " / " + fmt(m.misses)],
+      ["Full resists / absorbs / blocks", fmt(m.fullResists) + " / " + fmt(m.fullAbsorbs) + " / " + fmt(m.fullBlocks)],
+      ["Avoidance", fmt(m.avoided) + " of " + fmt(m.totalSwings) + " swings (" + fmtOne(m.avoidancePct) + "%)"]
+    ];
+    body.appendChild(buildTable(columns, rows));
+    if (m.defensiveBuffs.length > 0) {
+      body.appendChild(el("div", "Defensive buffs", "section-sub"));
+      var dcols = [
+        { label: "Buff", cls: "ability" },
+        { label: "Uptime", cls: "num" },
+        { label: "Gains", cls: "num" },
+        { label: "Fades", cls: "num" }
+      ];
+      var drows = m.defensiveBuffs.slice(0, 20).map(function (b) {
+        return [b[0], fmtOne(b[1] * 100) + "%", fmt(b[2]), fmt(b[3])];
+      });
+      body.appendChild(buildTable(dcols, drows));
+    }
+    return detailSection("Mitigation", "Damage avoided, blocked and absorbed", body);
+  }
+
+  function buildHealingTakenSection(p, lazyDetail) {
+    var lh = lazyDetail && lazyDetail.healingTaken && typeof lazyDetail.healingTaken === "object" ? lazyDetail.healingTaken : null;
+    var raw = lh ? nonNeg(lh.raw) : p.healingTaken;
+    var eff = lh ? nonNeg(lh.effective) : p.effectiveHealingTaken;
+    var oh = lh ? nonNeg(lh.overheal) : p.overhealingTaken;
+    var byHealer = lh && Array.isArray(lh.byHealer) ? lh.byHealer : [];
+    if (!(raw > 0) && !(eff > 0) && !(oh > 0) && byHealer.length === 0) return null;
+    var body = el("div", "");
+    body.appendChild(el("div", fmt(eff) + " effective · " + fmt(raw) + " raw · " + fmt(oh) + " overheal", "section-sub"));
+    if (byHealer.length > 0) {
+      var columns = [
+        { label: "Healer", cls: "ability" },
+        { label: "Spell", cls: "ability" },
+        { label: "Effective", cls: "num" },
+        { label: "Raw", cls: "num" },
+        { label: "Overheal", cls: "num" },
+        { label: "Hits", cls: "num" }
+      ];
+      var rows = [];
+      for (var i = 0; i < byHealer.length; i++) {
+        var healer = byHealer[i];
+        if (!Array.isArray(healer)) continue;
+        var spells = safeArray(healer[1]);
+        for (var j = 0; j < spells.length; j++) {
+          var s = spells[j];
+          if (!Array.isArray(s)) continue;
+          rows.push([String(healer[0]), String(s[0]), fmt(nonNeg(s[2])), fmt(nonNeg(s[1])), fmt(nonNeg(s[3])), fmt(nonNeg(s[4]))]);
+        }
+      }
+      body.appendChild(buildTable(columns, rows));
+    }
+    return detailSection("Healing taken", "Healing received from teammates", body);
+  }
+
+  function buildUtilityDetailSection(p, data, lazyDetail) {
+    var body = el("div", "");
+    var has = false;
+    var dispels = lazyDetail && lazyDetail.dispels ? lazyDetail.dispels : null;
+    var interrupts = lazyDetail && lazyDetail.interrupts ? lazyDetail.interrupts : null;
+    var res = lazyDetail && lazyDetail.resurrects ? lazyDetail.resurrects : null;
+    var cols = [
+      { label: "Type", cls: "" },
+      { label: "Count", cls: "num" },
+      { label: "Spell", cls: "ability" }
+    ];
+    var rows = [];
+    function addType(label, obj, legacyKey, idx) {
+      var total = 0, spells = [];
+      if (obj && typeof obj === "object") {
+        total = nonNeg(obj.total);
+        var by = safeArray(obj.bySpell);
+        for (var i = 0; i < by.length; i++) if (Array.isArray(by[i])) spells.push([String(by[i][0]), nonNeg(by[i][1])]);
+      }
+      if (total === 0 && data) {
+        var legacy = safeArray(data[legacyKey]);
+        var map = new Map();
+        for (var j = 0; j < legacy.length; j++) {
+          var e = legacy[j];
+          if (!Array.isArray(e) || e[idx] !== p.name) continue;
+          total += 1;
+          var spell = idx === 1 ? String(e[3] || "") : String(e[3] || "");
+          map.set(spell, (map.get(spell) || 0) + 1);
+        }
+        map.forEach(function (v, k) { spells.push([k, v]); });
+      }
+      if (total <= 0) return;
+      has = true;
+      if (spells.length === 0) rows.push([label, fmt(total), ""]);
+      for (var s = 0; s < spells.length; s++) rows.push([s === 0 ? label : "", fmt(s === 0 ? total : ""), spells[s][0] + " ×" + spells[s][1]]);
+    }
+    addType("Dispels", dispels, "dispels", 1);
+    addType("Interrupts", interrupts, "interrupts", 1);
+    if (res && nonNeg(res.total) > 0) {
+      has = true;
+      var evs = safeArray(res.events);
+      rows.push(["Resurrections", fmt(res.total), evs.slice(0, 4).map(function (x) { return Array.isArray(x) ? String(x[1]) + " " + String(x[2]) : ""; }).join("; ")]);
+    }
+    var absorbs = data ? safeAbsorbs(data).filter(function (x) { return x[0] === p.name; }) : [];
+    var absorbTotal = 0;
+    for (var a = 0; a < absorbs.length; a++) absorbTotal += absorbs[a][1];
+    if (absorbTotal > 0) { has = true; rows.push(["Absorbs", fmt(absorbTotal), ""]); }
+    if (!has) return null;
+    body.appendChild(buildTable(cols, rows));
+    return detailSection("Utility", "Dispels, interrupts and other actions", body);
+  }
+
+  function buildBuffsDetailSection(p, data, lazyDetail) {
+    var rowsSource = [];
+    if (lazyDetail && Array.isArray(lazyDetail.buffs) && lazyDetail.buffs.length > 0) rowsSource = safeBuffsFrom(lazyDetail.buffs);
+    else if (data) {
+      var all = safeBuffs(data);
+      for (var i = 0; i < all.length; i++) if (all[i][0] === p.name) rowsSource.push([all[i][1], all[i][2], all[i][3], all[i][4]]);
+    }
+    if (rowsSource.length === 0) return null;
+    if (lazyDetail && Array.isArray(lazyDetail.buffs)) {
+      // lazyDetail.buffs rows are [aura, fraction, gains, fades]
+      rowsSource = safeBuffsFrom(lazyDetail.buffs);
+    }
+    var columns = [
+      { label: "Buff", cls: "ability" },
+      { label: "Uptime", cls: "num" },
+      { label: "Gains", cls: "num" },
+      { label: "Fades", cls: "num" }
+    ];
+    var rows = rowsSource.slice(0, 30).map(function (b) {
+      return [b[0], fmtOne(b[1] * 100) + "%", fmt(b[2]), fmt(b[3])];
+    });
+    var body = el("div", "");
+    body.appendChild(el("div", "Partial data: only aura events inside this pull are available; pre-pull auras are missing.", "note-banner"));
+    body.appendChild(buildTable(columns, rows));
+    return detailSection("Buffs", fmt(rowsSource.length) + (rowsSource.length === 1 ? " aura" : " auras"), body);
+  }
+
+  function buildConsumablesDetailSection(p, parsedPulls, lazyDetail) {
+    var uses = [];
+    if (lazyDetail && lazyDetail.consumables && Array.isArray(lazyDetail.consumables.uses)) {
+      var lu = lazyDetail.consumables.uses;
+      for (var i = 0; i < lu.length; i++) {
+        var u = lu[i];
+        if (Array.isArray(u)) uses.push([nonNeg(u[0]), String(u[1] || ""), String(u[2] || "")]);
+      }
+    } else {
+      for (var pi = 0; pi < parsedPulls.length; pi++) {
+        var list = safeConsumableUses(parsedPulls[pi].data);
+        for (var j = 0; j < list.length; j++) {
+          if (list[j][1] === p.name) uses.push([list[j][0], list[j][2], list[j][3]]);
+        }
+      }
+    }
+    if (uses.length === 0) return null;
+    var columns = [
+      { label: "Time", cls: "num" },
+      { label: "Category", cls: "" },
+      { label: "Item", cls: "ability" }
+    ];
+    var rows = uses.slice(0, 50).map(function (u) {
+      return [fmtClock(u[0]), el("span", u[1], consumeCategoryClass(u[1])), u[2]];
+    });
+    var body = el("div", "");
+    body.appendChild(el("div", "Partial data: only uses recorded inside this pull are listed; pre-pull uses are missing.", "note-banner"));
+    body.appendChild(buildTable(columns, rows));
+    return detailSection("Consumables", fmt(uses.length) + (uses.length === 1 ? " use" : " uses"), body);
+  }
+
+  function renderDetail() {
+    if (!state.detailName) return;
+    var src = detailSource();
+    if (!src) return;
+    var players = src.players;
+    var p = findPlayer(players, state.detailName);
+    if (!p) return;
+    var cls = classFor(p);
+    var duration = src.duration;
+    detailDialog.className = "detail-dialog " + classCss(cls);
+    detailTitle.textContent = p.name;
+    detailClass.textContent = (cls ? cls.toUpperCase() : "Unknown class") + (src.scope === "combined" ? " · COMBINED ACROSS " + src.pulls.length + (src.pulls.length === 1 ? " FIGHT" : " FIGHTS") : "");
+    detailIcon.src = iconUrl(cls);
+    detailIcon.hidden = false;
+    detailBody.textContent = "";
+    var lazyDetail = detailLazyData();
+    if (src.scope === "pull" && src.n !== null) {
+      var dEntry = state.lazy.get(src.n);
+      var dStateText = "";
+      if (!dEntry || !dEntry.detailCache || !dEntry.detailCache.has(p.name)) {
+        dStateText = "Loading full player detail…";
+      } else if (dEntry.detailState && dEntry.detailState.get(p.name)) {
+        dStateText = "Could not load extra detail: " + dEntry.detailState.get(p.name) + ".";
+      }
+      if (dStateText) {
+        var statusBanner = el("div", dStateText, "note-banner detail-load-state");
+        statusBanner.setAttribute("role", "status");
+        if (dEntry && dEntry.detailState && dEntry.detailState.get(p.name) && src.n !== null) {
+          statusBanner.appendChild(document.createTextNode(" "));
+          var retryDetail = el("button", "Retry", "link-btn detail-retry");
+          retryDetail.type = "button";
+          (function (pullNo, playerName) {
+            retryDetail.addEventListener("click", function () {
+              var ent = lazyFor(pullNo);
+              if (ent.detailCache) ent.detailCache.delete(playerName);
+              if (ent.detailState) ent.detailState.delete(playerName);
+              renderDetail();
+              loadPullDetail(pullNo, playerName).then(function () {
+                if (state.detailName === playerName && state.detailScope === "pull" && selectedPullNumber() === pullNo && detailDialog.open) renderDetail();
+              });
+            });
+          })(src.n, p.name);
+          statusBanner.appendChild(retryDetail);
+        }
+        detailBody.appendChild(statusBanner);
+      }
+    }
+    var infoRow = lazyDetail && lazyDetail.info ? buildInfoSection(lazyDetail.info) : null;
+    if (infoRow) detailBody.appendChild(infoRow);
+
+    var teammateSet = teammateNames(players);
+    var stats = el("div", "", "detail-stats");
+    stats.appendChild(statBlock("Damage", fmt(p.damage), fmtPerSecond(p.damage, duration) + " DPS"));
+    stats.appendChild(statBlock("Healing", fmt(p.effectiveHealing), fmt(p.healing) + " raw · " + fmt(p.overhealing) + " OH"));
+    stats.appendChild(statBlock("Damage taken", fmt(p.damageTaken), fmtPerSecond(p.damageTaken, duration) + " DTPS"));
+    stats.appendChild(statBlock("Deaths", fmt(p.deaths), p.deaths > 0 ? "in this fight" : "survived"));
+    if (p.friendlyDamage > 0) {
+      stats.appendChild(statBlock("Friendly damage", fmt(p.friendlyDamage), "excluded from damage done"));
+    }
+    detailBody.appendChild(stats);
+    detailBody.appendChild(buildDamageSection(p, duration));
+    if (p.friendlyDamage > 0) detailBody.appendChild(buildFriendlyDamageSection(p, duration));
+    detailBody.appendChild(buildHealingSection(p, duration));
+    detailBody.appendChild(buildDamageTakenSection(p, duration, teammateSet));
+    detailBody.appendChild(buildDeathsSection(src.deathsData, p.name, teammateSet));
+    var opener = lazyDetail ? buildOpenerSection(lazyDetail.opener) : null;
+    if (opener) detailBody.appendChild(opener);
+    var mitigation = buildMitigationSection(p);
+    if (mitigation) detailBody.appendChild(mitigation);
+    var healingTaken = buildHealingTakenSection(p, lazyDetail);
+    if (healingTaken) detailBody.appendChild(healingTaken);
+    var util = buildUtilityDetailSection(p, src.data, lazyDetail);
+    if (util) detailBody.appendChild(util);
+    var buffs = buildBuffsDetailSection(p, src.data, lazyDetail);
+    if (buffs) detailBody.appendChild(buffs);
+    var cons = buildConsumablesDetailSection(p, src.pulls, lazyDetail);
+    if (cons) detailBody.appendChild(cons);
+  }
+
+  function openDetail(name, fromHistory, scope) {
+    if (scope !== "combined" && scope !== "pull") {
+      scope = (isOverviewView() || isGroupView()) ? "combined" : "pull";
+    }
+    state.detailScope = scope;
+    var src = detailSource();
+    if (!src) return;
+    if (!findPlayer(src.players, name)) return;
+    state.detailName = name;
+    state.lastDetailName = name;
+    state.lastDetailScope = scope;
+    renderDetail();
+    if (!detailDialog.open) {
+      if (!fromHistory) state.detailReturnFocus = document.activeElement;
+      detailDialog.showModal();
+      if (!fromHistory) {
+        try { history.pushState({ csDetail: true }, "", location.pathname + location.search + location.hash); }
+        catch (e) { /* history unavailable */ }
+      }
+    }
+    if (src.scope === "pull" && src.n !== null) {
+      var n = src.n;
+      var due = state.lazy.get(n);
+      if (!due || !due.detailCache || !due.detailCache.has(name)) {
+        loadPullDetail(n, name).then(function (result) {
+          if (!state.detailName || state.detailName !== name || state.detailScope !== "pull" || selectedPullNumber() !== n) return;
+          if (detailDialog.open) renderDetail();
+        });
+      }
+    }
+    try { detailCloseBtn.focus(); } catch (e) { /* ignore */ }
+  }
+
+  function closeDetail(fromHistory) {
+    var wasOpen = detailDialog && detailDialog.open;
+    var hadName = state.detailName !== null;
+    state.detailName = null;
+    if (wasOpen) {
+      try { detailDialog.close(); } catch (e) { /* ignore */ }
+    }
+    if (!wasOpen && !hadName) return;
+    detailBody.textContent = "";
+    if (!fromHistory) {
+      if (history.state && history.state.csDetail) {
+        state.pendingDetailBack = true;
+        try { history.back(); } catch (e) { state.pendingDetailBack = false; }
+      } else {
+        try { history.replaceState(null, "", location.pathname + location.search + (location.hash || "#overview")); } catch (e) { /* ignore */ }
+      }
+    }
+    var back = state.detailReturnFocus;
+    state.detailReturnFocus = null;
+    if (back && back.isConnected && typeof back.focus === "function") {
+      try { back.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  detailCloseBtn.addEventListener("click", function () { closeDetail(false); });
+  detailDialog.addEventListener("cancel", function (ev) {
+    ev.preventDefault();
+    closeDetail(false);
+  });
+  detailDialog.addEventListener("click", function (ev) {
+    if (ev.target !== detailDialog) return;
+    var rect = detailDialog.getBoundingClientRect();
+    if (ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom) {
+      closeDetail(false);
+    }
+  });
+  window.addEventListener("popstate", function (ev) {
+    if (ev.state && ev.state.csDetail) {
+      state.pendingDetailBack = false;
+      if (!state.detailName && state.lastDetailName) {
+        openDetail(state.lastDetailName, true, state.lastDetailScope || "pull");
+      }
+      return;
+    }
+    if (state.pendingDetailBack) {
+      state.pendingDetailBack = false;
+      if (state.detailName !== null || detailDialog.open) {
+        // A new detail opened before the close's queued history.back fired.
+        // Re-mark this history entry as the open detail and keep the dialog.
+        try { history.replaceState({ csDetail: true }, "", location.pathname + location.search + location.hash); } catch (e) { /* ignore */ }
+        return;
+      }
+    }
+    if (state.detailName !== null || detailDialog.open) closeDetail(true);
+    if (!state.hashInitialized) return;
+    var hv = viewFromHash();
+    if (typeof hv === "number" && state.pulls.indexOf(hv) === -1) return;
+    if (hv !== state.selected) applyHashView(hv);
+  });
+
+  // ── Overview, tabs and extra pull views ────────────────────────────────
+
+  function parsedPullsInOrder() {
+    var out = [];
+    for (var i = 0; i < state.pulls.length; i++) {
+      var d = state.parsed.get(state.pulls[i]);
+      if (d) out.push({ n: state.pulls[i], data: d });
+    }
+    return out;
+  }
+
+  function overviewProgress() {
+    var total = state.pulls.length;
+    var loaded = 0;
+    var failedPerm = 0;
+    for (var i = 0; i < total; i++) {
+      var n = state.pulls[i];
+      if (state.parsed.has(n)) loaded += 1;
+      else if (state.failed.has(n) && state.failed.get(n).permanent) failedPerm += 1;
+    }
+    var resolved = loaded + failedPerm;
+    var complete = total > 0 && resolved === total;
+    var final = complete && failedPerm === 0;
+    var text = "Loaded " + loaded + " of " + total;
+    if (failedPerm > 0) text += " · " + failedPerm + " unavailable";
+    else if (!complete) text += " · loading";
+    if (final) text = "All " + total + (total === 1 ? " pull" : " pulls") + " loaded";
+    return { total: total, loaded: loaded, failedPerm: failedPerm, complete: complete, final: final, text: text };
+  }
+
+  function overviewPartialPrefix(prog) {
+    if (prog.final) return "";
+    return "Partial data — ";
+  }
+
+  function dateParts(ts) {
+    var total = Math.floor(ts / 86400);
+    var month = Math.floor(total / 31);
+    var day = total % 31;
+    var secs = ts - total * 86400;
+    var h = Math.floor(secs / 3600);
+    var m = Math.floor((secs % 3600) / 60);
+    var s = Math.floor(secs % 60);
+    return { month: month, day: day, h: h, m: m, s: s };
+  }
+
+  function fmtDate(startTs, year) {
+    var p = dateParts(startTs);
+    var mm = String(p.month).padStart(2, "0");
+    var dd = String(p.day).padStart(2, "0");
+    return mm + "/" + dd + (typeof year === "number" ? "/" + year : "");
+  }
+
+  function fmtTimeOfDay(ts) {
+    var p = dateParts(ts);
+    return String(p.h).padStart(2, "0") + ":" + String(p.m).padStart(2, "0") + ":" + String(p.s).padStart(2, "0");
+  }
+
+  function overviewTotals(parsed) {
+    var byName = new Map();
+    var fightTime = 0;
+    var kills = 0;
+    var wipes = 0;
+    var deathsTotal = 0;
+    for (var i = 0; i < parsed.length; i++) {
+      var data = parsed[i].data;
+      var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+      fightTime += durationOf(data);
+      if (enc.kill) kills += 1;
+      else wipes += 1;
+      var players = safePlayers(data);
+      deathsTotal += Array.isArray(data.deaths) ? safeDeaths(data).length : 0;
+      for (var j = 0; j < players.length; j++) {
+        var p = players[j];
+        var agg = byName.get(p.name);
+        if (!agg) {
+          agg = {
+            name: p.name, cls: p.cls, damage: 0, healing: 0, effectiveHealing: 0,
+            overhealing: 0, deaths: 0, damageTaken: 0, friendlyDamage: 0,
+            abilities: [], friendlyAbilities: [], healingAbilities: [], damageTakenBy: []
+          };
+          byName.set(p.name, agg);
+        }
+        if (!agg.cls && p.cls) agg.cls = p.cls;
+        agg.damage += p.damage;
+        agg.healing += p.healing;
+        agg.effectiveHealing += p.effectiveHealing;
+        agg.overhealing += p.overhealing;
+        agg.deaths += p.deaths;
+        agg.damageTaken += p.damageTaken;
+        agg.friendlyDamage += p.friendlyDamage;
+      }
+    }
+    var players = Array.from(byName.values());
+    return { players: players, fightTime: fightTime, kills: kills, wipes: wipes, deathsTotal: deathsTotal };
+  }
+
+  function renderOverviewSummary(parsed, prog) {
+    var zones = [];
+    var seenZones = new Set();
+    var earliest = null;
+    var latest = null;
+    var year = null;
+    var kills = 0;
+    var wipes = 0;
+    var fightTime = 0;
+    for (var i = 0; i < parsed.length; i++) {
+      var enc = parsed[i].data.encounter && typeof parsed[i].data.encounter === "object" ? parsed[i].data.encounter : {};
+      var zone = cleanStr(enc.zone);
+      if (zone && !seenZones.has(zone)) { seenZones.add(zone); zones.push(zone); }
+      var st = Number(enc.start);
+      var en = Number(enc.end);
+      if (Number.isFinite(st) && (earliest === null || st < earliest)) earliest = st;
+      if (Number.isFinite(en) && (latest === null || en > latest)) latest = en;
+      if (year === null && typeof enc.year === "number") year = enc.year;
+      if (enc.kill) kills += 1; else wipes += 1;
+      fightTime += durationOf(parsed[i].data);
+    }
+    if (earliest === null || latest === null) {
+      earliest = 0; latest = 0;
+    }
+    var zoneText = zones.length > 0 ? zones.map(displayZoneText).join(", ") : "Unknown zone";
+    summaryEl.textContent = "";
+    var hero = el("div", "", "hero panel" + (prog.final ? "" : " partial"));
+    var top = el("div", "", "hero-top");
+    var titleWrap = el("div", "", "hero-title");
+    titleWrap.appendChild(el("div", "Raid overview", "hero-eyebrow"));
+    titleWrap.appendChild(el("h1", zoneText));
+    var sub = el("div", "", "hero-sub");
+    if (parsed.length > 0) {
+      sub.appendChild(el("span", fmtDate(earliest, year)));
+      sub.appendChild(el("span", "·", "sep"));
+      sub.appendChild(el("span", fmtTimeOfDay(earliest) + " – " + fmtTimeOfDay(latest)));
+      sub.appendChild(el("span", "·", "sep"));
+      sub.appendChild(el("span", parsed.length === 1 ? "1 pull" : "Pulls " + parsed[0].n + " – " + parsed[parsed.length - 1].n));
+    }
+    titleWrap.appendChild(sub);
+    top.appendChild(titleWrap);
+    hero.appendChild(top);
+    var stats = el("div", "", "stat-grid");
+    stats.appendChild(statBlock("Kills", fmt(kills), ""));
+    stats.appendChild(statBlock("Wipes", fmt(wipes), ""));
+    stats.appendChild(statBlock("Pulls", fmt(prog.loaded) + " of " + fmt(prog.total), ""));
+    stats.appendChild(statBlock("Total fight time", fmtDuration(fightTime), ""));
+    hero.appendChild(stats);
+    summaryEl.appendChild(hero);
+  }
+
+  function renderOverviewPullsTable(parsed, prog) {
+    overviewPullsEl.textContent = "";
+    overviewProgressEl.textContent = prog.total === 0 ? "" : prog.text;
+    overviewProgressEl.hidden = prog.final || prog.total === 0;
+    if (state.pulls.length === 0) {
+      overviewPullsEl.appendChild(el("div", "No pulls uploaded yet. This page checks for new pulls every 5 seconds.", "empty"));
+      return;
+    }
+    var byNum = new Map();
+    for (var pi = 0; pi < parsed.length; pi++) byNum.set(parsed[pi].n, parsed[pi].data);
+    var columns = [
+      { label: "Pull", cls: "num" },
+      { label: "Boss", cls: "ability" },
+      { label: "Result", cls: "" },
+      { label: "Duration", cls: "num" },
+      { label: "DPS", cls: "num" },
+      { label: "HPS", cls: "num" },
+      { label: "Deaths", cls: "num" }
+    ];
+    var rows = [];
+    for (var i = 0; i < state.pulls.length; i++) {
+      var n = state.pulls[i];
+      var data = byNum.get(n);
+      if (data) {
+        var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+        var players = safePlayers(data);
+        var duration = durationOf(data);
+        var dmg = 0, eff = 0;
+        for (var p = 0; p < players.length; p++) { dmg += players[p].damage; eff += players[p].effectiveHealing; }
+        var deaths = Array.isArray(data.deaths) ? safeDeaths(data).length : players.reduce(function (a, pl) { return a + pl.deaths; }, 0);
+        var name = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Encounter " + n);
+        var attempt = attemptForPull(n);
+        var nameBtn = document.createElement("button");
+        nameBtn.type = "button";
+        nameBtn.className = "pull-link";
+        nameBtn.appendChild(el("span", name));
+        if (attempt !== null) nameBtn.appendChild(el("span", "Attempt " + fmt(attempt), "pull-link-attempt"));
+        (function (pullNumber) {
+          nameBtn.addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            var newest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
+            selectView(pullNumber, pullNumber === newest, true);
+          });
+        })(n);
+        var result = enc.kill ? "Kill" : (enc.boss === false ? "Encounter" : "Wipe");
+        var resultNode = el("span", result, "outcome-text " + (enc.kill ? "kill" : (enc.boss === false ? "neutral" : "wipe")));
+        rows.push([
+          String(n), nameBtn, resultNode, fmtDuration(duration),
+          fmtPerSecond(dmg, duration), fmtPerSecond(eff, duration), fmt(deaths)
+        ]);
+      } else if (state.failed.has(n)) {
+        var fail = state.failed.get(n);
+        rows.push([String(n), fail.permanent ? "Unavailable (error)" : "Unavailable (retrying)", "—", "—", "—", "—", "—"]);
+      } else if (state.meta.has(n) && (state.meta.get(n).boss || state.meta.get(n).result || state.meta.get(n).durationMs !== null)) {
+        var mmeta = state.meta.get(n);
+        var mname = cleanStr(mmeta.boss) || ("Encounter " + n);
+        var mresult = mmeta.result === "kill" ? "Kill" : (mmeta.result === "wipe" ? "Wipe" : "Unknown");
+        var mresultNode = el("span", mresult, "outcome-text " + (mmeta.result === "kill" ? "kill" : (mmeta.result === "wipe" ? "wipe" : "neutral")));
+        rows.push([
+          String(n), mname, mresultNode,
+          mmeta.durationMs !== null ? fmtDuration(mmeta.durationMs / 1000) : "—",
+          "…", "…", "…"
+        ]);
+      } else {
+        rows.push([String(n), "Loading encounter…", "…", "…", "…", "…", "…"]);
+      }
+    }
+    overviewPullsEl.appendChild(buildTable(columns, rows, "overview-table"));
+    var trs = overviewPullsEl.querySelectorAll("tbody tr");
+    for (var dl = 0; dl < trs.length; dl++) {
+      var dlCells = trs[dl].children;
+      for (var dc = 0; dc < dlCells.length && dc < columns.length; dc++) {
+        dlCells[dc].setAttribute("data-label", columns[dc].label);
+      }
+    }
+    for (var ri = 0; ri < trs.length && ri < state.pulls.length; ri++) {
+      (function (tr, pullNumber) {
+        if (!byNum.has(pullNumber) && state.failed.has(pullNumber)) return;
+        tr.className = "overview-row-clickable";
+        tr.addEventListener("click", function () {
+          var newest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
+          selectView(pullNumber, pullNumber === newest, true);
+        });
+      })(trs[ri], state.pulls[ri]);
+    }
+  }
+
+  function renderOverviewDeaths(players, prog) {
+    overviewDeathsEl.textContent = "";
+    var dead = players.filter(function (p) { return p.deaths > 0; }).sort(function (a, b) {
+      return b.deaths - a.deaths || a.name.localeCompare(b.name);
+    });
+    var total = 0;
+    for (var i = 0; i < dead.length; i++) total += dead[i].deaths;
+    overviewDeathsSubEl.textContent = overviewPartialPrefix(prog) + fmt(total) + (total === 1 ? " death" : " deaths");
+    if (dead.length === 0) {
+      overviewDeathsEl.appendChild(el("div", "No deaths recorded.", "empty"));
+      return;
+    }
+    var list = el("ul", "", "plain-list");
+    for (var k = 0; k < dead.length; k++) {
+      var p = dead[k];
+      var li = document.createElement("li");
+      var cls = classFor(p);
+      li.appendChild(el("span", p.name, "who " + classCss(cls)));
+      li.appendChild(el("span", (cls ? cls + " · " : "") + p.deaths + (p.deaths === 1 ? " death" : " deaths"), "muted"));
+      list.appendChild(li);
+    }
+    overviewDeathsEl.appendChild(list);
+  }
+
+  function renderOverview() {
+    var parsed = parsedPullsInOrder();
+    var prog = overviewProgress();
+    if (state.pulls.length === 0) {
+      renderStatePanel("No pulls uploaded yet.", "This page checks for new pulls every 5 seconds.", false);
+    } else {
+      renderOverviewSummary(parsed, prog);
+      document.title = "Raid overview — CombatScribe";
+    }
+    renderOverviewTimeline();
+    renderOverviewPullsTable(parsed, prog);
+    var agg = overviewTotals(parsed);
+    var prefix = overviewPartialPrefix(prog);
+    if (parsed.length === 0) {
+      overviewDamageEl.textContent = "";
+      overviewHealingEl.textContent = "";
+      overviewDamageSubEl.textContent = prog.total > 0 ? "Waiting for pulls to load…" : "No pulls loaded";
+      overviewHealingSubEl.textContent = prog.total > 0 ? "Waiting for pulls to load…" : "No pulls loaded";
+      overviewDamageEl.appendChild(el("div", "No pulls loaded yet.", "meter-empty"));
+      overviewHealingEl.appendChild(el("div", "No pulls loaded yet.", "meter-empty"));
+      renderOverviewDeaths([], prog);
+      return;
+    }
+    renderOverviewMeters();
+    renderOverviewDeaths(agg.players, prog);
+  }
+
+  function groupEventSummary(events) {
+    var byCaster = new Map();
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i];
+      var c = byCaster.get(e[1]);
+      if (!c) { c = { count: 0, pairs: new Map() }; byCaster.set(e[1], c); }
+      c.count += 1;
+      var key = e[3] + " → " + e[2];
+      c.pairs.set(key, (c.pairs.get(key) || 0) + 1);
+    }
+    return Array.from(byCaster.entries()).map(function (entry) {
+      var pairs = Array.from(entry[1].pairs.entries()).sort(function (a, b) {
+        return b[1] - a[1] || a[0].localeCompare(b[0]);
+      });
+      var parts = pairs.slice(0, 6).map(function (p) { return p[0] + " ×" + p[1]; });
+      if (pairs.length > 6) parts.push("+" + (pairs.length - 6) + " more");
+      return { caster: entry[0], count: entry[1].count, detail: parts.join("; ") };
+    }).sort(function (a, b) { return b.count - a.count || a.caster.localeCompare(b.caster); });
+  }
+
+  function makeTabPanel(title, sub, content) {
+    var panel = el("article", "", "panel sub-panel");
+    var head = el("div", "", "panel-head");
+    var wrap = el("div", "");
+    wrap.appendChild(el("h2", title));
+    wrap.appendChild(el("span", sub, "panel-sub"));
+    head.appendChild(wrap);
+    panel.appendChild(head);
+    panel.appendChild(content);
+    return panel;
+  }
+
+  function computeUtility(parsed) {
+    var dispels = new Map(), interrupts = new Map(), deaths = new Map(), res = new Map(), absorbs = new Map(), avoidance = new Map(), buffs = new Map();
+    var uniqueBuffs = new Set();
+    var legacyDetails = { interrupts: [], dispels: [], resurrects: [] };
+    var hasUtility = false;
+    for (var pi = 0; pi < parsed.length; pi++) {
+      var data = parsed[pi].data;
+      var u = data && data.utility && typeof data.utility === "object" ? data.utility : null;
+      if (u) {
+        hasUtility = true;
+        addPairRows(u.dispels, dispels);
+        addPairRows(u.interrupts, interrupts);
+        addPairRows(u.deaths, deaths);
+        addPairRows(u.resurrections, res);
+        addPairRows(u.absorbs, absorbs);
+        addPairRows(u.buffs, buffs);
+        var av = Array.isArray(u.avoidance) ? u.avoidance : [];
+        for (var ai = 0; ai < av.length; ai++) {
+          var a = av[ai];
+          if (!Array.isArray(a) || typeof a[0] !== "string") continue;
+          var cur = avoidance.get(a[0]) || [a[0], 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          for (var k = 1; k <= 9; k++) cur[k] += nonNeg(a[k]);
+          avoidance.set(a[0], cur);
+        }
+      }
+      var ps = safePlayers(data);
+      for (var p = 0; p < ps.length; p++) {
+        var pl = ps[p];
+        if (!u && pl.deaths > 0) bump(deaths, pl.name, pl.deaths);
+        if (!u) {
+          var avo = pl.avoidance;
+          if (avo && avo.total > 0) {
+            var ex = avoidance.get(pl.name) || [pl.name, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            ex[1] += avo.total; ex[2] += avo.dodges; ex[3] += avo.parries; ex[4] += avo.blocks; ex[5] += avo.missedBy; ex[6] += avo.misses; ex[7] += avo.fullResists; ex[8] += avo.fullAbsorbs; ex[9] += avo.fullBlocks;
+            avoidance.set(pl.name, ex);
+          }
+        }
+      }
+      var evInts = safeTimedEvents(data, "interrupts");
+      for (var ii = 0; ii < evInts.length; ii++) {
+        var e = evInts[ii];
+        if (!u) { bump(interrupts, String(e[1]), 1); }
+        legacyDetails.interrupts.push({ caster: String(e[1]), count: 1, text: String(e[1]) + " interrupts " + String(e[2]) + " with " + String(e[3]) });
+      }
+      var evDisp = safeTimedEvents(data, "dispels");
+      for (var dj = 0; dj < evDisp.length; dj++) {
+        var de = evDisp[dj];
+        if (!u) bump(dispels, String(de[1]), 1);
+        legacyDetails.dispels.push({ caster: String(de[1]), count: 1, text: String(de[1]) + " dispels " + String(de[3]) + " on " + String(de[2]) });
+      }
+      var evRes = safeTimedEvents(data, "resurrects");
+      for (var rk = 0; rk < evRes.length; rk++) {
+        var re = evRes[rk];
+        if (!u) bump(res, String(re[1]), 1);
+        legacyDetails.resurrects.push({ caster: String(re[1]), count: 1, text: String(re[1]) + " resurrects " + String(re[2]) });
+      }
+      var abs = safeAbsorbs(data);
+      for (var ab = 0; ab < abs.length; ab++) if (!u) bump(absorbs, String(abs[ab][0]), nonNeg(abs[ab][1]));
+      var buffRows = safeBuffs(data);
+      for (var br = 0; br < buffRows.length; br++) {
+        uniqueBuffs.add(buffRows[br][1]);
+        if (!u) bump(buffs, buffRows[br][0], 1);
+      }
+    }
+    return { dispels: dispels, interrupts: interrupts, deaths: deaths, resurrections: res, absorbs: absorbs, avoidance: avoidance, buffs: buffs, uniqueBuffs: uniqueBuffs.size, legacyDetails: legacyDetails, fromContract: hasUtility };
+  }
+
+  function addPairRows(list, map) {
+    var arr = Array.isArray(list) ? list : [];
+    for (var i = 0; i < arr.length; i++) {
+      var r = arr[i];
+      if (Array.isArray(r) && typeof r[0] === "string") bump(map, r[0], nonNeg(r[1]));
+    }
+  }
+  function bump(map, key, val) {
+    if (!(val > 0)) return;
+    map.set(key, (map.get(key) || 0) + val);
+  }
+
+  function utilityBarSvg(value, maxVal) {
+    var bar = svgEl("svg");
+    bar.setAttribute("class", "u-bar");
+    bar.setAttribute("viewBox", "0 0 100 10");
+    bar.setAttribute("preserveAspectRatio", "none");
+    bar.setAttribute("aria-hidden", "true");
+    var fill = svgEl("rect");
+    fill.setAttribute("class", "u-fill");
+    fill.setAttribute("x", "0");
+    fill.setAttribute("y", "0");
+    fill.setAttribute("height", "10");
+    fill.setAttribute("width", (maxVal > 0 ? Math.max(0, Math.min(100, (value / maxVal) * 100)) : 0).toFixed(1));
+    bar.appendChild(fill);
+    return bar;
+  }
+
+  function utilityRowButton(container, row, maxVal, scope, labelForVal, onOpen) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "utility-row " + classCss(state.classes.get(row[0]) || "");
+    var clsName = state.classes.get(row[0]) || "";
+    btn.appendChild(el("span", row.rank + ".", "u-rank"));
+    var img = document.createElement("img");
+    img.className = "u-icon class-icon";
+    img.src = iconUrl(clsName);
+    img.alt = "";
+    img.width = 20; img.height = 20; img.draggable = false;
+    btn.appendChild(img);
+    btn.appendChild(el("span", row[0], "u-name"));
+    btn.appendChild(utilityBarSvg(row[1], maxVal));
+    btn.appendChild(el("span", labelForVal(row[1]), "u-val"));
+    if (onOpen) btn.addEventListener("click", function () { openDetail(row[0], false, scope); });
+    container.appendChild(btn);
+  }
+
+  function utilityPanel(title, summary, rows, maxVal, scope, labelForVal, details) {
+    var panel = el("section", "", "utility-panel panel");
+    var head = el("div", "", "utility-head");
+    var t = el("button", title + " v", "utility-title");
+    t.type = "button";
+    head.appendChild(t);
+    head.appendChild(el("span", summary, "utility-total"));
+    panel.appendChild(head);
+    if (!rows || rows.length === 0) {
+      panel.appendChild(el("div", "None recorded.", "empty"));
+      return panel;
+    }
+    var list = el("div", "", "utility-list");
+    for (var i = 0; i < rows.length; i++) {
+      utilityRowButton(list, rows[i], maxVal, scope, labelForVal, true);
+    }
+    panel.appendChild(list);
+    if (details && details.length > 0) {
+      var map = new Map();
+      for (var d = 0; d < details.length; d++) {
+        map.set(details[d].caster, (map.get(details[d].caster) || []).concat(details[d].text));
+      }
+      map.forEach(function (items, caster) {
+        var uniq = items.slice(0, 4);
+        var text = caster + ": " + uniq.join("; ") + (items.length > 4 ? " +" + (items.length - 4) + " more" : "");
+        panel.appendChild(el("div", text, "utility-detail"));
+      });
+    }
+    return panel;
+  }
+
+  function sortedMapRows(map) {
+    return Array.from(map.entries()).map(function (e) { return [e[0], e[1]]; }).sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); });
+  }
+
+  function renderUtilityBody(data) {
+    utilityBodyEl.textContent = "";
+    var parsed = selectedParsedForMeters();
+    if (parsed.length === 0) {
+      utilityBodyEl.appendChild(el("div", "No pull selected.", "empty panel"));
+      return;
+    }
+    var scope = isOverviewView() || isGroupView() ? "combined" : "pull";
+    var u = computeUtility(parsed);
+    var grid = el("div", "", "utility-grid");
+    var dispelRows = sortedMapRows(u.dispels).map(function (r, i) { return { rank: i + 1, 0: r[0], 1: r[1] }; });
+    var intRows = sortedMapRows(u.interrupts).map(function (r, i) { return { rank: i + 1, 0: r[0], 1: r[1] }; });
+    // The row object above uses numeric keys; rebuild normal arrays for clarity.
+    function rowsFromMap(map, fmtVal) {
+      return sortedMapRows(map).map(function (r, i) { return { rank: i + 1, name: r[0], val: r[1] }; });
+    }
+    function panelFromMap(title, map, fmtVal, details) {
+      var rows = rowsFromMap(map);
+      var max = rows.length > 0 ? rows[0].val : 1;
+      var panel = el("section", "", "utility-panel panel");
+      var head = el("div", "", "utility-head");
+      var t = el("button", title + " v", "utility-title");
+      t.type = "button";
+      head.appendChild(t);
+      var total = 0;
+      for (var i = 0; i < rows.length; i++) total += rows[i].val;
+      head.appendChild(el("span", fmtVal(total) + " total", "utility-total"));
+      panel.appendChild(head);
+      if (rows.length === 0) {
+        panel.appendChild(el("div", "None recorded.", "empty"));
+        return panel;
+      }
+      for (var r = 0; r < rows.length; r++) {
+        var row = rows[r];
+        var btn = document.createElement("button");
+        btn.type = "button";
+        var clsName = state.classes.get(row.name) || "";
+        btn.className = "utility-row " + classCss(clsName);
+        btn.appendChild(el("span", row.rank + ".", "u-rank"));
+        var img = document.createElement("img");
+        img.className = "u-icon class-icon";
+        img.src = iconUrl(clsName);
+        img.alt = ""; img.width = 20; img.height = 20; img.draggable = false;
+        btn.appendChild(img);
+        btn.appendChild(el("span", row.name, "u-name"));
+        btn.appendChild(utilityBarSvg(row.val, max));
+        btn.appendChild(el("span", fmtVal(row.val), "u-val"));
+        (function (nm) { btn.addEventListener("click", function () { openDetail(nm, false, scope); }); })(row.name);
+        panel.appendChild(btn);
+      }
+      if (details && details.length > 0) {
+        var byCaster = new Map();
+        for (var d = 0; d < details.length; d++) {
+          if (!byCaster.has(details[d].caster)) byCaster.set(details[d].caster, []);
+          byCaster.get(details[d].caster).push(details[d].text);
+        }
+        byCaster.forEach(function (items) {
+          var uniq = items.slice(0, 4);
+          panel.appendChild(el("div", uniq.join("; ") + (items.length > 4 ? " +" + (items.length - 4) + " more" : ""), "utility-detail"));
+        });
+      }
+      return panel;
+    }
+    grid.appendChild(panelFromMap("Dispels/Decurses", u.dispels, fmt, u.legacyDetails.dispels));
+    grid.appendChild(panelFromMap("Interrupts", u.interrupts, fmt, u.legacyDetails.interrupts));
+    grid.appendChild(panelFromMap("Deaths", u.deaths, fmt, null));
+    grid.appendChild(panelFromMap("Resurrections", u.resurrections, fmt, u.legacyDetails.resurrects));
+    grid.appendChild(panelFromMap("Damage Absorbed", u.absorbs, fmt, null));
+    // Avoidance panel
+    var avoidRows = Array.from(u.avoidance.values()).filter(function (r) { return r[1] > 0; }).sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); });
+    var avoidPanel = el("section", "", "utility-panel panel");
+    var ah = el("div", "", "utility-head");
+    ah.appendChild(el("button", "Avoidance (Dodge/Parry) v", "utility-title"));
+    var avoidTotal = 0;
+    for (var ai = 0; ai < avoidRows.length; ai++) avoidTotal += avoidRows[ai][1];
+    ah.appendChild(el("span", fmt(avoidTotal) + " total", "utility-total"));
+    avoidPanel.appendChild(ah);
+    if (avoidRows.length === 0) avoidPanel.appendChild(el("div", "None recorded.", "empty"));
+    else {
+      var acols = [
+        { label: "Player", cls: "ability" }, { label: "Total", cls: "num" }, { label: "Dodge", cls: "num" }, { label: "Parry", cls: "num" },
+        { label: "Block", cls: "num" }, { label: "Miss", cls: "num" }, { label: "Full Mit", cls: "num" }
+      ];
+      var arows = avoidRows.map(function (r) {
+        return [r[0], fmt(r[1]), fmt(r[2]), fmt(r[3]), fmt(r[4]), fmt(r[5] + r[6]), fmt(r[7] + r[8] + r[9])];
+      });
+      avoidPanel.appendChild(buildTable(acols, arows));
+    }
+    grid.appendChild(avoidPanel);
+    utilityBodyEl.appendChild(grid);
+
+    // Buff uptime section (formerly the separate Buffs tab; PR4 keeps it in Utility)
+    var buffStack = el("div", "", "tab-stack");
+    var buffsWrap = el("div", "", "panel sub-panel");
+    buffsWrap.id = "utility-buffs";
+    var bh = el("div", "", "panel-head");
+    var bht = el("div", "", "panel-head-text");
+    bht.appendChild(el("h2", "BUFF UPTIME"));
+    var buffRowsAll = [];
+    for (var pp = 0; pp < parsed.length; pp++) {
+      var rowsB = safeBuffs(parsed[pp].data);
+      for (var x = 0; x < rowsB.length; x++) buffRowsAll.push(rowsB[x]);
+    }
+    bht.appendChild(el("span", fmt(u.buffs.size) + (u.buffs.size === 1 ? " player" : " players") + " · " + fmt(u.uniqueBuffs) + (u.uniqueBuffs === 1 ? " unique aura" : " unique auras"), "panel-sub"));
+    bh.appendChild(bht);
+    buffsWrap.appendChild(bh);
+    var partialBuff = "Partial data: only aura events inside this pull are available. Auras applied before the pull are missing, so uptimes can be lower than the full fight.";
+    for (var pp2 = 0; pp2 < parsed.length; pp2++) {
+      var pn = parsed[pp2].n;
+      var pd = parsed[pp2].data;
+      if (pd.partial && typeof pd.partial.buffs === "string") partialBuff = "Partial data: " + pd.partial.buffs;
+    }
+    buffsWrap.appendChild(el("div", partialBuff, "note-banner"));
+    if (buffRowsAll.length === 0) {
+      buffsWrap.appendChild(el("div", "No buffs recorded in this pull.", "empty"));
+    } else {
+      var byPlayerBuff = new Map();
+      for (var bi = 0; bi < buffRowsAll.length; bi++) {
+        var brow = buffRowsAll[bi];
+        if (!byPlayerBuff.has(brow[0])) byPlayerBuff.set(brow[0], []);
+        byPlayerBuff.get(brow[0]).push(brow);
+      }
+      var pnames = Array.from(byPlayerBuff.keys()).sort(function (a, b) { return a.localeCompare(b); });
+      for (var pni = 0; pni < pnames.length; pni++) {
+        var pname = pnames[pni];
+        var list = byPlayerBuff.get(pname);
+        list.sort(function (a, b) {
+          var pa = buffPriority(a[1]);
+          var pb = buffPriority(b[1]);
+          if (pa !== pb) return pa - pb;
+          if (b[2] !== a[2]) return b[2] - a[2];
+          return a[1].localeCompare(b[1]);
+        });
+        var shown = list.slice(0, 30);
+        var bcols = [
+          { label: "Buff", cls: "ability" }, { label: "Uptime", cls: "num" }, { label: "Duration", cls: "num" },
+          { label: "Gains", cls: "num" }, { label: "Fades", cls: "num" }
+        ];
+        var brows = shown.map(function (b) {
+          return [b[1], fmtOne(b[2] * 100) + "%", b[2] > 0 ? fmtDuration(b[2] * durationOf(parsed[pp2] ? parsed[pp2].data : pd)) : "—", fmt(b[3]), fmt(b[4])];
+        });
+        var details = document.createElement("details");
+        details.className = "buff-block";
+        if (pni === 0) details.open = true;
+        var summary = document.createElement("summary");
+        summary.textContent = pname + " · " + fmt(list.length) + (list.length === 1 ? " aura" : " auras");
+        details.appendChild(summary);
+        var block = el("div", "", "player-table-block");
+        block.appendChild(buildTable(bcols, brows, "buff-table"));
+        if (list.length > 30) block.appendChild(el("div", "+" + (list.length - 30) + " more auras not shown.", "table-note"));
+        details.appendChild(block);
+        buffsWrap.appendChild(details);
+      }
+    }
+    buffStack.appendChild(buffsWrap);
+    utilityBodyEl.appendChild(buffStack);
+    if (buffsBodyEl) { buffsBodyEl.textContent = ""; }
+  }
+
+  function buffPriority(name) {
+    var lower = String(name).toLowerCase();
+    for (var i = 0; i < MAJOR_BUFFS.length; i++) {
+      if (lower === MAJOR_BUFFS[i]) return i;
+    }
+    for (var j = 0; j < MAJOR_BUFFS.length; j++) {
+      if (lower.indexOf(MAJOR_BUFFS[j]) !== -1) return 100 + j;
+    }
+    return 999;
+  }
+
+  function renderBuffsBody(data) {
+    // Buffs now live in the Utility tab; keep a legacy hidden renderer.
+    if (buffsBodyEl) buffsBodyEl.textContent = "";
+  }
+
+  function consumeCategoryClass(category) {
+    var slug = String(category).toLowerCase().replace(/[^a-z]+/g, "-");
+    return "cons-tag cons-" + (slug || "other");
+  }
+
+  function collectConsumableUses(parsed) {
+    var uses = [];
+    for (var pi = 0; pi < parsed.length; pi++) {
+      var data = parsed[pi].data;
+      var list = safeConsumableUses(data);
+      if (list.length > 0) {
+        for (var i = 0; i < list.length; i++) uses.push({ t: list[i][0], player: list[i][1], category: list[i][2], item: list[i][3], count: 1 });
+      } else {
+        var rows = safeConsumables(data);
+        for (var r = 0; r < rows.length; r++) {
+          var count = rows[r][3] > 0 ? rows[r][3] : 1;
+          for (var c = 0; c < count; c++) uses.push({ t: null, player: rows[r][0], category: rows[r][1], item: rows[r][2], count: count });
+        }
+      }
+    }
+    return uses;
+  }
+
+  function renderConsumablesTab(data) {
+    consumablesBodyEl.textContent = "";
+    var parsed = selectedParsedForMeters();
+    var uses = collectConsumableUses(parsed);
+    var partial = "Partial data: only consumable uses recorded inside this pull are available; uses before the pull are missing.";
+    for (var pi = 0; pi < parsed.length; pi++) {
+      var p = parsed[pi].data.partial;
+      if (p && typeof p.consumables === "string") partial = "Partial data: " + p.consumables;
+    }
+    var head = el("div", "", "panel-head");
+    var ht = el("div", "", "panel-head-text");
+    ht.appendChild(el("h2", "CONSUMES"));
+    ht.appendChild(el("span", uses.length + (uses.length === 1 ? " use" : " uses"), "panel-sub"));
+    head.appendChild(ht);
+    var tools = el("div", "", "meter-head-tools");
+    var modes = [["raid", "Raid overview"], ["player", "By player"]];
+    for (var m = 0; m < modes.length; m++) {
+      (function (key, label) {
+        var btn = el("button", label, "filter-btn");
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", state.consumesUi.mode === key ? "true" : "false");
+        btn.addEventListener("click", function () { state.consumesUi.mode = key; renderConsumablesTab(data); });
+        tools.appendChild(btn);
+      })(modes[m][0], modes[m][1]);
+    }
+    head.appendChild(tools);
+    consumablesBodyEl.appendChild(head);
+    consumablesBodyEl.appendChild(el("div", partial, "note-banner"));
+    if (uses.length === 0) {
+      consumablesBodyEl.appendChild(el("div", "No consumable usage recorded", "empty"));
+      return;
+    }
+    if (state.consumesUi.mode === "player") {
+      var byPlayer = new Map();
+      for (var i = 0; i < uses.length; i++) {
+        var u = uses[i];
+        if (!byPlayer.has(u.player)) byPlayer.set(u.player, new Map());
+        var key = u.category + "\u0000" + u.item;
+        var agg = byPlayer.get(u.player).get(key);
+        if (!agg) { agg = { category: u.category, item: u.item, uses: 0, times: [] }; byPlayer.get(u.player).set(key, agg); }
+        agg.uses += u.count || 1;
+        if (u.t !== null) agg.times.push(u.t);
+      }
+      var names = Array.from(byPlayer.keys()).sort(function (a, b) { return a.localeCompare(b); });
+      var stack = el("div", "", "tab-stack");
+      for (var n = 0; n < names.length; n++) {
+        var pname = names[n];
+        var list = Array.from(byPlayer.get(pname).values()).sort(function (a, b) { return b.uses - a.uses || a.category.localeCompare(b.category) || a.item.localeCompare(b.item); });
+        var total = list.reduce(function (a, x) { return a + x.uses; }, 0);
+        var cols = [{ label: "Category", cls: "" }, { label: "Item", cls: "ability" }, { label: "Uses", cls: "num" }, { label: "Times", cls: "ability" }];
+        var rows = list.map(function (x) {
+          return [el("span", x.category, consumeCategoryClass(x.category)), x.item, fmt(x.uses), x.times.length > 0 ? x.times.map(function (tt) { return fmtClock(tt); }).join(", ") : "—"];
+        });
+        var panel = el("section", "", "panel sub-panel");
+        panel.appendChild(el("div", pname + " · " + fmt(total) + (total === 1 ? " use" : " uses"), "section-sub"));
+        panel.appendChild(buildTable(cols, rows, "cons-table"));
+        stack.appendChild(panel);
+      }
+      consumablesBodyEl.appendChild(stack);
+      return;
+    }
+    // Raid overview: chronological uses plus category summaries
+    var catMap = new Map();
+    for (var ci = 0; ci < uses.length; ci++) {
+      var cu = uses[ci];
+      catMap.set(cu.category, (catMap.get(cu.category) || 0) + (cu.count || 1));
+    }
+    var catRow = el("div", "", "cons-tabs");
+    Array.from(catMap.entries()).sort(function (a, b) { return b[1] - a[1] || String(a[0]).localeCompare(String(b[0])); }).forEach(function (e) {
+      var tag = el("span", e[0] + " · " + fmt(e[1]), consumeCategoryClass(e[0]));
+      catRow.appendChild(tag);
+    });
+    consumablesBodyEl.appendChild(catRow);
+    var body = el("div", "", "cons-grid");
+    var sorted = uses.slice().sort(function (a, b) {
+      if (a.t === null || b.t === null) return a.player.localeCompare(b.player) || a.category.localeCompare(b.category) || a.item.localeCompare(b.item);
+      return a.t - b.t || a.player.localeCompare(b.player);
+    });
+    for (var ui = 0; ui < sorted.length; ui++) {
+      var use = sorted[ui];
+      var row = el("div", "", "cons-row");
+      row.appendChild(el("span", use.t !== null ? fmtClock(use.t) : "—", "cons-time"));
+      var mid = el("span", "", "cons-use");
+      mid.appendChild(el("span", use.player, "cons-player " + classCss(state.classes.get(use.player) || "")));
+      mid.appendChild(document.createTextNode(" · " + use.item + " "));
+      mid.appendChild(el("span", use.category, consumeCategoryClass(use.category)));
+      row.appendChild(mid);
+      row.appendChild(el("span", (use.count > 1 ? "×" + fmt(use.count) : "1 use"), "cons-time"));
+      body.appendChild(row);
+    }
+    consumablesBodyEl.appendChild(body);
+  }
+
+  function deathsForView(parsed) {
+    var out = [];
+    for (var pi = 0; pi < parsed.length; pi++) {
+      var n = parsed[pi].n;
+      var data = parsed[pi].data;
+      var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+      var boss = cleanStr(enc.name) || "Encounter";
+      var attemptLabel = boss + " - " + (enc.kill ? "Kill" : "Wipe");
+      var deaths = safeDeaths(data);
+      for (var i = 0; i < deaths.length; i++) {
+        var d = deaths[i];
+        out.push({
+          pull: n, player: d.player, class: state.classes.get(d.player) || "",
+          t: d.t, ts: Number.isFinite(Number(enc.start)) ? Number(enc.start) + d.t : d.t,
+          killer: d.killer, ability: d.ability, amount: d.amount,
+          encounter: attemptLabel, recap: d.recap, data: data, idx: i, deathIndex: i
+        });
+      }
+    }
+    out.sort(function (a, b) { return a.pull - b.pull || a.t - b.t; });
+    return out;
+  }
+
+  function renderDeathLogTab(data) {
+    deathlogBodyEl.textContent = "";
+    var parsed = selectedParsedForMeters();
+    var deaths = deathsForView(parsed);
+    var ui = state.deathsUi;
+    if (ui.mode === "player") {
+      deaths = deaths.filter(function (d) { return state.classes.has(d.player) || parsed.some(function (p) { return findPlayer(safePlayers(p.data), d.player); }); });
+    }
+    var head = el("div", "", "panel-head");
+    var ht = el("div", "", "panel-head-text");
+    ht.appendChild(el("h2", "DEATH LOG"));
+    ht.appendChild(el("span", deaths.length + (deaths.length === 1 ? " death" : " deaths") + " across " + parsed.length + (parsed.length === 1 ? " encounter" : " encounters"), "panel-sub"));
+    head.appendChild(ht);
+    var tools = el("div", "", "meter-head-tools");
+    var modes = [["player", "Player Deaths"], ["all", "All Deaths"]];
+    for (var m = 0; m < modes.length; m++) {
+      (function (key, label) {
+        var btn = el("button", label, "filter-btn");
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", ui.mode === key ? "true" : "false");
+        btn.addEventListener("click", function () { ui.mode = key; renderDeathLogTab(data); });
+        tools.appendChild(btn);
+      })(modes[m][0], modes[m][1]);
+    }
+    head.appendChild(tools);
+    deathlogBodyEl.appendChild(head);
+    if (deaths.length === 0) {
+      deathlogBodyEl.appendChild(el("div", "No deaths recorded in this selection.", "empty"));
+      return;
+    }
+    var cols = [
+      { label: "Time", cls: "num" },
+      { label: "Player", cls: "ability" },
+      { label: "Killed by", cls: "" },
+      { label: "Ability", cls: "ability" },
+      { label: "Damage", cls: "num" }
+    ];
+    var rows = deaths.map(function (d, index) {
+      var playerCell = el("span", "", "death-player-wrap");
+      playerCell.appendChild(el("span", d.player, "death-player " + classCss(d.class || state.classes.get(d.player) || "")));
+      var encLabel = d.encounter;
+      if (parsed.length > 1) encLabel += " (pull " + d.pull + ")";
+      playerCell.appendChild(el("span", encLabel, "section-sub death-encounter"));
+      var time = d.ts > 86400 ? fmtTimeOfDay(d.ts) : fmtClock(d.t);
+      var killerCell = el("span", d.killer !== null ? d.killer : "Unknown");
+      var abilityCellEl = el("span", d.ability !== null ? d.ability : "—");
+      var dmgCell = el("span", d.amount !== null ? fmt(d.amount) : "—");
+      return [time, playerCell, killerCell, abilityCellEl, dmgCell];
+    });
+    var table = buildTable(cols, rows, "deathlog-table");
+    deathlogBodyEl.appendChild(table);
+    var trs = table.querySelectorAll("tbody tr");
+    for (var r = 0; r < trs.length; r++) {
+      (function (tr, dIndex) {
+        tr.className = "deathlog-row";
+        tr.tabIndex = 0;
+        function expand() {
+          if (state.deathsUi.expanded === dIndex) state.deathsUi.expanded = null;
+          else state.deathsUi.expanded = dIndex;
+          renderDeathLogTab(data);
+        }
+        tr.addEventListener("click", expand);
+        tr.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); expand(); } });
+      })(trs[r], r);
+      if (state.deathsUi.expanded === r) {
+        (function (expandedRow, dIndex) {
+          var d = deaths[dIndex];
+          var winDiv = el("div", "", "deathlog-window");
+          var winBar = el("div", "", "timeline-filters");
+          var wins = [10, 15, 20, 30];
+          for (var w = 0; w < wins.length; w++) {
+            (function (sec) {
+              var wb = el("button", "LAST " + sec + "S", "filter-btn" + (sec === ui.window ? " wipe" : ""));
+              wb.type = "button";
+              wb.setAttribute("aria-pressed", String(sec === ui.window));
+              wb.addEventListener("click", function (ev) {
+                ev.stopPropagation();
+                ui.window = sec;
+                ui.signature = "";
+                renderDeathLogTab(data);
+              });
+              winBar.appendChild(wb);
+            })(wins[w]);
+          }
+          winDiv.appendChild(winBar);
+          winDiv.appendChild(el("div", "Leading events for " + d.player + " (" + d.encounter + ")", "deathlog-cap"));
+          var evBox = el("div", "", "deathlog-events");
+          winDiv.appendChild(evBox);
+          expandedRow.parentNode.insertBefore(winDiv, expandedRow.nextSibling);
+          function renderWindowEvents(events) {
+            evBox.textContent = "";
+            if (!events || events.length === 0) { evBox.appendChild(el("div", "No damage or healing on this player in the last " + ui.window + " seconds.", "empty")); return; }
+            var ecols = [
+              { label: "Time", cls: "num" }, { label: "Type", cls: "" }, { label: "Source", cls: "" },
+              { label: "Ability", cls: "ability" }, { label: "Amount", cls: "num" }
+            ];
+            var erows = events.map(function (ev) {
+              return [fmtClock(ev.t), ev.type, ev.source, ev.spell, fmt(ev.amount)];
+            });
+            evBox.appendChild(buildTable(ecols, erows, "recap-table"));
+          }
+          if (parsed.length === 1) {
+            var query = "window=" + ui.window + "&limit=50";
+            var sig = d.pull + "|" + query + "|" + ui.signature;
+            loadPullDeaths(d.pull, query).then(function (res) {
+              var found = null;
+              if (res && Array.isArray(res.deaths)) {
+                for (var k = 0; k < res.deaths.length; k++) {
+                  if (res.deaths[k].player === d.player && Math.abs(nonNeg(res.deaths[k].t) - d.t) < 0.05) { found = res.deaths[k]; break; }
+                }
+                if (!found && res.deaths[dIndex]) found = res.deaths[dIndex];
+              }
+              if (found && Array.isArray(found.events)) renderWindowEvents(found.events.map(function (e) { return { t: nonNeg(e.t), type: cleanStr(e.type), source: cleanStr(e.source) || cleanStr(e.player) || "", spell: cleanStr(e.spell) || cleanStr(e.ability) || "", amount: nonNeg(e.amount) }; }));
+              else renderWindowEvents(d.recap.map(function (ev) { return { t: nonNeg(ev[0]), type: ev[1] ? "Healing" : "Damage", source: ev[2], spell: ev[3], amount: nonNeg(ev[4]) }; }));
+            });
+          } else {
+            renderWindowEvents(d.recap.map(function (ev) { return { t: nonNeg(ev[0]), type: ev[1] ? "Healing" : "Damage", source: ev[2], spell: ev[3], amount: nonNeg(ev[4]) }; }));
+          }
+        })(trs[r], r);
+      }
+    }
+  }
+
+  function eventsTypeList(ui) {
+    var out = [];
+    var keys = ["damage", "healing", "death", "dispel", "interrupt", "resurrect"];
+    for (var i = 0; i < keys.length; i++) if (ui.types[keys[i]] !== false) out.push(keys[i]);
+    return out.join(",");
+  }
+
+  function renderEventsTab(data) {
+    eventsBodyEl.textContent = "";
+    var ui = state.eventsUi;
+    var n = selectedPullNumber();
+    var head = el("div", "", "panel-head");
+    var ht = el("div", "", "panel-head-text");
+    ht.appendChild(el("h2", "EVENT LOG"));
+    ht.appendChild(el("span", ui.total > 0 ? (fmt(ui.total) + (ui.total === 1 ? " event" : " events")) : (n === null ? "" : "Recent events"), "panel-sub"));
+    head.appendChild(ht);
+    eventsBodyEl.appendChild(head);
+    if (n === null) {
+      eventsBodyEl.appendChild(el("div", "Select a single pull to browse its event log.", "empty"));
+      return;
+    }
+    var pullData = state.parsed.get(n);
+    if (!pullData) return;
+    var toolbar = el("div", "", "events-toolbar");
+    var modes = [["all", "All events"], ["key", "Key events"]];
+    for (var m = 0; m < modes.length; m++) {
+      (function (key, label) {
+        var btn = el("button", label, "filter-btn");
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", ui.mode === key ? "true" : "false");
+        btn.addEventListener("click", function () { ui.mode = key; ui.offset = 0; ui.signature = ""; renderEventsTab(data); });
+        toolbar.appendChild(btn);
+      })(modes[m][0], modes[m][1]);
+    }
+    var typeKeys = [["damage", "Dmg"], ["healing", "Heal"], ["death", "Death"], ["dispel", "Dispel"], ["interrupt", "Intr"], ["resurrect", "Resurrect"]];
+    for (var t = 0; t < typeKeys.length; t++) {
+      (function (key, label) {
+        var btn = el("button", label, "filter-btn" + (key === "death" ? " wipe" : ""));
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", ui.types[key] !== false ? "true" : "false");
+        btn.addEventListener("click", function () { ui.types[key] = ui.types[key] === false; ui.offset = 0; ui.signature = ""; renderEventsTab(data); });
+        toolbar.appendChild(btn);
+      })(typeKeys[t][0], typeKeys[t][1]);
+    }
+    var names = timelinePlayers(pullData);
+    makePlayerPicker(toolbar, names, ui.player, "Filter events by player", function (picked) {
+      ui.player = picked || "all"; ui.offset = 0; ui.signature = ""; renderEventsTab(data);
+    });
+    eventsBodyEl.appendChild(toolbar);
+    var listBox = el("div", "", "events-list");
+    eventsBodyEl.appendChild(listBox);
+    var sig = n + "|" + ui.mode + "|" + eventsTypeList(ui) + "|" + ui.player + "|" + ui.limit + "|" + (pullData.etag || "");
+    function paint(rows, total, hasMore) {
+      listBox.textContent = "";
+      if (!rows || rows.length === 0) {
+        listBox.appendChild(el("div", "No events matching filters.", "log-empty"));
+        return;
+      }
+      var headRow = el("div", "", "log-head-row");
+      headRow.appendChild(el("span", "TIME", "log-time"));
+      headRow.appendChild(el("span", "EVENT"));
+      listBox.appendChild(headRow);
+      for (var i = 0; i < rows.length; i++) {
+        var ev = rows[i];
+        var row = el("div", "", "log-row");
+        var timeText = ev.ts !== undefined && Number.isFinite(Number(ev.ts)) && Number(ev.ts) > 86400 ? fmtTimeOfDay(Number(ev.ts)) : fmtClock(nonNeg(ev.t));
+        row.appendChild(el("span", timeText, "log-time"));
+        row.appendChild(el("span", eventLabel(ev), "log-label" + (ev.type === "death" ? " death" : ev.type === "healing" ? " healing" : ev.type === "interrupt" ? " interrupt" : ev.type === "dispel" ? " dispel" : ev.type === "resurrect" ? " resurrect" : ev.type === "aura_gain" ? " aura_gain" : ev.type === "aura_fade" ? " aura_fade" : "")));
+        listBox.appendChild(row);
+      }
+      if (hasMore) {
+        var more = el("button", "LOAD MORE", "link-btn events-more");
+        more.type = "button";
+        more.addEventListener("click", function () {
+          ui.limit += 100;
+          ui.offset = rows.length;
+          loadEventPage(false);
+        });
+        listBox.appendChild(more);
+      }
+    }
+    var serverEvents = null;
+    function showLoading() {
+      listBox.textContent = "";
+      var loading = el("div", "Loading events…", "log-empty");
+      loading.setAttribute("role", "status");
+      listBox.appendChild(loading);
+    }
+    function showError(message) {
+      listBox.textContent = "";
+      var box = el("div", "", "state-panel err events-error");
+      box.appendChild(el("strong", "Could not load events"));
+      box.appendChild(el("span", message, "sub"));
+      var retry = el("button", "Retry", "btn");
+      retry.type = "button";
+      retry.addEventListener("click", function () {
+        var entry = lazyFor(n);
+        if (entry.eventsResultCache) entry.eventsResultCache.delete(pendingQuery);
+        loadEventPage(false);
+      });
+      box.appendChild(retry);
+      listBox.appendChild(box);
+    }
+    var pendingQuery = "";
+    function loadEventPage(append) {
+      var lim = ui.limit;
+      var off = append ? (serverEvents ? serverEvents.events.length : 0) : 0;
+      var query = "mode=" + encodeURIComponent(ui.mode) + "&type=" + encodeURIComponent(eventsTypeList(ui)) + "&limit=" + lim + "&offset=" + off;
+      if (ui.player !== "all") query += "&player=" + encodeURIComponent(ui.player);
+      pendingQuery = query;
+      var entry = lazyFor(n);
+      var cached = entry.eventsResultCache && entry.eventsResultCache.get(query);
+      if (!cached) showLoading();
+      loadEventsResult(n, query).then(function (result) {
+        if (state.pullTab !== "events" || selectedPullNumber() !== n) return;
+        if (!result || result.error) {
+          showError(result && result.error ? result.error : "request failed");
+          return;
+        }
+        var res = result.data;
+        if (!res || !Array.isArray(res.events)) {
+          showError("invalid response");
+          return;
+        }
+        if (append && serverEvents) serverEvents.events = serverEvents.events.concat(res.events);
+        else serverEvents = res;
+        ui.total = nonNeg(res.total);
+        ui.rows = serverEvents.events;
+        paint(serverEvents.events, ui.total, !!res.hasMore || serverEvents.events.length < ui.total);
+        var sub = eventsBodyEl.querySelector(".panel-sub");
+        if (sub) sub.textContent = fmt(ui.total) + (ui.total === 1 ? " event" : " events");
+      });
+    }
+    loadEventPage(false);
+  }
+
+  function renderFightCurve(data) {
+    if (!fightCurveEl || !curveChartEl) return;
+    if (isOverviewView()) { fightCurveEl.hidden = true; return; }
+    fightCurveEl.hidden = false;
+    var n = selectedPullNumber();
+    if (n !== null) {
+      var entry = lazyFor(n);
+      if (!entry.timelineLoaded) {
+        loadPullTimeline(n).then(function (tl) {
+          if (!tl || selectedPullNumber() !== n) return;
+          renderFightCurve(state.parsed.get(n));
+        });
+      }
+    }
+    var model = timelineModelFor(data);
+    var pts = model.points;
+    var duration = model.duration;
+    curveChartEl.textContent = "";
+    var peakDps = 0, peakHps = 0;
+    for (var i = 0; i < pts.length; i++) {
+      if (pts[i].dps > peakDps) peakDps = pts[i].dps;
+      if (pts[i].hps > peakHps) peakHps = pts[i].hps;
+    }
+    if (curvePeaksEl) {
+      curvePeaksEl.textContent = "";
+      var dp = el("span", "DPS PEAK " + fmt(peakDps) + "/s", "s-dps");
+      var hp = el("span", "HPS PEAK " + fmt(peakHps) + "/s", "s-hps");
+      curvePeaksEl.appendChild(dp);
+      curvePeaksEl.appendChild(hp);
+    }
+    if (curveDurationEl) curveDurationEl.textContent = duration > 0 ? fmtClock(duration) : "";
+    if (pts.length < 2) {
+      curveChartEl.appendChild(el("div", "No fight curve data.", "chart-empty"));
+      return;
+    }
+    var w = curveChartEl.clientWidth;
+    if (!(w > 120)) w = 720;
+    var h = 72;
+    var maxV = Math.max(peakDps, peakHps, 1);
+    var svg = svgEl("svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "Fight curve: DPS peak " + fmt(peakDps) + " per second, HPS peak " + fmt(peakHps) + " per second over " + fmtClock(duration));
+    var base = svgEl("line");
+    base.setAttribute("class", "curve-base");
+    base.setAttribute("x1", "0"); base.setAttribute("x2", String(w));
+    base.setAttribute("y1", String(h - 1)); base.setAttribute("y2", String(h - 1));
+    svg.appendChild(base);
+    function pathFor(key) {
+      var d = "";
+      for (var j = 0; j < pts.length; j++) {
+        var x = duration > 0 ? Math.min(w, (pts[j].t / duration) * w) : 0;
+        var y = 3 + (1 - Math.min(1, pts[j][key] / maxV)) * (h - 12);
+        d += (j === 0 ? "M" : " L") + x.toFixed(1) + " " + y.toFixed(1);
+      }
+      return d;
+    }
+    var dpsPath = svgEl("path");
+    dpsPath.setAttribute("class", "curve-line dps");
+    dpsPath.setAttribute("d", pathFor("dps"));
+    svg.appendChild(dpsPath);
+    var hpsPath = svgEl("path");
+    hpsPath.setAttribute("class", "curve-line hps");
+    hpsPath.setAttribute("d", pathFor("hps"));
+    svg.appendChild(hpsPath);
+    curveChartEl.appendChild(svg);
+  }
+
+  function renderOverviewMeters() {
+    var parsed = parsedPullsInOrder();
+    var prog = overviewProgress();
+    var prefix = overviewPartialPrefix(prog);
+    if (parsed.length === 0) {
+      overviewDamageEl.textContent = "";
+      overviewHealingEl.textContent = "";
+      overviewDamageSubEl.textContent = prog.total > 0 ? "Waiting for pulls to load…" : "No pulls loaded";
+      overviewHealingSubEl.textContent = prog.total > 0 ? "Waiting for pulls to load…" : "No pulls loaded";
+      overviewDamageEl.appendChild(el("div", "No pulls loaded yet.", "meter-empty"));
+      overviewHealingEl.appendChild(el("div", "No pulls loaded yet.", "meter-empty"));
+      return;
+    }
+    var agg = aggregatePulls(parsed);
+    renderDamageMeter(overviewDamageEl, overviewDamageSubEl, agg.players, agg.fightTime, true, prefix, "combined");
+    renderHealingMeter(overviewHealingEl, overviewHealingSubEl, agg.players, agg.fightTime, true, prefix, "combined");
+  }
+
+  function renderPullTabs(data) {
+    if (!tabPanels[state.pullTab]) state.pullTab = "meters";
+    for (var i = 0; i < tabButtons.length; i++) {
+      var btn = tabButtons[i];
+      var key = btn.getAttribute("data-tab");
+      btn.hidden = false;
+      btn.setAttribute("aria-selected", key === state.pullTab ? "true" : "false");
+      btn.tabIndex = key === state.pullTab ? 0 : -1;
+      if (tabPanels[key]) tabPanels[key].hidden = key !== state.pullTab;
+    }
+    renderActiveTab(data);
+  }
+
+  function renderActiveTab(data) {
+    if (isOverviewView()) return;
+    if (state.pullTab === "meters") {
+      renderMetersForSelection();
+      renderFightCurve(isGroupView() ? null : data);
+      if (lowerPanelsEl) lowerPanelsEl.hidden = isGroupView();
+      if (!isGroupView()) {
+        renderDeaths(data, safePlayers(data));
+        renderPets(data);
+      } else {
+        if (deathsEl) deathsEl.textContent = "";
+        if (deathsSubEl) deathsSubEl.textContent = "";
+        if (petsEl) petsEl.textContent = "";
+        if (petsSubEl) petsSubEl.textContent = "";
+      }
+    } else if (state.pullTab === "utility") {
+      renderUtilityBody(data);
+    } else if (state.pullTab === "deathlog") {
+      renderDeathLogTab(data);
+    } else if (state.pullTab === "timeline") {
+      if (isGroupView()) {
+        renderTimelineForGroup();
+      } else {
+        renderTimeline(data);
+      }
+    } else if (state.pullTab === "consumes") {
+      renderConsumablesTab(data);
+    } else if (state.pullTab === "events") {
+      renderEventsTab(data);
+    }
+  }
+
+  function renderTimelineForGroup() {
+    // Combined timeline view uses the concatenated per-pull lecture timelines.
+    var data = null;
+    timelineChartEl.textContent = "";
+    state.chartData = null;
+    renderTimeline(data);
+    if (timelineSubEl) {
+      var parsed = selectedParsedForMeters();
+      var players = new Set();
+      var dur = 0;
+      for (var i = 0; i < parsed.length; i++) {
+        dur += durationOf(parsed[i].data);
+        var ps = safePlayers(parsed[i].data);
+        for (var j = 0; j < ps.length; j++) players.add(ps[j].name);
+      }
+      timelineSubEl.textContent = fmtDuration(dur) + " · " + players.size + " players · combined";
+    }
+  }
+
+  // ── Main render ─────────────────────────────────────────────────────────
+
+  function clearPullPanels() {
+    damageEl.textContent = "";
+    healingEl.textContent = "";
+    damageSubEl.textContent = "";
+    healingSubEl.textContent = "";
+    deathsEl.textContent = "";
+    petsEl.textContent = "";
+    deathsSubEl.textContent = "";
+    petsSubEl.textContent = "";
+    timelineChartEl.textContent = "";
+    if (timelineSubEl) timelineSubEl.textContent = "";
+    if (curveChartEl) curveChartEl.textContent = "";
+    if (curvePeaksEl) curvePeaksEl.textContent = "";
+    if (timelineTrackersEl) timelineTrackersEl.textContent = "";
+    if (timelineFiltersEl) timelineFiltersEl.textContent = "";
+    if (timelineLogEl) timelineLogEl.textContent = "";
+    if (utilityBodyEl) utilityBodyEl.textContent = "";
+    if (deathlogBodyEl) deathlogBodyEl.textContent = "";
+    if (consumablesBodyEl) consumablesBodyEl.textContent = "";
+    if (eventsBodyEl) eventsBodyEl.textContent = "";
+    clearHoverReadout();
+    state.chartModel = null;
+    state.chartData = null;
+  }
+
+  function fmtRelativeTime(ms, nowMs) {
+    var diff = Math.max(0, nowMs - ms);
+    if (diff < 60000) return "just now";
+    var mins = Math.floor(diff / 60000);
+    if (mins < 60) return mins + " min ago";
+    var hours = Math.floor(mins / 60);
+    if (hours < 24) return hours === 1 ? "1 hour ago" : hours + " hours ago";
+    var days = Math.floor(hours / 24);
+    return days === 1 ? "1 day ago" : days + " days ago";
+  }
+
+  function sameLocalDay(a, b) {
+    return a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate();
+  }
+
+  function fmtViewerClock(d) {
+    try {
+      return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+    } catch (e) {
+      return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+    }
+  }
+
+  function fmtFullViewerDateTime(d) {
+    try {
+      return d.toLocaleString(undefined, {
+        weekday: "long", year: "numeric", month: "long", day: "numeric",
+        hour: "2-digit", minute: "2-digit", second: "2-digit"
+      });
+    } catch (e) {
+      return d.toString();
+    }
+  }
+
+  function updateLastUpdated() {
+    if (!lastUpdatedEl) return;
+    lastUpdatedEl.textContent = "";
+    if (state.lastUploadedMs === null) {
+      if (state.pollFailed) {
+        lastUpdatedEl.appendChild(el("span", "Can't reach server", "last-updated-err"));
+        lastUpdatedEl.hidden = false;
+      } else {
+        lastUpdatedEl.hidden = true;
+      }
+      return;
+    }
+    lastUpdatedEl.hidden = false;
+    var d = new Date(state.lastUploadedMs);
+    var now = new Date();
+    var clock = fmtViewerClock(d);
+    lastUpdatedEl.appendChild(document.createTextNode(
+      "Last updated " + fmtRelativeTime(state.lastUploadedMs, now.getTime()) + " ("
+    ));
+    var time = document.createElement("time");
+    time.dateTime = d.toISOString();
+    time.title = fmtFullViewerDateTime(d);
+    if (sameLocalDay(d, now)) {
+      time.textContent = clock;
+    } else {
+      var dateText;
+      try {
+        dateText = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      } catch (e) {
+        dateText = d.getMonth() + 1 + "/" + d.getDate();
+      }
+      time.textContent = dateText + ", " + clock;
+    }
+    lastUpdatedEl.appendChild(time);
+    lastUpdatedEl.appendChild(document.createTextNode(")"));
+    if (state.pollFailed) {
+      lastUpdatedEl.appendChild(document.createTextNode(" · "));
+      lastUpdatedEl.appendChild(el("span", "Can't reach server", "last-updated-err"));
+    }
+  }
+
+  function clearOverviewTimelineHidden() {
+    if (!overviewTimelineChartEl || !overviewTimelineChartEl.firstChild) return;
+    overviewTimelineChartEl.textContent = "";
+    overviewTimelineChartEl._model = null;
+    state.overviewChartModel = null;
+    state.overviewTimelineSig = "";
+    state.overviewHover = null;
+    overviewTimelineCaptionIdle();
+  }
+
+  function renderMain() {
+    renderPulls();
+    var isOverview = isOverviewView();
+    overviewViewEl.hidden = !isOverview;
+    pullViewEl.hidden = isOverview;
+    if (!isOverview) clearOverviewTimelineHidden();
+    updateLastUpdated();
+    clearMeterTooltipIfHidden();
+    if (isOverview) {
+      pullTabsEl.hidden = true;
+      renderOverview();
+      if (state.detailName !== null && detailDialog.open) {
+        var overviewDetail = detailSource();
+        if (overviewDetail && findPlayer(overviewDetail.players, state.detailName)) renderDetail();
+        else closeDetail(true);
+      }
+      return;
+    }
+    pullTabsEl.hidden = false;
+    if (isGroupView()) {
+      var key = selectedGroupKey();
+      document.title = GROUPS[key] + " — CombatScribe";
+      renderGroupSummary(selectedParsedForMeters(), key);
+      renderPullTabs(null);
+      return;
+    }
+    var n = selectedPullNumber();
+    document.title = "Pull " + n + " — CombatScribe";
+    if (state.failed.has(n)) {
+      var fail = state.failed.get(n);
+      renderStatePanel("Pull " + n + ": " + fail.message + (fail.permanent ? "" : " (retrying)"), "", true);
+      pullTabsEl.hidden = true;
+      for (var fk in tabPanels) { if (Object.prototype.hasOwnProperty.call(tabPanels, fk)) tabPanels[fk].hidden = true; }
+      clearPullPanels();
+      return;
+    }
+    var data = state.parsed.get(n);
+    if (!data) {
+      if (state.capabilityError) {
+        renderStatePanel("Could not parse pulls", state.capabilityError, true);
+      } else {
+        renderStatePanel("Parsing pull " + n + "…", "Waiting for the worker to finish parsing this pull.", false);
+      }
+      pullTabsEl.hidden = true;
+      for (var pk in tabPanels) { if (Object.prototype.hasOwnProperty.call(tabPanels, pk)) tabPanels[pk].hidden = true; }
+      clearPullPanels();
+      return;
+    }
+    var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+    var bossName = cleanStr(enc.name) || "Encounter";
+    var zoneName = cleanStr(enc.zone);
+    document.title = bossName + (zoneName ? " — " + zoneName : "") + " · Pull " + n + " — CombatScribe";
+    var players = safePlayers(data);
+    renderSummary(data, n);
+    renderPullTabs(data);
+    if (state.detailName !== null) {
+      if (findPlayer(players, state.detailName)) renderDetail();
+      else closeDetail(true);
+    }
+  }
+
+  function clearMeterTooltipIfHidden() {
+    if (tooltipEl && !tooltipEl.hidden) hideMeterTooltip();
+  }
+
+  function render() {
+    renderMain();
+  }
+
+
+  // ── Existing data flow: polling, etags, retries, class fill ─────────────
+
+  function rebuildClasses() {
+    state.classes.clear();
+    state.parsed.forEach(function (data) {
+      var players = safePlayers(data);
+      for (var i = 0; i < players.length; i++) {
+        if (players[i].cls && !state.classes.get(players[i].name)) {
+          state.classes.set(players[i].name, players[i].cls);
+        }
+      }
+    });
+  }
+
+  function forgetPullData(n) {
+    if (window.CslParser) window.CslParser.cancelPull(raidId, n);
+    state.parsed.delete(n);
+    state.failed.delete(n);
+    state.lazy.delete(n);
+    rebuildClasses();
+    if (n === state.selected && state.detailName !== null) closeDetail(false);
+  }
+
+  function fetchPull(n) {
+    if (typeof n !== "number" || !Number.isInteger(n)) return;
+    var etag = state.etags.get(n);
+    state.loading = n;
+    render();
+    var parser = window.CslParser;
+    var promise;
+    if (!parser) {
+      promise = Promise.reject(new Error("browser parser unavailable"));
+    } else {
+      promise = parser.parseMain({
+        raidId: raidId,
+        n: n,
+        etag: etag || "",
+        url: apiBase + "/pulls/" + n + "/raw",
+        priority: state.selected === n ? 0 : 1
+      });
+    }
+    promise
+      .then(function (data) {
+        if (state.etags.get(n) !== etag || state.pulls.indexOf(n) === -1) return;
+        state.parsed.set(n, data);
+        state.failed.delete(n);
+        rebuildClasses();
+      })
+      .catch(function (err) {
+        if (err && err.cancelled) return;
+        if (state.etags.get(n) !== etag || state.pulls.indexOf(n) === -1) return;
+        var status = err && err.status;
+        var prev = state.failed.get(n);
+        var attempts = prev && !prev.permanent ? prev.attempts + 1 : 1;
+        var message = err && err.message ? err.message : "failed to load";
+        if (status >= 400 && status < 500) {
+          state.failed.set(n, { message: message, permanent: true, retryAt: 0, attempts: attempts, etag: etag });
+        } else {
+          state.failed.set(n, {
+            message: message,
+            permanent: false,
+            retryAt: Date.now() + retryDelay(attempts),
+            attempts: attempts,
+            etag: etag
+          });
+        }
+      })
+      .then(function () {
+        if (state.loading === n) state.loading = null;
+        render();
+        pump();
+      });
+  }
+
+  function schedulePump(delay) {
+    var at = Date.now() + Math.max(0, delay);
+    if (state.retryTimer !== null) {
+      if (state.retryAt <= at) return;
+      clearTimeout(state.retryTimer);
+    }
+    state.retryAt = at;
+    state.retryTimer = setTimeout(function () {
+      state.retryTimer = null;
+      state.retryAt = 0;
+      pump();
+    }, Math.max(0, delay));
+  }
+
+  function pump() {
+    if (state.loading !== null) {
+      if (typeof state.selected === "number" && state.loading !== state.selected && window.CslParser) {
+        window.CslParser.focusPull(state.selected, state.etags.get(state.selected) || "");
+      }
+      return;
+    }
+    if (typeof state.selected === "number" && window.CslParser) {
+      window.CslParser.focusPull(state.selected, state.etags.get(state.selected) || "");
+    }
+    var now = Date.now();
+    var nextRetry = Infinity;
+    var queue = [];
+    if (typeof state.selected === "number") queue.push(state.selected);
+    for (var i = state.pulls.length - 1; i >= 0; i--) {
+      if (state.pulls[i] !== state.selected) queue.push(state.pulls[i]);
+    }
+    for (var j = 0; j < queue.length; j++) {
+      var n = queue[j];
+      if (state.parsed.has(n)) continue;
+      var f = state.failed.get(n);
+      if (f) {
+        if (f.permanent) continue;
+        if (f.retryAt > now) {
+          if (f.retryAt < nextRetry) nextRetry = f.retryAt;
+          continue;
+        }
+      }
+      fetchPull(n);
+      return;
+    }
+    if (nextRetry < Infinity) schedulePump(nextRetry - now);
+  }
+
+  function applyInitialHash(newList) {
+    state.hashInitialized = true;
+    var explicit = location.hash !== "";
+    var hv = viewFromHash();
+    if (typeof hv === "number" && newList.indexOf(hv) !== -1) {
+      state.selected = hv;
+      state.following = false;
+      syncHash(true);
+      return;
+    }
+    if (typeof hv === "string" && GROUPS[hv]) {
+      state.selected = hv;
+      state.following = false;
+      syncHash(true);
+      return;
+    }
+    state.selected = null;
+    state.following = explicit ? false : true;
+    if (location.hash !== "#overview") syncHash(true);
+  }
+
+  function applyList(body) {
+    var entries = [];
+    var latestUploaded = null;
+    if (body && Array.isArray(body.pulls)) {
+      for (var i = 0; i < body.pulls.length; i++) {
+        var p = body.pulls[i];
+        if (p && Number.isInteger(p.pull) && p.pull >= 1 && p.pull <= 999) {
+          var uploadedMs = null;
+          if (typeof p.uploaded === "string") {
+            var parsedUploaded = Date.parse(p.uploaded);
+            if (Number.isFinite(parsedUploaded)) uploadedMs = parsedUploaded;
+          }
+          entries.push({
+            pull: p.pull,
+            etag: typeof p.etag === "string" ? p.etag : "",
+            uploadedMs: uploadedMs,
+            boss: typeof p.boss === "string" ? p.boss : "",
+            result: p.result === "kill" || p.result === "wipe" ? p.result : "",
+            startMs: typeof p.startMs === "number" && isFinite(p.startMs) ? p.startMs : null,
+            durationMs: typeof p.durationMs === "number" && isFinite(p.durationMs) && p.durationMs >= 0 ? p.durationMs : null,
+            zone: typeof p.zone === "string" ? p.zone : ""
+          });
+          if (uploadedMs !== null && (latestUploaded === null || uploadedMs > latestUploaded)) {
+            latestUploaded = uploadedMs;
+          }
+        }
+      }
+    }
+    entries.sort(function (a, b) { return a.pull - b.pull; });
+    var nextMeta = new Map();
+    for (var mi = 0; mi < entries.length; mi++) nextMeta.set(entries[mi].pull, entries[mi]);
+    state.meta = nextMeta;
+    var newList = entries.map(function (e) { return e.pull; });
+    var prevNewest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
+    var newNewest = newList.length > 0 ? newList[newList.length - 1] : null;
+    var prevSelected = state.selected;
+    var present = new Set(newList);
+    var changed = newList.length !== state.pulls.length || newList.some(function (v, i) { return v !== state.pulls[i]; });
+
+    for (var r = 0; r < state.pulls.length; r++) {
+      var old = state.pulls[r];
+      if (!present.has(old)) {
+        state.etags.delete(old);
+        forgetPullData(old);
+        changed = true;
+      }
+    }
+    for (var e = 0; e < entries.length; e++) {
+      var n = entries[e].pull;
+      var etag = entries[e].etag;
+      if (!state.etags.has(n)) {
+        state.etags.set(n, etag);
+      } else if (state.etags.get(n) !== etag) {
+        state.etags.set(n, etag);
+        forgetPullData(n);
+        changed = true;
+      }
+    }
+    state.pulls = newList;
+    if (newList.length === 0) state.lastUploadedMs = null;
+    else if (latestUploaded !== null) state.lastUploadedMs = latestUploaded;
+
+    if (newList.length === 0) {
+      state.selected = null;
+      state.following = true;
+    } else if (!state.hashInitialized) {
+      applyInitialHash(newList);
+      changed = true;
+    } else {
+      if (typeof state.selected === "number" && newList.indexOf(state.selected) === -1) {
+        state.selected = null;
+        changed = true;
+      }
+      if (newNewest !== prevNewest && state.following && state.selected !== newNewest) {
+        state.selected = newNewest;
+        changed = true;
+      }
+    }
+    if (state.selected !== prevSelected) {
+      setHoverIndex(-1);
+      if (state.detailName !== null || detailDialog.open) closeDetail(true);
+      syncHash(true);
+    }
+    return changed;
+  }
+
+  function refresh() {
+    if (state.polling) return;
+    state.polling = true;
+    fetch(apiBase, { cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (body) {
+        state.pollFailed = false;
+        var changed = applyList(body);
+        if (state.pulls.length === 0) {
+          setStatus("No pulls yet.", false);
+        } else if (state.capabilityError) {
+          setStatus(state.capabilityError, true);
+        } else {
+          setStatus("Pulls: " + state.pulls.length + " · checking every 5s", false);
+        }
+        updateLastUpdated();
+        if (changed) render();
+        pump();
+      })
+      .catch(function (err) {
+        state.pollFailed = true;
+        updateLastUpdated();
+        setStatus("Could not load pulls: " + (err && err.message ? err.message : "request failed"), true);
+      })
+      .then(function () {
+        state.polling = false;
+      });
+  }
+
+  // ── Meter pickers, aura picker and zoom controls ────────────────────────
+
+  var pickerMenuEl = null;
+  var pickerMenuKind = null;
+
+  function damageTypeLabel(dt) {
+    if (dt === "personal") return "Personal only";
+    if (dt === "taken") return "Damage taken";
+    if (dt === "mitigation") return "Mitigation";
+    return "Damage done";
+  }
+
+  function healingTypeLabel(ht) {
+    return ht === "taken" ? "Healing taken" : "Healing";
+  }
+
+  function setPickerLabel(btn, label) {
+    if (!btn) return;
+    btn.textContent = label.toUpperCase() + " ";
+    var arrow = el("span", "v", "picker-arrow");
+    arrow.setAttribute("aria-hidden", "true");
+    btn.appendChild(arrow);
+  }
+
+  function updatePickerLabels() {
+    var buttons = document.querySelectorAll("button[data-picker]");
+    for (var i = 0; i < buttons.length; i++) {
+      var kind = buttons[i].getAttribute("data-picker");
+      if (kind === "damage" || kind === "overview-damage") setPickerLabel(buttons[i], damageTypeLabel(state.damageType));
+      else setPickerLabel(buttons[i], healingTypeLabel(state.healingType));
+    }
+  }
+
+  function closePickerMenu() {
+    if (pickerMenuEl && pickerMenuEl.parentNode) pickerMenuEl.parentNode.removeChild(pickerMenuEl);
+    pickerMenuEl = null;
+    pickerMenuKind = null;
+    var buttons = document.querySelectorAll("button[data-picker], button[data-choice-picker]");
+    for (var i = 0; i < buttons.length; i++) buttons[i].setAttribute("aria-expanded", "false");
+  }
+
+  function openChoiceMenu(btn, options, current, ariaLabel, onPick) {
+    var wasSame = pickerMenuKind === ariaLabel && pickerMenuEl;
+    closePickerMenu();
+    if (wasSame) return;
+    pickerMenuKind = ariaLabel;
+    pickerMenuEl = document.createElement("div");
+    pickerMenuEl.className = "picker-menu";
+    pickerMenuEl.setAttribute("role", "listbox");
+    pickerMenuEl.setAttribute("aria-label", ariaLabel);
+    for (var i = 0; i < options.length; i++) {
+      (function (val, label) {
+        var item = document.createElement("button");
+        item.type = "button";
+        item.className = "picker-item";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", val === current ? "true" : "false");
+        item.setAttribute("data-value", val);
+        item.appendChild(el("span", "", "picker-mark"));
+        item.appendChild(el("span", label));
+        item.addEventListener("click", function () {
+          closePickerMenu();
+          onPick(val);
+        });
+        pickerMenuEl.appendChild(item);
+      })(options[i][0], options[i][1]);
+    }
+    var host = btn.parentNode || document.body;
+    host.appendChild(pickerMenuEl);
+    btn.setAttribute("aria-expanded", "true");
+    var sel = pickerMenuEl.querySelector('[aria-selected="true"]') || pickerMenuEl.querySelector(".picker-item");
+    if (sel) { try { sel.focus({ preventScroll: true }); } catch (e) { try { sel.focus(); } catch (e2) { /* ignore */ } } }
+    pickerMenuEl.addEventListener("keydown", function (ev) {
+      var items = Array.from(pickerMenuEl.querySelectorAll(".picker-item"));
+      var idx = items.indexOf(document.activeElement);
+      if (ev.key === "Escape") { ev.preventDefault(); closePickerMenu(); try { btn.focus(); } catch (e) {} }
+      else if (ev.key === "ArrowDown") { ev.preventDefault(); if (items.length) items[(idx + 1 + items.length) % items.length].focus(); }
+      else if (ev.key === "ArrowUp") { ev.preventDefault(); if (items.length) items[(idx - 1 + items.length) % items.length].focus(); }
+    });
+  }
+
+  function makePlayerPicker(container, names, current, ariaLabel, onPick) {
+    var host = el("span", "", "picker-host");
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "meter-picker player-picker";
+    btn.setAttribute("data-choice-picker", "true");
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-label", ariaLabel + ": " + (current === "all" ? "All Players" : current));
+    btn.appendChild(document.createTextNode((current === "all" ? "All Players" : current) + " "));
+    btn.appendChild(el("span", "v", "picker-arrow"));
+    var options = [["all", "All Players"]];
+    for (var i = 0; i < names.length; i++) options.push([names[i], names[i]]);
+    btn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      openChoiceMenu(btn, options, current, ariaLabel, onPick);
+    });
+    host.appendChild(btn);
+    container.appendChild(host);
+    return btn;
+  }
+
+  function openPickerMenu(btn, kind) {
+    var wasSame = pickerMenuKind === kind && pickerMenuEl;
+    closePickerMenu();
+    if (wasSame) return;
+    var isDamage = kind === "damage" || kind === "overview-damage";
+    var options = isDamage
+      ? [["damage", "Damage done"], ["personal", "Personal only"], ["taken", "Damage taken"], ["mitigation", "Mitigation"]]
+      : [["healing", "Healing"], ["taken", "Healing taken"]];
+    var current = isDamage ? state.damageType : state.healingType;
+    pickerMenuKind = kind;
+    pickerMenuEl = document.createElement("div");
+    pickerMenuEl.className = "picker-menu";
+    pickerMenuEl.setAttribute("role", "listbox");
+    pickerMenuEl.setAttribute("aria-label", isDamage ? "Damage meter type" : "Healing meter type");
+    for (var i = 0; i < options.length; i++) {
+      (function (val, label) {
+        var item = document.createElement("button");
+        item.type = "button";
+        item.className = "picker-item";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", val === current ? "true" : "false");
+        item.setAttribute("data-value", val);
+        item.appendChild(el("span", "", "picker-mark"));
+        item.appendChild(el("span", label));
+        item.addEventListener("click", function () {
+          if (isDamage) {
+            state.damageType = val;
+            updatePickerLabels();
+          } else {
+            state.healingType = val;
+            updatePickerLabels();
+          }
+          closePickerMenu();
+          if (isOverviewView()) renderOverviewMeters();
+          else renderMetersForSelection();
+        });
+        pickerMenuEl.appendChild(item);
+      })(options[i][0], options[i][1]);
+    }
+    var host = btn.parentNode || document.body;
+    host.appendChild(pickerMenuEl);
+    btn.setAttribute("aria-expanded", "true");
+    var rect = btn.getBoundingClientRect();
+    pickerMenuEl.className = "picker-menu" + (rect.left > window.innerWidth * 0.6 ? " right" : "");
+    var sel = pickerMenuEl.querySelector('[aria-selected="true"]') || pickerMenuEl.querySelector(".picker-item");
+    if (sel) { try { sel.focus({ preventScroll: true }); } catch (e) { try { sel.focus(); } catch (e2) { /* ignore */ } } }
+    pickerMenuEl.addEventListener("keydown", function (ev) {
+      var items = Array.from(pickerMenuEl.querySelectorAll(".picker-item"));
+      var idx = items.indexOf(document.activeElement);
+      if (ev.key === "Escape") { ev.preventDefault(); closePickerMenu(); try { btn.focus(); } catch (e) {} }
+      else if (ev.key === "ArrowDown") { ev.preventDefault(); if (items.length) items[(idx + 1 + items.length) % items.length].focus(); }
+      else if (ev.key === "ArrowUp") { ev.preventDefault(); if (items.length) items[(idx - 1 + items.length) % items.length].focus(); }
+    });
+  }
+
+  var pickerButtons = document.querySelectorAll("button[data-picker]");
+  for (var pb = 0; pb < pickerButtons.length; pb++) {
+    (function (btn) {
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        openPickerMenu(btn, btn.getAttribute("data-picker"));
+      });
+    })(pickerButtons[pb]);
+  }
+  document.addEventListener("click", function (ev) {
+    if (pickerMenuEl && !pickerMenuEl.contains(ev.target)) closePickerMenu();
+  });
+  window.addEventListener("resize", closePickerMenu);
+
+  function toggleAuraPicker() {
+    if (!auraPickerEl) return;
+    var open = auraPickerEl.hidden;
+    auraPickerEl.hidden = !open;
+    if (open) {
+      var n = selectedPullNumber();
+      if (n !== null) {
+        var entry = lazyFor(n);
+        if (!entry.aurasLoaded) {
+          loadPullAuras(n).then(function () {
+            renderAuraList();
+            renderAuraTrackers();
+          });
+        }
+      }
+      renderAuraList();
+      if (auraSearchEl) { try { auraSearchEl.focus(); } catch (e) { /* ignore */ } }
+    }
+    syncAuraToggle();
+  }
+
+  if (auraPresetsEl) {
+    var presetBtn = document.createElement("button");
+    presetBtn.type = "button";
+    presetBtn.textContent = "World Buffs";
+    var presets = ["Rallying Cry of the Dragonslayer", "Spirit of Zandalar", "Songflower Serenade", "Warchief's Blessing", "Mol'dar's Moxie", "Fengus' Ferocity", "Slip'kik's Savvy"];
+    presetBtn.addEventListener("click", function () {
+      for (var i = 0; i < presets.length; i++) state.timelineUi.tracked.add(presets[i]);
+      renderAuraList();
+      renderAuraTrackers();
+      syncAuraToggle();
+    });
+    auraPresetsEl.appendChild(presetBtn);
+  }
+  if (auraSearchEl) {
+    auraSearchEl.addEventListener("input", function () {
+      state.timelineUi.auraSearch = auraSearchEl.value || "";
+      renderAuraList();
+    });
+  }
+  var auraCloseBtn = document.getElementById("aura-picker-close");
+  if (auraCloseBtn) auraCloseBtn.addEventListener("click", function () { if (auraPickerEl) auraPickerEl.hidden = true; syncAuraToggle(); });
+  var auraClearBtn = document.getElementById("aura-clear");
+  if (auraClearBtn) auraClearBtn.addEventListener("click", function () {
+    state.timelineUi.tracked.clear();
+    renderAuraList();
+    renderAuraTrackers();
+    syncAuraToggle();
+  });
+  if (zoomResetBtn) zoomResetBtn.addEventListener("click", function () {
+    state.timelineUi.zoom = null;
+    if (isGroupView()) renderTimelineForGroup();
+    else { var td = state.parsed.get(selectedPullNumber()); if (td) renderTimeline(td); }
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Escape") return;
+    if (pickerMenuEl) closePickerMenu();
+    hideMeterTooltip();
+    if (auraPickerEl && !auraPickerEl.hidden) { auraPickerEl.hidden = true; syncAuraToggle(); }
+  });
+
+  // ── Static controls ─────────────────────────────────────────────────────
+
+  function updateHealingButtons() {
+    var buttons = document.querySelectorAll("button[data-heal-mode]");
+    for (var i = 0; i < buttons.length; i++) {
+      var mode = buttons[i].getAttribute("data-heal-mode");
+      buttons[i].setAttribute("aria-pressed", mode === state.healingMode ? "true" : "false");
+    }
+  }
+
+  function applyHealingMode(mode) {
+    if (mode !== "raw") mode = "effective";
+    if (state.healingMode === mode) return;
+    state.healingMode = mode;
+    updateHealingButtons();
+    if (isOverviewView()) {
+      renderOverviewMeters();
+    } else if (isGroupView()) {
+      renderMetersForSelection();
+    } else {
+      var data = state.parsed.get(selectedPullNumber());
+      if (data) renderMetersForSelection();
+    }
+  }
+
+  var healButtons = document.querySelectorAll("button[data-heal-mode]");
+  for (var hb = 0; hb < healButtons.length; hb++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        applyHealingMode(btn.getAttribute("data-heal-mode"));
+      });
+    })(healButtons[hb]);
+  }
+
+  for (var tb = 0; tb < tabButtons.length; tb++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        var tab = btn.getAttribute("data-tab");
+        if (!tab || tab === state.pullTab) return;
+        state.pullTab = tab;
+        if (isOverviewView()) return;
+        if (isGroupView()) { renderPullTabs(null); return; }
+        var data = state.parsed.get(selectedPullNumber());
+        if (!data) return;
+        renderPullTabs(data);
+      });
+    })(tabButtons[tb]);
+  }
+  pullTabsEl.addEventListener("keydown", function (ev) {
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    var visible = tabButtons.filter(function (b) { return !b.hidden; });
+    var idx = visible.indexOf(document.activeElement);
+    if (idx === -1) return;
+    var next = ev.key === "ArrowRight" ? (idx + 1) % visible.length : (idx - 1 + visible.length) % visible.length;
+    ev.preventDefault();
+    visible[next].focus();
+    visible[next].click();
+  });
+
+  function syncLegend() {
+    var buttons = legendEl.querySelectorAll("button[data-series]");
+    for (var i = 0; i < buttons.length; i++) {
+      var key = buttons[i].getAttribute("data-series");
+      buttons[i].setAttribute("aria-pressed", state.visibility[key] ? "true" : "false");
+    }
+  }
+  legendEl.addEventListener("click", function (ev) {
+    var auraBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-aura-picker]") : null;
+    if (auraBtn) { toggleAuraPicker(); return; }
+    var target = ev.target && ev.target.closest ? ev.target.closest("button[data-series]") : null;
+    if (!target) return;
+    var key = target.getAttribute("data-series");
+    if (!(key in state.visibility)) return;
+    state.visibility[key] = !state.visibility[key];
+    syncLegend();
+    if (isGroupView()) { renderTimelineForGroup(); return; }
+    var data = state.parsed.get(selectedPullNumber());
+    if (data) renderTimeline(data);
+  });
+
+  var resizeTimer = null;
+  function onResize() {
+    if (resizeTimer !== null) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      resizeTimer = null;
+      if (isOverviewView()) {
+        renderOverviewTimeline();
+        return;
+      }
+      if (isGroupView()) {
+        renderActiveTab(null);
+        return;
+      }
+      var rdata = state.parsed.get(selectedPullNumber());
+      if (rdata) {
+        if (state.pullTab === "meters") { renderFightCurve(rdata); renderAuraTrackers(); }
+        else if (state.pullTab === "timeline") renderTimeline(rdata);
+      }
+    }, 80);
+  }
+  window.addEventListener("resize", onResize);
+  if (typeof ResizeObserver === "function") {
+    var ro = new ResizeObserver(onResize);
+    ro.observe(timelineChartEl);
+    if (overviewTimelineChartEl) ro.observe(overviewTimelineChartEl);
+  }
+
+  if (history.state && history.state.csDetail) {
+    try { history.replaceState(null, "", location.pathname + location.search + (location.hash || "#overview")); } catch (e) { /* ignore */ }
+  }
+  bindOverviewLegend();
+  syncOverviewLegend();
+  updateHealingButtons();
+  updatePickerLabels();
+  syncLegend();
+  syncAuraToggle();
+  updateLastUpdated();
+  render();
+  refresh();
+  setInterval(refresh, 5000);
+  setInterval(updateLastUpdated, 1000);
+})();
+

@@ -1,24 +1,20 @@
-// Report page shell. The page's stylesheet, static markup and client script
-// live in ./client/*; every dynamic value is inserted with textContent or as
-// numeric SVG geometry, never as HTML. The inline style/script are allowed by
-// a per-response CSP nonce.
+// Report page shell: static markup plus hashed external script/style assets.
 import { REPORT_BODY } from "./client/markup.ts";
-import { REPORT_SCRIPT } from "./client/script.ts";
-import { REPORT_CSS } from "./client/styles.ts";
+import {
+  HOME_CSS_PATH,
+  HOME_JS_PATH,
+  PARSER_VERSION,
+  PARSER_WASM_PATH,
+  PARSER_WORKER_PATH,
+  REPORT_CSS_PATH,
+  REPORT_JS_PATH,
+} from "./parser-assets.ts";
+import { RETRY_BASE_MS, RETRY_CAP_MS, retryDelayMs } from "./retry.ts";
 
-export const RETRY_BASE_MS = 2000;
-export const RETRY_CAP_MS = 60000;
+export { RETRY_BASE_MS, RETRY_CAP_MS, retryDelayMs };
+export { PARSER_VERSION, PARSER_WASM_PATH, PARSER_WORKER_PATH, REPORT_CSS_PATH, REPORT_JS_PATH, HOME_CSS_PATH, HOME_JS_PATH };
 
-/// Delay before retrying a pull whose load failed with a network error or 5xx.
-/// Attempt 1 waits 2 s, then 4 s, 8 s, 16 s, 32 s, then 60 s for every later try.
-export function retryDelayMs(attempt: number): number {
-  const n = Math.max(1, Math.floor(Number(attempt) || 1));
-  return Math.min(RETRY_CAP_MS, RETRY_BASE_MS * Math.pow(2, n - 1));
-}
-
-export function reportHtml(nonce: string): string {
-  const retryDelays = JSON.stringify(Array.from({ length: 12 }, (_, i) => retryDelayMs(i + 1)));
-  const script = REPORT_SCRIPT.replace("__RETRY_DELAYS__", retryDelays);
+export function reportHtml(): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -27,10 +23,10 @@ export function reportHtml(nonce: string): string {
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="${REPORT_CSS_PATH}">
 <title>Combat report</title>
-<style nonce="${nonce}">${REPORT_CSS}</style>
 </head>
-<body>${REPORT_BODY}<script nonce="${nonce}">${script}</script>
+<body>${REPORT_BODY}<script src="${REPORT_JS_PATH}" defer></script>
 </body>
 </html>
 `;
