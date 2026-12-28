@@ -1,0 +1,2149 @@
+namespace combat_scribe
+
+// combatscribe-live extensions.
+//
+// Calculations that live only in CombatScribe PR #4's UI files are
+// reimplemented here against the vendored parser types, with the PR #4 source
+// function named on each section. See parser/SOURCE.md.
+
+const LIVE_HEX_DIGITS: str = "0123456789abcdef"
+const LIVE_BIG_HIT_THRESHOLD: u64 = 2000
+
+priv fn live_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+pub fn live_push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            out.push_str("\\u00")
+            out.push_str(LIVE_HEX_DIGITS[hi..hi + 1])
+            out.push_str(LIVE_HEX_DIGITS[lo..lo + 1])
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn live_round3(x: f64) -> f64 {
+    std.f64.round(x * 1000.0) / 1000.0
+}
+
+priv fn live_round4(x: f64) -> f64 {
+    std.f64.round(x * 10000.0) / 10000.0
+}
+
+priv fn live_push_r3(mut out: std.bytes.Bytes, x: f64) {
+    let v = live_round3(x)
+    out.push_str("${v}")
+}
+
+priv fn live_push_r4(mut out: std.bytes.Bytes, x: f64) {
+    let v = live_round4(x)
+    out.push_str("${v}")
+}
+
+priv fn live_pct(value: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        value.to_f64() / total.to_f64() * 100.0
+    }
+}
+
+priv fn live_pct_f64(value: f64, total: f64) -> f64 {
+    if total <= 0.0 {
+        0.0
+    } else {
+        value / total * 100.0
+    }
+}
+
+pub fn live_selected_encounter_index(data: LogData) -> u64 {
+    let enc_idx: u64 = 0
+    for i in 0..data.encounters.len() {
+        if data.encounters[i].logged {
+            enc_idx = i
+            break
+        }
+    }
+    enc_idx
+}
+
+priv fn live_player_class(data: LogData, name: str) -> str {
+    match data.all_combatants.get_view_str(name) {
+        .Some(c) => c.class.clone(),
+        .None => match data.combatants.get_view_str(name) {
+            .Some(c) => c.class.clone(),
+            .None => ""
+        }
+    }
+}
+
+pub fn live_has_player(data: LogData, player: str) -> bool {
+    data.combatants.contains_str(player)
+}
+
+// PR #4 build_avoidance_detail / AvoidanceStats fields.
+pub fn live_push_avoidance_json(mut out: std.bytes.Bytes, av: AvoidanceStats) {
+    out.push_str("{\"dodges\":")
+    out.push_u64(av.dodges)
+    out.push_str(",\"parries\":")
+    out.push_u64(av.parries)
+    out.push_str(",\"blocks\":")
+    out.push_u64(av.blocks)
+    out.push_str(",\"missedBy\":")
+    out.push_u64(av.missed_by)
+    out.push_str(",\"misses\":")
+    out.push_u64(av.misses)
+    out.push_str(",\"fullResists\":")
+    out.push_u64(av.full_resists)
+    out.push_str(",\"fullAbsorbs\":")
+    out.push_u64(av.full_absorbs)
+    out.push_str(",\"fullBlocks\":")
+    out.push_u64(av.full_blocks)
+    out.push_str(",\"total\":")
+    out.push_u64(av.total())
+    out.push_str(",\"totalFullMitigation\":")
+    out.push_u64(av.total_full_mitigation())
+    out.push_byte('}')
+}
+
+// PR #4 MitigationSummary fields (ui_meters build_mitigation_panel and
+// ui_detail_data build_mitigation_detail).
+pub fn live_push_mitigation_fields(mut out: std.bytes.Bytes, s: MitigationSummary) {
+    out.push_str("\"damageTaken\":")
+    out.push_u64(s.damage_taken)
+    out.push_str(",\"armorMitigated\":")
+    out.push_u64(s.armor_mitigated)
+    out.push_str(",\"blocked\":")
+    out.push_u64(s.blocked)
+    out.push_str(",\"absorbed\":")
+    out.push_u64(s.absorbed)
+    out.push_str(",\"resisted\":")
+    out.push_u64(s.resisted)
+    out.push_str(",\"totalMitigated\":")
+    out.push_u64(s.total_mitigated)
+    out.push_str(",\"totalIncoming\":")
+    out.push_u64(s.total_incoming)
+    out.push_str(",\"mitigationPct\":")
+    live_push_r4(mut out, s.mitigation_pct)
+    out.push_str(",\"landedHits\":")
+    out.push_u64(s.landed_hits)
+    out.push_str(",\"crits\":")
+    out.push_u64(s.crits)
+    out.push_str(",\"crushingHits\":")
+    out.push_u64(s.crushing_hits)
+    out.push_str(",\"partialBlocks\":")
+    out.push_u64(s.partial_blocks)
+    out.push_str(",\"fullBlocks\":")
+    out.push_u64(s.full_blocks)
+    out.push_str(",\"totalBlocks\":")
+    out.push_u64(s.total_blocks)
+    out.push_str(",\"dodges\":")
+    out.push_u64(s.dodges)
+    out.push_str(",\"parries\":")
+    out.push_u64(s.parries)
+    out.push_str(",\"misses\":")
+    out.push_u64(s.misses)
+    out.push_str(",\"fullAbsorbs\":")
+    out.push_u64(s.full_absorbs)
+    out.push_str(",\"fullResists\":")
+    out.push_u64(s.full_resists)
+    out.push_str(",\"avoided\":")
+    out.push_u64(s.avoided)
+    out.push_str(",\"totalSwings\":")
+    out.push_u64(s.total_swings)
+    out.push_str(",\"avoidancePct\":")
+    live_push_r4(mut out, s.avoidance_pct)
+    out.push_str(",\"blockPct\":")
+    live_push_r4(mut out, s.block_pct)
+    out.push_str(",\"critPct\":")
+    live_push_r4(mut out, s.crit_pct)
+    out.push_str(",\"crushPct\":")
+    live_push_r4(mut out, s.crush_pct)
+}
+
+pub fn live_push_mitigation_json(mut out: std.bytes.Bytes, s: MitigationSummary) {
+    out.push_byte('{')
+    live_push_mitigation_fields(mut out, s)
+    out.push_byte('}')
+}
+
+// Per-player additions to the main pull JSON. Source: PR #4 ui_meters.blood
+// build_damage_panel / build_healing_panel / build_mitigation_panel and
+// ui_detail_data.blood build_mitigation_detail / build_avoidance_detail.
+pub fn live_push_player_ext_json(
+    mut out: std.bytes.Bytes,
+    ps: PlayerStats,
+    pet_damage: u64,
+) {
+    let mit = ps.mitigation_summary()
+    out.push_str(",\"petDamage\":")
+    out.push_u64(pet_damage)
+    out.push_str(",\"healingTaken\":")
+    out.push_u64(ps.healing_taken)
+    out.push_str(",\"effectiveHealingTaken\":")
+    out.push_u64(ps.effective_healing_taken)
+    out.push_str(",\"overhealingTaken\":")
+    out.push_u64(ps.overhealing_taken)
+    out.push_str(",\"mitigation\":")
+    live_push_mitigation_json(mut out, mit)
+    out.push_str(",\"avoidance\":")
+    live_push_avoidance_json(mut out, ps.avoidance)
+}
+
+// PR #4 ui_detail_data defensive_buffs list.
+priv fn live_is_defensive_buff(name: str) -> bool {
+    let list: [str; 37] = [
+        "Shield Block",
+        "Shield Wall",
+        "Last Stand",
+        "Defensive Stance",
+        "Retaliation",
+        "Diamond Flask",
+        "Dire Bear Form",
+        "Bear Form",
+        "Barkskin",
+        "Frenzied Regeneration",
+        "Survival Instincts",
+        "Savage Defense",
+        "Holy Shield",
+        "Redoubt",
+        "Righteous Fury",
+        "Devotion Aura",
+        "Divine Shield",
+        "Divine Protection",
+        "Blessing of Sanctuary",
+        "Blessing of Protection",
+        "Ardent Defender",
+        "Bulwark of the Righteous",
+        "Water Shield",
+        "Lightning Shield",
+        "Stoneskin",
+        "Inspiration",
+        "Ancestral Fortitude",
+        "Power Word: Shield",
+        "Greater Stoneshield",
+        "Stoneshield",
+        "Gift of Arthas",
+        "Lifegiving Gem",
+        "Styleen's Impeding Scarab",
+        "Aegis of Preservation",
+        "Elixir of Superior Defense",
+        "Elixir of Fortitude",
+        "Flask of the Titans",
+    ]
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+struct LiveCountRow {
+    name: str
+    value: u64
+    second: u64
+}
+
+priv fn live_sort_count_rows(mut rows: Vec<LiveCountRow>) {
+    rows.sort_by { a, b =>
+        if a.value > b.value {
+            .Less
+        } else if a.value < b.value {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn live_count_push(mut rows: Vec<LiveCountRow>, name: str, value: u64, second: u64) {
+    if value > 0 {
+        rows.push(LiveCountRow { name: name.clone(), value, second })
+    }
+}
+
+priv fn live_push_count_rows(mut out: std.bytes.Bytes, rows: Vec<LiveCountRow>) {
+    out.push_byte('[')
+    let first = true
+    for r in rows {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('[')
+        live_push_json_string(mut out, r.name)
+        out.push_byte(',')
+        out.push_u64(r.value)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn live_push_count_map(
+    mut out: std.bytes.Bytes,
+    data: LogData,
+    counts: Map<str, u64>,
+) {
+    let rows: Vec<LiveCountRow> = []
+    let keys = counts.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i]
+        if data.combatants.contains_str(name) {
+            match counts.lookup_str(name) {
+                .Some(v) => live_count_push(mut rows, name.clone(), v, 0),
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    live_sort_count_rows(mut rows)
+    live_push_count_rows(mut out, rows)
+}
+
+// PR #4 ui_utility build_dispel_panel / build_death_panel counts.
+fn live_utility_counts(
+    data: LogData,
+    enc_idx: u64,
+    kind_dispels: bool,
+) -> Map<str, u64> {
+    let filter = EncounterFilter.Single(enc_idx)
+    let counts: Map<str, u64> = Map.new()
+    if kind_dispels {
+        for d in data.filtered_dispels(filter) {
+            let cur = counts.lookup_str(d.caster) ?? 0
+            counts.insert(d.caster.clone(), cur + 1)
+        }
+    } else {
+        for e in data.filtered_interrupts(filter) {
+            let cur = counts.lookup_str(e.caster) ?? 0
+            counts.insert(e.caster.clone(), cur + 1)
+        }
+    }
+    counts
+}
+
+fn live_death_counts(data: LogData, enc_idx: u64) -> Map<str, u64> {
+    let filter = EncounterFilter.Single(enc_idx)
+    let counts: Map<str, u64> = Map.new()
+    for d in data.filtered_deaths(filter) {
+        let cur = counts.lookup_str(d.player) ?? 0
+        counts.insert(d.player.clone(), cur + 1)
+    }
+    counts
+}
+
+fn live_res_count(data: LogData, enc_idx: u64) -> Map<str, u64> {
+    let filter = EncounterFilter.Single(enc_idx)
+    let counts: Map<str, u64> = Map.new()
+    for r in data.filtered_resurrects(filter) {
+        let cur = counts.lookup_str(r.caster) ?? 0
+        counts.insert(r.caster.clone(), cur + 1)
+    }
+    counts
+}
+
+pub fn live_push_partial_json(mut out: std.bytes.Bytes) {
+    out.push_str("\"partial\":{\"buffs\":\"pull files contain no pre-pull aura events; uptime starts at the first aura event inside the pull\",\"consumables\":\"pull files contain no pre-pull consumable uses; only uses inside the encounter are listed\",\"timelineAuras\":\"pull files contain no pre-pull aura events; aura intervals start at the first aura event inside the pull\"}")
+}
+
+// Source: PR #4 ui_consumes_data.blood build_consume_overview /
+// build_consume_matrix (filtered_consumables) with encounter-relative times.
+pub fn live_push_consumable_uses_json(mut out: std.bytes.Bytes, data: LogData, enc_idx: u64) {
+    let filter = EncounterFilter.Single(enc_idx)
+    let enc = data.encounters[enc_idx]
+    let uses: Vec<(f64, str, str, str)> = []
+    for cu in data.filtered_consumables(filter) {
+        if !data.all_combatants.contains_str(cu.player) {
+            continue
+        }
+        uses.push((
+            cu.timestamp - enc.start,
+            cu.player.clone(),
+            category_display_name(cu.category),
+            cu.consumable.clone(),
+        ))
+    }
+    uses.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else if a.3 < b.3 {
+            .Less
+        } else if a.3 > b.3 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out.push_byte('[')
+    let first = true
+    for u in uses {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('[')
+        live_push_r3(mut out, u.0)
+        out.push_byte(',')
+        live_push_json_string(mut out, u.1)
+        out.push_byte(',')
+        live_push_json_string(mut out, u.2)
+        out.push_byte(',')
+        live_push_json_string(mut out, u.3)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+// Source: PR #4 ui_utility.blood build_dispel_panel / build_death_panel
+// (Deaths, Resurrects, Absorbs, Avoidance, Buffs) and ui_timeline_log.blood
+// BIG_HIT_THRESHOLD / event involvement helpers.
+pub fn live_push_utility_json(
+    mut out: std.bytes.Bytes,
+    data: LogData,
+    enc_idx: u64,
+    stats: Map<str, PlayerStats>,
+) {
+    out.push_str("{\"dispels\":")
+    let dispels = live_utility_counts(data, enc_idx, true)
+    live_push_count_map(mut out, data, dispels)
+    out.push_str(",\"interrupts\":")
+    let interrupts = live_utility_counts(data, enc_idx, false)
+    live_push_count_map(mut out, data, interrupts)
+    out.push_str(",\"deaths\":")
+    let deaths_count = live_death_counts(data, enc_idx)
+    live_push_count_map(mut out, data, deaths_count)
+    out.push_str(",\"resurrections\":")
+    let res_count = live_res_count(data, enc_idx)
+    live_push_count_map(mut out, data, res_count)
+
+    out.push_str(",\"absorbs\":[")
+    let abs_rows: Vec<LiveCountRow> = []
+    let abs_keys = data.absorbs.keys_view()
+    let ai: u64 = 0
+    while ai < abs_keys.len() {
+        let name = abs_keys[ai]
+        match data.absorbs.lookup_str(name) {
+            .Some(amount) => {
+                if amount > 0 && data.combatants.contains_str(name) {
+                    abs_rows.push(LiveCountRow { name: name.clone(), value: amount, second: 0 })
+                }
+            }
+            .None => {}
+        }
+        ai += 1
+    }
+    live_sort_count_rows(mut abs_rows)
+    let afirst = true
+    for r in abs_rows {
+        if !afirst {
+            out.push_byte(',')
+        }
+        afirst = false
+        out.push_byte('[')
+        live_push_json_string(mut out, r.name)
+        out.push_byte(',')
+        out.push_u64(r.value)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+
+    out.push_str(",\"avoidance\":[")
+    let av_rows: Vec<LiveCountRow> = []
+    let av_stats: Vec<(str, AvoidanceStats)> = []
+    let s_keys = stats.keys_view()
+    let si: u64 = 0
+    while si < s_keys.len() {
+        let name = s_keys[si]
+        if data.combatants.contains_str(name) {
+            match stats.get_view_str(name) {
+                .Some(ps) => {
+                    let total = ps.avoidance.total()
+                    if total > 0 {
+                        av_rows.push(LiveCountRow { name: name.clone(), value: total, second: 0 })
+                        av_stats.push((name.clone(), ps.avoidance))
+                    }
+                }
+                .None => {}
+            }
+        }
+        si += 1
+    }
+    live_sort_count_rows(mut av_rows)
+    // av_rows sorted, but we need the matching AvoidanceStats; look it up by name.
+    let av_first = true
+    for r in av_rows {
+        if !av_first {
+            out.push_byte(',')
+        }
+        av_first = false
+        let found = false
+        let k: u64 = 0
+        while k < av_stats.len() {
+            if av_stats[k].0 == r.name {
+                let av = av_stats[k].1
+                out.push_byte('[')
+                live_push_json_string(mut out, r.name)
+                out.push_byte(',')
+                out.push_u64(r.value)
+                out.push_byte(',')
+                out.push_u64(av.dodges)
+                out.push_byte(',')
+                out.push_u64(av.parries)
+                out.push_byte(',')
+                out.push_u64(av.blocks)
+                out.push_byte(',')
+                out.push_u64(av.missed_by)
+                out.push_byte(',')
+                out.push_u64(av.misses)
+                out.push_byte(',')
+                out.push_u64(av.full_resists)
+                out.push_byte(',')
+                out.push_u64(av.full_absorbs)
+                out.push_byte(',')
+                out.push_u64(av.full_blocks)
+                out.push_byte(']')
+                found = true
+                break
+            }
+            k += 1
+        }
+        let _ = found
+    }
+    out.push_byte(']')
+
+    // PR #4 build_buffs_panel counts l.buffs[player].len(), unique across all.
+    out.push_str(",\"buffs\":[")
+    let buff_rows: Vec<LiveCountRow> = []
+    let buff_players = data.buffs.keys_view()
+    let bi: u64 = 0
+    while bi < buff_players.len() {
+        let name = buff_players[bi]
+        if data.combatants.contains_str(name) {
+            match data.buffs.get_view_str(name) {
+                .Some(bmap) => {
+                    let count = bmap.len()
+                    if count > 0 {
+                        buff_rows.push(LiveCountRow { name: name.clone(), value: count, second: 0 })
+                    }
+                }
+                .None => {}
+            }
+        }
+        bi += 1
+    }
+    live_sort_count_rows(mut buff_rows)
+    let bfirst = true
+    for r in buff_rows {
+        if !bfirst {
+            out.push_byte(',')
+        }
+        bfirst = false
+        out.push_byte('[')
+        live_push_json_string(mut out, r.name)
+        out.push_byte(',')
+        out.push_u64(r.value)
+        out.push_byte(']')
+    }
+    out.push_str("],\"uniqueBuffs\":")
+    let unique: Set<str> = Set.new()
+    let buff_vals = data.buffs.values_view()
+    let bj: u64 = 0
+    while bj < buff_vals.len() {
+        let bm = buff_vals[bj]
+        let bkeys = bm.keys_view()
+        let bk: u64 = 0
+        while bk < bkeys.len() {
+            let _ = unique.insert_str_view(bkeys[bk])
+            bk += 1
+        }
+        bj += 1
+    }
+    out.push_u64(unique.len())
+    out.push_byte('}')
+}
+
+// ---- death recap / death JSON (same shape as the existing main field) ----
+
+priv fn live_build_death_recap(
+    entries: [LogEntry],
+    player: str,
+    death_ts: f64,
+) -> Vec<(f64, u64, str, str, u64, bool)> {
+    let cutoff = death_ts - 10.0
+    let dmg_events: Vec<(f64, str, str, u64, bool)> = []
+    let heal_events: Vec<(f64, str, str, u64, bool)> = []
+    for entry in entries {
+        let ts = entry.timestamp()
+        if ts < cutoff || ts > death_ts {
+            continue
+        }
+        match entry {
+            .Damage {
+                timestamp,
+                target,
+                source,
+                spell,
+                amount,
+                is_crit,
+                ..
+            } => {
+                if target == player {
+                    dmg_events.push((timestamp, source.clone(), spell.clone(), amount, is_crit))
+                }
+            }
+            .Healing {
+                timestamp,
+                target,
+                source,
+                spell,
+                effective_heal,
+                is_crit,
+                ..
+            } => {
+                if target == player && effective_heal > 0 {
+                    heal_events.push((timestamp, source.clone(), spell.clone(), effective_heal, is_crit))
+                }
+            }
+            _ => {}
+        }
+    }
+    let merged: Vec<(f64, u64, str, str, u64, bool)> = []
+    let d_start: u64 = if dmg_events.len() > 20 {
+        dmg_events.len() - 20
+    } else {
+        0
+    }
+    let di = d_start
+    while di < dmg_events.len() {
+        merged.push((
+            dmg_events[di].0,
+            0,
+            dmg_events[di].1.clone(),
+            dmg_events[di].2.clone(),
+            dmg_events[di].3,
+            dmg_events[di].4,
+        ))
+        di += 1
+    }
+    let h_start: u64 = if heal_events.len() > 12 {
+        heal_events.len() - 12
+    } else {
+        0
+    }
+    let hi = h_start
+    while hi < heal_events.len() {
+        merged.push((
+            heal_events[hi].0,
+            1,
+            heal_events[hi].1.clone(),
+            heal_events[hi].2.clone(),
+            heal_events[hi].3,
+            heal_events[hi].4,
+        ))
+        hi += 1
+    }
+    merged.sort_by({ a, b => compare_f64_total(a.0, b.0) })
+    merged
+}
+
+pub fn live_push_death_json(
+    mut out: std.bytes.Bytes,
+    data: LogData,
+    d: DeathEvent,
+    enc_start: f64,
+) {
+    out.push_str("{\"player\":")
+    live_push_json_string(mut out, d.player)
+    out.push_str(",\"t\":")
+    out.push_str("${d.timestamp - enc_start}")
+    out.push_str(",\"killer\":")
+    match d.killer {
+        .Some(k) => live_push_json_string(mut out, k)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"ability\":")
+    match d.killing_blow {
+        .Some(k) => live_push_json_string(mut out, k)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"amount\":")
+    match d.damage_amount {
+        .Some(v) => out.push_u64(v)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"recap\":[")
+    let recap = live_build_death_recap(data.entries, d.player, d.timestamp)
+    let first_r = true
+    for e in recap {
+        if !first_r {
+            out.push_byte(',')
+        }
+        first_r = false
+        out.push_byte('[')
+        let rt = std.f64.round((e.0 - enc_start) * 100.0) / 100.0
+        out.push_str("${rt}")
+        out.push_byte(',')
+        out.push_u64(e.1)
+        out.push_byte(',')
+        live_push_json_string(mut out, e.2)
+        out.push_byte(',')
+        live_push_json_string(mut out, e.3)
+        out.push_byte(',')
+        out.push_u64(e.4)
+        out.push_byte(',')
+        if e.5 {
+            out.push_byte('1')
+        } else {
+            out.push_byte('0')
+        }
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+// PR #4 build_spell_target_detail: bySpell first-seen order, top 5 targets.
+priv fn live_push_spell_target_detail(
+    mut out: std.bytes.Bytes,
+    events: Vec<(str, str)>,
+) {
+    let by_spell: Map<str, u64> = Map.new()
+    let spell_order: Vec<str> = []
+    let by_target: Map<str, u64> = Map.new()
+    let target_order: Vec<str> = []
+    let i: u64 = 0
+    while i < events.len() {
+        let spell = events[i].0
+        let target = events[i].1
+        match by_spell.lookup(spell.clone()) {
+            .Some(cur) => {
+                by_spell.insert(spell.clone(), cur + 1)
+            }
+            .None => {
+                by_spell.insert(spell.clone(), 1)
+                spell_order.push(spell.clone())
+            }
+        }
+        match by_target.lookup(target.clone()) {
+            .Some(cur) => {
+                by_target.insert(target.clone(), cur + 1)
+            }
+            .None => {
+                by_target.insert(target.clone(), 1)
+                target_order.push(target.clone())
+            }
+        }
+        i += 1
+    }
+    out.push_str("{\"total\":")
+    out.push_u64(events.len())
+    out.push_str(",\"bySpell\":[")
+    let sfirst = true
+    for name in spell_order {
+        let count = by_spell.lookup_str(name) ?? 0
+        if !sfirst {
+            out.push_byte(',')
+        }
+        sfirst = false
+        out.push_byte('[')
+        live_push_json_string(mut out, name)
+        out.push_byte(',')
+        out.push_u64(count)
+        out.push_byte(']')
+    }
+    out.push_str("],\"topTargets\":[")
+    let sorted_targets: Vec<(str, u64)> = []
+    for name in target_order {
+        let count = by_target.lookup_str(name) ?? 0
+        sorted_targets.push((name.clone(), count))
+    }
+    sorted_targets.sort_by { a, b =>
+        if a.1 > b.1 {
+            .Less
+        } else if a.1 < b.1 {
+            .Greater
+        } else if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let take = if sorted_targets.len() < 5 { sorted_targets.len() } else { 5 }
+    let ti: u64 = 0
+    while ti < take {
+        if ti > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        live_push_json_string(mut out, sorted_targets[ti].0)
+        out.push_byte(',')
+        out.push_u64(sorted_targets[ti].1)
+        out.push_byte(']')
+        ti += 1
+    }
+    out.push_str("]}")
+}
+
+priv struct LiveBuffRow {
+    name: str
+    fraction: f64
+    gains: u64
+    fades: u64
+}
+
+priv fn live_sort_buff_rows(mut rows: Vec<LiveBuffRow>) {
+    rows.sort_by { a, b =>
+        if a.fraction > b.fraction {
+            .Less
+        } else if a.fraction < b.fraction {
+            .Greater
+        } else if a.gains > b.gains {
+            .Less
+        } else if a.gains < b.gains {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn live_push_buff_rows(mut out: std.bytes.Bytes, rows: Vec<LiveBuffRow>) {
+    out.push_byte('[')
+    let first = true
+    for r in rows {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('[')
+        live_push_json_string(mut out, r.name)
+        out.push_byte(',')
+        live_push_r4(mut out, r.fraction)
+        out.push_byte(',')
+        out.push_u64(r.gains)
+        out.push_byte(',')
+        out.push_u64(r.fades)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn live_push_consumables_detail(
+    mut out: std.bytes.Bytes,
+    data: LogData,
+    enc_idx: u64,
+    player: str,
+) {
+    let filter = EncounterFilter.Single(enc_idx)
+    let enc = data.encounters[enc_idx]
+    let all = data.filtered_consumables(filter)
+    let uses: Vec<(f64, ConsumableCategory, str)> = []
+    for cu in all {
+        if cu.player == player {
+            uses.push((cu.timestamp, cu.category, cu.consumable.clone()))
+        }
+    }
+    out.push_str("{\"total\":")
+    out.push_u64(uses.len())
+    out.push_str(",\"uses\":[")
+    let ufirst = true
+    for u in uses {
+        if !ufirst {
+            out.push_byte(',')
+        }
+        ufirst = false
+        out.push_byte('[')
+        live_push_r3(mut out, u.0 - enc.start)
+        out.push_byte(',')
+        live_push_json_string(mut out, category_display_name(u.1))
+        out.push_byte(',')
+        live_push_json_string(mut out, u.2)
+        out.push_byte(']')
+    }
+    out.push_str("],\"byCategory\":[")
+    let cats: Vec<ConsumableCategory> = []
+    let ci0: u64 = 0
+    while ci0 < uses.len() {
+        let cat = uses[ci0].1
+        let found = false
+        let k: u64 = 0
+        while k < cats.len() {
+            if cats[k] == cat {
+                found = true
+                break
+            }
+            k += 1
+        }
+        if !found {
+            cats.push(cat)
+        }
+        ci0 += 1
+    }
+    cats.sort_by { a, b =>
+        let ai = consumable_category_index(a)
+        let bi = consumable_category_index(b)
+        if ai < bi {
+            .Less
+        } else if ai > bi {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let cfirst = true
+    let ci: u64 = 0
+    while ci < cats.len() {
+        let cat = cats[ci]
+        let counts: Map<str, u64> = Map.new()
+        let order: Vec<str> = []
+        let j: u64 = 0
+        while j < uses.len() {
+            if uses[j].1 == cat {
+                let name = uses[j].2
+                match counts.lookup_str(name) {
+                    .Some(cur) => counts.insert(name.clone(), cur + 1),
+                    .None => {
+                        counts.insert(name.clone(), 1)
+                        order.push(name.clone())
+                    }
+                }
+            }
+            j += 1
+        }
+        let items: Vec<(str, u64)> = []
+        for name in order {
+            let count = counts.lookup_str(name) ?? 0
+            items.push((name.clone(), count))
+        }
+        items.sort_by { a, b =>
+            if a.1 > b.1 {
+                .Less
+            } else if a.1 < b.1 {
+                .Greater
+            } else if a.0 < b.0 {
+                .Less
+            } else if a.0 > b.0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let cat_total: u64 = 0
+        for it in items {
+            cat_total += it.1
+        }
+        if !cfirst {
+            out.push_byte(',')
+        }
+        cfirst = false
+        out.push_str("{\"category\":")
+        live_push_json_string(mut out, category_display_name(cat))
+        out.push_str(",\"total\":")
+        out.push_u64(cat_total)
+        out.push_str(",\"items\":[")
+        let ifirst = true
+        for it in items {
+            if !ifirst {
+                out.push_byte(',')
+            }
+            ifirst = false
+            out.push_byte('[')
+            live_push_json_string(mut out, it.0)
+            out.push_byte(',')
+            out.push_u64(it.1)
+            out.push_byte(']')
+        }
+        out.push_str("]}")
+        ci += 1
+    }
+    out.push_str("]}")
+}
+
+// Source: PR #4 ui_detail_data.blood build_detail_doc and its section builders
+// (build_player_info, build_ability_detail, build_damage_taken_detail,
+// build_healing_taken_detail, build_mitigation_detail,
+// build_spell_target_detail, build_resurrect_detail, build_avoidance_detail,
+// build_buff_detail, build_consumable_detail, build_death_detail).
+pub fn live_build_detail_json(
+    data: LogData,
+    enc_idx: u64,
+    player: str,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let filter = EncounterFilter.Single(enc_idx)
+    let enc = data.encounters[enc_idx]
+    let stats_pair = data.filtered_stats(filter)
+    let stats = stats_pair.0
+
+    out.push_str("{\"player\":")
+    live_push_json_string(mut out, player)
+
+    // ---- info (PR #4 build_player_info) ----
+    out.push_str(",\"info\":")
+    match data.combatants.get_view_str(player) {
+        .Some(c) => {
+            let filled: u64 = 0
+            for slot in c.gear {
+                if slot is .Some(_) {
+                    filled += 1
+                }
+            }
+            out.push_str("{\"name\":")
+            live_push_json_string(mut out, player)
+            out.push_str(",\"class\":")
+            live_push_json_string(mut out, c.class)
+            out.push_str(",\"spec\":")
+            match c.talent_summary {
+                .Some(s) => live_push_json_string(mut out, s)
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"race\":")
+            if !c.race.is_empty() && c.race != "nil" {
+                live_push_json_string(mut out, c.race)
+            } else {
+                out.push_str("null")
+            }
+            out.push_str(",\"guild\":")
+            match c.guild {
+                .Some(g) => live_push_json_string(mut out, g)
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"itemLevel\":")
+            match c.item_level {
+                .Some(v) => out.push_u64(v.to_u64())
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"gearText\":")
+            if filled > 0 {
+                let gt = "${filled}/19 gear"
+                live_push_json_string(mut out, gt)
+            } else {
+                out.push_str("null")
+            }
+            out.push_byte('}')
+        }
+        .None => out.push_str("null")
+    }
+
+    // ---- opener (PR #4 ui_detail_data build_ability_detail opener section) ----
+    out.push_str(",\"opener\":{\"damage\":[")
+    let openers_d = data.opener_sequence(player, PlayerEventType.Damage, filter)
+    let od_first = true
+    for o in openers_d {
+        if !od_first {
+            out.push_byte(',')
+        }
+        od_first = false
+        out.push_str("{\"spell\":")
+        live_push_json_string(mut out, o.spell)
+        out.push_str(",\"delay\":")
+        live_push_r3(mut out, o.delay)
+        out.push_str(",\"amount\":")
+        out.push_u64(o.amount)
+        out.push_str(",\"crit\":")
+        live_push_bool(mut out, o.is_crit)
+        out.push_byte('}')
+    }
+    out.push_str("],\"healing\":[")
+    let openers_h = data.opener_sequence(player, PlayerEventType.Healing, filter)
+    let oh_first = true
+    for o in openers_h {
+        if !oh_first {
+            out.push_byte(',')
+        }
+        oh_first = false
+        out.push_str("{\"spell\":")
+        live_push_json_string(mut out, o.spell)
+        out.push_str(",\"delay\":")
+        live_push_r3(mut out, o.delay)
+        out.push_str(",\"amount\":")
+        out.push_u64(o.amount)
+        out.push_str(",\"crit\":")
+        live_push_bool(mut out, o.is_crit)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+
+    // ---- buff uptimes (needed for mitigation.defensiveBuffs and buffs) ----
+    let uptimes_pair = data.compute_buff_uptimes(filter)
+    let uptimes = uptimes_pair.0
+    let player_buffs: Vec<LiveBuffRow> = []
+    match uptimes.get_view_str(player) {
+        .Some(bmap) => {
+            let bnames = bmap.keys_view()
+            let bi: u64 = 0
+            while bi < bnames.len() {
+                let aura = bnames[bi]
+                match bmap.get_view_str(aura) {
+                    .Some(bu) => player_buffs.push(LiveBuffRow {
+                        name: aura.clone(),
+                        fraction: bu.fraction,
+                        gains: bu.gains,
+                        fades: bu.fades,
+                    }),
+                    .None => {}
+                }
+                bi += 1
+            }
+        }
+        .None => {}
+    }
+    let def_buffs: Vec<LiveBuffRow> = []
+    for b in player_buffs {
+        if live_is_defensive_buff(b.name) {
+            def_buffs.push(LiveBuffRow {
+                name: b.name.clone(),
+                fraction: b.fraction,
+                gains: b.gains,
+                fades: b.fades,
+            })
+        }
+    }
+    live_sort_buff_rows(mut def_buffs)
+    let all_buffs: Vec<LiveBuffRow> = []
+    match uptimes.get_view_str(player) {
+        .Some(bmap) => {
+            let bnames = bmap.keys_view()
+            let bi: u64 = 0
+            while bi < bnames.len() {
+                let aura = bnames[bi]
+                match bmap.get_view_str(aura) {
+                    .Some(bu) => all_buffs.push(LiveBuffRow {
+                        name: aura.clone(),
+                        fraction: bu.fraction,
+                        gains: bu.gains,
+                        fades: bu.fades,
+                    }),
+                    .None => {}
+                }
+                bi += 1
+            }
+        }
+        .None => {}
+    }
+    live_sort_buff_rows(mut all_buffs)
+
+    // ---- stats lookup ----
+    match stats.get_view_str(player) {
+        .Some(ps) => {
+            // friendly damage map for this player (same split as main JSON)
+            let friendly: Map<str, AbilityStats> = Map.new()
+            for entry in data.entries {
+                let ts = entry.timestamp()
+                if ts >= enc.start && ts <= enc.end {
+                    match entry {
+                        .Damage { source, target, spell, amount, is_crit, .. } => {
+                            if source == player
+                                && data.all_combatants.contains_str(source)
+                                && data.all_combatants.contains_str(target)
+                            {
+                                let idx = friendly.ensure_str(spell, AbilityStats.default())
+                                let vals = friendly.values_view_mut()
+                                vals[idx].total += amount
+                                vals[idx].hits += 1
+                                if is_crit {
+                                    vals[idx].crits += 1
+                                    vals[idx].crit_total += amount
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let friendly_total: u64 = 0
+            for fv in friendly.values_view() {
+                friendly_total += fv.total
+            }
+            let damage_total = std.u64.saturating_sub(ps.damage, friendly_total)
+
+            // damage
+            out.push_str(",\"damage\":{\"total\":")
+            out.push_u64(damage_total)
+            out.push_str(",\"friendlyTotal\":")
+            out.push_u64(friendly_total)
+            out.push_str(",\"abilities\":[")
+            let first_ab = true
+            let ab_keys = ps.abilities.keys_view()
+            let abi: u64 = 0
+            while abi < ab_keys.len() {
+                let spell = ab_keys[abi]
+                match ps.abilities.get_view_str(spell) {
+                    .Some(ab) => {
+                        let f_total: u64 = 0
+                        let f_hits: u64 = 0
+                        let f_crits: u64 = 0
+                        let f_crit_total: u64 = 0
+                        match friendly.get_view_str(spell) {
+                            .Some(fab) => {
+                                f_total = fab.total
+                                f_hits = fab.hits
+                                f_crits = fab.crits
+                                f_crit_total = fab.crit_total
+                            }
+                            .None => {}
+                        }
+                        let e_total = std.u64.saturating_sub(ab.total, f_total)
+                        let e_hits = std.u64.saturating_sub(ab.hits, f_hits)
+                        let e_crits = std.u64.saturating_sub(ab.crits, f_crits)
+                        let e_crit_total = std.u64.saturating_sub(ab.crit_total, f_crit_total)
+                        if e_total > 0 || e_hits > 0 {
+                            if !first_ab {
+                                out.push_byte(',')
+                            }
+                            first_ab = false
+                            out.push_byte('[')
+                            live_push_json_string(mut out, spell)
+                            out.push_byte(',')
+                            out.push_u64(e_total)
+                            out.push_byte(',')
+                            out.push_u64(e_hits)
+                            out.push_byte(',')
+                            out.push_u64(e_crits)
+                            out.push_byte(',')
+                            out.push_u64(e_crit_total)
+                            out.push_byte(',')
+                            if ab.is_pet { out.push_byte('1') } else { out.push_byte('0') }
+                            out.push_byte(']')
+                        }
+                    }
+                    .None => {}
+                }
+                abi += 1
+            }
+            out.push_str("],\"friendlyAbilities\":[")
+            let first_fab = true
+            let fkeys = friendly.keys_view()
+            let fi: u64 = 0
+            while fi < fkeys.len() {
+                let spell = fkeys[fi]
+                match friendly.get_view_str(spell) {
+                    .Some(fab) => {
+                        if fab.total > 0 || fab.hits > 0 {
+                            let is_pet = match ps.abilities.get_view_str(spell) {
+                                .Some(ab) => ab.is_pet,
+                                .None => false
+                            }
+                            if !first_fab {
+                                out.push_byte(',')
+                            }
+                            first_fab = false
+                            out.push_byte('[')
+                            live_push_json_string(mut out, spell)
+                            out.push_byte(',')
+                            out.push_u64(fab.total)
+                            out.push_byte(',')
+                            out.push_u64(fab.hits)
+                            out.push_byte(',')
+                            out.push_u64(fab.crits)
+                            out.push_byte(',')
+                            out.push_u64(fab.crit_total)
+                            out.push_byte(',')
+                            if is_pet { out.push_byte('1') } else { out.push_byte('0') }
+                            out.push_byte(']')
+                        }
+                    }
+                    .None => {}
+                }
+                fi += 1
+            }
+            out.push_str("]}")
+
+            // healing
+            out.push_str(",\"healing\":{\"raw\":")
+            out.push_u64(ps.healing)
+            out.push_str(",\"effective\":")
+            out.push_u64(ps.effective_healing)
+            out.push_str(",\"overheal\":")
+            out.push_u64(ps.overhealing)
+            out.push_str(",\"abilities\":[")
+            let first_hab = true
+            let hab_keys = ps.healing_abilities.keys_view()
+            let hi: u64 = 0
+            while hi < hab_keys.len() {
+                let spell = hab_keys[hi]
+                match ps.healing_abilities.get_view_str(spell) {
+                    .Some(ab) => {
+                        if !first_hab {
+                            out.push_byte(',')
+                        }
+                        first_hab = false
+                        out.push_byte('[')
+                        live_push_json_string(mut out, spell)
+                        out.push_byte(',')
+                        out.push_u64(ab.total)
+                        out.push_byte(',')
+                        out.push_u64(ab.effective)
+                        out.push_byte(',')
+                        out.push_u64(ab.overheal)
+                        out.push_byte(',')
+                        out.push_u64(ab.hits)
+                        out.push_byte(',')
+                        out.push_u64(ab.crits)
+                        out.push_byte(',')
+                        out.push_u64(ab.crit_total)
+                        out.push_byte(']')
+                    }
+                    .None => {}
+                }
+                hi += 1
+            }
+            out.push_str("]}")
+
+            // damageTaken
+            out.push_str(",\"damageTaken\":{\"total\":")
+            out.push_u64(ps.damage_taken)
+            out.push_str(",\"bySource\":[")
+            let first_src = true
+            let src_keys = ps.damage_taken_breakdown.keys_view()
+            let si: u64 = 0
+            while si < src_keys.len() {
+                let src = src_keys[si]
+                match ps.damage_taken_breakdown.get_view_str(src) {
+                    .Some(abmap) => {
+                        if !first_src {
+                            out.push_byte(',')
+                        }
+                        first_src = false
+                        out.push_byte('[')
+                        live_push_json_string(mut out, src)
+                        out.push_str(",[")
+                        let first_tab = true
+                        let tab_keys = abmap.keys_view()
+                        let ti: u64 = 0
+                        while ti < tab_keys.len() {
+                            let spell = tab_keys[ti]
+                            match abmap.get_view_str(spell) {
+                                .Some(ab) => {
+                                    if !first_tab {
+                                        out.push_byte(',')
+                                    }
+                                    first_tab = false
+                                    out.push_byte('[')
+                                    live_push_json_string(mut out, spell)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.total)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.hits)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.crits)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.crit_total)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.absorbed)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.resisted)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.blocked)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.crushing_hits)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.glancing_hits)
+                                    out.push_byte(']')
+                                }
+                                .None => {}
+                            }
+                            ti += 1
+                        }
+                        out.push_str("]]")
+                    }
+                    .None => {}
+                }
+                si += 1
+            }
+            out.push_str("]}")
+
+            // healingTaken
+            out.push_str(",\"healingTaken\":{\"raw\":")
+            out.push_u64(ps.healing_taken)
+            out.push_str(",\"effective\":")
+            out.push_u64(ps.effective_healing_taken)
+            out.push_str(",\"overheal\":")
+            out.push_u64(ps.overhealing_taken)
+            out.push_str(",\"byHealer\":[")
+            let healer_names: Vec<str> = []
+            let hkeys = ps.healing_taken_breakdown.keys_view()
+            let hk: u64 = 0
+            while hk < hkeys.len() {
+                healer_names.push(hkeys[hk].clone())
+                hk += 1
+            }
+            healer_names.sort_by { a, b =>
+                if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            let first_h = true
+            for healer in healer_names {
+                match ps.healing_taken_breakdown.get_view_str(healer) {
+                    .Some(abmap) => {
+                        if !first_h {
+                            out.push_byte(',')
+                        }
+                        first_h = false
+                        out.push_byte('[')
+                        live_push_json_string(mut out, healer)
+                        out.push_str(",[")
+                        let spell_names: Vec<str> = []
+                        let skeys = abmap.keys_view()
+                        let sk: u64 = 0
+                        while sk < skeys.len() {
+                            spell_names.push(skeys[sk].clone())
+                            sk += 1
+                        }
+                        spell_names.sort_by { a, b =>
+                            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+                        }
+                        let first_sp = true
+                        for spell in spell_names {
+                            match abmap.get_view_str(spell) {
+                                .Some(ab) => {
+                                    if !first_sp {
+                                        out.push_byte(',')
+                                    }
+                                    first_sp = false
+                                    out.push_byte('[')
+                                    live_push_json_string(mut out, spell)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.total)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.effective)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.overheal)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.hits)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.crits)
+                                    out.push_byte(',')
+                                    out.push_u64(ab.crit_total)
+                                    out.push_byte(']')
+                                }
+                                .None => {}
+                            }
+                        }
+                        out.push_str("]]")
+                    }
+                    .None => {}
+                }
+            }
+            out.push_str("]}")
+
+            // mitigation (+ defensive buffs)
+            let mitigation = ps.mitigation_summary()
+            out.push_str(",\"mitigation\":{")
+            live_push_mitigation_fields(mut out, mitigation)
+            out.push_str(",\"defensiveBuffs\":")
+            live_push_buff_rows(mut out, def_buffs)
+            out.push_byte('}')
+
+            // avoidance
+            out.push_str(",\"avoidance\":")
+            live_push_avoidance_json(mut out, ps.avoidance)
+
+            // dispels / interrupts
+            out.push_str(",\"dispels\":")
+            let dispel_events: Vec<(str, str)> = []
+            for d in data.filtered_dispels(filter) {
+                if d.caster == player {
+                    dispel_events.push((d.spell.clone(), d.target.clone()))
+                }
+            }
+            live_push_spell_target_detail(mut out, dispel_events)
+            out.push_str(",\"interrupts\":")
+            let int_events: Vec<(str, str)> = []
+            for e in data.filtered_interrupts(filter) {
+                if e.caster == player {
+                    int_events.push((e.spell.clone(), e.target.clone()))
+                }
+            }
+            live_push_spell_target_detail(mut out, int_events)
+
+            // resurrects
+            out.push_str(",\"resurrects\":{\"total\":")
+            let res_list: Vec<ResurrectEvent> = []
+            for r in data.filtered_resurrects(filter) {
+                if r.caster == player {
+                    res_list.push(r.clone())
+                }
+            }
+            out.push_u64(res_list.len())
+            out.push_str(",\"events\":[")
+            let r_first = true
+            for r in res_list {
+                if !r_first {
+                    out.push_byte(',')
+                }
+                r_first = false
+                out.push_byte('[')
+                live_push_r3(mut out, r.timestamp - enc.start)
+                out.push_byte(',')
+                live_push_json_string(mut out, r.target)
+                out.push_byte(',')
+                live_push_json_string(mut out, r.spell)
+                out.push_byte(']')
+            }
+            out.push_str("]}")
+
+            // buffs
+            out.push_str(",\"buffs\":")
+            live_push_buff_rows(mut out, all_buffs)
+
+            // consumables
+            out.push_str(",\"consumables\":")
+            live_push_consumables_detail(mut out, data, enc_idx, player)
+
+            // deaths
+            out.push_str(",\"deaths\":[")
+            let d_first = true
+            for d in data.filtered_deaths(filter) {
+                if d.player == player {
+                    if !d_first {
+                        out.push_byte(',')
+                    }
+                    d_first = false
+                    live_push_death_json(mut out, data, d, enc.start)
+                }
+            }
+            out.push_byte(']')
+        }
+        .None => {
+            // Callers check live_has_player; keep a valid empty document.
+            out.push_str(",\"damage\":{\"total\":0,\"friendlyTotal\":0,\"abilities\":[],\"friendlyAbilities\":[]}")
+            out.push_str(",\"healing\":{\"raw\":0,\"effective\":0,\"overheal\":0,\"abilities\":[]}")
+            out.push_str(",\"damageTaken\":{\"total\":0,\"bySource\":[]}")
+            out.push_str(",\"healingTaken\":{\"raw\":0,\"effective\":0,\"overheal\":0,\"byHealer\":[]}")
+            out.push_str(",\"mitigation\":{")
+            live_push_mitigation_fields(mut out, MitigationSummary.default())
+            out.push_str(",\"defensiveBuffs\":[]}")
+            out.push_str(",\"avoidance\":")
+            live_push_avoidance_json(mut out, AvoidanceStats.default())
+            out.push_str(",\"dispels\":")
+            let empty_events: Vec<(str, str)> = []
+            live_push_spell_target_detail(mut out, empty_events)
+            out.push_str(",\"interrupts\":")
+            live_push_spell_target_detail(mut out, empty_events)
+            out.push_str(",\"resurrects\":{\"total\":0,\"events\":[]}")
+            out.push_str(",\"buffs\":[]")
+            out.push_str(",\"consumables\":")
+            live_push_consumables_detail(mut out, data, enc_idx, player)
+            out.push_str(",\"deaths\":[]")
+        }
+    }
+    out.push_byte('}')
+    out
+}
+
+// ---- timeline endpoint: source PR #4 ui_timeline.blood timeline_rebuild_data
+// and ui_timeline_log.blood BIG_HIT_THRESHOLD, using the vendored
+// timeline_builder.blood build_timeline rules for buckets/events/alive. ----
+
+@derive(Default, Copy)
+priv struct LiveTlBucket {
+    damage: u64
+    damage_taken: u64
+    healing: u64
+    boss_healing: u64
+    alive_count: u32
+}
+
+priv fn live_is_pet_target(target: str, combatants: Map<str, Combatant>) -> bool {
+    let paren_opt = std.text.find_byte_from(target, 0, { b => b == '(' })
+    if paren_opt is .Some(paren_start) {
+        let end = target.len()
+        while end > paren_start + 1 && target.byte(end - 1) == ')' {
+            end -= 1
+        }
+        let owner_raw: view str = target[paren_start + 1..end]
+        let owner: view str = std.text.trim_view(owner_raw)
+        let pet_raw: view str = target[..paren_start]
+        let pet_part: view str = std.text.trim_view(pet_raw)
+        match combatants.get_view_str(owner) {
+            .Some(c) => match c.pet_name {
+                .Some(pn) => pn == pet_part,
+                .None => false
+            },
+            .None => false
+        }
+    } else {
+        false
+    }
+}
+
+pub fn live_build_timeline_json(data: LogData, enc_idx: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let enc = data.encounters[enc_idx]
+    let duration = enc.duration
+    if duration <= 0.0 {
+        out.push_str("{\"duration\":0.0,\"raidCount\":0,\"buckets\":[],\"max\":{\"dps\":0,\"dtps\":0,\"hps\":0,\"bossHps\":0},\"events\":[]}")
+        return out
+    }
+    let bucket_count = std.f64.ceil(duration).to_u64() + 1
+    let buckets: Vec<LiveTlBucket> = Vec.with_capacity<LiveTlBucket>(bucket_count)
+    let z: u64 = 0
+    while z < bucket_count {
+        buckets.push(LiveTlBucket.default())
+        z += 1
+    }
+    let events: Vec<(f64, str, str)> = []
+    let raid_count = data.combatants.len().to_u32()
+    let alive: u32 = raid_count
+    if bucket_count > 0 {
+        buckets[0].alive_count = alive
+    }
+    for entry in data.entries {
+        let ts = entry.timestamp()
+        if ts < enc.start || ts > enc.end {
+            continue
+        }
+        let relative = ts - enc.start
+        let bucket_idx = std.f64.floor(relative).to_u64()
+        if bucket_idx < buckets.len() {
+            match entry {
+                .Damage { target, amount, spell, source, .. } => {
+                    let src_aff = data.combatants.contains_str(source)
+                    let tgt_aff = data.combatants.contains_str(target)
+                    if src_aff && !tgt_aff {
+                        buckets[bucket_idx].damage += amount
+                    }
+                    if tgt_aff {
+                        buckets[bucket_idx].damage_taken += amount
+                        if amount >= LIVE_BIG_HIT_THRESHOLD {
+                            let label = ""
+                            label.push(target)
+                            label.push(" takes ")
+                            label.push_u64(amount)
+                            label.push(" from ")
+                            label.push(source)
+                            label.push("'s ")
+                            label.push(spell)
+                            if src_aff && tgt_aff {
+                                label.push(" (teammate hit)")
+                            }
+                            events.push((relative, "bigHit".clone(), label))
+                        }
+                    }
+                }
+                .Healing { source, target, effective_heal, .. } => {
+                    if data.combatants.contains_str(source) {
+                        if data.combatants.contains_str(target) {
+                            buckets[bucket_idx].healing += effective_heal
+                        } else if !live_is_pet_target(target, data.combatants) {
+                            buckets[bucket_idx].boss_healing += effective_heal
+                        }
+                    }
+                }
+                .Death { player, .. } => {
+                    if data.combatants.contains_str(player) {
+                        alive = std.u32.saturating_sub(alive, 1)
+                        let label = ""
+                        label.push(player)
+                        label.push(" died")
+                        events.push((relative, "death".clone(), label))
+                    }
+                }
+                .Dispel { caster, target, spell, .. } => {
+                    let label = ""
+                    label.push(caster)
+                    label.push(" dispels ")
+                    label.push(spell)
+                    label.push(" on ")
+                    label.push(target)
+                    events.push((relative, "dispel".clone(), label))
+                }
+                .Resurrect { caster, target, .. } => {
+                    if data.combatants.contains_str(target) {
+                        let next_alive = std.u32.saturating_add(alive, 1)
+                        alive = if next_alive < raid_count { next_alive } else { raid_count }
+                        let label = ""
+                        label.push(caster)
+                        label.push(" resurrects ")
+                        label.push(target)
+                        events.push((relative, "resurrect".clone(), label))
+                    }
+                }
+                .Interrupt { caster, target, spell, .. } => {
+                    let label = ""
+                    label.push(caster)
+                    label.push(" interrupts ")
+                    label.push(target)
+                    label.push(" with ")
+                    label.push(spell)
+                    events.push((relative, "interrupt".clone(), label))
+                }
+                .AuraGain { .. } | .AuraFade { .. } | .Avoidance { .. } => {}
+            }
+            buckets[bucket_idx].alive_count = alive
+        }
+    }
+    // Carry alive count across empty buckets (PR #4 build_timeline).
+    let last_alive = raid_count
+    let fbi: u64 = 0
+    while fbi < buckets.len() {
+        if buckets[fbi].alive_count == 0
+            && buckets[fbi].damage == 0
+            && buckets[fbi].healing == 0
+            && buckets[fbi].damage_taken == 0
+        {
+            buckets[fbi].alive_count = last_alive
+        } else {
+            last_alive = buckets[fbi].alive_count
+        }
+        fbi += 1
+    }
+    let max_dps: u64 = 0
+    let max_dtps: u64 = 0
+    let max_hps: u64 = 0
+    let max_boss_hps: u64 = 0
+    for b in buckets {
+        if b.damage > max_dps { max_dps = b.damage }
+        if b.damage_taken > max_dtps { max_dtps = b.damage_taken }
+        if b.healing > max_hps { max_hps = b.healing }
+        if b.boss_healing > max_boss_hps { max_boss_hps = b.boss_healing }
+    }
+    out.push_str("{\"duration\":")
+    out.push_str("${duration}")
+    out.push_str(",\"raidCount\":")
+    out.push_u64(raid_count.to_u64())
+    out.push_str(",\"buckets\":[")
+    let bi: u64 = 0
+    while bi < buckets.len() {
+        if bi > 0 {
+            out.push_byte(',')
+        }
+        let b = buckets[bi]
+        out.push_byte('[')
+        out.push_u64(bi)
+        out.push_byte(',')
+        out.push_u64(b.damage)
+        out.push_byte(',')
+        out.push_u64(b.damage_taken)
+        out.push_byte(',')
+        out.push_u64(b.healing)
+        out.push_byte(',')
+        out.push_u64(b.boss_healing)
+        out.push_byte(',')
+        out.push_u64(b.alive_count.to_u64())
+        out.push_byte(']')
+        bi += 1
+    }
+    out.push_str("],\"max\":{\"dps\":")
+    out.push_u64(max_dps)
+    out.push_str(",\"dtps\":")
+    out.push_u64(max_dtps)
+    out.push_str(",\"hps\":")
+    out.push_u64(max_hps)
+    out.push_str(",\"bossHps\":")
+    out.push_u64(max_boss_hps)
+    out.push_str("},\"events\":[")
+    let efirst = true
+    for ev in events {
+        if !efirst {
+            out.push_byte(',')
+        }
+        efirst = false
+        out.push_byte('[')
+        live_push_r3(mut out, ev.0)
+        out.push_byte(',')
+        live_push_json_string(mut out, ev.1)
+        out.push_byte(',')
+        live_push_json_string(mut out, ev.2)
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    out
+}
+
+// ---- auras endpoint: vendored timeline_builder.blood build_aura_intervals /
+// build_consume_marks via LogData.build_timeline (as PR #4 ui_timeline does). ----
+
+pub fn live_build_auras_json(data: LogData, enc_idx: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let filter = EncounterFilter.Single(enc_idx)
+    let td = data.build_timeline(filter, LIVE_BIG_HIT_THRESHOLD)
+    out.push_str("{\"duration\":")
+    out.push_str("${td.duration}")
+    out.push_str(",\"partial\":\"aura start times before the pull are unknown; intervals are clamped at pull start/end and player death for non-death-persistent auras\",\"available\":[")
+    let afirst = true
+    for aura in td.available_auras {
+        if !afirst {
+            out.push_byte(',')
+        }
+        afirst = false
+        live_push_json_string(mut out, aura)
+    }
+    out.push_str("],\"intervals\":[")
+    let ifirst = true
+    for aura in td.available_auras {
+        if !ifirst {
+            out.push_byte(',')
+        }
+        ifirst = false
+        out.push_byte('[')
+        live_push_json_string(mut out, aura)
+        out.push_str(",[")
+        match td.aura_intervals.get_view_str(aura) {
+            .Some(ivs) => {
+                let first_iv = true
+                for iv in ivs.view_of() {
+                    if !first_iv {
+                        out.push_byte(',')
+                    }
+                    first_iv = false
+                    out.push_byte('[')
+                    live_push_json_string(mut out, iv.player)
+                    out.push_byte(',')
+                    live_push_r3(mut out, iv.start)
+                    out.push_byte(',')
+                    live_push_r3(mut out, iv.end)
+                    out.push_byte(']')
+                }
+            }
+            .None => {}
+        }
+        out.push_str("]]")
+    }
+    out.push_str("],\"consumeCategories\":[")
+    let cc_rows: Vec<(str, str)> = []
+    let cc_keys = td.consume_aura_categories.keys_view()
+    let ci: u64 = 0
+    while ci < cc_keys.len() {
+        let name = cc_keys[ci]
+        match td.consume_aura_categories.get_view_str(name) {
+            .Some(cat) => cc_rows.push((name.clone(), category_display_name(cat))),
+            .None => {}
+        }
+        ci += 1
+    }
+    cc_rows.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let cfirst = true
+    for r in cc_rows {
+        if !cfirst {
+            out.push_byte(',')
+        }
+        cfirst = false
+        out.push_byte('[')
+        live_push_json_string(mut out, r.0)
+        out.push_byte(',')
+        live_push_json_string(mut out, r.1)
+        out.push_byte(']')
+    }
+    out.push_str("],\"availableConsumeCategories\":[")
+    let cafirst = true
+    for cat in td.available_consume_categories {
+        if !cafirst {
+            out.push_byte(',')
+        }
+        cafirst = false
+        live_push_json_string(mut out, category_display_name(cat))
+    }
+    out.push_str("]}")
+    out
+}
+
+// ---- event log record: source PR #4 ui_events.blood events_format_entry /
+// build_event_rows, ui_timeline_log.blood format_log_entry / is_key_event /
+// build_death_windows, and ui_death_log.blood build_death_log_data. ----
+
+pub fn live_push_event_record_json(
+    mut out: std.bytes.Bytes,
+    data: LogData,
+    entry_idx: u64,
+    enc_start: f64,
+    enc_end: f64,
+) -> bool {
+    let entry = data.entries[entry_idx]
+    let ts = entry.timestamp()
+    if ts < enc_start || ts > enc_end {
+        return false
+    }
+    match entry {
+        .Damage {
+            source,
+            target,
+            spell,
+            amount,
+            raw_amount,
+            absorbed,
+            resisted,
+            blocked,
+            is_crit,
+            is_glancing,
+            is_crushing,
+            school,
+            is_fully_resisted,
+            is_fully_absorbed,
+            is_fully_blocked,
+            target_hp,
+            ..
+        } => {
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"damage\",\"source\":")
+            live_push_json_string(mut out, source)
+            out.push_str(",\"target\":")
+            live_push_json_string(mut out, target)
+            out.push_str(",\"spell\":")
+            live_push_json_string(mut out, spell)
+            out.push_str(",\"amount\":")
+            out.push_u64(amount)
+            match raw_amount {
+                .Some(v) => {
+                    out.push_str(",\"rawAmount\":")
+                    out.push_u64(v)
+                }
+                .None => {}
+            }
+            if absorbed > 0 {
+                out.push_str(",\"absorbed\":")
+                out.push_u64(absorbed)
+            }
+            if resisted > 0 {
+                out.push_str(",\"resisted\":")
+                out.push_u64(resisted)
+            }
+            if blocked > 0 {
+                out.push_str(",\"blocked\":")
+                out.push_u64(blocked)
+            }
+            if is_crit {
+                out.push_str(",\"crit\":true")
+            }
+            if is_glancing {
+                out.push_str(",\"glancing\":true")
+            }
+            if is_crushing {
+                out.push_str(",\"crushing\":true")
+            }
+            match school {
+                .Some(sc) => {
+                    out.push_str(",\"school\":")
+                    live_push_json_string(mut out, sc)
+                }
+                .None => {}
+            }
+            if is_fully_resisted {
+                out.push_str(",\"fullyResisted\":true")
+            }
+            if is_fully_absorbed {
+                out.push_str(",\"fullyAbsorbed\":true")
+            }
+            if is_fully_blocked {
+                out.push_str(",\"fullyBlocked\":true")
+            }
+            match target_hp {
+                .Some(hp) => {
+                    out.push_str(",\"hp\":[")
+                    out.push_u64(hp.0)
+                    out.push_byte(',')
+                    out.push_u64(hp.1)
+                    out.push_byte(']')
+                }
+                .None => {}
+            }
+            if data.combatants.contains_str(target) {
+                out.push_str(",\"targetPlayer\":true")
+            }
+            if data.all_combatants.contains_str(source) && data.all_combatants.contains_str(target) {
+                out.push_str(",\"friendly\":true")
+            }
+            out.push_str("}\n")
+            true
+        }
+        .Healing {
+            source,
+            target,
+            spell,
+            amount,
+            effective_heal,
+            overheal,
+            is_crit,
+            target_hp,
+            ..
+        } => {
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"healing\",\"source\":")
+            live_push_json_string(mut out, source)
+            out.push_str(",\"target\":")
+            live_push_json_string(mut out, target)
+            out.push_str(",\"spell\":")
+            live_push_json_string(mut out, spell)
+            out.push_str(",\"amount\":")
+            out.push_u64(amount)
+            out.push_str(",\"effective\":")
+            out.push_u64(effective_heal)
+            out.push_str(",\"overheal\":")
+            out.push_u64(overheal)
+            if is_crit {
+                out.push_str(",\"crit\":true")
+            }
+            match target_hp {
+                .Some(hp) => {
+                    out.push_str(",\"hp\":[")
+                    out.push_u64(hp.0)
+                    out.push_byte(',')
+                    out.push_u64(hp.1)
+                    out.push_byte(']')
+                }
+                .None => {}
+            }
+            out.push_str("}\n")
+            true
+        }
+        .Death { player, .. } => {
+            let killer: Option<str> = .None
+            let killing_blow: Option<str> = .None
+            let damage_amount: Option<u64> = .None
+            for d in data.deaths {
+                if d.player == player && std.f64.abs(d.timestamp - ts) < 0.00001 {
+                    killer = d.killer.clone()
+                    killing_blow = d.killing_blow.clone()
+                    damage_amount = d.damage_amount
+                    break
+                }
+            }
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"death\",\"player\":")
+            live_push_json_string(mut out, player)
+            out.push_str(",\"class\":")
+            let cls = live_player_class(data, player)
+            live_push_json_string(mut out, cls)
+            out.push_str(",\"killer\":")
+            match killer {
+                .Some(k) => live_push_json_string(mut out, k)
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"ability\":")
+            match killing_blow {
+                .Some(k) => live_push_json_string(mut out, k)
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"amount\":")
+            match damage_amount {
+                .Some(v) => out.push_u64(v)
+                .None => out.push_str("null")
+            }
+            out.push_str("}\n")
+            true
+        }
+        .Dispel { caster, target, spell, .. } => {
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"dispel\",\"source\":")
+            live_push_json_string(mut out, caster)
+            out.push_str(",\"target\":")
+            live_push_json_string(mut out, target)
+            out.push_str(",\"spell\":")
+            live_push_json_string(mut out, spell)
+            out.push_str("}\n")
+            true
+        }
+        .Interrupt { caster, target, spell, .. } => {
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"interrupt\",\"source\":")
+            live_push_json_string(mut out, caster)
+            out.push_str(",\"target\":")
+            live_push_json_string(mut out, target)
+            out.push_str(",\"spell\":")
+            live_push_json_string(mut out, spell)
+            out.push_str("}\n")
+            true
+        }
+        .Resurrect { caster, target, spell, .. } => {
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"resurrect\",\"source\":")
+            live_push_json_string(mut out, caster)
+            out.push_str(",\"target\":")
+            live_push_json_string(mut out, target)
+            out.push_str(",\"spell\":")
+            live_push_json_string(mut out, spell)
+            out.push_str("}\n")
+            true
+        }
+        .AuraGain { player, aura, stacks, .. } => {
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"aura_gain\",\"source\":")
+            live_push_json_string(mut out, player)
+            out.push_str(",\"spell\":")
+            live_push_json_string(mut out, aura)
+            out.push_str(",\"stacks\":")
+            out.push_u64(stacks.to_u64())
+            out.push_str("}\n")
+            true
+        }
+        .AuraFade { player, aura, .. } => {
+            out.push_str("{\"t\":")
+            live_push_r3(mut out, ts - enc_start)
+            out.push_str(",\"ts\":")
+            live_push_r3(mut out, ts)
+            out.push_str(",\"type\":\"aura_fade\",\"source\":")
+            live_push_json_string(mut out, player)
+            out.push_str(",\"spell\":")
+            live_push_json_string(mut out, aura)
+            out.push_str("}\n")
+            true
+        }
+        .Avoidance { .. } => false
+    }
+}
