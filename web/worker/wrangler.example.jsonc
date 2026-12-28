@@ -1,0 +1,50 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "combatscribe-live",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-28",
+  // Replace with your Cloudflare account id when deploying.
+  "account_id": "REPLACE_WITH_YOUR_CLOUDFLARE_ACCOUNT_ID",
+  "workers_dev": true,
+  // Add a custom domain here for deployment, e.g.
+  // "routes": [{ "pattern": "raids.example.com", "custom_domain": true }],
+  "preview_urls": false,
+  "observability": {
+    "enabled": false,
+    "logs": { "enabled": false }
+  },
+  "r2_buckets": [
+    {
+      "binding": "LOGS",
+      // Create this R2 bucket in your own account and use the same name here.
+      "bucket_name": "combatscribe-dev-logs"
+    }
+  ],
+  "vars": {
+    // Set to "false" to close browser uploads (the owner token still works).
+    "PUBLIC_UPLOADS": "true"
+  },
+  "ratelimits": [
+    {
+      "name": "RATE_CREATE",
+      // Pick unique namespace ids in your account (positive integers).
+      "namespace_id": "1001",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "RATE_UPLOAD",
+      "namespace_id": "1002",
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ],
+  "secrets": {
+    // Set with: npx wrangler secret put INGEST_TOKEN
+    "required": ["INGEST_TOKEN"]
+  },
+  "dev": {
+    "ip": "127.0.0.1",
+    "host": "127.0.0.1",
+    "port": 8787,
+    "inspector_port": 9229
+  }
+}
