@@ -1,0 +1,1023 @@
+namespace helper
+
+const MAX_GZIP_BYTES: u64 = 8 * 1024 * 1024
+const MAX_READ_CHUNK: u64 = 1024 * 1024
+const PULL_NUMBER_LIMIT: u64 = 999
+const RAID_REUSE_SECONDS: u64 = 4 * 60 * 60
+const MAX_UPLOADS_PER_TICK: u64 = 8
+
+pub struct Args {
+    logs_dir: str,
+    url: str,
+    token_file: str,
+    from_start: bool,
+    new_raid: bool,
+}
+
+pub struct Session {
+    logs_dir: str,
+    state_dir: str,
+    base_url: str,
+    token_file: str,
+    token: str,
+    from_start: bool,
+    continuing_raid: bool,
+    pre_start_suppress: bool,
+    waiting_announced: bool,
+    auth_rejected_announced: bool,
+    last_saved_state: str,
+    raid_id: str,
+    next_pull: u64,
+    last_pull_sec: u64,
+    log_name: str,
+    has_log: bool,
+    inode: u64,
+    inode_hi: u64,
+    dev: u64,
+    read_offset: u64,
+    committed_offset: u64,
+    head_hash: u64,
+    ctx: Context,
+    pull_active: bool,
+    pull_oversized: bool,
+    pull_raw: std.bytes.Bytes,
+    pull_start_offset: u64,
+    pending_buf: std.bytes.Bytes,
+    retry_key: str,
+    retry_attempts: u32,
+    retry_next_sec: u64,
+}
+
+pub struct LogChoice {
+    name: str,
+    inode: u64,
+    inode_hi: u64,
+    dev: u64,
+    modified_ns: i64,
+    len: u64,
+}
+
+priv fn say(msg: str) needs { std.sys.Host } {
+    let line = msg.clone()
+    line.push("\n")
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+priv fn warn(msg: str) needs { std.sys.Host } {
+    let text = "warning: "
+    text.push(msg)
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn report_url(base_url: str, raid_id: str) -> str {
+    "$base_url/r/$raid_id"
+}
+
+priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
+    say("report: ${report_url(base_url, raid_id)}")
+}
+
+priv fn usage() -> str {
+    "usage: helper <Logs directory> --url <worker base url> --token-file <file> [--from-start] [--new]"
+}
+
+priv fn parse_args(raw: Vec<str>) -> Args fails { AppError } {
+    let logs_dir = ""
+    let url = ""
+    let token_file = ""
+    let from_start = false
+    let new_raid = false
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let arg_index: u64 = 0
+    while arg_index < raw.len() {
+        let a = raw[arg_index]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--from-start" {
+            from_start = true
+        } else if a == "--new" {
+            new_raid = true
+        } else if a == "--url" {
+            arg_index += 1
+            if arg_index >= raw.len() {
+                fail AppError { msg: "--url needs a value" }
+            }
+            url = raw[arg_index].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a == "--token-file" {
+            arg_index += 1
+            if arg_index >= raw.len() {
+                fail AppError { msg: "--token-file needs a value" }
+            }
+            token_file = raw[arg_index].clone()
+        } else if a.starts_with("--token-file=") {
+            token_file = a[13..a.len()].clone()
+        } else if a == "--help" || a == "-h" {
+            fail AppError { msg: usage() }
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            fail AppError { msg: "unknown option: $a" }
+        } else {
+            positional.push(a.clone())
+        }
+        arg_index += 1
+    }
+    if positional.len() == 0 {
+        fail AppError { msg: "missing Logs directory\n${usage()}" }
+    }
+    if positional.len() > 1 {
+        fail AppError { msg: "expected one Logs directory, got ${positional.len()}" }
+    }
+    logs_dir = positional[0].clone()
+    if url.len() == 0 {
+        fail AppError { msg: "missing --url\n${usage()}" }
+    }
+    if token_file.len() == 0 {
+        fail AppError { msg: "missing --token-file\n${usage()}" }
+    }
+    if validate_url(url) is .Some(err) {
+        fail AppError { msg: err }
+    }
+    Args {
+        logs_dir,
+        url: trim_trailing_slashes(url),
+        token_file,
+        from_start,
+        new_raid,
+    }
+}
+
+priv fn read_token_file(token_file: str, warn_mode: bool) -> str needs { std.sys.Host } fails { AppError } {
+    let st = try {
+        std.sys.Fs.stat(token_file)?
+    } catch {
+        std.sys.IoError { kind, path } => fail AppError { msg: "cannot read token file $path: ${std.sys.IoKind.message(kind)}" },
+    }
+    if !(st.kind is .File) {
+        fail AppError { msg: "token file is not a regular file: $token_file" }
+    }
+    if warn_mode && (st.mode & 63) != 0 {
+        warn("token file is readable or writable by group/others")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(token_file)?
+    } catch {
+        std.sys.IoError { kind, path } => fail AppError { msg: "cannot read token file $path: ${std.sys.IoKind.message(kind)}" },
+        std.Malformed { .. } => fail AppError { msg: "token file is not valid UTF-8" },
+    }
+    let token = strip_line_endings(raw)
+    if validate_token(token) is .Some(err) {
+        fail AppError { msg: err }
+    }
+    token
+}
+
+priv fn load_token(token_file: str) -> str needs { std.sys.Host } fails { AppError } {
+    read_token_file(token_file, true)?
+}
+
+priv fn head_hash_of(path: str) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let got = std.sys.Fs.read_at(fd, 0, 256, mut buf)?
+    // Only fingerprint once a full fixed-size sample exists, so growing a
+    // new log never looks like a rewrite.
+    if got < 256 {
+        return 0
+    }
+    fnv1a(buf.view_of())
+}
+
+priv fn select_newest_log(logs_dir: str) -> Option<LogChoice> needs { std.sys.Host } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(logs_dir)?
+    let best: Option<LogChoice> = .None
+    for e in entries {
+        if !(e.kind is .File) {
+            continue
+        }
+        if !(e.name.starts_with("WoWCombatLog") && e.name.ends_with(".txt")) {
+            continue
+        }
+        let path = std.path.join(logs_dir, e.name)
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(path)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let .Some(s) = st else {
+            continue
+        }
+        let candidate = LogChoice {
+            name: e.name.clone(),
+            inode: s.inode,
+            inode_hi: s.inode_hi,
+            dev: s.dev,
+            modified_ns: s.modified.ns,
+            len: s.len,
+        }
+        let replace = match best {
+            .None => true,
+            .Some(b) => {
+                candidate.modified_ns > b.modified_ns || (candidate.modified_ns == b.modified_ns && candidate.name > b.name)
+            },
+        }
+        if replace {
+            best = .Some(candidate)
+        }
+    }
+    best
+}
+
+priv fn session_init(a: Args, token: str) -> Session needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let state_dir = resolve_state_dir()?
+    let now = now_secs()
+    let saved = state_load(state_dir)?
+    let saved_serial = ""
+    let continuing = false
+    if saved is .Some(st) {
+        saved_serial = state_serialize(st)
+        continuing = !a.from_start && !a.new_raid && now >= st.last_pull_sec && now - st.last_pull_sec < RAID_REUSE_SECONDS
+    }
+    let s = Session {
+        logs_dir: a.logs_dir.clone(),
+        state_dir: state_dir.clone(),
+        base_url: a.url.clone(),
+        token_file: a.token_file.clone(),
+        token: token.clone(),
+        from_start: a.from_start,
+        continuing_raid: continuing,
+        pre_start_suppress: false,
+        waiting_announced: false,
+        auth_rejected_announced: false,
+        last_saved_state: saved_serial.clone(),
+        raid_id: "",
+        next_pull: 1,
+        last_pull_sec: now,
+        log_name: "",
+        has_log: false,
+        inode: 0,
+        inode_hi: 0,
+        dev: 0,
+        read_offset: 0,
+        committed_offset: 0,
+        head_hash: 0,
+        ctx: context_new(),
+        pull_active: false,
+        pull_oversized: false,
+        pull_raw: std.bytes.Bytes.new(),
+        pull_start_offset: 0,
+        pending_buf: std.bytes.Bytes.new(),
+        retry_key: "",
+        retry_attempts: 0,
+        retry_next_sec: 0,
+    }
+    if saved is .Some(st) {
+        if continuing {
+            s.raid_id = st.raid_id.clone()
+            s.next_pull = st.next_pull
+            s.last_pull_sec = st.last_pull_sec
+            reconcile_pending(state_dir, st.raid_id, st.next_pull)?
+        } else {
+            s.raid_id = new_raid_id()?
+            s.next_pull = 1
+            s.last_pull_sec = now
+        }
+        s.log_name = st.log_name.clone()
+        s.has_log = st.has_log && st.log_name.len() > 0
+        s.inode = st.log_inode
+        s.inode_hi = st.log_inode_hi
+        s.dev = st.log_dev
+        s.read_offset = st.log_offset
+        s.committed_offset = st.log_offset
+        s.head_hash = st.head_hash
+    } else {
+        s.raid_id = new_raid_id()?
+    }
+    s
+}
+
+priv fn session_state(s: Session) -> State {
+    State {
+        raid_id: s.raid_id.clone(),
+        next_pull: s.next_pull,
+        last_pull_sec: s.last_pull_sec,
+        log_name: s.log_name.clone(),
+        log_offset: s.committed_offset,
+        log_inode: s.inode,
+        log_inode_hi: s.inode_hi,
+        log_dev: s.dev,
+        head_hash: s.head_hash,
+        has_log: s.has_log,
+    }
+}
+
+priv fn save_session_state(mut s: Session) needs { std.sys.Host } fails { std.sys.IoError } {
+    let st = session_state(s)
+    let text = state_serialize(st)
+    if text == s.last_saved_state {
+        return
+    }
+    state_save(s.state_dir, st)?
+    s.last_saved_state = text
+}
+
+priv fn finish_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if !s.pull_active {
+        return
+    }
+    let was_oversized = s.pull_oversized || s.pull_raw.len() > MAX_RAW_BYTES
+    s.pull_active = false
+    s.pull_oversized = false
+    if s.pre_start_suppress {
+        s.pull_raw.clear()
+        return
+    }
+    let n = s.next_pull
+    if was_oversized {
+        std.sys.Stdio.eprintln("pull $n is too big: exceeds the 32 MiB raw limit; not uploaded")
+        s.next_pull = n + 1
+        s.last_pull_sec = now_secs()
+        s.pull_raw.clear()
+        return
+    }
+    let gz = std.compress.gzip.compress(s.pull_raw.view_of())
+    s.pull_raw.clear()
+    if n > PULL_NUMBER_LIMIT {
+        std.sys.Stdio.eprintln("pull $n cannot be uploaded: pull number limit is 999; kept locally")
+        let p = save_failed(s.state_dir, s.raid_id, n, gz)?
+        warn("saved pull locally at $p")
+        s.next_pull = n + 1
+        s.last_pull_sec = now_secs()
+        return
+    }
+    if gz.len() > MAX_GZIP_BYTES {
+        std.sys.Stdio.eprintln("pull $n is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+        let p = save_failed(s.state_dir, s.raid_id, n, gz)?
+        warn("saved pull locally at $p")
+        s.next_pull = n + 1
+        s.last_pull_sec = now_secs()
+        return
+    }
+    ensure_pending_raid_dir(s.state_dir, s.raid_id)?
+    let dest = pending_path(s.state_dir, s.raid_id, n)
+    write_private_file(dest, gz)?
+    s.next_pull = n + 1
+    s.last_pull_sec = now_secs()
+}
+
+priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let ev = event_name(line) ?? ""
+    if ev == "ENCOUNTER_START" {
+        if s.pull_active {
+            finish_pull(mut s)?
+        }
+        s.pull_active = true
+        s.pull_oversized = false
+        s.pull_start_offset = start_abs
+        s.pull_raw.clear()
+        let prefix = build_prefix(s.ctx, line)
+        if prefix.len() + line.len() + 1 > MAX_RAW_BYTES {
+            s.pull_oversized = true
+        } else {
+            s.pull_raw.push_str(prefix)
+            s.pull_raw.push_str(line)
+            s.pull_raw.push_byte('\n')
+        }
+        s.committed_offset = start_abs
+        return
+    }
+    if s.pull_active {
+        if ev == "ENCOUNTER_END" {
+            if !s.pull_oversized {
+                if s.pull_raw.len() + line.len() + 1 > MAX_RAW_BYTES {
+                    s.pull_oversized = true
+                    s.pull_raw.clear()
+                } else {
+                    s.pull_raw.push_str(line)
+                    s.pull_raw.push_byte('\n')
+                }
+            }
+            finish_pull(mut s)?
+            s.committed_offset = end_abs
+            return
+        }
+        if !s.pull_oversized {
+            if s.pull_raw.len() + line.len() + 1 > MAX_RAW_BYTES {
+                s.pull_oversized = true
+                s.pull_raw.clear()
+            } else {
+                s.pull_raw.push_str(line)
+                s.pull_raw.push_byte('\n')
+            }
+        }
+        context_observe(mut s.ctx, line, ev)
+        return
+    }
+    context_observe(mut s.ctx, line, ev)
+    s.committed_offset = end_abs
+}
+
+priv fn process_complete_lines(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    loop {
+        let n = s.pending_buf.len()
+        if n == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(s.pending_buf.view_of(), 0, n, '\n')
+        if nl >= n {
+            break
+        }
+        let lend = nl
+        if lend > 0 && s.pending_buf.byte(lend - 1) == '\r' {
+            lend -= 1
+        }
+        let line = std.text.from_utf8_lossy(s.pending_buf.view_range(0, lend))
+        let line_start = s.read_offset - n
+        let line_end = line_start + nl + 1
+        s.pending_buf.consume(nl + 1)
+        handle_line(mut s, line, line_start, line_end)?
+    }
+}
+
+priv fn read_current_chunks(mut s: Session, limit_size: u64) needs { std.sys.Host } fails { std.sys.IoError, AppError } {
+    if !s.has_log || s.log_name.len() == 0 {
+        return
+    }
+    let path = std.path.join(s.logs_dir, s.log_name)
+    if limit_size <= s.read_offset {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let cur = s.read_offset
+    while cur < limit_size {
+        let remaining = limit_size - cur
+        let want = if remaining < MAX_READ_CHUNK { remaining } else { MAX_READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, cur, want, mut s.pending_buf)?
+        if got == 0 {
+            break
+        }
+        cur += got
+        s.read_offset = cur
+        process_complete_lines(mut s)?
+    }
+}
+
+priv fn read_to_eof(mut s: Session) needs { std.sys.Host } fails { std.sys.IoError, AppError } {
+    let path = std.path.join(s.logs_dir, s.log_name)
+    let st = std.sys.Fs.stat(path)?
+    if st.len > s.read_offset {
+        read_current_chunks(mut s, st.len)?
+    }
+}
+
+priv fn flush_trailing_partial(mut s: Session) needs { std.sys.Host } fails { std.sys.IoError, AppError } {
+    let n = s.pending_buf.len()
+    if n == 0 {
+        return
+    }
+    let end = n
+    if end > 0 && s.pending_buf.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    let line = std.text.from_utf8_lossy(s.pending_buf.view_range(0, end))
+    let line_start = s.read_offset - n
+    let line_end = s.read_offset
+    s.pending_buf.consume(n)
+    handle_line(mut s, line, line_start, line_end)?
+}
+
+priv fn rebuild_context_prefix(path: str, upto: u64, mut out_ctx: Context) needs { std.sys.Host } fails { std.sys.IoError } {
+    if upto == 0 {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK)
+    let cur = 0
+    while cur < upto {
+        let remaining = upto - cur
+        let want = if remaining < MAX_READ_CHUNK { remaining } else { MAX_READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, cur, want, mut buf)?
+        if got == 0 {
+            break
+        }
+        cur += got
+        loop {
+            let n = buf.len()
+            if n == 0 {
+                break
+            }
+            let nl = std.bytes.find_byte(buf.view_of(), 0, n, '\n')
+            if nl >= n {
+                break
+            }
+            let lend = nl
+            if lend > 0 && buf.byte(lend - 1) == '\r' {
+                lend -= 1
+            }
+            let line = std.text.from_utf8_lossy(buf.view_range(0, lend))
+            let ev = event_name(line) ?? ""
+            context_observe(mut out_ctx, line, ev)
+            buf.consume(nl + 1)
+        }
+    }
+}
+
+priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if s.pull_active {
+        finish_pull(mut s)?
+    }
+    s.log_name = c.name.clone()
+    s.has_log = true
+    s.inode = c.inode
+    s.inode_hi = c.inode_hi
+    s.dev = c.dev
+    s.read_offset = 0
+    s.committed_offset = 0
+    s.head_hash = 0
+    s.ctx = context_new()
+    s.pending_buf.clear()
+    s.pull_active = false
+    s.pull_oversized = false
+    s.pull_raw.clear()
+    s.pull_start_offset = 0
+    s.pre_start_suppress = suppress
+    s.waiting_announced = false
+    if message.len() > 0 {
+        say(message)
+    }
+    let path = std.path.join(s.logs_dir, s.log_name)
+    s.head_hash = head_hash_of(path)?
+    read_to_eof(mut s)?
+    s.pre_start_suppress = false
+}
+
+priv fn clear_log_state(mut s: Session) {
+    if s.pull_active {
+        s.pull_active = false
+    }
+    s.has_log = false
+    s.log_name = ""
+    s.inode = 0
+    s.inode_hi = 0
+    s.dev = 0
+    s.read_offset = 0
+    s.committed_offset = 0
+    s.head_hash = 0
+    s.ctx = context_new()
+    s.pending_buf.clear()
+    s.pull_active = false
+    s.pull_oversized = false
+    s.pull_raw.clear()
+    s.pull_start_offset = 0
+    s.pre_start_suppress = false
+}
+
+priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if s.from_start {
+        // --from-start always starts a new raid and reads the newest log from
+        // the top, even when state exists.
+        match select_newest_log(s.logs_dir)? {
+            .Some(c) => adopt_log(mut s, c, false, "following ${c.name}")?,
+            .None => clear_log_state(mut s),
+        }
+        save_session_state(mut s)?
+        return
+    }
+    if s.continuing_raid {
+        // Continuing the saved raid catches up on pulls that finished while
+        // the helper was not running.
+        if s.has_log && s.log_name.len() > 0 {
+            let path = std.path.join(s.logs_dir, s.log_name)
+            let exists = std.sys.Fs.exists(path) ?? false
+            if exists {
+                let st = std.sys.Fs.stat(path)?
+                let head = head_hash_of(path)?
+                let identity_ok = st.kind is .File && st.inode == s.inode && st.inode_hi == s.inode_hi && st.dev == s.dev && st.len >= s.read_offset
+                let hash_ok = if s.read_offset == 0 || s.head_hash == 0 { true } else { head == s.head_hash }
+                if identity_ok && hash_ok {
+                    let resume_at = s.read_offset
+                    let ctx = context_new()
+                    rebuild_context_prefix(path, resume_at, mut ctx)?
+                    s.ctx = ctx
+                    s.committed_offset = resume_at
+                    s.pending_buf.clear()
+                    s.pull_active = false
+                    s.pull_oversized = false
+                    s.pull_raw.clear()
+                    s.pre_start_suppress = false
+                    s.waiting_announced = false
+                    if resume_at > 0 {
+                        say("resuming ${s.log_name} at byte ${resume_at}")
+                    }
+                    save_session_state(mut s)?
+                    return
+                }
+                let choice = LogChoice {
+                    name: s.log_name.clone(),
+                    inode: st.inode,
+                    inode_hi: st.inode_hi,
+                    dev: st.dev,
+                    modified_ns: st.modified.ns,
+                    len: st.len,
+                }
+                adopt_log(mut s, choice, false, "restarting ${s.log_name} from the top")?
+                save_session_state(mut s)?
+                return
+            }
+        }
+        match select_newest_log(s.logs_dir)? {
+            .Some(c) => adopt_log(mut s, c, false, "following ${c.name}")?,
+            .None => clear_log_state(mut s),
+        }
+        save_session_state(mut s)?
+        return
+    }
+    // A new raid (no saved state, --new, or an expired saved raid) skips
+    // every pull already finished at startup unless --from-start was given.
+    match select_newest_log(s.logs_dir)? {
+        .Some(c) => {
+            let msg = "following ${c.name}"
+            adopt_log(mut s, c, true, msg)?
+        },
+        .None => clear_log_state(mut s),
+    }
+    save_session_state(mut s)?
+}
+
+enum UploadOutcome {
+    Success,
+    Retryable { detail: str },
+    AuthRejected { detail: str },
+    Permanent { detail: str },
+}
+
+priv fn clean_snippet(s: str, limit: u64) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && is_space_byte(s.byte(start)) {
+        start += 1
+    }
+    let end = n
+    while end > start && is_space_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    if end - start > limit {
+        end = start + limit
+    }
+    let out = std.bytes.Bytes.with_capacity(limit + 1)
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push_byte(' ')
+        } else if b >= 0x20 && b != 0x7f {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_http_code(stdout: str) -> (str, u64) {
+    let n = stdout.len()
+    let end = n
+    while end > 0 && (stdout.byte(end - 1) == '\n' || stdout.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && stdout.byte(start - 1) != '\n' {
+        start -= 1
+    }
+    let code_text: str = stdout[start..end]
+    let code = parse_u64_text(code_text) ?? 0
+    let body_end = if start > 0 { start - 1 } else { 0 }
+    let body: str = stdout[0..body_end]
+    (body.clone(), code)
+}
+
+priv fn write_curl_config(path: str, token: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cfg = "header = \"Authorization: Bearer $token\"\n"
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384)?
+    std.sys.Fs.write_all(fd, cfg)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Host } {
+    let res: Result<(), std.sys.IoError> = try {
+        if (std.sys.Fs.exists(path) ?? false) {
+            std.sys.Fs.remove(path)?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: p } => .Err(std.sys.IoError { kind, path: p }),
+    }
+    if res is .Err(_) {
+        std.sys.Stdio.eprintln("warning: could not remove temporary file")
+    }
+}
+
+priv fn upload_one(s: Session, item: PendingItem) -> UploadOutcome needs { std.sys.Host } fails { std.sys.IoError } {
+    let cfg_path = std.path.join(s.state_dir, "curl.config")
+    write_curl_config(cfg_path, s.token)?
+    let url = "${s.base_url}/api/raids/${item.raid}/pulls/${item.n}"
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "PUT")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/gzip")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    let data_arg = "@${item.path}"
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, data_arg)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let run: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+    }
+    remove_quiet(cfg_path)
+    let out = match move run {
+        .Ok(o) => o,
+        .Err(e) => {
+            return .Retryable { detail: "could not run curl: ${std.sys.IoKind.message(e.kind)}" }
+        },
+    }
+    let exit_zero = match out.status {
+        .Code { code } => code == 0,
+        .Signal { number: _ } => false,
+        .Unknown => false,
+    }
+    if !exit_zero {
+        let st = ""
+        match out.status {
+            .Code { code } => {
+                st = "exit code ${code}"
+            },
+            .Signal { number } => {
+                st = "signal ${number}"
+            },
+            .Unknown => {
+                st = "unknown exit"
+            },
+        }
+        return .Retryable { detail: "curl failed ($st)" }
+    }
+    let parts = parse_http_code(out.stdout)
+    let body = clean_snippet(parts.0, 200)
+    let code = parts.1
+    if code >= 200 && code < 300 {
+        return .Success
+    }
+    let detail = if body.len() > 0 { "HTTP ${code}: $body" } else { "HTTP ${code}" }
+    if code == 401 || code == 403 {
+        return .AuthRejected { detail }
+    }
+    if code == 429 || code >= 500 {
+        return .Retryable { detail }
+    }
+    return .Permanent { detail }
+}
+
+priv fn schedule_retry(mut s: Session, key: str, was_same: bool, now: u64) -> u64 {
+    let attempts: u32 = if was_same { s.retry_attempts + 1 } else { 1 }
+    let shift: u64 = if attempts > 5 { 5 } else { attempts.to_u64() - 1 }
+    let one: u64 = 1
+    let delay: u64 = one << shift
+    let capped: u64 = if delay > 30 { 30 } else { delay }
+    s.retry_key = key.clone()
+    s.retry_attempts = attempts
+    s.retry_next_sec = now + capped
+    capped
+}
+
+priv fn upload_pending(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let items = pending_list(s.state_dir)?
+    if items.len() == 0 {
+        s.retry_key = ""
+        s.retry_attempts = 0
+        s.retry_next_sec = 0
+        s.auth_rejected_announced = false
+        return
+    }
+    let done: u64 = 0
+    let idx: u64 = 0
+    while idx < items.len() && done < MAX_UPLOADS_PER_TICK {
+        let item = items[idx]
+        let key = "${item.raid}/${item.n}"
+        let now = now_secs()
+        if key == s.retry_key && now < s.retry_next_sec {
+            return
+        }
+        let was_same = key == s.retry_key
+        // Re-read the token file before each attempt so a corrected token is
+        // picked up without restarting the helper.
+        let token_result: Result<str, AppError> = try {
+            .Ok(read_token_file(s.token_file, false)?)
+        } catch {
+            AppError { msg } => .Err(AppError { msg }),
+        }
+        match move token_result {
+            .Ok(new_token) => {
+                s.token = new_token
+            },
+            .Err(err) => {
+                let delay = schedule_retry(mut s, key, was_same, now)
+                std.sys.Stdio.eprintln("could not reload token file (${err.msg}); retrying pull ${item.n} in ${delay}s")
+                return
+            },
+        }
+        let outcome = upload_one(s, item)?
+        match outcome {
+            .Success => {
+                remove_quiet(item.path)
+                say("uploaded pull ${item.n}: ${report_url(s.base_url, item.raid)}")
+                s.retry_key = ""
+                s.retry_attempts = 0
+                s.retry_next_sec = 0
+                s.auth_rejected_announced = false
+                done += 1
+                idx += 1
+            },
+            .Permanent { detail } => {
+                let root = failed_root(s.state_dir)
+                ensure_private_dir(root)?
+                let dest = failed_path(s.state_dir, item.raid, item.n)
+                remove_quiet(dest)
+                std.sys.Fs.rename(item.path, dest)?
+                std.sys.Stdio.eprintln("pull ${item.n} rejected by server ($detail); kept locally at $dest")
+                s.retry_key = ""
+                s.retry_attempts = 0
+                s.retry_next_sec = 0
+                s.auth_rejected_announced = false
+                done += 1
+                idx += 1
+            },
+            .AuthRejected { detail } => {
+                let delay = schedule_retry(mut s, key, was_same, now)
+                if !s.auth_rejected_announced {
+                    s.auth_rejected_announced = true
+                    std.sys.Stdio.eprintln("error: ingest token was rejected ($detail); update ${s.token_file}; retrying pull ${item.n} in ${delay}s")
+                }
+                return
+            },
+            .Retryable { detail } => {
+                let delay = schedule_retry(mut s, key, was_same, now)
+                std.sys.Stdio.eprintln("upload of pull ${item.n} failed ($detail); retrying in ${delay}s")
+                return
+            },
+        }
+    }
+}
+
+priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if !s.has_log || s.log_name.len() == 0 {
+        match select_newest_log(s.logs_dir)? {
+            .None => {
+                if !s.waiting_announced {
+                    say("waiting for a combat log in ${s.logs_dir}")
+                    s.waiting_announced = true
+                }
+                save_session_state(mut s)?
+                return
+            },
+            .Some(c) => {
+                adopt_log(mut s, c, false, "following ${c.name}")?
+                save_session_state(mut s)?
+                return
+            },
+        }
+    }
+    let path = std.path.join(s.logs_dir, s.log_name)
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    if st_opt is .None {
+        if s.pull_active {
+            finish_pull(mut s)?
+        }
+        warn("${s.log_name} disappeared")
+        match select_newest_log(s.logs_dir)? {
+            .Some(c) => {
+                adopt_log(mut s, c, false, "following ${c.name}")?
+            },
+            .None => {
+                s.has_log = false
+                s.log_name = ""
+                s.ctx = context_new()
+                s.read_offset = 0
+                s.committed_offset = 0
+                s.head_hash = 0
+                s.pending_buf.clear()
+                s.pull_active = false
+                s.pull_oversized = false
+                s.pull_raw.clear()
+            },
+        }
+        save_session_state(mut s)?
+        return
+    }
+    let .Some(st) = st_opt else {
+        return
+    }
+    let cur_head = head_hash_of(path)?
+    let identity_changed = st.inode != s.inode || st.inode_hi != s.inode_hi || st.dev != s.dev
+    let truncated = st.len < s.read_offset
+    let head_changed = s.head_hash != 0 && cur_head != s.head_hash
+    if identity_changed || truncated || head_changed {
+        let reason = if identity_changed { "replaced" } else if truncated { "truncated" } else { "rewritten" }
+        warn("${s.log_name} $reason; restarting from the top")
+        let choice = LogChoice {
+            name: s.log_name.clone(),
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            dev: st.dev,
+            modified_ns: st.modified.ns,
+            len: st.len,
+        }
+        adopt_log(mut s, choice, false, "")?
+        save_session_state(mut s)?
+        return
+    }
+    if s.head_hash == 0 && cur_head != 0 {
+        s.head_hash = cur_head
+    }
+    match select_newest_log(s.logs_dir)? {
+        .Some(newest) => {
+            if newest.name != s.log_name {
+                say("newer log ${newest.name} found; finishing ${s.log_name}")
+                read_to_eof(mut s)?
+                flush_trailing_partial(mut s)?
+                if s.pull_active {
+                    finish_pull(mut s)?
+                }
+                adopt_log(mut s, newest, false, "switching to ${newest.name}")?
+                save_session_state(mut s)?
+                return
+            }
+        },
+        .None => {},
+    }
+    read_to_eof(mut s)?
+    save_session_state(mut s)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let exit_code: u8 = 0
+    try {
+        let raw_args = std.os.args()
+        let args = parse_args(raw_args)?
+        let lst = try {
+            std.sys.Fs.stat(args.logs_dir)?
+        } catch {
+            std.sys.IoError { kind, path } => fail AppError { msg: "cannot access Logs directory $path: ${std.sys.IoKind.message(kind)}" },
+        }
+        if !(lst.kind is .Dir) {
+            fail AppError { msg: "Logs path is not a directory: ${args.logs_dir}" }
+        }
+        let token = load_token(args.token_file)?
+        let s = session_init(args, token)?
+        say_report(s.base_url, s.raid_id)
+        prepare_log(mut s)?
+        say_report(s.base_url, s.raid_id)
+        while true {
+            poll_file(mut s)?
+            upload_pending(mut s)?
+            std.time.sleep(std.time.seconds(1))
+        }
+    } catch {
+        AppError { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            exit_code = 2
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+            exit_code = 1
+        },
+    }
+    exit_code
+}

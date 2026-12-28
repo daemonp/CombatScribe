@@ -1,0 +1,47 @@
+namespace helper
+
+test "state serialize parse round trip keeps no token field" {
+    let s = State {
+        raid_id: "0123456789abcdef0123456789abcdef",
+        next_pull: 7,
+        last_pull_sec: 1798480000,
+        log_name: "WoWCombatLog-1234 56.txt",
+        log_offset: 987654,
+        log_inode: 11,
+        log_inode_hi: 22,
+        log_dev: 33,
+        head_hash: 44,
+        has_log: true,
+    }
+    let text = state_serialize(s)
+    let back = state_parse(text)?
+    assert back.raid_id == s.raid_id
+    assert back.next_pull == 7
+    assert back.last_pull_sec == 1798480000
+    assert back.log_name == "WoWCombatLog-1234 56.txt"
+    assert back.log_offset == 987654
+    assert back.log_inode == 11
+    assert back.log_inode_hi == 22
+    assert back.log_dev == 33
+    assert back.head_hash == 44
+    assert back.has_log
+    assert !text.contains("token")
+    assert !text.contains("Token")
+}
+
+test "state parse rejects missing or malformed raid id" {
+    let bad = "version=1\nraid_id=xyz\nnext_pull=1\n"
+    let ok = try {
+        let _ = state_parse(bad)?
+        true
+    } catch {
+        AppError { .. } => false,
+    }
+    assert !ok
+}
+
+test "pending path shape" {
+    let d = "state-root"
+    assert pending_path(d, "0123456789abcdef0123456789abcdef", 3) == "state-root/pending/0123456789abcdef0123456789abcdef/3.txt.gz"
+    assert failed_path(d, "0123456789abcdef0123456789abcdef", 4) == "state-root/failed/0123456789abcdef0123456789abcdef-pull-4.txt.gz"
+}

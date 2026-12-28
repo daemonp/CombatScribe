@@ -1,0 +1,161 @@
+namespace helper
+
+pub const MAX_SUMMONS: u64 = 64
+pub const MAX_COMBATANTS: u64 = 256
+
+pub struct CtxEntry {
+    key: str,
+    line: str,
+    seq: u64,
+}
+
+pub struct Context {
+    header: Option<str>,
+    zone: Option<str>,
+    summons: Vec<CtxEntry>,
+    combatants: Vec<CtxEntry>,
+    seq: u64,
+}
+
+pub fn context_new() -> Context {
+    Context {
+        header: .None,
+        zone: .None,
+        summons: Vec.new(),
+        combatants: Vec.new(),
+        seq: 0,
+    }
+}
+
+priv fn seen_has(seen: Vec<str>, key: str) -> bool {
+    let n = seen.len()
+    let i: u64 = 0
+    while i < n {
+        if seen[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Keeps the newest entry per key, at most `cap`, in original (oldest-first) order.
+priv fn pick_latest(entries: Vec<CtxEntry>, cap: u64) -> Vec<CtxEntry> {
+    let seen: Vec<str> = Vec.new()
+    let picked: Vec<CtxEntry> = Vec.new()
+    let n = entries.len()
+    let i = n
+    while i > 0 && picked.len() < cap {
+        i -= 1
+        let e = entries[i]
+        if !seen_has(seen, e.key) {
+            seen.push(e.key.clone())
+            picked.push(CtxEntry { key: e.key.clone(), line: e.line.clone(), seq: e.seq })
+        }
+    }
+    picked.reverse()
+    picked
+}
+
+priv fn compact_entries(mut entries: Vec<CtxEntry>, cap: u64) {
+    let kept = pick_latest(entries, cap)
+    entries = kept
+}
+
+pub fn context_observe(mut ctx: Context, line: str, ev: str) {
+    if ev == "COMBAT_LOG_VERSION" {
+        ctx.header = .Some(line.clone())
+        return
+    }
+    if ev == "ZONE_CHANGE" {
+        ctx.zone = .Some(line.clone())
+        return
+    }
+    if ev == "SPELL_SUMMON" {
+        let key = nth_field(line, 5) ?? return
+        ctx.seq += 1
+        ctx.summons.push(CtxEntry { key, line: line.clone(), seq: ctx.seq })
+        if ctx.summons.len() > MAX_SUMMONS {
+            compact_entries(mut ctx.summons, MAX_SUMMONS)
+        }
+        return
+    }
+    if ev == "COMBATANT_INFO" {
+        let key = nth_field(line, 1) ?? return
+        ctx.seq += 1
+        ctx.combatants.push(CtxEntry { key, line: line.clone(), seq: ctx.seq })
+        if ctx.combatants.len() > MAX_COMBATANTS {
+            compact_entries(mut ctx.combatants, MAX_COMBATANTS)
+        }
+        return
+    }
+}
+
+/// The timestamp prefix (date and time) of a log line, used only when a log
+/// had no COMBAT_LOG_VERSION line before a pull.
+priv fn timestamp_prefix(line: str) -> str {
+    let comma = find_byte_from(line, 0, ',') ?? return ""
+    let p = comma
+    while p > 0 && is_space_byte(line.byte(p - 1)) {
+        p -= 1
+    }
+    while p > 0 && !is_space_byte(line.byte(p - 1)) {
+        p -= 1
+    }
+    let end = p
+    while end > 0 && is_space_byte(line.byte(end - 1)) {
+        end -= 1
+    }
+    let ts: str = line[0..end]
+    ts.clone()
+}
+
+/// Context lines to prepend to a pull that starts with `first_line`:
+/// one COMBAT_LOG_VERSION line, the latest ZONE_CHANGE, then summons and
+/// combatant info before the pull in original log order.
+pub fn build_prefix(ctx: Context, first_line: str) -> str {
+    let out = ""
+    match ctx.header {
+        .Some(h) => {
+            out.push(h)
+            out.push("\n")
+        },
+        .None => {
+            let ts = timestamp_prefix(first_line)
+            if ts.len() > 0 {
+                out.push(ts)
+                out.push("  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n")
+            }
+        },
+    }
+    match ctx.zone {
+        .Some(z) => {
+            out.push(z)
+            out.push("\n")
+        },
+        .None => {},
+    }
+    let summons = pick_latest(ctx.summons, MAX_SUMMONS)
+    let combatants = pick_latest(ctx.combatants, MAX_COMBATANTS)
+    let si: u64 = 0
+    let ci: u64 = 0
+    while si < summons.len() || ci < combatants.len() {
+        let take_summon = if si < summons.len() && ci < combatants.len() {
+            summons[si].seq <= combatants[ci].seq
+        } else {
+            si < summons.len()
+        }
+        if take_summon {
+            out.push(summons[si].line)
+            out.push("\n")
+            si += 1
+        } else {
+            out.push(combatants[ci].line)
+            out.push("\n")
+            ci += 1
+        }
+    }
+    out
+}
+
+pub const MAX_RAW_BYTES: u64 = 32 * 1024 * 1024

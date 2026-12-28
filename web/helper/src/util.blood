@@ -1,0 +1,307 @@
+namespace helper
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn find_byte_from(s: str, start: u64, needle: u8) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn rfind_byte_from(s: str, before: u64, needle: u8) -> Option<u64> {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Event name of a combat-log line: the token before the first comma, after
+/// the date and time. Returns None for lines without a comma.
+pub fn event_name(line: str) -> Option<str> {
+    let comma = find_byte_from(line, 0, ',') ?? return .None
+    let end = comma
+    while end > 0 && is_space_byte(line.byte(end - 1)) {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && !is_space_byte(line.byte(start - 1)) {
+        start -= 1
+    }
+    if start >= end {
+        return .None
+    }
+    let name: str = line[start..end]
+    .Some(name.clone())
+}
+
+/// Zero-based CSV-style field of a combat-log line, respecting double-quoted
+/// fields (commas inside quotes do not split). Only unquoted fields are used
+/// by the helper (GUIDs); quoted fields are returned verbatim.
+pub fn nth_field(line: str, target: u64) -> Option<str> {
+    let n = line.len()
+    let i: u64 = 0
+    let field: u64 = 0
+    let start: u64 = 0
+    let in_quotes = false
+    while i < n {
+        let c = line.byte(i)
+        if c == '"' {
+            in_quotes = !in_quotes
+        } else if c == ',' && !in_quotes {
+            if field == target {
+                let f: str = line[start..i]
+                return .Some(f.clone())
+            }
+            field += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if field == target {
+        let f: str = line[start..n]
+        return .Some(f.clone())
+    }
+    .None
+}
+
+/// Removes trailing CR/LF bytes from a token read out of a file.
+pub fn strip_line_endings(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    let out: str = s[0..end]
+    out.clone()
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x >= 'A' && x <= 'Z' {
+            x = x + 32
+        }
+        if y >= 'A' && y <= 'Z' {
+            y = y + 32
+        }
+        if x != y {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Checks --url. Returns None when valid, or a clear error message.
+/// http is only allowed for 127.0.0.1 and localhost; credentials, queries,
+/// fragments and whitespace are rejected.
+pub fn validate_url(url: str) -> Option<str> {
+    if url.len() == 0 {
+        return .Some("--url is empty")
+    }
+    let n = url.len()
+    let i: u64 = 0
+    while i < n {
+        let c = url.byte(i)
+        if c <= 0x20 || c == 0x7f {
+            return .Some("--url contains whitespace or control characters")
+        }
+        if c == '?' || c == '#' {
+            return .Some("--url must be a base URL without a query or fragment")
+        }
+        i += 1
+    }
+    let is_https = url.starts_with("https://")
+    let rest: u64 = if is_https {
+        8
+    } else if url.starts_with("http://") {
+        7
+    } else {
+        return .Some("--url must start with https:// (http:// is allowed only for 127.0.0.1 or localhost)")
+    }
+    if n <= rest {
+        return .Some("--url has no host")
+    }
+    let authority_end = n
+    let j = rest
+    while j < n {
+        let c = url.byte(j)
+        if c == '/' {
+            authority_end = j
+            break
+        }
+        j += 1
+    }
+    if authority_end <= rest {
+        return .Some("--url has no host")
+    }
+    let authority: str = url[rest..authority_end]
+    if authority.contains("@") {
+        return .Some("--url must not contain credentials")
+    }
+    let host: str = if authority.byte(0) == '[' {
+        let close = find_byte_from(authority, 0, ']') ?? return .Some("--url has an invalid host")
+        let inner: str = authority[1..close]
+        inner.clone()
+    } else {
+        match rfind_byte_from(authority, authority.len(), ':') {
+            .Some(colon) => {
+                let h: str = authority[0..colon]
+                h.clone()
+            },
+            .None => authority.clone(),
+        }
+    }
+    if host.len() == 0 {
+        return .Some("--url has no host")
+    }
+    if !is_https {
+        if !(host == "127.0.0.1" || eq_ascii_ci(host, "localhost")) {
+            return .Some("--url must use https unless the host is 127.0.0.1 or localhost")
+        }
+    }
+    .None
+}
+
+pub fn trim_trailing_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let out: str = url[0..end]
+    out.clone()
+}
+
+/// Validates the ingest token as it will be written into a curl config file.
+pub fn validate_token(token: str) -> Option<str> {
+    if token.len() == 0 {
+        return .Some("token file is empty")
+    }
+    let n = token.len()
+    let i: u64 = 0
+    while i < n {
+        let c = token.byte(i)
+        if c <= 0x20 || c == 0x7f {
+            return .Some("token contains whitespace or control characters")
+        }
+        if c == '"' || c == '\\' {
+            return .Some("token contains a quote or backslash")
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn validate_raid_id(s: str) -> bool {
+    if s.len() != 32 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 32 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn hex_digit_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn hex_encode_bytes(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 0x0f).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+pub fn hex_encode_str(s: str) -> str {
+    let n = s.len()
+    let raw: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        raw.push(s.byte(i))
+        i += 1
+    }
+    hex_encode_bytes(raw)
+}
+
+pub fn hex_decode_str(s: str) -> Option<str> {
+    if s.len() % 2 != 0 {
+        return .None
+    }
+    let n = s.len()
+    let raw: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let hi = hex_digit_value(s.byte(i)) ?? return .None
+        let lo = hex_digit_value(s.byte(i + 1)) ?? return .None
+        raw.push((hi << 4) | lo)
+        i += 2
+    }
+    let text = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// FNV-1a over bytes, used for the small file-surface fingerprint.
+pub fn fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+pub fn parse_u64_text(s: str) -> Option<u64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+pub struct AppError {
+    pub msg: str,
+}

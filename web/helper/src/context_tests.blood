@@ -1,0 +1,101 @@
+namespace helper
+
+priv fn ev_line(ts_digits: u64, event: str, rest: str) -> str {
+    let s = ""
+    s.push("11/14/2026 16:00:")
+    s.push_u64(ts_digits)
+    s.push(".0000  ")
+    s.push(event)
+    s.push(rest)
+    s
+}
+
+test "prefix has header zone summons combatant in merged original order" {
+    let ctx = context_new()
+    context_observe(mut ctx, ev_line(1, "COMBAT_LOG_VERSION", ",22"), "COMBAT_LOG_VERSION")
+    context_observe(mut ctx, ev_line(2, "ZONE_CHANGE", ",33,\"Zone\",1"), "ZONE_CHANGE")
+    context_observe(mut ctx, ev_line(3, "SPELL_SUMMON", ",P1,\"A\",0x1,0x2,Pet-1,\"Pet One\",0x3,0x4"), "SPELL_SUMMON")
+    context_observe(mut ctx, ev_line(4, "COMBATANT_INFO", ",Player-1,0,1"), "COMBATANT_INFO")
+    context_observe(mut ctx, ev_line(5, "SPELL_SUMMON", ",P1,\"A\",0x1,0x2,Pet-2,\"Pet Two\",0x3,0x4"), "SPELL_SUMMON")
+    let first = ev_line(6, "ENCOUNTER_START", ",1,\"Boss\"")
+    let prefix = build_prefix(ctx, first)
+    let lines = prefix.split("\n")
+    // split leaves a trailing empty element after the final newline
+    assert lines.len() == 6
+    assert lines[0] == ev_line(1, "COMBAT_LOG_VERSION", ",22")
+    assert lines[1] == ev_line(2, "ZONE_CHANGE", ",33,\"Zone\",1")
+    assert lines[2] == ev_line(3, "SPELL_SUMMON", ",P1,\"A\",0x1,0x2,Pet-1,\"Pet One\",0x3,0x4")
+    assert lines[3] == ev_line(4, "COMBATANT_INFO", ",Player-1,0,1")
+    assert lines[4] == ev_line(5, "SPELL_SUMMON", ",P1,\"A\",0x1,0x2,Pet-2,\"Pet Two\",0x3,0x4")
+    assert lines[5] == ""
+}
+
+test "same summoned unit guid keeps only newest line" {
+    let ctx = context_new()
+    context_observe(mut ctx, ev_line(1, "SPELL_SUMMON", ",P1,\"A\",0x1,0x2,Pet-1,\"Old Pet\",0x3,0x4"), "SPELL_SUMMON")
+    context_observe(mut ctx, ev_line(2, "COMBATANT_INFO", ",Player-1,0,1"), "COMBATANT_INFO")
+    context_observe(mut ctx, ev_line(3, "SPELL_SUMMON", ",P1,\"A\",0x1,0x2,Pet-1,\"New Pet\",0x3,0x4"), "SPELL_SUMMON")
+    let prefix = build_prefix(ctx, ev_line(4, "ENCOUNTER_START", ",1,\"Boss\""))
+    assert prefix.contains("\"New Pet\"")
+    assert !prefix.contains("\"Old Pet\"")
+    // combatant line is older than the newest summon and stays before it
+    let i_c = prefix.find("COMBATANT_INFO") ?? 999999
+    let i_s = prefix.find("SPELL_SUMMON") ?? 999999
+    assert i_c < i_s
+}
+
+test "summon list is capped and keeps newest" {
+    let ctx = context_new()
+    let i: u64 = 0
+    while i < MAX_SUMMONS + 10 {
+        let line = ""
+        line.push("11/14/2026 16:00:")
+        line.push_u64(i)
+        line.push(".0000  SPELL_SUMMON,P1,\"A\",0x1,0x2,Pet-")
+        line.push_u64(i)
+        line.push(",\"Pet\",0x3,0x4")
+        context_observe(mut ctx, line, "SPELL_SUMMON")
+        i += 1
+    }
+    assert ctx.summons.len() <= MAX_SUMMONS
+    let prefix = build_prefix(ctx, ev_line(99, "ENCOUNTER_START", ",1,\"Boss\""))
+    let count: u64 = 0
+    for line in prefix.split("\n") {
+        if line.contains("SPELL_SUMMON") {
+            count += 1
+        }
+    }
+    assert count == MAX_SUMMONS
+    assert prefix.contains("Pet-73")
+    assert !prefix.contains("Pet-0,")
+}
+
+test "latest combatant info per player wins" {
+    let ctx = context_new()
+    context_observe(mut ctx, ev_line(1, "COMBATANT_INFO", ",Player-1,0,1"), "COMBATANT_INFO")
+    context_observe(mut ctx, ev_line(2, "COMBATANT_INFO", ",Player-2,0,2"), "COMBATANT_INFO")
+    context_observe(mut ctx, ev_line(3, "COMBATANT_INFO", ",Player-1,0,9"), "COMBATANT_INFO")
+    let prefix = build_prefix(ctx, ev_line(4, "ENCOUNTER_START", ",1,\"Boss\""))
+    assert prefix.contains(",Player-1,0,9")
+    assert !prefix.contains(",Player-1,0,1")
+    assert prefix.contains(",Player-2,0,2")
+}
+
+test "missing header gets a valid fallback from the first line timestamp" {
+    let ctx = context_new()
+    let first = ev_line(5, "ENCOUNTER_START", ",1,\"Boss\"")
+    let prefix = build_prefix(ctx, first)
+    assert prefix.starts_with("11/14/2026 16:00:5.0000  COMBAT_LOG_VERSION,")
+    assert prefix.split("\n").len() == 2
+}
+
+test "reload header replaces header without touching other context" {
+    let ctx = context_new()
+    context_observe(mut ctx, ev_line(1, "COMBAT_LOG_VERSION", ",22,OLD"), "COMBAT_LOG_VERSION")
+    context_observe(mut ctx, ev_line(2, "ZONE_CHANGE", ",33,\"Zone\",1"), "ZONE_CHANGE")
+    context_observe(mut ctx, ev_line(3, "COMBAT_LOG_VERSION", ",22,NEW"), "COMBAT_LOG_VERSION")
+    let prefix = build_prefix(ctx, ev_line(4, "ENCOUNTER_START", ",1,\"Boss\""))
+    assert prefix.contains(",22,NEW")
+    assert !prefix.contains(",22,OLD")
+    assert prefix.contains("ZONE_CHANGE")
+}
