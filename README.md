@@ -132,6 +132,16 @@ cargo build --release
 # Binary: target/release/combat-scribe
 ```
 
+## Live Web Version
+
+A self-hosted web version lives in [`web/`](web/). It compiles the Blood parser
+to WebAssembly, runs on a Cloudflare Worker with R2 storage for gzipped boss
+pulls, serves a public session list and report pages, supports browser uploads,
+and includes a live log tailer/uploader helper. It is public by default: the
+session list, report links and character names are visible to anyone with the
+link. See [`web/README.md`](web/README.md) for layout, local dev, tests,
+privacy settings and deployment to your own Cloudflare account.
+
 ## License
 
 BSD-2-Clause
