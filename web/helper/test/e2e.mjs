@@ -13,8 +13,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { exampleConfig } from "../../worker/test/config.mjs";
+import zlib from "node:zlib";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
@@ -152,6 +153,10 @@ async function spawnWrangler(port, persistDir) {
   delete testConfig.$schema;
   if (testConfig.dev) delete testConfig.dev.host;
   delete testConfig.routes;
+  delete testConfig.account_id;
+  if (testConfig.assets && testConfig.assets.directory) {
+    testConfig.assets.directory = path.resolve(workerDir, testConfig.assets.directory);
+  }
   testConfig.main = path.join(workerDir, "src", "index.ts");
   const configPath = path.join(path.dirname(persistDir), "wrangler.test.json");
   fs.writeFileSync(configPath, JSON.stringify(testConfig, null, 2));
@@ -271,11 +276,17 @@ async function waitPulls(raidId, count, timeoutMs = 15000) {
   }, timeoutMs, `${count} uploaded pull(s) for ${raidId}`);
 }
 
+async function getRawParse(raidId, n) {
+  const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}/raw`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  assert.equal(res.status, 200, `GET raw pull ${n}: ${res.status} ${buf.toString("utf8").slice(0, 200)}`);
+  assert.equal(res.headers.get("content-encoding"), null);
+  const raw = zlib.gunzipSync(buf);
+  return { raw, parsed: parseFull(raw) };
+}
+
 async function getParsed(raidId, n) {
-  const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`);
-  const text = await res.text();
-  assert.equal(res.status, 200, `GET pull ${n}: ${res.status} ${text}`);
-  return JSON.parse(text);
+  return (await getRawParse(raidId, n)).parsed;
 }
 
 function listFilesRec(dir) {
@@ -728,11 +739,22 @@ async function scenarioServerDownThenBack() {
       const pendingDir = path.join(h.stateDir, "pending", raid);
       return fs.existsSync(pendingDir) && fs.readdirSync(pendingDir).filter((f) => f.endsWith(".txt.gz")).length === 2;
     }, 6000, "second pending pull while server down");
+    // Drop the sidecar metadata to simulate pending files left by an older helper;
+    // they must still upload (as owner uploads with unknown summary metadata).
+    const pendingDir = path.join(h.stateDir, "pending", raid);
+    for (const f of fs.readdirSync(pendingDir)) {
+      if (f.endsWith(".meta")) fs.rmSync(path.join(pendingDir, f));
+    }
     h.assertRunning();
     assert.ok(/upload of pull 2 failed/.test(h.stderr), "retry failure reported");
     server = await spawnWrangler(server.port, server.persistDir);
     const pulls = await waitPulls(raid, 3, 20000);
     assert.deepEqual(pulls.map((p) => p.pull), [1, 2, 3]);
+    assert.equal(pulls[0].result, "kill");
+    assert.ok(pulls[0].durationMs > 0);
+    assert.equal(pulls[1].result, "", "old-helper pending pull result stays unknown");
+    assert.equal(pulls[1].durationMs, null, "old-helper pending pull duration stays unknown");
+    assert.equal(pulls[2].result, "", "old-helper pending pull result stays unknown");
     assertParsedMatches("pull 2 after server returns", await getParsed(raid, 2), second);
     assertParsedMatches("pull 3 after server returns", await getParsed(raid, 3), third);
     await waitFor(() => {
@@ -972,8 +994,29 @@ async function scenarioCurlrcDisable() {
     await waitFor(() => fs.existsSync(argsLog) && fs.statSync(argsLog).size > 0, 8000, "curl wrapper invocation");
     const args = fs.readFileSync(argsLog, "utf8").split("\n").filter(Boolean);
     assert.equal(args[0], "--disable", "--disable must be the first curl argument");
-    await waitPulls(raid, 1);
-    assertParsedMatches("curlrc scenario pull matches full parse", await getParsed(raid, 1), bytes);
+    const pulls = await waitPulls(raid, 1);
+    const argsText = args.join("\n");
+    assert.match(argsText, /--header\nX-Pull-Result: (kill|wipe)\n/);
+    assert.match(argsText, /--header\nX-Pull-Duration-Ms: [0-9]+\n/);
+    assert.match(argsText, /--header\nX-Pull-End: 1\n/);
+    let fpHeader = "";
+    const headers = argsText.split("\n");
+    for (let i = 0; i < headers.length; i++) {
+      if (headers[i] === "X-Pull-Fingerprint" || headers[i].startsWith("X-Pull-Fingerprint:")) {
+        fpHeader = headers[i].includes(":") ? headers[i].split(":").slice(1).join(":").trim() : headers[i + 1];
+      }
+    }
+    assert.match(fpHeader, /^[0-9a-f]{64}$/, "helper sends uploader fingerprint header");
+    const { raw: uploadedRaw, parsed } = await getRawParse(raid, 1);
+    assert.equal(createHash("sha256").update(uploadedRaw).digest("hex"), fpHeader, "header fingerprint matches raw pull bytes");
+    assert.equal(pulls[0].result, parsed.encounter.kill ? "kill" : "wipe");
+    assert.equal(pulls[0].boss, parsed.encounter.name);
+    assert.equal(pulls[0].durationMs, Math.round(parsed.encounter.duration * 1000));
+    assert.ok(pulls[0].startMs > 0);
+    const dup = await (await fetch(`${server.base}/api/sessions/check?fp=${fpHeader}`)).json();
+    assert.equal(dup.duplicate, true);
+    assert.match(dup.link, /^\/r\/[0-9a-f]{32}$/);
+    assertParsedMatches("curlrc scenario pull matches full parse", parsed, bytes);
     assert.ok(!h.stdout.includes(TOKEN) && !h.stderr.includes(TOKEN));
     assert.ok(!h.stderr.includes("Authorization") && !h.stderr.includes("> PUT"));
   } finally {

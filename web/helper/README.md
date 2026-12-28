@@ -1,9 +1,11 @@
 # combatscribe-live helper
 
 A small Blood command-line tailer for the newest World of Warcraft: Forever
-combat log. It cuts boss pulls, prepends the context the Worker parser needs,
-and uploads each finished pull as gzipped raw text to the combatscribe-live
-Worker.
+combat log. It cuts boss pulls, prepends the context lines the parser needs, sends the
+upload summary headers (result, duration, end marker, raw-pull SHA-256
+fingerprint) and uploads each finished pull as gzipped raw text to the
+combatscribe-live Worker. The browser parses pull logs; the Worker only
+validates a small prefix and trusts these summary headers.
 
 ## Build
 
@@ -71,6 +73,12 @@ The directory is created mode 0700.
 - `pending/<raid>/<n>.txt.gz` (0600): gzipped prefixed pulls waiting to upload.
   Retries use exponential delay (1, 2, 4, 8, 16, 30 s). Pending pulls from an
   older raid are still uploaded to that raid.
+- `pending/<raid>/<n>.meta` (0600): summary sidecar written with completed
+  pulls: `result=kill|wipe`, `duration_ms=<digits>`, `end=1`,
+  `fingerprint=<64 hex>` (SHA-256 of the raw pull bytes). Old pending files
+  without a `.meta` sidecar still upload, without summary headers; the Worker
+  then stores an unknown summary for owner uploads. Incomplete pulls (no
+  matching `ENCOUNTER_END`) have no sidecar and upload as unknown too.
 - `failed/<raid>-pull-<n>.txt.gz` (0600): pulls kept locally after a non-auth
   4xx response (or a skipped oversized/overflow pull). The helper reports the
   path and keeps reading.

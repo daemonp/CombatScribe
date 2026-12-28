@@ -42,6 +42,12 @@ pub struct Session {
     pull_oversized: bool,
     pull_raw: std.bytes.Bytes,
     pull_start_offset: u64,
+    pull_has_end: bool,
+    pull_result: str,
+    pull_duration_ms: u64,
+    pull_start_id: str,
+    pull_start_name: str,
+    pull_start_ms: u64,
     pending_buf: std.bytes.Bytes,
     retry_key: str,
     retry_attempts: u32,
@@ -270,6 +276,12 @@ priv fn session_init(a: Args, token: str) -> Session needs { std.sys.Host } fail
         pull_oversized: false,
         pull_raw: std.bytes.Bytes.new(),
         pull_start_offset: 0,
+        pull_has_end: false,
+        pull_result: "",
+        pull_duration_ms: 0,
+        pull_start_id: "",
+        pull_start_name: "",
+        pull_start_ms: 0,
         pending_buf: std.bytes.Bytes.new(),
         retry_key: "",
         retry_attempts: 0,
@@ -344,8 +356,18 @@ priv fn finish_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std
         s.pull_raw.clear()
         return
     }
+    let pull_complete = s.pull_has_end
+    let pull_result = s.pull_result.clone()
+    let pull_duration_ms = s.pull_duration_ms
+    let fingerprint = if pull_complete { sha256_hex(s.pull_raw.view_of()) } else { "" }
     let gz = std.compress.gzip.compress(s.pull_raw.view_of())
     s.pull_raw.clear()
+    s.pull_has_end = false
+    s.pull_result = ""
+    s.pull_duration_ms = 0
+    s.pull_start_id = ""
+    s.pull_start_name = ""
+    s.pull_start_ms = 0
     if n > PULL_NUMBER_LIMIT {
         std.sys.Stdio.eprintln("pull $n cannot be uploaded: pull number limit is 999; kept locally")
         let p = save_failed(s.state_dir, s.raid_id, n, gz)?
@@ -365,6 +387,11 @@ priv fn finish_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std
     ensure_pending_raid_dir(s.state_dir, s.raid_id)?
     let dest = pending_path(s.state_dir, s.raid_id, n)
     write_private_file(dest, gz)?
+    if pull_complete {
+        let meta_path = pending_meta_path(s.state_dir, s.raid_id, n)
+        let meta = "result=${pull_result}\nduration_ms=${pull_duration_ms}\nend=1\nfingerprint=${fingerprint}\n"
+        write_private_file(meta_path, meta)?
+    }
     s.next_pull = n + 1
     s.last_pull_sec = now_secs()
 }
@@ -379,6 +406,12 @@ priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) nee
         s.pull_oversized = false
         s.pull_start_offset = start_abs
         s.pull_raw.clear()
+        s.pull_has_end = false
+        s.pull_result = ""
+        s.pull_duration_ms = 0
+        s.pull_start_id = trim_text(nth_field(line, 1) ?? "")
+        s.pull_start_name = unquote_csv(nth_field(line, 2) ?? "")
+        s.pull_start_ms = timestamp_ms(line)
         let prefix = build_prefix(s.ctx, line)
         if prefix.len() + line.len() + 1 > MAX_RAW_BYTES {
             s.pull_oversized = true
@@ -399,6 +432,42 @@ priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) nee
                 } else {
                     s.pull_raw.push_str(line)
                     s.pull_raw.push_byte('\n')
+                }
+            }
+            if s.pull_active && !s.pull_has_end {
+                let end_id = trim_text(nth_field(line, 1) ?? "")
+                let end_name = unquote_csv(nth_field(line, 2) ?? "")
+                let success_opt: Option<f64> = .None
+                match nth_field(line, 5) {
+                    .Some(v) => { success_opt = parse_f64_text(v) },
+                    .None => {},
+                }
+                match success_opt {
+                    .Some(success) => {
+                        let match_id = end_id.len() > 0 && end_id == s.pull_start_id
+                        let match_name = end_id.len() == 0 && end_name.len() > 0 && end_name == s.pull_start_name
+                        if (match_id || match_name) && (end_name.len() > 0 || s.pull_start_name.len() > 0) {
+                            let dur_opt: Option<f64> = .None
+                            match nth_field(line, 6) {
+                                .Some(v) => { dur_opt = parse_f64_text(v) },
+                                .None => {},
+                            }
+                            let dur: f64 = match dur_opt {
+                                .Some(d) => if d >= 0.0 { d } else { 0.0 },
+                                .None => 0.0,
+                            }
+                            let end_ms = timestamp_ms(line)
+                            let final_dur = if dur == 0.0 && end_ms > 0 && end_ms >= s.pull_start_ms {
+                                (end_ms - s.pull_start_ms).to_f64()
+                            } else {
+                                dur
+                            }
+                            s.pull_has_end = true
+                            s.pull_result = if success != 0.0 { "kill" } else { "wipe" }
+                            s.pull_duration_ms = std.f64.floor(final_dur).to_u64()
+                        }
+                    },
+                    .None => {},
                 }
             }
             finish_pull(mut s)?
@@ -728,6 +797,48 @@ priv fn upload_one(s: Session, item: PendingItem) -> UploadOutcome needs { std.s
     let cfg_path = std.path.join(s.state_dir, "curl.config")
     write_curl_config(cfg_path, s.token)?
     let url = "${s.base_url}/api/raids/${item.raid}/pulls/${item.n}"
+    let meta_path = pending_meta_path(s.state_dir, item.raid, item.n)
+    let meta_text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(meta_path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let mut_meta_result = ""
+    let mut_meta_duration = ""
+    let mut_meta_end = ""
+    let mut_meta_fp = ""
+    let mut_meta_ok = false
+    match meta_text {
+        .Some(text) => {
+            for mline in text.split("\n") {
+                if mline.len() == 0 {
+                    continue
+                }
+                let eq = find_byte_from(mline, 0, '=') ?? continue
+                let mkey: str = mline[0..eq]
+                let mval: str = mline[eq + 1..mline.len()]
+                if mkey == "result" {
+                    mut_meta_result = mval.clone()
+                } else if mkey == "duration_ms" {
+                    mut_meta_duration = mval.clone()
+                } else if mkey == "end" {
+                    mut_meta_end = mval.clone()
+                } else if mkey == "fingerprint" {
+                    mut_meta_fp = mval.clone()
+                }
+            }
+            let result_ok = mut_meta_result == "kill" || mut_meta_result == "wipe"
+            let duration_ok = match parse_u64_text(mut_meta_duration) {
+                .Some(v) => v <= 86400000,
+                .None => false,
+            }
+            if result_ok && duration_ok && mut_meta_end == "1" && validate_hex64(mut_meta_fp) {
+                mut_meta_ok = true
+            }
+        },
+        .None => {},
+    }
     let cmd = std.sys.command("curl")
     std.sys.arg(mut cmd, "--disable")
     std.sys.arg(mut cmd, "--silent")
@@ -740,6 +851,16 @@ priv fn upload_one(s: Session, item: PendingItem) -> UploadOutcome needs { std.s
     std.sys.arg(mut cmd, "Content-Type: application/gzip")
     std.sys.arg(mut cmd, "--header")
     std.sys.arg(mut cmd, "Expect:")
+    if mut_meta_ok {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Pull-Result: ${mut_meta_result}")
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Pull-Duration-Ms: ${mut_meta_duration}")
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Pull-End: 1")
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Pull-Fingerprint: ${mut_meta_fp}")
+    }
     let data_arg = "@${item.path}"
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, data_arg)
@@ -853,6 +974,7 @@ priv fn upload_pending(mut s: Session) needs { std.sys.Host } fails { AppError, 
         match outcome {
             .Success => {
                 remove_quiet(item.path)
+                remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
                 say("uploaded pull ${item.n}: ${report_url(s.base_url, item.raid)}")
                 s.retry_key = ""
                 s.retry_attempts = 0
@@ -867,6 +989,7 @@ priv fn upload_pending(mut s: Session) needs { std.sys.Host } fails { AppError, 
                 let dest = failed_path(s.state_dir, item.raid, item.n)
                 remove_quiet(dest)
                 std.sys.Fs.rename(item.path, dest)?
+                remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
                 std.sys.Stdio.eprintln("pull ${item.n} rejected by server ($detail); kept locally at $dest")
                 s.retry_key = ""
                 s.retry_attempts = 0

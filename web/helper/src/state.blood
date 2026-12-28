@@ -65,6 +65,10 @@ pub fn pending_path(state_dir: str, raid_id: str, n: u64) -> str {
     "$state_dir/pending/$raid_id/$n.txt.gz"
 }
 
+pub fn pending_meta_path(state_dir: str, raid_id: str, n: u64) -> str {
+    "$state_dir/pending/$raid_id/$n.meta"
+}
+
 pub fn failed_path(state_dir: str, raid_id: str, n: u64) -> str {
     "$state_dir/failed/$raid_id-pull-$n.txt.gz"
 }
@@ -280,10 +284,16 @@ pub fn reconcile_pending(state_dir: str, raid_id: str, next_pull: u64) needs { s
         return
     }
     for fe in std.sys.Fs.list(rdir)? {
-        if !(fe.kind is .File) || !fe.name.ends_with(".txt.gz") {
+        if !(fe.kind is .File) {
             continue
         }
-        let stem: str = fe.name[0..fe.name.len() - 7]
+        let is_gz = fe.name.ends_with(".txt.gz")
+        let is_meta = fe.name.ends_with(".meta")
+        if !is_gz && !is_meta {
+            continue
+        }
+        let stem_len = if is_gz { fe.name.len() - 7 } else { fe.name.len() - 5 }
+        let stem: str = fe.name[0..stem_len]
         let n = parse_u64_text(stem) ?? 0
         if n >= next_pull {
             std.sys.Fs.remove(std.path.join(rdir, fe.name))?

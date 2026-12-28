@@ -305,3 +305,237 @@ pub fn parse_u64_text(s: str) -> Option<u64> {
 pub struct AppError {
     pub msg: str,
 }
+
+pub fn trim_text(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && is_space_byte(s.byte(start)) {
+        start += 1
+    }
+    let end = n
+    while end > start && is_space_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    let out: str = s[start..end]
+    out.clone()
+}
+
+pub fn unquote_csv(field: str) -> str {
+    let n = field.len()
+    if n >= 2 && field.byte(0) == '"' && field.byte(n - 1) == '"' {
+        let inner: str = field[1..n - 1]
+        let out = ""
+        let i: u64 = 0
+        while i < inner.len() {
+            let c = inner.byte(i)
+            if c == '"' && i + 1 < inner.len() && inner.byte(i + 1) == '"' {
+                out.push_byte('"')
+                i += 2
+            } else {
+                out.push(inner[i..i + 1])
+                i += 1
+            }
+        }
+        return out
+    }
+    field.clone()
+}
+
+/// Parses a numeric CSV field the way JavaScript Number(trimmed) does for the
+/// shapes encounter duration/success fields use. Missing field -> None; an
+/// empty field is 0.
+pub fn parse_f64_text(s: str) -> Option<f64> {
+    let t = trim_text(s)
+    if t.len() == 0 {
+        return .Some(0.0)
+    }
+    let v = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(v)
+}
+
+pub fn validate_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 64 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let out = h.finish()
+    hex_encode_bytes(out)
+}
+
+priv fn div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv fn days_from_civil(year: u64, month: u64, day: u64) -> i64 {
+    let y = year.to_i64()
+    if month <= 2 {
+        y = y - 1
+    }
+    let era = div_floor(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month.to_i64() - 3 } else { month.to_i64() + 9 }
+    let doy = (153 * mp + 2) / 5 + day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parses the log timestamp prefix (M/D/YYYY H:MM:SS[.fff]) into UTC ms,
+/// matching the browser/helper cutter's Date.UTC encoding. Returns 0 if absent
+/// or invalid.
+pub fn timestamp_ms(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_space_byte(line.byte(i)) {
+        i += 1
+    }
+    let month: u64 = 0
+    let day: u64 = 0
+    let year: u64 = 0
+    let hour: u64 = 0
+    let minute: u64 = 0
+    let second: u64 = 0
+    let millis: u64 = 0
+    let digits: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if c >= '0' && c <= '9' {
+            month = month * 10 + (c - '0').to_u64()
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 || i >= n || line.byte(i) != '/' {
+        return 0
+    }
+    i += 1
+    digits = 0
+    while i < n {
+        let c = line.byte(i)
+        if c >= '0' && c <= '9' {
+            day = day * 10 + (c - '0').to_u64()
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 || i >= n || line.byte(i) != '/' {
+        return 0
+    }
+    i += 1
+    digits = 0
+    while i < n {
+        let c = line.byte(i)
+        if c >= '0' && c <= '9' {
+            year = year * 10 + (c - '0').to_u64()
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return 0
+    }
+    while i < n && is_space_byte(line.byte(i)) {
+        i += 1
+    }
+    digits = 0
+    while i < n {
+        let c = line.byte(i)
+        if c >= '0' && c <= '9' {
+            hour = hour * 10 + (c - '0').to_u64()
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 || i >= n || line.byte(i) != ':' {
+        return 0
+    }
+    i += 1
+    digits = 0
+    while i < n {
+        let c = line.byte(i)
+        if c >= '0' && c <= '9' {
+            minute = minute * 10 + (c - '0').to_u64()
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 || i >= n || line.byte(i) != ':' {
+        return 0
+    }
+    i += 1
+    digits = 0
+    while i < n {
+        let c = line.byte(i)
+        if c >= '0' && c <= '9' {
+            second = second * 10 + (c - '0').to_u64()
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return 0
+    }
+    if i < n && line.byte(i) == '.' {
+        i += 1
+        let frac_digits: u64 = 0
+        let scale: u64 = 100
+        while i < n {
+            let c = line.byte(i)
+            if c < '0' || c > '9' {
+                break
+            }
+            if frac_digits < 3 {
+                millis += (c - '0').to_u64() * scale
+                scale = scale / 10
+                frac_digits += 1
+            }
+            i += 1
+        }
+        if frac_digits == 0 {
+            return 0
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return 0
+    }
+    let days = days_from_civil(year, month, day)
+    if days < 0 {
+        return 0
+    }
+    let total_ms = days.to_u64() * 86400000 + hour * 3600000 + minute * 60000 + second * 1000 + millis
+    total_ms
+}
