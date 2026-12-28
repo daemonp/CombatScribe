@@ -16,6 +16,33 @@ const hasChromium = chromiumAvailable();
 const context = fs.readFileSync(path.join(testdataDir, "context_prefix_pull.txt"));
 const acl = fs.readFileSync(path.join(testdataDir, "acl_fenrus_pull.txt"));
 const sfk = fs.readFileSync(path.join(testdataDir, "sfk_boss_tail.txt"));
+const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(testdataDir, "..", "out", "scribe_parser.wasm")));
+
+function parseRawWasm(bytes) {
+  const instance = new WebAssembly.Instance(wasmModule, {});
+  const e = instance.exports;
+  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  const inPtr = e.blood_alloc(bytes.length, 16) >>> 0;
+  if (inPtr === 0) throw new Error("blood_alloc input failed");
+  new Uint8Array(e.memory.buffer, inPtr, bytes.length).set(bytes);
+  let outCap = 256 * 1024;
+  let outPtr = e.blood_alloc(outCap, 16) >>> 0;
+  let rc = e.scribe_parse_json(inPtr, bytes.length, outPtr, outCap);
+  if (rc === -3) {
+    const need = Number(new DataView(e.memory.buffer).getBigUint64(outPtr, true));
+    outCap = need + 16;
+    outPtr = e.blood_alloc(outCap, 16) >>> 0;
+    rc = e.scribe_parse_json(inPtr, bytes.length, outPtr, outCap);
+  }
+  if (rc < 0) throw new Error(`wasm parse failed ${rc}`);
+  return JSON.parse(Buffer.from(new Uint8Array(e.memory.buffer, outPtr, rc)).toString("utf8"));
+}
+
+async function fetchParsed(raidId, n) {
+  const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}/raw`);
+  assert.equal(res.status, 200, `raw pull ${n}`);
+  return parseRawWasm(zlib.gunzipSync(Buffer.from(await res.arrayBuffer())));
+}
 
 function rid(tag) {
   return tag.padEnd(32, "0");
@@ -57,67 +84,46 @@ let tmpDir;
 let control;
 
 function resetControl() {
-  control.detailMode = "pass";
-  control.detailHold = false;
-  control.detailRelease = null;
-  control.eventsMode = "pass";
-  control.eventsHold = false;
-  control.eventsRelease = null;
-  control.detailRequests = 0;
-  control.eventsRequests = 0;
+  control = { detailMode: "pass", eventsMode: "pass", detailHold: false, eventsHold: false, detailRequests: 0, eventsRequests: 0 };
+  cdp.evaluate(`(function () {
+    var ctl = window.__uiControl;
+    if (!ctl) return false;
+    ctl.detailMode = "pass"; ctl.eventsMode = "pass";
+    ctl.detailHold = false; ctl.eventsHold = false;
+    ctl.detailRequests = 0; ctl.eventsRequests = 0;
+    ctl.releaseDetail = null; ctl.releaseEvents = null;
+    return true;
+  })()`).catch(() => false);
 }
 
-function installControl(devtools) {
-  control = {
-    detailMode: "pass", eventsMode: "pass",
-    detailHold: false, eventsHold: false,
-    detailRelease: null, eventsRelease: null,
-    detailRequests: 0, eventsRequests: 0,
-  };
-  devtools.on("Fetch.requestPaused", (params) => {
-    const req = params.request;
-    let url;
-    try { url = new URL(req.url); } catch { return; }
-    const isDetail = /^\/api\/raids\/[0-9a-f]{32}\/pulls\/\d+\/detail$/.test(url.pathname);
-    const isEvents = /^\/api\/raids\/[0-9a-f]{32}\/pulls\/\d+\/events$/.test(url.pathname);
-    if (!isDetail && !isEvents) {
-      devtools.send("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
-      return;
-    }
-    (async () => {
-      if (isDetail) {
-        control.detailRequests++;
-        if (control.detailHold) await new Promise((resolve) => { control.detailRelease = resolve; });
-        if (control.detailMode === "fail") {
-          await devtools.send("Fetch.fulfillRequest", {
-            requestId: params.requestId, responseCode: 500,
-            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
-            body: Buffer.from(JSON.stringify({ error: "injected detail failure" })).toString("base64"),
-          });
-          return;
-        }
+async function installControl(devtools) {
+  // Wraps the page's CslParser.parseLazy so lazy-view loading/error states can
+  // be driven deterministically without a server lazy endpoint.
+  await cdp.evaluate(`(function () {
+    if (window.__uiControlInstalled) return true;
+    var orig = window.CslParser.parseLazy;
+    var ctl = window.__uiControl = {
+      detailMode: "pass", eventsMode: "pass",
+      detailHold: false, eventsHold: false,
+      detailRequests: 0, eventsRequests: 0,
+      releaseDetail: null, releaseEvents: null
+    };
+    window.CslParser.parseLazy = async function (params) {
+      if (params && params.view === "detail") {
+        ctl.detailRequests++;
+        if (ctl.detailHold) await new Promise(function (resolve) { ctl.releaseDetail = resolve; });
+        if (ctl.detailMode === "fail") { var e = new Error("injected detail failure"); e.status = 500; throw e; }
       }
-      if (isEvents) {
-        control.eventsRequests++;
-        if (control.eventsHold) await new Promise((resolve) => { control.eventsRelease = resolve; });
-        if (control.eventsMode === "fail") {
-          await devtools.send("Fetch.fulfillRequest", {
-            requestId: params.requestId, responseCode: 503,
-            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
-            body: Buffer.from(JSON.stringify({ error: "injected events failure" })).toString("base64"),
-          });
-          return;
-        }
+      if (params && params.view === "events") {
+        ctl.eventsRequests++;
+        if (ctl.eventsHold) await new Promise(function (resolve) { ctl.releaseEvents = resolve; });
+        if (ctl.eventsMode === "fail") { var e = new Error("injected events failure"); e.status = 503; throw e; }
       }
-      await devtools.send("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
-    })().catch(() => {});
-  });
-  devtools.send("Fetch.enable", {
-    patterns: [
-      { urlPattern: "*/api/raids/*/pulls/*/detail*", requestStage: "Request" },
-      { urlPattern: "*/api/raids/*/pulls/*/events*", requestStage: "Request" },
-    ],
-  }).catch(() => {});
+      return orig.call(window.CslParser, params);
+    };
+    window.__uiControlInstalled = true;
+    return true;
+  })()`);
 }
 
 async function putPull(raidId, n, body) {
@@ -136,6 +142,18 @@ async function openRaid(raidId) {
     "document.readyState === 'complete' && !!document.getElementById('status') && document.getElementById('status').textContent.indexOf('Loading') === -1",
     { timeout: 15000, label: "report loaded" },
   );
+  await installControl(cdp);
+  if (control) {
+    await cdp.evaluate(`(function () {
+      var ctl = window.__uiControl; if (!ctl) return;
+      ctl.detailMode = ${JSON.stringify(control.detailMode)};
+      ctl.eventsMode = ${JSON.stringify(control.eventsMode)};
+      ctl.detailHold = ${control.detailHold ? "true" : "false"};
+      ctl.eventsHold = ${control.eventsHold ? "true" : "false"};
+      ctl.detailRequests = ${control.detailRequests || 0};
+      ctl.eventsRequests = ${control.eventsRequests || 0};
+    })()`);
+  }
 }
 
 async function seedRaid(tag) {
@@ -166,7 +184,6 @@ before(async () => {
   server = await startWorker();
   browser = await launchChromium();
   cdp = browser.cdp;
-  installControl(cdp);
   resetControl();
 });
 
@@ -280,7 +297,7 @@ test("fight rail groups, combined meters and combined player detail across selec
 
   // Group view tabs still work and Timeline draws a combined curve.
   await clickTab("timeline");
-  await cdp.waitFor('!!document.querySelector("#timeline-chart svg")');
+  await cdp.waitFor(`!!document.querySelector('#timeline-chart[data-timeline-loaded="1"] svg')`);
   await clickTab("meters");
   await cdp.waitFor('!!document.querySelector("#fight-curve-chart svg")');
 
@@ -289,11 +306,87 @@ test("fight rail groups, combined meters and combined player detail across selec
   await cdp.waitFor('location.hash === "#wipes"');
   await cdp.evaluate('document.getElementById("overview-button").click(); true');
   await cdp.waitFor('location.hash === "#overview" && document.getElementById("overview-progress").textContent === "All 3 pulls loaded"');
+  await cdp.waitFor('!!document.querySelector("#overview-damage .meter-row")');
   await cdp.evaluate('document.querySelector("#overview-damage .meter-row").click(); true');
-  await cdp.waitFor('document.getElementById("detail-dialog").open');
+  await cdp.waitFor('document.getElementById("detail-dialog").open', { timeout: 15000 });
   assert.match(await cdp.evaluate('document.getElementById("detail-class").textContent'), /COMBINED ACROSS 3 FIGHTS/);
   await cdp.evaluate('document.getElementById("detail-close").click(); true');
   await cdp.waitFor('!document.getElementById("detail-dialog").open');
+});
+
+test("overview detail stays open when group-view parse work settles", { timeout: 60000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not available");
+  resetControl();
+  const raid = rid("fc");
+  await seedRaid("fc");
+  await openRaid(raid);
+  await waitAllLoaded();
+  await cdp.evaluate(`(function () {
+    var original = window.CslParser.parseMain;
+    window.__heldBadParses = [];
+    window.CslParser.parseMain = function (params) {
+      if (typeof params.n !== "number") {
+        return new Promise(function (resolve, reject) {
+          window.__heldBadParses.push(function () {
+            var err = new Error("pull number must be an integer from 1 to 999");
+            err.status = 400;
+            reject(err);
+          });
+        });
+      }
+      return original.call(window.CslParser, params);
+    };
+    return true;
+  })()`);
+  await cdp.evaluate('document.querySelector(\'#pulls button[data-view="wipes"]\').click(); true');
+  await cdp.waitFor('location.hash === "#wipes" && document.getElementById("summary").textContent.includes("ALL WIPES")');
+  await cdp.evaluate('document.getElementById("overview-button").click(); true');
+  await cdp.waitFor('location.hash === "#overview" && document.getElementById("overview-progress").textContent === "All 3 pulls loaded"');
+  await cdp.waitFor('!!document.querySelector("#overview-damage .meter-row")');
+  await cdp.evaluate('document.querySelector("#overview-damage .meter-row").click(); true');
+  await cdp.waitFor('document.getElementById("detail-dialog").open');
+  const after = await cdp.evaluate(`(async function () {
+    var held = window.__heldBadParses.slice();
+    window.__heldBadParses = [];
+    for (var i = 0; i < held.length; i++) held[i]();
+    await new Promise(function (resolve) { setTimeout(resolve, 0); });
+    return {
+      held: held.length,
+      open: document.getElementById("detail-dialog").open,
+      title: document.getElementById("detail-title").textContent
+    };
+  })()`);
+  assert.equal(after.held, 0, "group views must not start a pull parse");
+  assert.equal(after.open, true, "overview detail was closed by stale group parse completion");
+  assert.ok(after.title.length > 0);
+});
+
+test("a queued detail-close history back does not close a newly opened detail", { timeout: 60000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not available");
+  resetControl();
+  const raid = rid("fe");
+  await seedRaid("fe");
+  await openRaid(raid);
+  await waitAllLoaded();
+  await cdp.evaluate('document.querySelector("#overview-damage .meter-row").click(); true');
+  await cdp.waitFor('document.getElementById("detail-dialog").open');
+  const after = await cdp.evaluate(`(async function () {
+    document.getElementById("detail-close").click();
+    var rows = document.querySelectorAll("#overview-damage .meter-row");
+    var second = rows.length > 1 ? rows[1] : rows[0];
+    var secondName = second.querySelector(".pname").textContent;
+    second.click();
+    await new Promise(function (resolve) { setTimeout(resolve, 0); });
+    return {
+      open: document.getElementById("detail-dialog").open,
+      title: document.getElementById("detail-title").textContent,
+      secondName: secondName,
+      state: history.state && history.state.csDetail ? "csDetail" : String(history.state)
+    };
+  })()`);
+  assert.equal(after.open, true, "late popstate from closing the first detail closed the second");
+  assert.equal(after.title, after.secondName);
+  assert.equal(after.state, "csDetail");
 });
 
 test("PR4 tabs: utility, death log, timeline auras/zoom, consumes, events against real parser output", { timeout: 90000 }, async (t) => {
@@ -333,7 +426,7 @@ test("PR4 tabs: utility, death log, timeline auras/zoom, consumes, events agains
 
   // Timeline: curve, partial note, alive chart, aura lanes and zoom.
   await clickTab("timeline");
-  await cdp.waitFor('!!document.querySelector("#timeline-chart svg")');
+  await cdp.waitFor(`!!document.querySelector('#timeline-chart[data-timeline-loaded="1"] svg')`);
   assert.match(await cdp.evaluate('document.getElementById("timeline-partial").textContent'), /Partial data/);
   assert.ok(await cdp.evaluate('!!document.querySelector("#timeline-trackers .alive-chart svg")'), "alive chart present");
   await cdp.evaluate('document.querySelector("button[data-aura-picker]").click(); true');
@@ -394,11 +487,11 @@ test("PR4 tabs: utility, death log, timeline auras/zoom, consumes, events agains
   text = await cdp.evaluate('document.getElementById("events-body").innerText');
   assert.match(text, /Thraxx/);
   assert.match(text, /\d{2}:\d{2}:\d{2}\s/);
-  const eventsRequests = control.eventsRequests;
+  const eventsRequests = await cdp.evaluate('window.__uiControl.eventsRequests');
   await clickTab("utility");
   await clickTab("events");
   await sleep(300);
-  assert.equal(control.eventsRequests, eventsRequests, "events not refetched when switching tabs");
+  assert.equal(await cdp.evaluate('window.__uiControl.eventsRequests'), eventsRequests, "events not refetched when switching tabs");
   await cdp.evaluate('Array.from(document.querySelectorAll("#events-body .filter-btn")).find(function (b) { return b.textContent === "Key events"; }).click(); true');
   await cdp.waitFor('document.querySelectorAll("#events-body .log-row").length > 0');
   const keyText = await cdp.evaluate('document.getElementById("events-body").innerText');
@@ -427,27 +520,25 @@ test("lazy detail and events show loading and error states with retry", { timeou
   await cdp.waitFor('document.getElementById("summary").textContent.includes("Fenrus") && document.querySelectorAll("#damage .meter-row").length > 0');
 
   // Detail: hold the response -> loading state, release -> loaded, no refetch on tab switches.
-  control.detailMode = "pass";
-  control.detailHold = true;
+  await cdp.evaluate('window.__uiControl.detailMode = "pass"; window.__uiControl.detailHold = true; true');
   await cdp.evaluate('document.querySelector("#damage .meter-row").click(); true');
   await cdp.waitFor('document.getElementById("detail-dialog").open');
   await cdp.waitFor('document.getElementById("detail-body").textContent.includes("Loading full player detail")');
-  assert.equal(control.detailRequests, 1);
-  control.detailHold = false;
-  if (control.detailRelease) control.detailRelease();
+  assert.equal(await cdp.evaluate('window.__uiControl.detailRequests'), 1);
+  await cdp.evaluate('window.__uiControl.detailHold = false; if (window.__uiControl.releaseDetail) window.__uiControl.releaseDetail(); true');
   await cdp.waitFor('!document.getElementById("detail-body").textContent.includes("Loading full player detail")');
   await cdp.waitFor('!!document.querySelector("#detail-body .detail-section")');
   await cdp.evaluate('document.getElementById("detail-close").click(); true');
   await cdp.waitFor('!document.getElementById("detail-dialog").open');
 
   // Open another player with failing /detail -> error state + retry succeeds.
-  const beforeFail = control.detailRequests;
-  control.detailMode = "fail";
+  const beforeFail = await cdp.evaluate('window.__uiControl.detailRequests');
+  await cdp.evaluate('window.__uiControl.detailMode = "fail"; true');
   await cdp.evaluate('document.querySelectorAll("#damage .meter-row")[1].click(); true');
   await cdp.waitFor('document.getElementById("detail-dialog").open');
   await cdp.waitFor('document.getElementById("detail-body").textContent.includes("Could not load extra detail")');
-  assert.equal(control.detailRequests, beforeFail + 1);
-  control.detailMode = "pass";
+  assert.equal(await cdp.evaluate('window.__uiControl.detailRequests'), beforeFail + 1);
+  await cdp.evaluate('window.__uiControl.detailMode = "pass"; true');
   await cdp.evaluate('document.querySelector(".detail-retry").click(); true');
   await cdp.waitFor('!document.getElementById("detail-body").textContent.includes("Could not load extra detail")');
   await cdp.waitFor('!!document.querySelector("#detail-body .detail-section")');
@@ -455,21 +546,20 @@ test("lazy detail and events show loading and error states with retry", { timeou
   await cdp.waitFor('!document.getElementById("detail-dialog").open');
 
   // Events: failing first request shows error + Retry; retry loads rows.
-  control.eventsMode = "fail";
+  await cdp.evaluate('window.__uiControl.eventsMode = "fail"; true');
   await clickTab("events");
   await cdp.waitFor('!!document.querySelector("#events-body .events-error")', { timeout: 10000 });
   assert.match(await cdp.evaluate('document.getElementById("events-body").innerText'), /Could not load events/);
-  control.eventsMode = "pass";
+  await cdp.evaluate('window.__uiControl.eventsMode = "pass"; true');
   await cdp.evaluate('document.querySelector("#events-body .events-error .btn").click(); true');
   await cdp.waitFor('document.querySelectorAll("#events-body .log-row").length > 0', { timeout: 10000 });
 
   // Hold events to observe loading state on a fresh tab switch after clearing cache isn't needed:
   // use another pull filter that has not been fetched yet.
-  control.eventsHold = true;
+  await cdp.evaluate('window.__uiControl.eventsHold = true; true');
   await cdp.evaluate('Array.from(document.querySelectorAll("#events-body .filter-btn")).find(function (b) { return b.textContent === "Heal"; }).click(); true');
   await cdp.waitFor('document.getElementById("events-body").textContent.includes("Loading events")');
-  control.eventsHold = false;
-  if (control.eventsRelease) control.eventsRelease();
+  await cdp.evaluate('window.__uiControl.eventsHold = false; if (window.__uiControl.releaseEvents) window.__uiControl.releaseEvents(); true');
   await cdp.waitFor('document.querySelectorAll("#events-body .log-row").length > 0', { timeout: 10000 });
 });
 
@@ -495,7 +585,7 @@ test("script payloads in new views and fields stay text", { timeout: 60000 }, as
   });
   const payloadLog = Buffer.from(lines.join("\n"), "utf8");
   await putPull(raid, 1, payloadLog);
-  const parsed = await (await fetch(`${server.base}/api/raids/${raid}/pulls/1`)).json();
+  const parsed = await fetchParsed(raid, 1);
   assert.ok(parsed.players.some((p) => p.name === playerPayload));
   assert.ok(parsed.buffs.some((b) => b[0] === playerPayload && b[1] === buffPayload));
   assert.ok(parsed.consumables.some((c) => c[0] === playerPayload && c[2] === itemPayload));
@@ -535,10 +625,10 @@ test("script payloads in new views and fields stay text", { timeout: 60000 }, as
     const deathText = await cdp.evaluate('document.getElementById("deathlog-body").innerText');
     assert.ok(deathText.includes(deathPlayerPayload), "death log payload visible as text");
     await clickTab("timeline");
-    await cdp.waitFor('!!document.querySelector("#timeline-chart svg")');
+    await cdp.waitFor(`!!document.querySelector('#timeline-chart[data-timeline-loaded="1"] svg')`);
     const state = await cdp.evaluate(`({
       page: document.body.textContent,
-      bad: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([nonce])").length,
+      bad: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([src])").length,
       scripts: document.querySelectorAll("script").length,
       fired: window.__xssFired
     })`);
@@ -720,10 +810,19 @@ test("friendly flag in Events and big-hit labels: player-vs-player only, never b
   baseLines.splice(endIdx, 0, friendlyLine, bossLine, wailLine);
   const log = Buffer.from(baseLines.join("\n"), "utf8");
   await putPull(raid, 1, log);
-  const parsed = await (await fetch(`${server.base}/api/raids/${raid}/pulls/1`)).json();
+  const parsed = await fetchParsed(raid, 1);
   const thraxx = parsed.players.find((p) => p.name === "Thraxx");
   assert.equal(thraxx.friendlyDamage > 0, true, "friendly player damage still split from damage done");
-  const events = await (await fetch(`${server.base}/api/raids/${raid}/pulls/1/events?limit=500`)).json();
+
+  await openRaid(raid);
+  await cdp.waitFor('document.getElementById("overview-progress").textContent === "All 1 pull loaded"');
+  const listRes = await (await fetch(`${server.base}/api/raids/${raid}`)).json();
+  const etag = listRes.pulls[0].etag;
+  const events = await cdp.evaluate(`window.CslParser.parseLazy(${JSON.stringify({
+    raidId: raid, n: 1, etag,
+    url: `/api/raids/${raid}/pulls/1/raw?view=events`,
+    view: "events", query: "limit=500", priority: 0,
+  })})`);
   const dmgs = events.events.filter((e) => e.type === "damage");
   assert.ok(dmgs.some((e) => e.source === "Thraxx" && e.target === "Mírelle" && e.friendly === true));
   assert.equal(dmgs.find((e) => e.source === "Ashen Warden" && e.spell === "Banshee Wail").friendly, undefined);
@@ -734,9 +833,6 @@ test("friendly flag in Events and big-hit labels: player-vs-player only, never b
     assert.notEqual(e.source, "Ashen Warden", "boss source can never be friendly damage");
     assert.ok(!/^Creature-/.test(e.source), "creature source can never be friendly damage");
   }
-
-  await openRaid(raid);
-  await cdp.waitFor('document.getElementById("overview-progress").textContent === "All 1 pull loaded"');
   await cdp.evaluate('document.querySelectorAll("#pulls button[data-pull]")[0].click(); true');
   await cdp.waitFor('document.querySelectorAll("#damage .meter-row").length > 0');
   await clickTab("events");
@@ -751,7 +847,7 @@ test("friendly flag in Events and big-hit labels: player-vs-player only, never b
   assert.ok(wailRow && !wailRow.includes("(teammate)"), "Anastari Banshee Wail boss hit is not teammate damage");
 
   await clickTab("timeline");
-  await cdp.waitFor('!!document.querySelector("#timeline-chart svg")');
+  await cdp.waitFor(`!!document.querySelector('#timeline-chart[data-timeline-loaded="1"] svg')`);
   const titles = await cdp.evaluate('Array.from(document.querySelectorAll("#timeline-chart .bighit-tick title")).map(function (t) { return t.textContent; })');
   assert.ok(titles.some((x) => x.includes("from Thraxx's Auto Attack") && x.endsWith(" (teammate hit)")), JSON.stringify(titles));
   assert.ok(titles.some((x) => x.includes("from Ashen Warden's") && !x.includes("teammate")), JSON.stringify(titles));

@@ -71,6 +71,7 @@ function installFetchControl(cdp) {
     putHoldRelease: null,
     putHold: false,
     onPut: null,
+    putHeaders: [],
   };
   cdp.on("Fetch.requestPaused", (params) => {
     const req = params.request;
@@ -99,6 +100,7 @@ function installFetchControl(cdp) {
         return;
       }
       state.putRequests++;
+      state.putHeaders.push(req.headers);
       if (state.onPut) state.onPut(state.putRequests);
       if (state.putMode === "fail-once" && state.putFailuresLeft > 0) {
         state.putFailuresLeft--;
@@ -172,8 +174,13 @@ test("home and report pages: strict CSP, noindex, Sessions link always shown", a
   assert.ok(csp.includes("default-src 'none'"));
   assert.ok(csp.includes("connect-src 'self'"));
   assert.ok(!csp.includes("unsafe-inline"));
-  assert.match(csp, /script-src 'nonce-[0-9a-f]+'/);
-  assert.match(csp, /style-src 'nonce-[0-9a-f]+'/);
+  assert.match(csp, /script-src 'self'/);
+  assert.match(csp, /style-src 'self'/);
+  assert.ok(!csp.includes("nonce-"));
+  assert.ok(html.includes('<link rel="stylesheet" href="/assets/home.'));
+  assert.match(html, /<script src="\/assets\/home\.[0-9a-f]{16}\.js" defer><\/script>/);
+  assert.ok(!/<style[\s>]/.test(html));
+  assert.ok(!/<script(?![^>]*\bsrc=)/.test(html));
   assert.match(home.headers.get("x-robots-tag") ?? "", /noindex/);
   assert.equal(home.headers.get("cache-control"), "no-store");
   assert.ok(html.includes('name="robots" content="noindex, nofollow"'));
@@ -184,8 +191,14 @@ test("home and report pages: strict CSP, noindex, Sessions link always shown", a
   const report = await fetch(server.base + "/r/" + "a".repeat(32));
   assert.equal(report.status, 200);
   const reportHtml = await report.text();
+  const reportCsp = report.headers.get("content-security-policy") || "";
+  assert.ok(reportCsp.includes("script-src 'self' 'wasm-unsafe-eval'"));
+  assert.ok(reportCsp.includes("worker-src 'self'"));
+  assert.ok(!reportCsp.includes("unsafe-inline"));
   assert.ok(reportHtml.includes('href="/"'));
   assert.ok(reportHtml.includes("Sessions"));
+  assert.match(reportHtml, /<script src="\/assets\/report\.[0-9a-f]{16}\.js" defer><\/script>/);
+  assert.match(reportHtml, /<link rel="stylesheet" href="\/assets\/report\.[0-9a-f]{16}\.css">/);
 });
 
 test("home shows loading, error, retry and empty states", async (t) => {
@@ -221,6 +234,8 @@ test("browser upload: preview, streaming, localStorage edit key, share links, pu
   if (!hasChromium) return t.skip("chromium not available");
   control.failSessions = false;
   control.putMode = "pass";
+  control.putRequests = 0;
+  control.putHeaders = [];
   await openHome(cdp, server.base);
 
   // Compact control expands the full panel; dragging over the page expands it too.
@@ -265,6 +280,20 @@ test("browser upload: preview, streaming, localStorage edit key, share links, pu
   const m = /\/r\/([0-9a-f]{32})/.exec(share);
   assert.ok(m, "share link present");
   const raidId = m[1];
+  assert.equal(control.putRequests, 1);
+  const sentHeaders = control.putHeaders[0] || {};
+  const hdr = (name) => {
+    for (const k of Object.keys(sentHeaders)) if (k.toLowerCase() === name.toLowerCase()) return sentHeaders[k];
+    return undefined;
+  };
+  assert.equal(hdr("X-Pull-Result"), "kill");
+  assert.equal(hdr("X-Pull-Duration-Ms"), "60000");
+  assert.equal(hdr("X-Pull-End"), "1");
+  assert.equal(hdr("X-Pull-Fingerprint"), crypto.createHash("sha256").update(fixture).digest("hex"));
+  const listed = await (await fetch(`${server.base}/api/raids/${raidId}`)).json();
+  assert.equal(listed.pulls[0].result, "kill");
+  assert.equal(listed.pulls[0].durationMs, 60000);
+  assert.equal(listed.pulls[0].boss, "The Ashen Warden");
   const after = await cdp.evaluate(`({
     url: location.href,
     html: document.documentElement.outerHTML,
@@ -491,7 +520,14 @@ test("two browsers: the second cannot change the first browser's raid", { timeou
     const allowed = await cdp.evaluate(`(async () => {
       var raw = new TextEncoder().encode('11/16/2026 20:05:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\\n11/16/2026 20:05:00.000  ZONE_CHANGE,1,"Owner Zone",1\\n11/16/2026 20:05:00.000  ENCOUNTER_START,1,"Owner Boss",1,5,1\\n11/16/2026 20:05:00.000  ENCOUNTER_END,1,"Owner Boss",1,5,0,1000\\n');
       var gz = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
-      var res = await fetch("/api/raids/${raidId}/pulls/2", { method: "PUT", headers: { "Content-Type": "application/gzip", "X-Edit-Key": ${JSON.stringify(keyA)} }, body: gz });
+      var res = await fetch("/api/raids/${raidId}/pulls/2", { method: "PUT", headers: {
+        "Content-Type": "application/gzip",
+        "X-Edit-Key": ${JSON.stringify(keyA)},
+        "X-Pull-Result": "wipe",
+        "X-Pull-Duration-Ms": "1000",
+        "X-Pull-End": "1",
+        "X-Pull-Fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }, body: gz });
       return { status: res.status, text: await res.text() };
     })()`);
     assert.equal(allowed.status, 201);

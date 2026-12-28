@@ -15,14 +15,42 @@ const sfk = fs.readFileSync(path.join(testdataDir, "sfk_boss_tail.txt"));
 const acl = fs.readFileSync(path.join(testdataDir, "acl_fenrus_pull.txt"));
 const context = fs.readFileSync(path.join(testdataDir, "context_prefix_pull.txt"));
 
-// Valid Forever log (first line timestamp) with no encounter: GET parse -> 422.
-const noEncounter = Buffer.from(
-  "11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18\n",
-  "utf8",
-);
+// Valid upload prefix (Forged header + ENCOUNTER_START) followed by invalid
+// UTF-8: the server accepts the prefix, the browser parser rejects it (400).
+const noEncounter = Buffer.concat([
+  Buffer.from(
+    "11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18\n" +
+    '11/16/2026 23:10:56.6371  ENCOUNTER_START,9999,"Synthetic Boss",1,5,33\n',
+    "utf8",
+  ),
+  Buffer.from([0xff]),
+  Buffer.from("\n", "utf8"),
+]);
 
 // Same pull with ENCOUNTER_START and ENCOUNTER_END on the 20:05:01.100 line:
 // duration 0.0 with one player (Thraxx, 12500 damage).
+const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(testdataDir, "..", "out", "scribe_parser.wasm")));
+
+function parseRawWasm(bytes) {
+  const instance = new WebAssembly.Instance(wasmModule, {});
+  const e = instance.exports;
+  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  const inPtr = e.blood_alloc(bytes.length, 16) >>> 0;
+  if (inPtr === 0) throw new Error("blood_alloc input failed");
+  new Uint8Array(e.memory.buffer, inPtr, bytes.length).set(bytes);
+  let outCap = 256 * 1024;
+  let outPtr = e.blood_alloc(outCap, 16) >>> 0;
+  let rc = e.scribe_parse_json(inPtr, bytes.length, outPtr, outCap);
+  if (rc === -3) {
+    const need = Number(new DataView(e.memory.buffer).getBigUint64(outPtr, true));
+    outCap = need + 16;
+    outPtr = e.blood_alloc(outCap, 16) >>> 0;
+    rc = e.scribe_parse_json(inPtr, bytes.length, outPtr, outCap);
+  }
+  if (rc < 0) throw new Error(`wasm parse failed ${rc}`);
+  return JSON.parse(Buffer.from(new Uint8Array(e.memory.buffer, outPtr, rc)).toString("utf8"));
+}
+
 const contextZero = Buffer.from(
   context
     .toString("utf8")
@@ -73,6 +101,13 @@ async function openReport(raidId) {
   await cdp.waitFor("document.readyState === 'complete' && !!document.getElementById('status')", { timeout: 10000 });
 }
 
+async function fetchParsed(raidId, n) {
+  const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}/raw`);
+  assert.equal(res.status, 200, `raw pull ${n}`);
+  const raw = zlib.gunzipSync(Buffer.from(await res.arrayBuffer()));
+  return parseRawWasm(raw);
+}
+
 function resetControl(handler = null, delayMs = 0) {
   assert.equal(control.inFlight, 0, "previous test left parse requests in flight");
   control.parseRequests = [];
@@ -104,7 +139,7 @@ function installFetchControl(devtools) {
 
   function isParseGet(params) {
     const u = new URL(params.request.url);
-    return params.request.method === "GET" && /^\/api\/raids\/[0-9a-f]{32}\/pulls\/\d+$/.test(u.pathname);
+    return params.request.method === "GET" && /^\/api\/raids\/[0-9a-f]{32}\/pulls\/\d+\/raw$/.test(u.pathname) && !u.searchParams.has("view");
   }
 
   devtools.on("Fetch.requestPaused", (params) => {
@@ -128,7 +163,8 @@ function installFetchControl(devtools) {
     }
 
     const u = new URL(params.request.url);
-    const pull = Number(u.pathname.split("/").pop());
+    const pm = /\/pulls\/(\d+)\/raw$/.exec(u.pathname);
+    const pull = pm ? Number(pm[1]) : NaN;
     const entry = { pull, at: Date.now(), action: "pending" };
     state.parseRequests.push(entry);
     byRequestId.set(requestId, entry);
@@ -802,7 +838,7 @@ test("timeline chart: series, death markers, hover readout, keyboard and toggles
   await cdp.evaluate('document.querySelectorAll("#pulls button[data-pull]")[0].click()');
   await cdp.waitFor('document.getElementById("summary").textContent.includes("The Ashen Warden")');
   await cdp.evaluate('document.querySelector("#pull-tabs button[data-tab=timeline]").click(); true');
-  await cdp.waitFor('!document.getElementById("tab-timeline").hidden && !!document.querySelector("#timeline-chart svg")');
+  await cdp.waitFor(`!document.getElementById("tab-timeline").hidden && !!document.querySelector('#timeline-chart[data-timeline-loaded="1"] svg')`);
 
   const chart = await cdp.evaluate(`(function () {
     var svg = document.querySelector("#timeline-chart svg");
@@ -912,8 +948,7 @@ test("script payloads in player, ability and attacker names render as text every
     "utf8",
   );
   await putPull(raid, 1, payloadLog);
-  const parsedRes = await fetch(`${server.base}/api/raids/${raid}/pulls/1`);
-  const parsed = await parsedRes.json();
+  const parsed = await fetchParsed(raid, 1);
   assert.ok(parsed.players.some((p) => p.name === playerPayload));
   assert.ok(parsed.players.find((p) => p.name === playerPayload).abilities.some((a) => a[0] === abilityPayload));
   assert.ok(parsed.players.find((p) => p.name === playerPayload).damageTakenBy.some((s) => s[0] === attackerPayload));
@@ -931,7 +966,7 @@ test("script payloads in player, ability and attacker names render as text every
       title: document.querySelector("#summary h1").textContent,
       nav: document.getElementById("pulls").textContent,
       meters: document.getElementById("damage").textContent,
-      imgs: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([nonce])").length,
+      imgs: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([src])").length,
       scripts: document.querySelectorAll("script").length
     })`);
     assert.equal(pre.title, attackerPayload);
@@ -951,7 +986,7 @@ test("script payloads in player, ability and attacker names render as text every
     const post = await cdp.evaluate(`({
       text: document.getElementById("detail-dialog").innerText,
       bodyText: document.body.innerText,
-      bad: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([nonce])").length,
+      bad: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([src])").length,
       scripts: document.querySelectorAll("script").length,
       fired: window.__xssFired
     })`);
@@ -998,9 +1033,13 @@ test("overview: default view, partial loading state, combined totals, pull table
   let dmgSub = await cdp.evaluate('document.getElementById("overview-damage-sub").textContent');
   assert.match(dmgSub, /^Partial data — /);
   const tableBefore = await cdp.evaluate('document.getElementById("overview-pulls").textContent');
-  assert.match(tableBefore, /Loading encounter…/);
+  // The pull table renders boss/result from list metadata before parsing;
+  // owner uploads without headers must show Unknown, not a guessed wipe.
+  assert.match(tableBefore, /Fenrus the Devourer/);
   assert.match(tableBefore, /The Ashen Warden/);
   assert.match(tableBefore, /Razorclaw the Butcher/);
+  assert.match(tableBefore, /Unknown/);
+  assert.ok(!tableBefore.includes("Loading encounter…"), "metadata row should render before parsing");
 
   releasePull1();
   await waitUntil(() => control.inFlight === 0 && control.parseRequests.length === 3, 15000, "all overview pulls parsed");
@@ -1134,7 +1173,7 @@ test("friendly damage, utility/buff/consumable tabs, teammate labels and death r
     row.click();
     return true;
   })()`);
-  await cdp.waitFor('document.getElementById("detail-dialog").open && document.getElementById("detail-title").textContent === "Mírelle"');
+  await cdp.waitFor('document.getElementById("detail-dialog").open && document.getElementById("detail-title").textContent === "Mírelle" && !document.querySelector(".detail-load-state")');
   const mirelle = await cdp.evaluate(`(function () {
     var body = document.getElementById("detail-body");
     var taken = Array.from(body.querySelectorAll(".detail-section")).find(function (s) { return s.querySelector("h3").textContent.indexOf("Damage taken by attacker") === 0; });
@@ -1192,7 +1231,7 @@ test("script payloads in buff, utility, consumable and recap text render as text
   });
   const payloadLog = Buffer.from(lines.join("\n"), "utf8");
   await putPull(raid, 1, payloadLog);
-  const parsed = await (await fetch(`${server.base}/api/raids/${raid}/pulls/1`)).json();
+  const parsed = await fetchParsed(raid, 1);
   assert.ok(parsed.players.some((p) => p.name === playerPayload));
   assert.ok(parsed.buffs.some((b) => b[0] === playerPayload && b[1] === buffPayload));
   assert.ok(parsed.consumables.some((c) => c[0] === playerPayload && c[2] === itemPayload));
@@ -1223,13 +1262,13 @@ test("script payloads in buff, utility, consumable and recap text render as text
       row.click();
       return true;
     })()`);
-    await cdp.waitFor('document.getElementById("detail-dialog").open');
+    await cdp.waitFor('document.getElementById("detail-dialog").open && !document.querySelector(".detail-load-state")');
     await cdp.evaluate('document.querySelector(".death-recap summary").click(); true');
     await cdp.waitFor('document.querySelector(".death-recap").open === true');
     const state = await cdp.evaluate(`({
       dialog: document.getElementById("detail-dialog").innerText,
       page: document.body.textContent,
-      bad: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([nonce])").length,
+      bad: document.querySelectorAll("img[src='x'], img[onerror], svg[onload], script:not([src])").length,
       scripts: document.querySelectorAll("script").length,
       fired: window.__xssFired
     })`);

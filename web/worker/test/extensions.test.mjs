@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { chromiumAvailable, launchChromium } from "./cdp.mjs";
+import { PARSER_VERSION } from "../src/parser-assets.ts";
 
 const context = fs.readFileSync(path.join(testdataDir, "context_prefix_pull.txt"));
 const sfk = fs.readFileSync(path.join(testdataDir, "sfk_boss_tail.txt"));
@@ -12,23 +14,35 @@ const acl = fs.readFileSync(path.join(testdataDir, "acl_fenrus_pull.txt"));
 const RAID = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
 const RAID_DEATHS = "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7";
 const RAID_XSS = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8";
+const BLANK_RAID = "0".repeat(32);
+const hasChromium = chromiumAvailable();
 
 let server;
+let browser;
+let cdp;
 
 before(async () => {
   server = await startWorker();
+  if (hasChromium) {
+    browser = await launchChromium();
+    cdp = browser.cdp;
+    await cdp.send("Page.navigate", { url: `${server.base}/r/${BLANK_RAID}` });
+    await cdp.waitFor("document.readyState === 'complete' && !!window.CslParser", { timeout: 15000 });
+  }
 });
 
 after(async () => {
+  if (browser) await browser.close();
   if (server) await server.stop();
 });
 
-async function putPull(raidId, n, body) {
+async function putPull(raidId, n, body, extraHeaders = {}) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
     headers: {
       Authorization: `Bearer ${TOKEN}`,
       "Content-Type": "application/gzip",
+      ...extraHeaders,
     },
     body: zlib.gzipSync(body),
   });
@@ -36,66 +50,112 @@ async function putPull(raidId, n, body) {
   assert.equal(res.status, 201, text);
 }
 
-async function getJson(url) {
-  const res = await fetch(url);
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch {}
-  return { res, text, json };
+async function pullEtag(raidId, n) {
+  const res = await fetch(`${server.base}/api/raids/${raidId}`);
+  if (res.status !== 200) return "";
+  const body = await res.json();
+  const p = body.pulls.find((x) => x.pull === n);
+  return p ? p.etag : "";
 }
 
-function checkSecurityHeaders(res) {
-  assert.match(res.headers.get("content-type"), /^application\/json/);
+async function parseView(raidId, n, view, query = "") {
+  const etag = await pullEtag(raidId, n);
+  const url = `/api/raids/${raidId}/pulls/${n}/raw`;
+  const params = {
+    raidId,
+    n,
+    etag,
+    url,
+    view,
+    query,
+    priority: 0,
+  };
+  const expr = `(async function () {
+    var p = window.CslParser;
+    var params = ${JSON.stringify(params)};
+    try {
+      var data = ${view === "main" ? "await p.parseMain(params)" : "await p.parseLazy(params)"};
+      return { ok: true, data: data };
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e), status: e && e.status ? e.status : 0, code: e && e.code ? e.code : "" };
+    }
+  })()`;
+  return cdp.evaluate(expr);
+}
+
+async function parseOk(raidId, n, view, query = "") {
+  const r = await parseView(raidId, n, view, query);
+  assert.equal(r.ok, true, `${view} ${query}: ${r.error}`);
+  return r.data;
+}
+
+async function parseJson(raidId, n, view, query = "") {
+  return parseOk(raidId, n, view, query);
+}
+
+function checkRawSecurityHeaders(res) {
+  assert.equal(res.headers.get("content-type"), "application/gzip");
   assert.equal(res.headers.get("cache-control"), "no-store");
   assert.equal(res.headers.get("x-content-type-options"), "nosniff");
   assert.equal(res.headers.get("referrer-policy"), "no-referrer");
   assert.equal(res.headers.get("x-robots-tag"), "noindex, nofollow");
-  const version = res.headers.get("x-parser-version");
-  assert.ok(version && version !== "scribe-a8034e6-pull-json-3", `parser version bumped: ${version}`);
 }
 
-test("new pull endpoints are cached, versioned and keep the existing headers", async () => {
+test("browser parser views are versioned, cached locally and served from same-origin static wasm", async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
   await putPull(RAID, 1, context);
-  const base = `${server.base}/api/raids/${RAID}/pulls/1`;
+  const raw = await fetch(`${server.base}/api/raids/${RAID}/pulls/1/raw`);
+  assert.equal(raw.status, 200);
+  checkRawSecurityHeaders(raw);
+  await raw.arrayBuffer();
 
   const urls = [
-    ["", (j) => {
+    ["main", "", (j) => {
       assert.ok(j.partial && j.consumableUses && j.utility);
       assert.ok(j.players.every((p) => "petDamage" in p && p.mitigation && p.avoidance));
     }],
-    ["/detail?player=Thraxx", (j) => {
+    ["detail", "player=Thraxx", (j) => {
       assert.equal(j.player, "Thraxx");
       assert.ok(j.opener && j.damage && j.healingTaken && j.mitigation && j.consumables);
     }],
-    ["/timeline", (j) => {
+    ["timeline", "", (j) => {
       assert.ok(Array.isArray(j.buckets) && j.buckets.length === 61);
       assert.ok(j.max && Array.isArray(j.events));
     }],
-    ["/auras", (j) => {
+    ["auras", "", (j) => {
       assert.ok(j.partial && Array.isArray(j.available) && Array.isArray(j.intervals));
     }],
-    ["/events?limit=5", (j) => {
+    ["events", "limit=5", (j) => {
       assert.equal(j.total, 35);
       assert.equal(j.events.length, 5);
       assert.equal(j.hasMore, true);
     }],
   ];
-  for (const [suffix, verify] of urls) {
-    const first = await getJson(base + suffix);
-    assert.equal(first.res.status, 200, suffix);
-    checkSecurityHeaders(first.res);
-    assert.equal(first.res.headers.get("x-cache"), "miss", suffix);
-    verify(first.json);
-    const second = await getJson(base + suffix);
-    assert.equal(second.res.status, 200, suffix);
-    assert.equal(second.res.headers.get("x-cache"), "hit", suffix);
-    assert.equal(second.text, first.text, suffix);
+  for (const [view, query, verify] of urls) {
+    const first = await parseJson(RAID, 1, view, query);
+    verify(first);
+    const second = await parseJson(RAID, 1, view, query);
+    assert.deepEqual(second, first, `${view}: ${query}`);
   }
+  const entries = await cdp.evaluate("window.CslParser.cache.entries()");
+  const myEntries = entries.filter((e) => e.raidId === RAID);
+  assert.ok(myEntries.length >= urls.length);
+  for (const e of myEntries) {
+    assert.equal(e.version, PARSER_VERSION);
+    assert.match(e.key, new RegExp(`/${PARSER_VERSION}/`));
+  }
+  assert.equal(await cdp.evaluate("window.CslParser.version"), PARSER_VERSION);
+  const wasm = await fetch(`${server.base}${await cdp.evaluate("window.CslParser.wasmUrl")}`);
+  assert.equal(wasm.status, 200);
+  assert.equal(wasm.headers.get("content-type"), "application/wasm");
+  assert.match(wasm.headers.get("cache-control") || "", /immutable/);
+  assert.equal(wasm.headers.get("x-content-type-options"), "nosniff");
+  await wasm.arrayBuffer();
 });
 
-test("main JSON new fields reconcile and detail/timeline/auras serve values over HTTP", async () => {
-  const base = `${server.base}/api/raids/${RAID}/pulls/1`;
-  const main = (await getJson(base)).json;
+test("main JSON new fields reconcile and detail/timeline/auras match", async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
+  const main = await parseJson(RAID, 1, "main");
   assert.deepEqual(Object.keys(main.partial).sort(), ["buffs", "consumables", "timelineAuras"]);
   const kael = main.players.find((p) => p.name === "Kael'thar");
   assert.equal(kael.petDamage, 30450);
@@ -104,7 +164,7 @@ test("main JSON new fields reconcile and detail/timeline/auras serve values over
   assert.equal(main.utility.dispels[0][0], "Mírelle");
   assert.deepEqual(main.utility.deaths, [["Mírelle", 1]]);
 
-  const detail = (await getJson(`${base}/detail?player=${encodeURIComponent("Kael'thar")}`)).json;
+  const detail = await parseJson(RAID, 1, "detail", "player=" + encodeURIComponent("Kael'thar"));
   const kp = main.players.find((p) => p.name === "Kael'thar");
   assert.equal(detail.damage.total, kp.damage);
   assert.equal(detail.damage.abilities.reduce((a, b) => a + b[1], 0), kp.damage);
@@ -112,93 +172,92 @@ test("main JSON new fields reconcile and detail/timeline/auras serve values over
   assert.equal(detail.info.itemLevel, 640);
   assert.equal(detail.consumables.total, 0);
 
-  const timeline = (await getJson(`${base}/timeline`)).json;
+  const timeline = await parseJson(RAID, 1, "timeline");
   assert.equal(timeline.buckets.reduce((a, b) => a + b[1], 0), main.players.reduce((a, p) => a + p.damage, 0));
   assert.equal(timeline.buckets.reduce((a, b) => a + b[2], 0), main.players.reduce((a, p) => a + p.damageTaken, 0));
   assert.equal(timeline.buckets.reduce((a, b) => a + b[3], 0), main.players.reduce((a, p) => a + p.effectiveHealing, 0));
   assert.deepEqual(timeline.events.at(-1), [55, "death", "Mírelle died"]);
 
-  const auras = (await getJson(`${base}/auras`)).json;
+  const auras = await parseJson(RAID, 1, "auras");
   assert.deepEqual(auras.available, ["Power Word: Shield"]);
   assert.deepEqual(auras.intervals, [["Power Word: Shield", [["Thraxx", 16.5, 60]]]]);
 });
 
-test("events endpoint pages and filters on the server and generates the cache lazily", async () => {
+test("events views page and filter locally over the cached parse", async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
   await putPull(RAID, 2, acl);
-  const base = `${server.base}/api/raids/${RAID}/pulls/2/events`;
+  const get = (query) => parseJson(RAID, 2, "events", query);
 
-  const first = await getJson(`${base}?limit=10&offset=0`);
-  assert.equal(first.res.status, 200);
-  assert.equal(first.res.headers.get("x-cache"), "miss");
-  assert.equal(first.json.total, 150);
-  assert.equal(first.json.events.length, 10);
-  assert.equal(first.json.hasMore, true);
+  const first = await get("limit=10&offset=0");
+  assert.equal(first.total, 150);
+  assert.equal(first.events.length, 10);
+  assert.equal(first.hasMore, true);
 
-  const all = await getJson(`${base}?limit=500`);
-  assert.equal(all.res.headers.get("x-cache"), "hit");
-  assert.equal(all.json.events.length, 150);
-  assert.equal(all.json.hasMore, false);
-  assert.deepEqual(first.json.events, all.json.events.slice(0, 10));
+  const all = await get("limit=500");
+  assert.equal(all.events.length, 150);
+  assert.equal(all.hasMore, false);
+  assert.deepEqual(first.events, all.events.slice(0, 10));
 
-  const second = await getJson(`${base}?limit=10&offset=10`);
-  assert.equal(second.res.headers.get("x-cache"), "hit");
-  assert.deepEqual(second.json.events, all.json.events.slice(10, 20));
+  const second = await get("limit=10&offset=10");
+  assert.deepEqual(second.events, all.events.slice(10, 20));
 
-  const last = await getJson(`${base}?limit=10&offset=140`);
-  assert.equal(last.json.events.length, 10);
-  assert.equal(last.json.hasMore, false);
+  const last = await get("limit=10&offset=140");
+  assert.equal(last.events.length, 10);
+  assert.equal(last.hasMore, false);
 
-  const beyond = await getJson(`${base}?limit=10&offset=9999`);
-  assert.equal(beyond.json.events.length, 0);
-  assert.equal(beyond.json.total, 150);
-  assert.equal(beyond.json.hasMore, false);
+  const beyond = await get("limit=10&offset=9999");
+  assert.equal(beyond.events.length, 0);
+  assert.equal(beyond.total, 150);
+  assert.equal(beyond.hasMore, false);
 
-  const desc = await getJson(`${base}?limit=500&order=desc`);
-  assert.deepEqual(desc.json.events, all.json.events.slice().reverse());
-  const descPage = await getJson(`${base}?limit=5&offset=3&order=desc`);
-  assert.deepEqual(descPage.json.events, all.json.events.slice().reverse().slice(3, 8));
+  const desc = await get("limit=500&order=desc");
+  assert.deepEqual(desc.events, all.events.slice().reverse());
+  const descPage = await get("limit=5&offset=3&order=desc");
+  assert.deepEqual(descPage.events, all.events.slice().reverse().slice(3, 8));
 
-  const player = await getJson(`${base}?player=${encodeURIComponent("Player1 Realm")}&limit=500`);
-  assert.ok(player.json.total > 0 && player.json.total < 150);
-  for (const ev of player.json.events) {
+  const player = await get("player=" + encodeURIComponent("Player1 Realm") + "&limit=500");
+  assert.ok(player.total > 0 && player.total < 150);
+  for (const ev of player.events) {
     const involves = ev.type === "death"
       ? ev.player === "Player1 Realm"
       : ev.source === "Player1 Realm" || ev.target === "Player1 Realm";
     assert.ok(involves, `event not involving player: ${JSON.stringify(ev)}`);
   }
 
-  const dmg = await getJson(`${base}?type=damage&limit=500`);
-  assert.ok(dmg.json.events.length > 0);
-  assert.ok(dmg.json.events.every((e) => e.type === "damage"));
-  const heal = await getJson(`${base}?type=healing&limit=500`);
-  assert.ok(heal.json.events.every((e) => e.type === "healing"));
-  const both = await getJson(`${base}?type=damage,healing&limit=500`);
-  assert.equal(both.json.total, dmg.json.total + heal.json.total);
-  const aura = await getJson(`${base}?type=aura&limit=500`);
-  assert.ok(aura.json.events.length > 0);
-  assert.ok(aura.json.events.every((e) => e.type === "aura_gain" || e.type === "aura_fade"));
-  const bothAura = await getJson(`${base}?type=aura_gain,aura_fade&limit=500`);
-  assert.equal(bothAura.json.total, aura.json.total);
+  const dmg = await get("type=damage&limit=500");
+  assert.ok(dmg.events.length > 0);
+  assert.ok(dmg.events.every((e) => e.type === "damage"));
+  const heal = await get("type=healing&limit=500");
+  assert.ok(heal.events.every((e) => e.type === "healing"));
+  const both = await get("type=damage,healing&limit=500");
+  assert.equal(both.total, dmg.total + heal.total);
+  const aura = await get("type=aura&limit=500");
+  assert.ok(aura.events.length > 0);
+  assert.ok(aura.events.every((e) => e.type === "aura_gain" || e.type === "aura_fade"));
+  const bothAura = await get("type=aura_gain,aura_fade&limit=500");
+  assert.equal(bothAura.total, aura.total);
 
-  const aclKey = await getJson(`${base}?mode=key&limit=500`);
-  assert.equal(aclKey.json.total, 0);
-  const contextEvents = `${server.base}/api/raids/${RAID}/pulls/1/events`;
-  const key = await getJson(`${contextEvents}?mode=key&limit=500`);
-  assert.ok(key.json.events.length > 0);
-  for (const ev of key.json.events) {
+  const aclKey = await get("mode=key&limit=500");
+  assert.equal(aclKey.total, 0);
+  const key = await parseJson(RAID, 1, "events", "mode=key&limit=500");
+  assert.ok(key.events.length > 0);
+  for (const ev of key.events) {
     const isKey =
       ev.type === "death" || ev.type === "dispel" || ev.type === "interrupt" || ev.type === "resurrect" ||
       (ev.type === "damage" && ev.amount >= 2000 && ev.targetPlayer === true);
     assert.ok(isKey, `not a key event: ${JSON.stringify(ev)}`);
   }
-  const combo = await getJson(`${contextEvents}?mode=key&player=Thraxx&type=damage&limit=500`);
-  for (const ev of combo.json.events) {
+  const combo = await parseJson(RAID, 1, "events", "mode=key&player=Thraxx&type=damage&limit=500");
+  for (const ev of combo.events) {
     assert.equal(ev.type, "damage");
     assert.ok(ev.amount >= 2000 && ev.targetPlayer === true);
   }
+  const entries = await cdp.evaluate("window.CslParser.cache.entries()");
+  assert.ok(entries.some((e) => e.raidId === RAID && e.pull === 2 && e.view.startsWith("events")));
 });
 
-test("deaths endpoint pages deaths and filters leading events by window, player and type", async () => {
+test("deaths view pages deaths and filters leading events by window, player and type", async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
   let raw = context.toString("utf8").split("\n");
   const insertIdx = raw.findIndex((l) => l.includes("20:05:21.000"));
   const srcDamage = raw.find((l) => l.includes("SWING_DAMAGE,") && l.includes('"Thraxx-Nebula-US"'));
@@ -212,116 +271,110 @@ test("deaths endpoint pages deaths and filters leading events by window, player 
   assert.ok(insertIdx > 0);
   raw.splice(insertIdx, 0, killedBy, diedThraxx);
   await putPull(RAID_DEATHS, 1, Buffer.from(raw.join("\n"), "utf8"));
+  const get = (query) => parseJson(RAID_DEATHS, 1, "deaths", query);
 
-  const base = `${server.base}/api/raids/${RAID_DEATHS}/pulls/1/deaths`;
-  const first = await getJson(`${base}?limit=1&offset=0`);
-  assert.equal(first.res.status, 200);
-  assert.equal(first.res.headers.get("x-cache"), "miss");
-  assert.equal(first.json.total, 2);
-  assert.equal(first.json.deaths.length, 1);
-  assert.equal(first.json.hasMore, true);
-  assert.equal(first.json.deaths[0].player, "Thraxx");
-  assert.equal(first.json.deaths[0].killer, "Ashen Warden");
-  assert.equal(first.json.deaths[0].ability, "Auto Attack");
-  assert.equal(first.json.deaths[0].amount, 12500);
-  assert.equal(first.json.deaths[0].t, 20);
-  checkSecurityHeaders(first.res);
-  assert.ok(first.json.deaths[0].events.some((e) => e.type === "death"));
-  assert.ok(first.json.deaths[0].events.some((e) => e.type === "damage" && e.source === "Thraxx" || e.type === "damage" && e.target === "Thraxx"));
+  const first = await get("limit=1&offset=0");
+  assert.equal(first.total, 2);
+  assert.equal(first.deaths.length, 1);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.deaths[0].player, "Thraxx");
+  assert.equal(first.deaths[0].killer, "Ashen Warden");
+  assert.equal(first.deaths[0].ability, "Auto Attack");
+  assert.equal(first.deaths[0].amount, 12500);
+  assert.equal(first.deaths[0].t, 20);
+  assert.ok(first.deaths[0].events.some((e) => e.type === "death"));
+  assert.ok(first.deaths[0].events.some((e) => (e.type === "damage" && e.source === "Thraxx") || (e.type === "damage" && e.target === "Thraxx")));
 
-  const second = await getJson(`${base}?limit=1&offset=1`);
-  assert.equal(second.res.headers.get("x-cache"), "hit");
-  assert.equal(second.json.deaths.length, 1);
-  assert.equal(second.json.deaths[0].player, "Mírelle");
-  assert.equal(second.json.hasMore, false);
-  assert.ok(second.json.deaths[0].events.every((e) => e.t >= 45 && e.t <= 55));
+  const second = await get("limit=1&offset=1");
+  assert.equal(second.deaths.length, 1);
+  assert.equal(second.deaths[0].player, "Mírelle");
+  assert.equal(second.hasMore, false);
+  assert.ok(second.deaths[0].events.every((e) => e.t >= 45 && e.t <= 55));
 
-  const filtered = await getJson(`${base}?player=${encodeURIComponent("Mírelle")}&type=healing,death&window=30`);
-  assert.equal(filtered.json.total, 1);
-  assert.equal(filtered.json.window, 30);
-  assert.ok(filtered.json.deaths[0].events.every((e) => e.type === "healing" || e.type === "death"));
+  const filtered = await get("player=" + encodeURIComponent("Mírelle") + "&type=healing,death&window=30");
+  assert.equal(filtered.total, 1);
+  assert.equal(filtered.window, 30);
+  assert.ok(filtered.deaths[0].events.every((e) => e.type === "healing" || e.type === "death"));
 
-  const onlyDamage = await getJson(`${base}?type=damage&limit=10`);
-  assert.ok(onlyDamage.json.deaths.every((d) => d.events.every((e) => e.type === "damage")));
-  const onlyDeaths = await getJson(`${base}?type=death&limit=10`);
-  assert.ok(onlyDeaths.json.deaths.every((d) => d.events.every((e) => e.type === "death")));
+  const onlyDamage = await get("type=damage&limit=10");
+  assert.ok(onlyDamage.deaths.every((d) => d.events.every((e) => e.type === "damage")));
+  const onlyDeaths = await get("type=death&limit=10");
+  assert.ok(onlyDeaths.deaths.every((d) => d.events.every((e) => e.type === "death")));
 
-  const beyond = await getJson(`${base}?limit=10&offset=50`);
-  assert.deepEqual(beyond.json.deaths, []);
-  assert.equal(beyond.json.total, 2);
-  assert.equal(beyond.json.hasMore, false);
+  const beyond = await get("limit=10&offset=50");
+  assert.deepEqual(beyond.deaths, []);
+  assert.equal(beyond.total, 2);
+  assert.equal(beyond.hasMore, false);
 });
 
-test("new endpoints reject bad input and unknown players", async () => {
-  const base = `${server.base}/api/raids/${RAID}/pulls/1`;
+test("parser lazy views reject bad input and unknown players", async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
   const cases = [
-    ["/events?type=bogus", 400],
-    ["/events?type=damage,,healing", 400],
-    ["/events?type=", 400],
-    ["/events?limit=0", 400],
-    ["/events?limit=501", 400],
-    ["/events?limit=1.5", 400],
-    ["/events?offset=-1", 400],
-    ["/events?offset=abc", 400],
-    ["/events?mode=key-events", 400],
-    ["/events?order=newest", 400],
-    [`/events?player=${"x".repeat(201)}`, 400],
-    ["/events?player=", 400],
-    ["/deaths?window=12", 400],
-    ["/deaths?window=10s", 400],
-    ["/deaths?type=aura", 400],
-    ["/deaths?type=aura_gain", 400],
-    ["/deaths?limit=0", 400],
-    ["/deaths?limit=201", 400],
-    ["/deaths?offset=-5", 400],
-    ["/detail", 400],
-    ["/detail?player=", 400],
-    [`/detail?player=${"x".repeat(201)}`, 400],
-    ["/detail?player=NotAPlayer", 404],
+    ["events", "type=bogus", 400],
+    ["events", "type=damage,,healing", 400],
+    ["events", "type=", 400],
+    ["events", "limit=0", 400],
+    ["events", "limit=501", 400],
+    ["events", "limit=1.5", 400],
+    ["events", "offset=-1", 400],
+    ["events", "offset=abc", 400],
+    ["events", "mode=key-events", 400],
+    ["events", "order=newest", 400],
+    ["events", "player=" + "x".repeat(201), 400],
+    ["events", "player=", 400],
+    ["deaths", "window=12", 400],
+    ["deaths", "window=10s", 400],
+    ["deaths", "type=aura", 400],
+    ["deaths", "type=aura_gain", 400],
+    ["deaths", "limit=0", 400],
+    ["deaths", "limit=201", 400],
+    ["deaths", "offset=-5", 400],
+    ["detail", "", 400],
+    ["detail", "player=", 400],
+    ["detail", "player=" + "x".repeat(201), 400],
+    ["detail", "player=NotAPlayer", 404],
   ];
-  for (const [suffix, status] of cases) {
-    const r = await getJson(base + suffix);
-    assert.equal(r.res.status, status, `${suffix}: ${r.text}`);
-    assert.ok(r.json && typeof r.json.error === "string", suffix);
+  for (const [view, query, status] of cases) {
+    const r = await parseView(RAID, 1, view, query);
+    assert.equal(r.ok, false, `${view}?${query}`);
+    assert.equal(r.status, status, `${view}?${query}: ${r.error}`);
+    assert.ok(typeof r.error === "string" && r.error.length > 0, `${view}?${query}`);
   }
-  for (const suffix of ["/events", "/deaths", "/timeline", "/auras", "/detail?player=Thraxx"]) {
-    const r = await getJson(`${server.base}/api/raids/${RAID}/pulls/7${suffix}`);
-    assert.equal(r.res.status, 404, suffix);
-    assert.equal(r.json.error, "pull not found");
-    const post = await fetch(base + suffix, { method: "POST" });
-    assert.equal(post.status, 405, suffix);
-    assert.equal(post.headers.get("allow"), "GET");
-    await post.text();
+  for (const view of ["events", "deaths", "timeline", "auras", "detail"]) {
+    const query = view === "detail" ? "player=Thraxx" : "";
+    const r = await parseView(RAID, 7, view, query);
+    assert.equal(r.ok, false, view);
+    assert.equal(r.status, 404, view);
+    assert.equal(r.error, "pull not found", view);
   }
-  for (const suffix of ["/events", "/deaths", "/timeline", "/auras", "/detail?player=Thraxx"]) {
-    const r = await getJson(`${server.base}/api/raids/not-a-raid-id/pulls/1${suffix}`);
-    assert.equal(r.res.status, 400, suffix);
+  for (const view of ["events", "deaths", "timeline", "auras", "detail"]) {
+    const query = view === "detail" ? "player=Thraxx" : "";
+    const r = await parseView("not-a-raid-id", 1, view, query);
+    assert.equal(r.ok, false, view);
+    assert.equal(r.status, 400, view);
   }
 });
 
-test("script payloads in new endpoints remain JSON strings", async () => {
+test("script payloads in parser views remain JSON strings", async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
   const raw = sfk.toString("utf8")
     .split("Player1-Realm-Normal-EU").join('<img src=x onerror=alert(1)>')
     .split("Razorclaw the Butcher").join("<script>alert(2)</script>");
   await putPull(RAID_XSS, 1, Buffer.from(raw, "utf8"));
-  const base = `${server.base}/api/raids/${RAID_XSS}/pulls/1`;
-  const main = await getJson(base);
-  assert.equal(main.res.status, 200);
-  const name = main.json.players.find((p) => p.name.startsWith("<img")).name;
-  const detail = await getJson(`${base}/detail?player=${encodeURIComponent(name)}`);
-  assert.equal(detail.res.status, 200);
-  assert.equal(detail.json.player, name);
-  const events = await getJson(`${base}/events?limit=500`);
-  assert.equal(events.res.status, 200);
-  assert.ok(events.json.events.some((e) => typeof e.source === "string" && e.source.startsWith("<img")));
-  assert.ok(events.json.events.some((e) => typeof e.target === "string" && e.target.startsWith("<script>")));
-  const timeline = await getJson(`${base}/timeline`);
-  assert.equal(timeline.res.status, 200);
-  const auras = await getJson(`${base}/auras`);
-  assert.equal(auras.res.status, 200);
-  const deaths = await getJson(`${base}/deaths`);
-  assert.equal(deaths.res.status, 200);
-  for (const r of [main, detail, events, timeline, auras, deaths]) {
-    assert.match(r.res.headers.get("content-type"), /^application\/json/);
-  }
+  const main = await parseJson(RAID_XSS, 1, "main");
+  const name = main.players.find((p) => p.name.startsWith("<img")).name;
+  const detail = await parseJson(RAID_XSS, 1, "detail", "player=" + encodeURIComponent(name));
+  assert.equal(detail.player, name);
+  const events = await parseJson(RAID_XSS, 1, "events", "limit=500");
+  assert.ok(events.events.some((e) => typeof e.source === "string" && e.source.startsWith("<img")));
+  assert.ok(events.events.some((e) => typeof e.target === "string" && e.target.startsWith("<script>")));
+  await parseOk(RAID_XSS, 1, "timeline");
+  await parseOk(RAID_XSS, 1, "auras");
+  await parseOk(RAID_XSS, 1, "deaths");
+  assert.equal(typeof main.encounter.name, "string");
+  assert.equal(main.encounter.name, "<script>alert(2)</script>");
+  const rawRes = await fetch(`${server.base}/api/raids/${RAID_XSS}/pulls/1/raw`);
+  assert.equal(rawRes.status, 200);
+  assert.equal(rawRes.headers.get("content-type"), "application/gzip");
+  await rawRes.arrayBuffer();
 });

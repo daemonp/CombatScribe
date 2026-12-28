@@ -29,6 +29,12 @@ async function put(base, raidId, n, key, body, opts = {}) {
   if (opts.ip) headers["CF-Connecting-IP"] = opts.ip;
   if (key !== null) headers["X-Edit-Key"] = key;
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+  if (!opts.token) {
+    headers["X-Pull-Result"] = opts.result || "kill";
+    headers["X-Pull-Duration-Ms"] = String(opts.duration ?? 60000);
+    headers["X-Pull-End"] = "1";
+    headers["X-Pull-Fingerprint"] = crypto.createHash("sha256").update(body).digest("hex");
+  }
   const res = await fetch(`${base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
     headers,
@@ -102,7 +108,7 @@ test("rate limits and daily session cap fail closed; owner is exempt", { timeout
   assert.equal(eleventh.json.error, "too many new sessions; try again later");
   assert.equal(eleventh.headers.get("retry-after"), "60");
   // Existing raid still accepts uploads from that IP (upload quota is separate).
-  const existing = await put(base, lastRaid, 2, lastNameKey, body2, { ip: limitedIp });
+  const existing = await put(base, lastRaid, 2, lastNameKey, body2, { ip: limitedIp, result: "wipe", duration: 1000 });
   assert.equal(existing.status, 201);
 
   // Upload limit: 120 uploads per minute per hashed IP (including the first).

@@ -361,7 +361,7 @@ await cdp.evaluate('document.querySelector("#deathlog-body .deathlog-row").click
 await cdp.waitFor('!!document.querySelector(".deathlog-window") && document.querySelectorAll(".deathlog-window .recap-table tbody tr").length > 0', { timeout: 8000 });
 await shotMain("report-pull-deathlog-window");
 await clickTab("timeline");
-await cdp.waitFor('!!document.querySelector("#timeline-chart svg")');
+await cdp.waitFor(`!!document.querySelector('#timeline-chart[data-timeline-loaded="1"] svg')`);
 await sleep(400);
 await shotAll("report-pull-timeline");
 await cdp.evaluate('document.querySelector("button[data-aura-picker]").click(); true');

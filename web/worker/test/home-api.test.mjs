@@ -71,11 +71,25 @@ async function get(base, pathname) {
   return read(await fetch(base + pathname));
 }
 
+function uploaderHeaders(body, opts = {}) {
+  if (opts.noHeaders) return {};
+  let raw;
+  try { raw = zlib.gunzipSync(body); } catch { raw = body; }
+  const summary = summarizeLog(raw);
+  return {
+    "X-Pull-Result": opts.result || (summary.result || "kill"),
+    "X-Pull-Duration-Ms": String(opts.duration ?? (summary.validEncounter ? summary.durationMs : 60000)),
+    "X-Pull-End": "1",
+    "X-Pull-Fingerprint": opts.fingerprint || sha256(raw),
+  };
+}
+
 async function putAnon(base, raidId, n, key, body, opts = {}) {
   const headers = { "Content-Type": "application/gzip", "CF-Connecting-IP": opts.ip ?? nextIp() };
   if (key !== null) headers["X-Edit-Key"] = key;
   if (opts.origin) headers.Origin = opts.origin;
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+  Object.assign(headers, uploaderHeaders(body, opts));
   if (opts.headers) Object.assign(headers, opts.headers);
   return read(
     await fetch(`${base}/api/raids/${raidId}/pulls/${n}`, {
@@ -86,11 +100,13 @@ async function putAnon(base, raidId, n, key, body, opts = {}) {
   );
 }
 
-async function putToken(base, raidId, n, body, token = TOKEN) {
+async function putToken(base, raidId, n, body, token = TOKEN, opts = {}) {
+  const headers = { "Content-Type": "application/gzip", Authorization: `Bearer ${token}` };
+  Object.assign(headers, uploaderHeaders(body, opts));
   return read(
     await fetch(`${base}/api/raids/${raidId}/pulls/${n}`, {
       method: "PUT",
-      headers: { "Content-Type": "application/gzip", Authorization: `Bearer ${token}` },
+      headers,
       body: body,
     }),
   );
@@ -217,30 +233,48 @@ test("creation race: two browsers racing for one raid id, only one wins and stor
   assert.equal(loserNext.status, 403);
 });
 
-test("anonymous pulls must contain a matching ENCOUNTER_START and ENCOUNTER_END and store nothing on failure", async () => {
-  const cases = [
+test("anonymous pulls require complete summary headers and an ENCOUNTER_START in the log prefix; failures store nothing", async () => {
+  const missingStart = [
     "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n",
-    "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n" +
-      '11/16/2026 20:00:00.000  ENCOUNTER_START,1,"Only Start",1,5,1\n',
-    "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n" +
-      '11/16/2026 20:00:00.000  ENCOUNTER_START,1,"Boss",1,5,1\n' +
-      '11/16/2026 20:01:00.000  ENCOUNTER_END,2,"Boss",1,5,1,60000\n',
     "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n" +
       '11/16/2026 20:01:00.000  ENCOUNTER_END,1,"Boss",1,5,1,60000\n',
   ];
-  for (const [i, text] of cases.entries()) {
+  for (const [i, text] of missingStart.entries()) {
     const raidId = hit();
     const key = hit();
     const body = Buffer.from(text, "utf8");
     const res = await putAnon(server.base, raidId, 1, key, gz(body));
     assert.equal(res.status, 400, `case ${i}`);
-    assert.equal(res.json.error, "anonymous pull must contain an ENCOUNTER_START with a matching ENCOUNTER_END");
+    assert.match(res.json.error, /ENCOUNTER_START/);
     const pulls = await get(server.base, `/api/raids/${raidId}`);
     assert.deepEqual(pulls.json.pulls, []);
     const list = await get(server.base, "/api/sessions");
     assert.ok(!list.json.sessions.some((s) => s.raidId === raidId));
     assert.ok(!res.text.includes(key));
   }
+  // Anonymous uploads without headers are rejected (only legacy owner uploads may omit them).
+  const noHeadersRaid = hit();
+  const log = syntheticLog();
+  const noHeaders = await putAnon(server.base, noHeadersRaid, 1, hit(), gz(log), { noHeaders: true });
+  assert.equal(noHeaders.status, 400);
+  assert.equal(noHeaders.json.error, "anonymous uploads require pull summary headers");
+  // Partial header sets are rejected for owner and anonymous uploads.
+  const partialRaid = hit();
+  const partial = await putAnon(server.base, partialRaid, 1, hit(), gz(log), { headers: { "X-Pull-End": "" } });
+  assert.equal(partial.status, 400);
+  // An owner upload with a start but no matching end still uploads as unknown summary.
+  const ownerRaid = hit();
+  const startOnly = Buffer.from(
+    "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n" +
+      '11/16/2026 20:00:00.000  ENCOUNTER_START,1,"Only Start",1,5,1\n',
+    "utf8",
+  );
+  const owner = await putToken(server.base, ownerRaid, 1, gz(startOnly), TOKEN, { noHeaders: true });
+  assert.equal(owner.status, 201);
+  const listed = (await get(server.base, `/api/raids/${ownerRaid}`)).json.pulls[0];
+  assert.equal(listed.boss, "Only Start");
+  assert.equal(listed.result, "");
+  assert.equal(listed.durationMs, null);
 });
 
 test("streaming PUT metadata and fingerprint are identical across request-body chunk splits", async () => {
@@ -265,6 +299,10 @@ test("streaming PUT metadata and fingerprint are identical across request-body c
         "Content-Type": "application/gzip",
         "X-Edit-Key": hit(),
         "CF-Connecting-IP": nextIp(),
+        "X-Pull-Result": "kill",
+        "X-Pull-Duration-Ms": "61000",
+        "X-Pull-End": "1",
+        "X-Pull-Fingerprint": expectedFp,
       },
       body: stream,
       duplex: "half",

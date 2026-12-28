@@ -94,17 +94,26 @@ function installControl(devtools) {
     let url;
     try { url = new URL(req.url); } catch { return; }
     const listRe = new RegExp(`^/api/raids/${control.raidId}$`);
-    const pullRe = new RegExp(`^/api/raids/${control.raidId}/pulls/(\\d+)$`);
+    const testParseRe = /^\/__test\/parse\/(\d+)$/;
     let m;
     if (req.method === "GET" && listRe.test(url.pathname)) {
       control.requests++;
       const body = JSON.stringify({
-        pulls: control.listPulls.map((p) => ({
-          pull: p,
-          size: 100,
-          etag: control.status.get(p) || `"e${p}"`,
-          uploaded: "2026-12-28T20:00:00.000Z",
-        })),
+        pulls: control.listPulls.map((p) => {
+          const data = control.parsed.get(p);
+          const enc = data && data.encounter ? data.encounter : null;
+          return {
+            pull: p,
+            size: 100,
+            etag: control.status.get(p) || `e${p}`,
+            uploaded: "2026-12-28T20:00:00.000Z",
+            boss: enc && typeof enc.name === "string" ? enc.name : "",
+            result: enc ? (enc.kill ? "kill" : "wipe") : "",
+            startMs: enc ? 1000000 + p : null,
+            durationMs: enc ? Math.round(Number(enc.duration) * 1000) : null,
+            zone: enc && typeof enc.zone === "string" ? enc.zone : "",
+          };
+        }),
       });
       devtools.send("Fetch.fulfillRequest", {
         requestId: params.requestId,
@@ -114,11 +123,13 @@ function installControl(devtools) {
       }).catch(() => {});
       return;
     }
-    if (req.method === "GET" && (m = pullRe.exec(url.pathname))) {
+    if (req.method === "GET" && (m = testParseRe.exec(url.pathname))) {
       const n = Number(m[1]);
       (async () => {
         if (control.holdPulls.has(n)) {
-          await new Promise((resolve) => control.holdPulls.set(n, resolve));
+          if (control.holdPulls.get(n) === true || typeof control.holdPulls.get(n) !== "function") {
+            await new Promise((resolve) => control.holdPulls.set(n, resolve));
+          }
         }
         const fail = control.failPulls.get(n);
         if (fail) {
@@ -143,10 +154,7 @@ function installControl(devtools) {
         await devtools.send("Fetch.fulfillRequest", {
           requestId: params.requestId,
           responseCode: 200,
-          responseHeaders: [
-            { name: "Content-Type", value: "application/json; charset=utf-8" },
-            { name: "X-Cache", value: "hit" },
-          ],
+          responseHeaders: [{ name: "Content-Type", value: "application/json; charset=utf-8" }],
           body: Buffer.from(JSON.stringify(data)).toString("base64"),
         });
       })().catch(() => {});
@@ -191,8 +199,36 @@ before(async () => {
   server = await startWorker();
   browser = await launchChromium();
   cdp = browser.cdp;
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(function () {
+      var parserValue;
+      Object.defineProperty(window, "CslParser", {
+        configurable: true,
+        get: function () { return parserValue; },
+        set: function (v) {
+          parserValue = v;
+          v.parseMain = function (params) {
+            return fetch("/__test/parse/" + params.n).then(function (res) {
+              if (!res.ok) {
+                return res.json().catch(function () { return {}; }).then(function (body) {
+                  var e = new Error(body && body.error ? body.error : "HTTP " + res.status);
+                  e.status = res.status;
+                  throw e;
+                });
+              }
+              return res.json();
+            });
+          };
+          v.parseLazy = function () { return Promise.resolve(null); };
+        }
+      });
+    })();`,
+  });
   await cdp.send("Fetch.enable", {
-    patterns: [{ urlPattern: "*/api/raids/*", requestStage: "Request" }],
+    patterns: [
+      { urlPattern: "*/api/raids/*", requestStage: "Request" },
+      { urlPattern: "*/__test/*", requestStage: "Request" },
+    ],
   });
   installControl(cdp);
 });

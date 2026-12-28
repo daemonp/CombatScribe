@@ -1,5 +1,6 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import http from "node:http";
 import fs from "node:fs";
@@ -9,6 +10,9 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { exampleConfig, exampleConfigText } from "./config.mjs";
+import { MAX_UPLOAD_PREFIX_BYTES } from "../src/logmeta.ts";
+import { PARSER_WORKER_PATH, PARSER_WASM_PATH, REPORT_CSS_PATH, REPORT_JS_PATH, HOME_CSS_PATH, HOME_JS_PATH } from "../src/parser-assets.ts";
+import { launchChromium } from "./cdp.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const workerDir = path.resolve(here, "..");
@@ -28,6 +32,40 @@ const context = fs.readFileSync(path.join(testdata, "context_prefix_pull.txt"));
 const sfkExpected = fs.readFileSync(path.join(testdata, "sfk_boss_tail.expected.json"), "utf8");
 const aclExpected = fs.readFileSync(path.join(testdata, "acl_fenrus_pull.expected.json"), "utf8");
 const contextExpected = fs.readFileSync(path.join(testdata, "context_prefix_pull.expected.json"), "utf8");
+const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(repoDir, "parser", "out", "scribe_parser.wasm")));
+
+function parseWasm(bytes) {
+  const instance = new WebAssembly.Instance(wasmModule, {});
+  const e = instance.exports;
+  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+  const inPtr = e.blood_alloc(bytes.length, 16) >>> 0;
+  if (inPtr === 0) throw new Error("blood_alloc input failed");
+  new Uint8Array(e.memory.buffer, inPtr, bytes.length).set(bytes);
+  let outCap = 256 * 1024;
+  let outPtr = e.blood_alloc(outCap, 16) >>> 0;
+  let rc = e.scribe_parse_json(inPtr, bytes.length, outPtr, outCap);
+  if (rc === -3) {
+    const need = Number(new DataView(e.memory.buffer).getBigUint64(outPtr, true));
+    outCap = need + 16;
+    outPtr = e.blood_alloc(outCap, 16) >>> 0;
+    rc = e.scribe_parse_json(inPtr, bytes.length, outPtr, outCap);
+  }
+  if (rc < 0) throw new Error(`wasm parse failed ${rc}`);
+  return JSON.parse(Buffer.from(new Uint8Array(e.memory.buffer, outPtr, rc)).toString("utf8"));
+}
+
+async function fetchRaw(raidId, n, headers = {}) {
+  return fetch(`${server.base}/api/raids/${raidId}/pulls/${n}/raw`, { headers });
+}
+
+async function parseUploaded(raidId, n) {
+  const res = await fetchRaw(raidId, n);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "application/gzip");
+  assert.equal(res.headers.get("content-encoding"), null);
+  const buf = Buffer.from(await res.arrayBuffer());
+  return { raw: zlib.gunzipSync(buf), parsed: parseWasm(zlib.gunzipSync(buf)), gz: buf, res };
+}
 
 function gz(buf) {
   return zlib.gzipSync(buf);
@@ -55,6 +93,10 @@ async function startWorker() {
   if (testConfig.dev) delete testConfig.dev.host;
   delete testConfig.routes;
   testConfig.main = path.join(workerDir, "src", "index.ts");
+  if (testConfig.assets && testConfig.assets.directory) {
+    testConfig.assets.directory = path.resolve(workerDir, testConfig.assets.directory);
+  }
+  delete testConfig.account_id;
   const configPath = path.join(stateDir, "wrangler.test.json");
   fs.writeFileSync(configPath, JSON.stringify(testConfig, null, 2));
   const bin = path.join(workerDir, "node_modules", ".bin", "wrangler");
@@ -194,82 +236,88 @@ function isChromiumAvailable() {
   }
 }
 
-function chromiumDom(url) {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "cs-live-chromium-"));
+async function chromiumDom(url) {
+  const browser = await launchChromium();
   try {
-    return execFileSync(
-      "chromium",
-      [
-        "--headless=new",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        `--user-data-dir=${profile}`,
-        "--virtual-time-budget=6000",
-        "--dump-dom",
-        url,
-      ],
-      { encoding: "utf8", timeout: 45000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const { cdp } = browser;
+    await cdp.send("Page.navigate", { url });
+    await cdp.waitFor("document.readyState === 'complete' && !!document.getElementById('status')", { timeout: 15000 });
+    await cdp.waitFor("/^All [0-9]+ pull/.test(document.getElementById('overview-progress').textContent)", { timeout: 30000 });
+    return await cdp.evaluate("document.documentElement.outerHTML");
   } finally {
-    fs.rmSync(profile, { recursive: true, force: true });
+    await browser.close();
   }
 }
 
-test("upload, list, parse (cache miss then hit), and re-upload replaces", async () => {
-  // Upload Shadowfang Keep boss pull.
+test("upload, list, raw download with ETag/304, and re-upload replaces", async () => {
   let res = await put(RAID, 1, gz(sfk));
   assert.equal(res.status, 201);
   assert.equal(res.json.ok, true);
   assert.equal(res.json.pull, 1);
   assert.ok(res.json.size > 0);
 
-  // List shows pull 1 only.
   res = await get(`${server.base}/api/raids/${RAID}`);
   assert.equal(res.status, 200);
   assert.equal(res.json.pulls.length, 1);
   assert.equal(res.json.pulls[0].pull, 1);
-  const firstEtag = res.json.pulls[0].etag;
+  const first = res.json.pulls[0];
+  const firstEtag = first.etag;
   assert.ok(firstEtag);
-  assert.ok(!Number.isNaN(Date.parse(res.json.pulls[0].uploaded)));
+  assert.ok(!Number.isNaN(Date.parse(first.uploaded)));
+  // Owner upload without summary headers keeps log-derived fields and NEVER guesses a result.
+  assert.equal(first.boss, "Razorclaw the Butcher");
+  assert.equal(first.zone, "Shadowfang Keep");
+  assert.equal(first.result, "");
+  assert.equal(first.durationMs, null);
+  assert.ok(first.startMs > 0);
 
-  // First parse: cache miss, exact parser JSON.
+  // Removed server parse endpoint and legacy lazy endpoints.
   res = await get(`${server.base}/api/raids/${RAID}/pulls/1`);
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("x-cache"), "miss");
-  assert.match(res.headers.get("content-type"), /^application\/json/);
-  assert.equal(res.text, sfkExpected);
-  assert.equal(res.json.encounter.name, "Razorclaw the Butcher");
+  assert.equal(res.status, 405);
+  assert.equal(res.headers.get("allow"), "PUT");
+  for (const suffix of ["timeline", "auras", "detail?player=x", "events", "deaths"]) {
+    res = await get(`${server.base}/api/raids/${RAID}/pulls/1/${suffix}`);
+    assert.equal(res.status, 404, suffix);
+  }
 
-  // Second parse: cache hit, same body.
-  res = await get(`${server.base}/api/raids/${RAID}/pulls/1`);
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("x-cache"), "hit");
-  assert.equal(res.text, sfkExpected);
+  let raw = await fetchRaw(RAID, 1);
+  assert.equal(raw.status, 200);
+  assert.equal(raw.headers.get("content-type"), "application/gzip");
+  assert.equal(raw.headers.get("content-encoding"), null);
+  assert.equal(raw.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(raw.headers.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(raw.headers.get("referrer-policy"), "no-referrer");
+  assert.match(raw.headers.get("content-disposition"), /^attachment;/);
+  const rawEtag = raw.headers.get("etag");
+  assert.ok(rawEtag);
+  assert.deepEqual(zlib.gunzipSync(Buffer.from(await raw.arrayBuffer())), sfk);
 
-  // Re-upload a different pull to the same slot: replaces, new etag, cache miss.
+  raw = await fetchRaw(RAID, 1, { "If-None-Match": rawEtag });
+  assert.equal(raw.status, 304);
+  assert.equal(await raw.text(), "");
+  raw = await fetchRaw(RAID, 1, { "If-None-Match": `W/${rawEtag}` });
+  assert.equal(raw.status, 304);
+  raw = await fetchRaw(RAID, 1, { "If-None-Match": '"not-it"' });
+  assert.equal(raw.status, 200);
+  await raw.arrayBuffer();
+
+  // Re-upload a different pull to the same slot: raw bytes and etag change.
   res = await put(RAID, 1, gz(acl));
   assert.equal(res.status, 201);
   res = await get(`${server.base}/api/raids/${RAID}`);
   assert.equal(res.json.pulls.length, 1);
   assert.notEqual(res.json.pulls[0].etag, firstEtag);
+  assert.equal(res.json.pulls[0].boss, "Fenrus the Devourer");
+  const second = await parseUploaded(RAID, 1);
+  assert.equal(second.parsed.encounter.name, "Fenrus the Devourer");
+  raw = await fetchRaw(RAID, 1, { "If-None-Match": rawEtag });
+  assert.equal(raw.status, 200);
+  await raw.arrayBuffer();
 
-  res = await get(`${server.base}/api/raids/${RAID}/pulls/1`);
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("x-cache"), "miss");
-  assert.equal(res.text, aclExpected);
-  assert.equal(res.json.encounter.name, "Fenrus the Devourer");
-
-  res = await get(`${server.base}/api/raids/${RAID}/pulls/1`);
-  assert.equal(res.headers.get("x-cache"), "hit");
-  assert.equal(res.text, aclExpected);
-
-  // Re-upload the first pull again: old etag resurfaces, parsed body is fresh for it.
   res = await put(RAID, 1, gz(sfk));
   assert.equal(res.status, 201);
-  res = await get(`${server.base}/api/raids/${RAID}/pulls/1`);
-  assert.equal(res.status, 200);
-  assert.equal(res.text, sfkExpected);
+  const third = await parseUploaded(RAID, 1);
+  assert.equal(third.parsed.encounter.name, "Razorclaw the Butcher");
 });
 
 test("auth: PUT requires the exact bearer token", async () => {
@@ -340,14 +388,16 @@ test("bad raid ids, pull numbers, methods and unknown routes", async () => {
     assert.equal(res.status, 400, `put pull ${n}`);
     res = await get(`${server.base}/api/raids/${RAID2}/pulls/${n}`);
     assert.equal(res.status, 400, `get pull ${n}`);
+    res = await get(`${server.base}/api/raids/${RAID2}/pulls/${n}/raw`);
+    assert.equal(res.status, 400, `get raw pull ${n}`);
   }
 
   // Boundary pull numbers are valid.
   assert.equal((await put(RAID2, 999, gz(sfk))).status, 201);
-  assert.equal((await get(`${server.base}/api/raids/${RAID2}/pulls/999`)).status, 200);
+  assert.equal((await get(`${server.base}/api/raids/${RAID2}/pulls/999/raw`)).status, 200);
 
   // Missing pull in an existing raid is 404.
-  let res = await get(`${server.base}/api/raids/${RAID2}/pulls/123`);
+  let res = await get(`${server.base}/api/raids/${RAID2}/pulls/123/raw`);
   assert.equal(res.status, 404);
   assert.equal(res.json.error, "pull not found");
 
@@ -367,13 +417,16 @@ test("bad raid ids, pull numbers, methods and unknown routes", async () => {
 
   res = await read(await fetch(`${server.base}/api/raids/${RAID2}/pulls/1`, { method: "DELETE" }));
   assert.equal(res.status, 405);
-  assert.equal(res.headers.get("allow"), "GET, PUT");
+  assert.equal(res.headers.get("allow"), "PUT");
+  res = await read(await fetch(`${server.base}/api/raids/${RAID2}/pulls/1/raw`, { method: "PUT" }));
+  assert.equal(res.status, 405);
+  assert.equal(res.headers.get("allow"), "GET");
 
   res = await get(`${server.base}/api/raids/${RAID2}/pulls/1/extra`);
   assert.equal(res.status, 404);
 });
 
-test("rejects bad gzip, invalid UTF-8, non-Forever logs and empty uploads", async () => {
+test("rejects bad gzip, invalid UTF-8 in the prefix, non-Forever logs, missing start and empty uploads", async () => {
   const badRaid = "11111111111111111111111111111111";
   let res = await put(badRaid, 1, Buffer.from("this is not gzip data"));
   assert.equal(res.status, 400);
@@ -383,8 +436,9 @@ test("rejects bad gzip, invalid UTF-8, non-Forever logs and empty uploads", asyn
   assert.equal(res.status, 400);
   assert.equal(res.json.error, "invalid gzip");
 
-  const badUtf8 = Buffer.from(sfk);
-  badUtf8[badUtf8.indexOf("Player1-Realm")] = 0xff;
+  // Invalid UTF-8 in the header line before ENCOUNTER_START.
+  const hdr = Buffer.from("11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n", "utf8");
+  const badUtf8 = Buffer.concat([hdr, Buffer.from([0xff]), Buffer.from("11/16/2026 23:10:56.6371  ENCOUNTER_START,1,\"Boss\",1,5,33\n", "utf8")]);
   res = await put(badRaid, 1, gz(badUtf8));
   assert.equal(res.status, 400);
   assert.match(res.json.error, /not valid UTF-8/);
@@ -397,6 +451,11 @@ test("rejects bad gzip, invalid UTF-8, non-Forever logs and empty uploads", asyn
   assert.equal(res.status, 400);
   assert.match(res.json.error, /empty/);
 
+  // Forever header but no encounter start within the fixed prefix.
+  res = await put(badRaid, 1, gz(Buffer.from("11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n", "utf8")));
+  assert.equal(res.status, 400);
+  assert.match(res.json.error, /ENCOUNTER_START/);
+
   res = await read(await fetch(`${server.base}/api/raids/${badRaid}/pulls/1`, {
     method: "PUT",
     headers: { Authorization: `Bearer ${TOKEN}` },
@@ -404,21 +463,21 @@ test("rejects bad gzip, invalid UTF-8, non-Forever logs and empty uploads", asyn
   }));
   assert.equal(res.status, 400);
 
-  // None of the rejected uploads were stored.
   res = await get(`${server.base}/api/raids/${badRaid}`);
   assert.deepEqual(res.json.pulls, []);
-  res = await get(`${server.base}/api/raids/${badRaid}/pulls/1`);
+  res = await get(`${server.base}/api/raids/${badRaid}/pulls/1/raw`);
   assert.equal(res.status, 404);
 });
 
-test("caps compressed uploads at 8 MiB and decompressed logs at 32 MiB", async () => {
+test("caps compressed uploads at 8 MiB and limits prefix decompression to a fixed size", async () => {
   const bombRaid = "22222222222222222222222222222222";
-  // 32 MiB + 1 byte of zeros compresses to ~32 KB.
-  const bomb = gz(Buffer.alloc(32 * 1024 * 1024 + 1, 0x30));
+  // Gzip bomb that never reaches ENCOUNTER_START within the fixed prefix cap.
+  const prefixCap = 1024 * 1024;
+  const bomb = gz(Buffer.concat([Buffer.from("11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n"), Buffer.alloc(prefixCap + 1024, 0x30)]));
   assert.ok(bomb.length < 100 * 1024);
   let res = await put(bombRaid, 1, bomb);
-  assert.equal(res.status, 413);
-  assert.match(res.json.error, /decompressed log exceeds 32 MiB/);
+  assert.equal(res.status, 400);
+  assert.match(res.json.error, /prefix is too large/);
 
   res = await get(`${server.base}/api/raids/${bombRaid}`);
   assert.deepEqual(res.json.pulls, []);
@@ -451,7 +510,7 @@ test("caps compressed uploads at 8 MiB and decompressed logs at 32 MiB", async (
   assert.deepEqual(res.json.pulls, []);
 });
 
-test("accepts a pull over the old 16 MiB cap and parses it under the 32 MiB cap", async () => {
+test("accepts a pull over the old 16 MiB cap and streams its raw bytes intact", async () => {
   const raidId = "77777777777777777777777777777777";
   const header = "11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18\n";
   const start = '11/16/2026 23:10:56.6371  ENCOUNTER_START,9999,"Synthetic Boss",1,5,33\n';
@@ -461,10 +520,13 @@ test("accepts a pull over the old 16 MiB cap and parses it under the 32 MiB cap"
   assert.ok(rawLog.length > 16 * 1024 * 1024 && rawLog.length < 32 * 1024 * 1024);
   const up = await put(raidId, 1, gz(Buffer.from(rawLog, "utf8")));
   assert.equal(up.status, 201);
-  const parsed = await get(`${server.base}/api/raids/${raidId}/pulls/1`);
-  assert.equal(parsed.status, 200);
-  assert.equal(parsed.headers.get("x-cache"), "miss");
-  assert.equal(parsed.json.encounter.name, "Synthetic Boss");
+  const listed = (await get(`${server.base}/api/raids/${raidId}`)).json;
+  assert.equal(listed.pulls.length, 1);
+  assert.equal(listed.pulls[0].boss, "Synthetic Boss");
+  const raw = await fetchRaw(raidId, 1);
+  assert.equal(raw.status, 200);
+  const bufgz = Buffer.from(await raw.arrayBuffer());
+  assert.equal(zlib.gunzipSync(bufgz).toString("utf8"), rawLog);
 });
 
 test("streaming PUT validates gzip across small request-body chunks", async () => {
@@ -486,26 +548,22 @@ test("streaming PUT validates gzip across small request-body chunks", async () =
   });
   const body = await raw.json();
   assert.equal(raw.status, 201, JSON.stringify(body));
-  const parsed = await get(`${server.base}/api/raids/${raidId}/pulls/1`);
-  assert.equal(parsed.status, 200);
-  assert.equal(parsed.text, contextExpected);
+  const { parsed } = await parseUploaded(raidId, 1);
+  assert.deepEqual(parsed, JSON.parse(contextExpected));
 });
 
-test("PUT rejects invalid UTF-8 split at chunk and stream end boundaries", async () => {
+test("PUT rejects invalid UTF-8 split at chunk and stream end boundaries in the prefix", async () => {
   const raidId = "99999999999999999999999999999999";
-  const good = context;
-  // End the stream with a lone lead byte and no newline: an incomplete UTF-8
-  // sequence in a pending final line.
-  const badEnd = Buffer.concat([good.subarray(0, good.length - 1), Buffer.from([0xc3])]);
+  const hdr = Buffer.from("11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n", "utf8");
+  const start = Buffer.from('11/16/2026 23:10:56.6371  ENCOUNTER_START,1,"Boss",1,5,33\n', "utf8");
+  // Lone lead byte at the end of the ENCOUNTER_START line.
+  const badEnd = Buffer.concat([hdr, start.subarray(0, start.length - 1), Buffer.from([0xc3]), Buffer.from("\n")]);
   let res = await put(raidId, 1, gz(badEnd));
   assert.equal(res.status, 400);
   assert.match(res.json.error, /not valid UTF-8/);
 
-  // Invalid byte after a newline mid-stream.
-  const mid = Buffer.from(good);
-  const pos = mid.indexOf(Buffer.from("SWING_DAMAGE"));
-  assert.ok(pos > 0);
-  const badMid = Buffer.concat([mid.subarray(0, pos), Buffer.from([0xff]), mid.subarray(pos + 1)]);
+  // Invalid byte mid-header before a newline.
+  const badMid = Buffer.concat([hdr.subarray(0, hdr.length - 1), Buffer.from([0xff]), Buffer.from("\n"), start]);
   res = await put(raidId, 1, gz(badMid));
   assert.equal(res.status, 400);
   assert.match(res.json.error, /not valid UTF-8/);
@@ -514,13 +572,13 @@ test("PUT rejects invalid UTF-8 split at chunk and stream end boundaries", async
   assert.deepEqual(list.json.pulls, []);
 });
 
-test("prefix pull: zone and earlier pet summon survive in the parsed JSON", async () => {
+test("prefix pull: raw upload preserves zone and earlier pet summon in the parsed JSON", async () => {
   const raidId = "33333333333333333333333333333333";
   const up = await put(raidId, 1, gz(context));
   assert.equal(up.status, 201);
-  const res = await get(`${server.base}/api/raids/${raidId}/pulls/1`);
-  assert.equal(res.status, 200);
-  assert.equal(res.text, contextExpected);
+  const { parsed: resJson } = await parseUploaded(raidId, 1);
+  const res = { json: resJson };
+  assert.deepEqual(res.json, JSON.parse(contextExpected));
   assert.equal(res.json.encounter.zone, "sepulcher of the ashen vow");
   assert.deepEqual(res.json.petOwners, { Sharptooth: "Kael'thar" });
   assert.ok(!("attempt" in res.json.encounter));
@@ -550,6 +608,253 @@ test("prefix pull: zone and earlier pet summon survive in the parsed JSON", asyn
     res.json.timeline.buckets.reduce((a, b) => a + b[2], 0),
     res.json.players.reduce((a, p) => a + p.effectiveHealing, 0),
   );
+});
+
+test("uploader summary headers are strictly validated, stored in list metadata, and script payloads are not reflected", async () => {
+  const raidId = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
+  const fp = "a".repeat(64);
+  let res = await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      "Content-Type": "application/gzip",
+      "X-Pull-Result": "wipe",
+      "X-Pull-Duration-Ms": "123456",
+      "X-Pull-End": "1",
+      "X-Pull-Fingerprint": fp,
+    },
+    body: gz(sfk),
+  });
+  const createdText = await res.text();
+  assert.equal(res.status, 201, createdText);
+  const listed = (await get(`${server.base}/api/raids/${raidId}`)).json.pulls[0];
+  assert.equal(listed.boss, "Razorclaw the Butcher");
+  assert.equal(listed.zone, "Shadowfang Keep");
+  assert.equal(listed.result, "wipe");
+  assert.equal(listed.durationMs, 123456);
+  assert.equal(listed.startMs, Date.UTC(2026, 10, 16, 23, 19, 59, 550));
+  assert.ok(listed.etag);
+
+  // Partial sets (even for owner uploads) are rejected.
+  for (const headers of [
+    { "X-Pull-Result": "kill" },
+    { "X-Pull-Result": "kill", "X-Pull-Duration-Ms": "1000" },
+    { "X-Pull-End": "1", "X-Pull-Fingerprint": fp },
+    { "X-Pull-Result": "kill", "X-Pull-Duration-Ms": "1000", "X-Pull-End": "1" },
+  ]) {
+    const r = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/2`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip", ...headers },
+      body: gz(sfk),
+    }));
+    assert.equal(r.status, 400, JSON.stringify(headers));
+    assert.match(r.json.error, /together/);
+  }
+
+  // Invalid values reject with generic errors and never echo the payload.
+  const payload = "<script>alert(1)</script>";
+  const baseHeaders = () => ({
+    Authorization: `Bearer ${TOKEN}`,
+    "Content-Type": "application/gzip",
+    "X-Pull-Result": "kill",
+    "X-Pull-Duration-Ms": "1000",
+    "X-Pull-End": "1",
+    "X-Pull-Fingerprint": fp,
+  });
+  const badHeaders = [
+    { "X-Pull-Result": payload },
+    { "X-Pull-Result": "KILL" },
+    { "X-Pull-Result": "" },
+    { "X-Pull-Duration-Ms": "-1" },
+    { "X-Pull-Duration-Ms": "1.5" },
+    { "X-Pull-Duration-Ms": "1e3" },
+    { "X-Pull-Duration-Ms": "0001" },
+    { "X-Pull-Duration-Ms": "86400001" },
+    { "X-Pull-Duration-Ms": payload },
+    { "X-Pull-Duration-Ms": "" },
+    { "X-Pull-End": "0" },
+    { "X-Pull-End": "2" },
+    { "X-Pull-End": "true" },
+    { "X-Pull-End": payload },
+    { "X-Pull-Fingerprint": "a".repeat(63) },
+    { "X-Pull-Fingerprint": "A".repeat(64) },
+    { "X-Pull-Fingerprint": payload },
+    { "X-Pull-Fingerprint": "a".repeat(200) },
+  ];
+  for (const [i, bad] of badHeaders.entries()) {
+    const r = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/2`, {
+      method: "PUT",
+      headers: { ...baseHeaders(), ...bad },
+      body: gz(sfk),
+    }));
+    assert.equal(r.status, 400, `bad header ${i} ${JSON.stringify(bad)}`);
+    assert.ok(!r.text.includes("<script>"), `payload reflected for case ${i}: ${r.text}`);
+    assert.ok(typeof r.json.error === "string" && r.json.error.length > 0);
+  }
+  const after = await get(`${server.base}/api/raids/${raidId}`);
+  assert.deepEqual(after.json.pulls.map((p) => p.pull), [1]);
+});
+
+test("helper-style context lines pushing ENCOUNTER_START past a small prefix are accepted; fixed cap rejects overflow", async () => {
+  const raidId = "7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b";
+  const header = "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n";
+  const zone = '11/16/2026 20:00:00.000  ZONE_CHANGE,1,"Context Zone",1\n';
+  const ctx = [];
+  for (let i = 0; i < 900; i++) {
+    ctx.push(`11/16/2026 20:00:00.000  COMBATANT_INFO,Player-${i},${"1,".repeat(90)}0\n`);
+  }
+  const prefix = header + zone + ctx.join("");
+  assert.ok(prefix.length > 200 * 1024 && prefix.length < MAX_UPLOAD_PREFIX_BYTES);
+  const raw = Buffer.from(
+    prefix +
+      '11/16/2026 20:10:00.000  ENCOUNTER_START,42,"Deep Boss",1,5,1\n' +
+      "11/16/2026 20:10:00.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-1,\"Target\",0xa48,0x80,1,2,3\n" +
+      '11/16/2026 20:11:00.000  ENCOUNTER_END,42,"Deep Boss",1,5,1,60000\n',
+    "utf8",
+  );
+  assert.ok(raw.length > 200 * 1024);
+  const up = await put(raidId, 1, gz(raw));
+  assert.equal(up.status, 201, up.text);
+  const listed = (await get(`${server.base}/api/raids/${raidId}`)).json.pulls[0];
+  assert.equal(listed.boss, "Deep Boss");
+  assert.equal(listed.zone, "Context Zone");
+  assert.equal(listed.startMs, Date.UTC(2026, 10, 16, 20, 10, 0));
+  const parsed = await parseUploaded(raidId, 1);
+  assert.equal(parsed.parsed.encounter.name, "Deep Boss");
+
+  // A helper-style context larger than the fixed prefix cap is rejected without decompressing the rest.
+  const tooLong = header + zone + `11/16/2026 20:00:00.000  COMBATANT_INFO,Player-1,${"x".repeat(MAX_UPLOAD_PREFIX_BYTES)}\n` +
+    '11/16/2026 20:10:00.000  ENCOUNTER_START,42,"Too Deep",1,5,1\n';
+  const rejected = await put(raidId, 2, gz(Buffer.from(tooLong, "utf8")));
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.json.error, /prefix is too large/);
+});
+
+function rawHttpPut(raidId, n, headers, bodyParts, { abortAfterMs = 0 } = {}) {
+  return new Promise((resolve) => {
+    const port = Number(new URL(server.base).port);
+    const socket = net.connect(port, "127.0.0.1");
+    let response = "";
+    let done = false;
+    const finish = (extra = "") => {
+      if (done) return;
+      done = true;
+      resolve(response + extra);
+    };
+    socket.on("connect", () => {
+      const lines = [
+        `PUT /api/raids/${raidId}/pulls/${n} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        `Authorization: Bearer ${TOKEN}`,
+        "Connection: close",
+      ];
+      for (const [k, v] of Object.entries(headers)) lines.push(`${k}: ${v}`);
+      socket.write(lines.join("\r\n") + "\r\n\r\n");
+      if (abortAfterMs > 0) {
+        for (const part of bodyParts) socket.write(part);
+        setTimeout(() => { try { socket.destroy(); } catch {} finish(); }, abortAfterMs);
+      } else {
+        for (const part of bodyParts) socket.write(part);
+        socket.end();
+      }
+    });
+    socket.on("data", (d) => { response += d.toString("utf8"); });
+    socket.on("end", () => finish());
+    socket.on("close", () => finish());
+    socket.on("error", () => finish());
+    setTimeout(() => { try { socket.destroy(); } catch {} finish(); }, 15000);
+  });
+}
+
+test("streaming upload rejects short and aborted bodies without storing or overwriting anything", async () => {
+  const raidId = "8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b";
+  const original = gz(sfk);
+  const up = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    body: original,
+  }));
+  assert.equal(up.status, 201, up.text);
+  const beforeList = (await get(`${server.base}/api/raids/${raidId}`)).json;
+  const beforeEtag = beforeList.pulls[0].etag;
+
+  // A large valid pull body (> 1 MiB compressed) so aborting mid-body is real.
+  const bigRaw = Buffer.concat([
+    Buffer.from("11/16/2026 23:10:56.6371  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n11/16/2026 23:10:56.6371  ENCOUNTER_START,1,\"Big\",1,5,1\n", "utf8"),
+    Buffer.from(crypto.randomBytes(2 * 1024 * 1024).toString("base64") + "\n", "utf8"),
+    Buffer.from("11/16/2026 23:11:56.6371  ENCOUNTER_END,1,\"Big\",1,5,1,60000\n", "utf8"),
+  ]);
+  const big = gz(bigRaw);
+  assert.ok(big.length > 1024 * 1024 && big.length < 8 * 1024 * 1024, `big gz ${big.length}`);
+  const baseHeaders = {
+    "Content-Type": "application/gzip",
+    "X-Pull-Result": "kill",
+    "X-Pull-Duration-Ms": "60000",
+    "X-Pull-End": "1",
+    "X-Pull-Fingerprint": "b".repeat(64),
+  };
+
+  // Short body: Content-Length promises the full gzip, connection ends early.
+  let resp = await rawHttpPut(raidId, 2, { ...baseHeaders, "Content-Length": String(big.length) }, [big.subarray(0, 4096), big.subarray(4096, 81920)]);
+  assert.ok(!/^HTTP\/1\.1 201/.test(resp), resp.slice(0, 200));
+  // Aborted connection mid-body.
+  resp = await rawHttpPut(raidId, 4, { ...baseHeaders, "Content-Length": String(big.length) }, [big.subarray(0, 100000)], { abortAfterMs: 120 });
+  await new Promise((r) => setTimeout(r, 400));
+
+  const afterList = (await get(`${server.base}/api/raids/${raidId}`)).json;
+  assert.deepEqual(afterList.pulls.map((p) => p.pull), [1], "failed streaming uploads add no partial objects");
+  assert.equal(afterList.pulls[0].etag, beforeEtag, "existing pull unchanged");
+  const raw = await fetchRaw(raidId, 1);
+  assert.equal(raw.status, 200);
+  assert.deepEqual(zlib.gunzipSync(Buffer.from(await raw.arrayBuffer())), sfk);
+
+  // Validation failure on an existing slot must not overwrite the stored pull.
+  let bad = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    body: gz(acl),
+  }));
+  assert.equal(bad.status, 201); // owner old-helper compatible upload replaces when valid
+  // Now send invalid gzip/invalid headers to slot 1; it must not overwrite.
+  const validBytes = gz(sfk);
+  const currentList = (await get(`${server.base}/api/raids/${raidId}`)).json;
+  bad = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    body: Buffer.from("not gzip"),
+  }));
+  assert.equal(bad.status, 400);
+  const badHeaders = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip", "X-Pull-Result": "bogus" },
+    body: validBytes,
+  }));
+  assert.equal(badHeaders.status, 400);
+  const finalList = (await get(`${server.base}/api/raids/${raidId}`)).json;
+  assert.equal(finalList.pulls[0].etag, currentList.pulls[0].etag, "invalid uploads do not overwrite");
+});
+
+test("ownership failure never stores or overwrites a pull", async () => {
+  const raidId = "8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c";
+  const keyA = crypto.randomBytes(16).toString("hex");
+  const keyB = crypto.randomBytes(16).toString("hex");
+  const headers = (key) => ({
+    "Content-Type": "application/gzip",
+    "X-Edit-Key": key,
+    "X-Pull-Result": "kill",
+    "X-Pull-Duration-Ms": "60000",
+    "X-Pull-End": "1",
+    "X-Pull-Fingerprint": "c".repeat(64),
+  });
+  let r = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, { method: "PUT", headers: headers(keyA), body: gz(sfk) }));
+  assert.equal(r.status, 201, r.text);
+  const first = (await get(`${server.base}/api/raids/${raidId}`)).json.pulls[0];
+  const denied = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, { method: "PUT", headers: headers(keyB), body: gz(acl) }));
+  assert.equal(denied.status, 403);
+  const after = (await get(`${server.base}/api/raids/${raidId}`)).json.pulls[0];
+  assert.equal(after.etag, first.etag);
+  const raw = await fetchRaw(raidId, 1);
+  assert.deepEqual(zlib.gunzipSync(Buffer.from(await raw.arrayBuffer())), sfk);
 });
 
 test("class icon assets are served same-origin and unknown ones are 404", async () => {
@@ -595,7 +900,7 @@ test("http requests outside localhost are redirected with 308 to https", async (
   await local.text();
 });
 
-test("HTML/script payload in player names is returned as JSON data only", async () => {
+test("HTML/script payload in log names stays gzip bytes/JSON metadata and never becomes HTML", async () => {
   const raidId = "44444444444444444444444444444444";
   const xss = Buffer.from(
     sfk.toString("utf8")
@@ -605,24 +910,33 @@ test("HTML/script payload in player names is returned as JSON data only", async 
   );
   const up = await put(raidId, 1, gz(xss));
   assert.equal(up.status, 201);
-  const res = await get(`${server.base}/api/raids/${raidId}/pulls/1`);
-  assert.equal(res.status, 200);
-  assert.match(res.headers.get("content-type"), /^application\/json/);
-  assert.ok(res.headers.get("x-content-type-options") === "nosniff");
-  const names = res.json.players.map((p) => p.name);
+  const raw = await fetchRaw(raidId, 1);
+  assert.equal(raw.status, 200);
+  assert.equal(raw.headers.get("content-type"), "application/gzip");
+  assert.ok(raw.headers.get("x-content-type-options") === "nosniff");
+  const { parsed, raw: rawBytes } = await parseUploaded(raidId, 1);
+  assert.ok(rawBytes.includes(Buffer.from("<script>alert(2)</script>")));
+  const names = parsed.players.map((p) => p.name);
   assert.ok(names.includes("<img src=x onerror=alert(1)>"), `names: ${names.join(", ")}`);
   assert.ok(names.includes("<script>alert(2)</script>"), `names: ${names.join(", ")}`);
 
-  // Report HTML itself never embeds the raid id or any log data.
+  // Report HTML shell never embeds the raid id or any log data; the hashed
+  // external script uses textContent and has no HTML injection sinks.
   const page = await get(`${server.base}/r/${raidId}`);
   assert.equal(page.status, 200);
   assert.ok(!page.text.includes(raidId));
   assert.ok(!page.text.includes("onerror=alert(1)"));
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(page.text));
-  assert.ok(page.text.includes("textContent"));
+  assert.ok(page.text.includes(`<script src="${REPORT_JS_PATH}" defer></script>`));
+  assert.ok(!/<script(?![^>]*\bsrc=)/.test(page.text), "no inline scripts");
+  assert.ok(!/<style[\s>]/.test(page.text), "no inline styles");
+  const script = await get(`${server.base}${REPORT_JS_PATH}`);
+  assert.equal(script.status, 200);
+  assert.ok(script.text.includes("textContent"));
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(script.text));
 });
 
-test("report page headers: strict CSP with nonce, noindex, no-referrer", async () => {
+test("report page headers: strict CSP with external hashed assets, noindex, no-referrer", async () => {
   const res = await fetch(`${server.base}/r/${RAID}`);
   assert.equal(res.status, 200);
   const html = await res.text();
@@ -630,15 +944,20 @@ test("report page headers: strict CSP with nonce, noindex, no-referrer", async (
   assert.ok(csp);
   assert.ok(csp.includes("default-src 'none'"));
   assert.ok(csp.includes("connect-src 'self'"));
-  const nonceMatch = /script-src 'nonce-([0-9a-f]+)'/.exec(csp);
-  assert.ok(nonceMatch, csp);
-  assert.ok(csp.includes(`style-src 'nonce-${nonceMatch[1]}'`));
+  assert.ok(csp.includes("'wasm-unsafe-eval'"));
+  assert.ok(csp.includes("worker-src 'self'"));
+  assert.ok(csp.includes("script-src 'self' 'wasm-unsafe-eval'"));
+  assert.ok(csp.includes("style-src 'self'"));
   assert.ok(csp.includes("img-src 'self'"));
   assert.ok(csp.includes("font-src 'self'"));
   assert.ok(!csp.includes("img-src 'none'"));
   assert.ok(!csp.includes("unsafe-inline"));
-  assert.ok(html.includes(`<script nonce="${nonceMatch[1]}">`));
-  assert.ok(html.includes(`<style nonce="${nonceMatch[1]}">`));
+  assert.ok(!csp.includes("nonce-"));
+  assert.ok(html.includes(`<link rel="stylesheet" href="${REPORT_CSS_PATH}">`));
+  assert.ok(html.includes(`<script src="${REPORT_JS_PATH}" defer></script>`));
+  assert.ok(!/<style[\s>]/.test(html));
+  assert.ok(!/<script(?![^>]*\bsrc=)/.test(html));
+  assert.ok(html.length < 40000, `HTML shell should be small, got ${html.length}`);
   assert.equal(res.headers.get("referrer-policy"), "no-referrer");
   assert.match(res.headers.get("x-robots-tag") ?? "", /noindex/);
   assert.equal(res.headers.get("cache-control"), "no-store");
@@ -646,10 +965,43 @@ test("report page headers: strict CSP with nonce, noindex, no-referrer", async (
   assert.ok(html.includes('name="robots" content="noindex, nofollow"'));
   assert.ok(html.includes('name="referrer" content="no-referrer"'));
   assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/favicon.svg">'));
-  // A second request gets a different nonce.
   const res2 = await fetch(`${server.base}/r/${RAID}`);
-  const csp2 = res2.headers.get("content-security-policy");
-  assert.notEqual(csp, csp2);
+  assert.equal(res2.headers.get("content-security-policy"), csp);
+
+  // Hashed script/style assets are immutable and serve the expected types.
+  for (const [url, type] of [
+    [REPORT_JS_PATH, /^text\/javascript/],
+    [REPORT_CSS_PATH, /^text\/css/],
+    [HOME_JS_PATH, /^text\/javascript/],
+    [HOME_CSS_PATH, /^text\/css/],
+    [PARSER_WORKER_PATH, /^text\/javascript/],
+    [PARSER_WASM_PATH, /^application\/wasm/],
+  ]) {
+    const a = await fetch(`${server.base}${url}`);
+    assert.equal(a.status, 200, url);
+    assert.match(a.headers.get("content-type") || "", type, url);
+    assert.match(a.headers.get("cache-control") || "", /immutable/, url);
+    assert.equal(a.headers.get("x-content-type-options"), "nosniff", url);
+    await a.arrayBuffer();
+  }
+
+  // A missing/stale hashed asset redirects to the current version instead of 404.
+  for (const [oldPath, current] of [
+    ["/assets/report.0000000000000000.js", REPORT_JS_PATH],
+    ["/assets/report.0000000000000000.css", REPORT_CSS_PATH],
+    ["/assets/home.0000000000000000.js", HOME_JS_PATH],
+    ["/assets/home.0000000000000000.css", HOME_CSS_PATH],
+    ["/assets/parse_worker.0000000000000000.js", PARSER_WORKER_PATH],
+    ["/assets/scribe_parser.0000000000000000.wasm", PARSER_WASM_PATH],
+  ]) {
+    const stale = await fetch(server.base + oldPath, { redirect: "manual" });
+    assert.equal(stale.status, 302, oldPath);
+    assert.equal(new URL(stale.headers.get("location")).pathname, current, oldPath);
+    assert.equal(stale.headers.get("cache-control"), "no-store");
+    const followed = await fetch(server.base + oldPath);
+    assert.equal(followed.status, 200, oldPath);
+    await followed.arrayBuffer();
+  }
 });
 
 test("worker source has no logging or HTML injection sinks", () => {
@@ -660,9 +1012,12 @@ test("worker source has no logging or HTML injection sinks", () => {
   assert.ok(clientFiles.length >= 3, "expected split client files");
   const srcDir = path.join(workerDir, "src");
   const rootFiles = fs.readdirSync(srcDir).filter((f) => f.endsWith(".ts"));
+  const browserDir = path.join(srcDir, "browser");
+  const browserFiles = fs.readdirSync(browserDir);
   const sources = [
     ...rootFiles.map((f) => fs.readFileSync(path.join(srcDir, f), "utf8")),
     ...clientFiles.map((f) => fs.readFileSync(path.join(clientDir, f), "utf8")),
+    ...browserFiles.map((f) => fs.readFileSync(path.join(browserDir, f), "utf8")),
   ];
   for (const src of sources) {
     assert.ok(!/\bconsole\./.test(src), "console call found in worker source");
@@ -673,10 +1028,23 @@ test("worker source has no logging or HTML injection sinks", () => {
     assert.ok(!/\.style\b/.test(src), `inline style assignment in ${f}`);
     assert.ok(!/\bstyle\s*=/.test(src), `inline style attribute in ${f}`);
   }
-  assert.ok(/parsedKey\(raidId, n, raw\.etag\)/.test(indexSrc));
-  assert.ok(/PARSER_VERSION/.test(indexSrc));
+  assert.ok(!/scribe_stream_|parserModule|parsedKey|lazyKey|writeWasm|withWasmPull/.test(indexSrc), "server must not parse or cache parsed objects");
+  assert.ok(!/parserModule|scribe_parser\.wasm/.test(indexSrc));
   const wrangler = exampleConfigText();
   assert.ok(/"observability"[\s\S]*?"enabled":\s*false/.test(wrangler));
+  assert.ok(/"assets"\s*:\s*\{[\s\S]*?"directory"/.test(wrangler));
+  const headers = fs.readFileSync(path.join(workerDir, "public", "_headers"), "utf8");
+  assert.match(headers, /scribe_parser\.\*\.wasm[\s\S]*immutable/);
+  assert.match(headers, /parse_worker\.\*\.js[\s\S]*immutable/);
+  const assetNames = fs.readdirSync(path.join(workerDir, "public", "assets"));
+  assert.ok(assetNames.some((f) => /^scribe_parser\.[0-9a-f]{16}\.wasm$/.test(f)), "content-hashed wasm asset present");
+  for (const re of [/^parse_worker\.[0-9a-f]{16}\.js$/, /^report\.[0-9a-f]{16}\.js$/, /^report\.[0-9a-f]{16}\.css$/, /^home\.[0-9a-f]{16}\.js$/, /^home\.[0-9a-f]{16}\.css$/]) {
+    assert.ok(assetNames.some((f) => re.test(f)), `content-hashed asset missing ${re}`);
+  }
+  const allHeaders = fs.readFileSync(path.join(workerDir, "public", "_headers"), "utf8");
+  for (const pat of ["report.*.js", "report.*.css", "home.*.js", "home.*.css"]) {
+    assert.ok(allHeaders.includes(`/assets/${pat}`), `immutable header rule missing ${pat}`);
+  }
 });
 
 test("report page renders untrusted names as text and fills missing class from other pulls", async (t) => {
@@ -694,14 +1062,14 @@ test("report page renders untrusted names as text and fills missing class from o
   assert.equal((await put(raidId, 1, gz(classSource))).status, 201);
   assert.equal((await put(raidId, 2, gz(context))).status, 201);
 
-  const p1 = await get(`${server.base}/api/raids/${raidId}/pulls/1`);
-  const p2 = await get(`${server.base}/api/raids/${raidId}/pulls/2`);
+  const p1 = { json: (await parseUploaded(raidId, 1)).parsed };
+  const p2 = { json: (await parseUploaded(raidId, 2)).parsed };
   assert.equal(p1.json.players.find((p) => p.name === "Thraxx").class, "DRUID");
   assert.equal(p2.json.players.find((p) => p.name === "Thraxx").class, "");
   assert.equal(p2.json.players.find((p) => p.name === "Kael'thar").class, "");
 
   // The shared link opens the overview; Thraxx's class must be filled from pull 1.
-  const dom = chromiumDom(`${server.base}/r/${raidId}`);
+  const dom = await chromiumDom(`${server.base}/r/${raidId}`);
   const rows = dom.split('<div class="meter-row').filter((r) => r.includes(">Thraxx</span>"));
   const thraxxRow = rows.find((r) => r.includes("cls-druid"));
   assert.ok(thraxxRow, "Thraxx row missing or class not filled in overview");
@@ -715,7 +1083,7 @@ test("report page renders untrusted names as text and fills missing class from o
   assert.ok(dom.includes("Pulls 1"), "pull range missing");
   assert.equal((dom.match(/class="pull-name">Razorclaw the Butcher</g) || []).length, 1, "pull 1 missing from navigation");
   assert.equal((dom.match(/class="pull-name">The Ashen Warden</g) || []).length, 1, "pull 2 missing from navigation");
-  assert.ok(dom.includes("No deaths recorded."), "overview deaths section missing");
+  assert.ok(dom.includes("Mírelle") && dom.includes("1 death"), "overview deaths section missing");
 
   // XSS check: upload payload pull in its own raid and confirm it renders as
   // text, with no injected img/script element and no alert dialog.
@@ -727,7 +1095,7 @@ test("report page renders untrusted names as text and fills missing class from o
     "utf8",
   );
   assert.equal((await put(xssRaid, 1, gz(xss))).status, 201);
-  const dom2 = chromiumDom(`${server.base}/r/${xssRaid}`);
+  const dom2 = await chromiumDom(`${server.base}/r/${xssRaid}`);
   assert.ok(dom2.includes("&lt;img src=x onerror=alert(1)&gt;"), "payload not rendered as text");
   assert.ok(dom2.includes("&lt;script&gt;alert(2)&lt;/script&gt;"), "script payload not rendered as text");
   assert.ok(!/<img[^>]*onerror=alert/.test(dom2), "injected img element found");

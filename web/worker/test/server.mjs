@@ -39,6 +39,10 @@ export async function startWorker(options = {}) {
   if (testConfig.dev) delete testConfig.dev.host;
   delete testConfig.routes;
   testConfig.main = path.join(workerDir, "src", "index.ts");
+  if (testConfig.assets && testConfig.assets.directory) {
+    testConfig.assets.directory = path.resolve(workerDir, testConfig.assets.directory);
+  }
+  delete testConfig.account_id;
   const configPath = path.join(stateDir, "wrangler.test.json");
   fs.writeFileSync(configPath, JSON.stringify(testConfig, null, 2));
   const bin = path.join(workerDir, "node_modules", ".bin", "wrangler");
@@ -132,5 +136,5 @@ export async function startWorker(options = {}) {
     if (ownsStateDir) fs.rmSync(stateDir, { recursive: true, force: true });
   }
 
-  return { base, stop, output: () => output };
+  return { base, stop, output: () => output, pid: child.pid };
 }
