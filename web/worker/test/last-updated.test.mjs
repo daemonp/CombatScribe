@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { chromiumAvailable, launchChromium, sleep } from "./cdp.mjs";
-import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { startWorker, testdataDir, summaryHeadersFor } from "./server.mjs";
 
 const hasChromium = chromiumAvailable();
 const fixture = fs.readFileSync(path.join(testdataDir, "context_prefix_pull.txt"));
@@ -25,7 +25,7 @@ async function seedRaid() {
   const raidId = hit();
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
     method: "PUT",
-    headers: { "Content-Type": "application/gzip", Authorization: `Bearer ${TOKEN}` },
+    headers: summaryHeadersFor(fixture),
     body: zlib.gzipSync(fixture),
   });
   assert.equal(res.status, 201);

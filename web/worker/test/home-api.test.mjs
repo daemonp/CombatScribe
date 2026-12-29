@@ -1,4 +1,4 @@
-// Integration tests for public sessions, ownership, records, paging,
+// Integration tests for public sessions, edit keys, records, paging,
 // metadata limits, helper/browser pull parity and streaming memory.
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { spawn, execFileSync } from "node:child_process";
-import { startWorker, testdataDir, TOKEN, workerDir } from "./server.mjs";
+import { startWorker, testdataDir, workerDir } from "./server.mjs";
 import { EXAMPLE_BUCKET } from "./config.mjs";
 import { PULLCUT_SOURCE } from "../src/client/pullcut.ts";
 import { metadataSize, pullMetadata, summarizeLog, cleanMetaText } from "../src/logmeta.ts";
@@ -88,21 +88,8 @@ async function putAnon(base, raidId, n, key, body, opts = {}) {
   const headers = { "Content-Type": "application/gzip", "CF-Connecting-IP": opts.ip ?? nextIp() };
   if (key !== null) headers["X-Edit-Key"] = key;
   if (opts.origin) headers.Origin = opts.origin;
-  if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
   Object.assign(headers, uploaderHeaders(body, opts));
   if (opts.headers) Object.assign(headers, opts.headers);
-  return read(
-    await fetch(`${base}/api/raids/${raidId}/pulls/${n}`, {
-      method: "PUT",
-      headers,
-      body: body,
-    }),
-  );
-}
-
-async function putToken(base, raidId, n, body, token = TOKEN, opts = {}) {
-  const headers = { "Content-Type": "application/gzip", Authorization: `Bearer ${token}` };
-  Object.assign(headers, uploaderHeaders(body, opts));
   return read(
     await fetch(`${base}/api/raids/${raidId}/pulls/${n}`, {
       method: "PUT",
@@ -141,7 +128,7 @@ after(async () => {
   if (server) await server.stop();
 });
 
-test("anonymous upload creates a session record, owner edit key controls writes, cross-origin refused", async () => {
+test("upload creates a session record, edit key controls writes, cross-origin refused", async () => {
   const raidId = hit();
   const key = hit();
   const log = syntheticLog({ zone: "Public Keep", boss: "Gate Warden", dur: 120000 });
@@ -182,7 +169,7 @@ test("anonymous upload creates a session record, owner edit key controls writes,
   assert.equal(denied.json.error, "forbidden");
   assert.ok(!denied.text.includes(otherKey) && !denied.text.includes(key));
   const noKey = await putAnon(server.base, raidId, 2, null, gz(log));
-  assert.equal(noKey.status, 401);
+  assert.equal(noKey.status, 403);
 
   // Cross-origin writes are refused even with the right key.
   const evil = await putAnon(server.base, raidId, 2, key, gz(log), { origin: "https://evil.example" });
@@ -200,9 +187,10 @@ test("anonymous upload creates a session record, owner edit key controls writes,
   assert.equal(rec.wipes, 1);
   assert.equal(rec.totalFightMs, 150000);
 
-  // Owner token can add/replace pulls in someone else's raid.
-  const owner = await putToken(server.base, raidId, 2, gz(syntheticLog({ boss: "Gate Warden", success: 1, dur: 30000 })));
-  assert.equal(owner.status, 201);
+  // The holder of the raid's edit key can replace a pull.
+  // Wrong keys, including another session's key, never modify the raid.
+  const replace = await putAnon(server.base, raidId, 2, key, gz(syntheticLog({ boss: "Gate Warden", success: 1, dur: 30000 })));
+  assert.equal(replace.status, 201);
   page = await get(server.base, "/api/sessions");
   rec = page.json.sessions.find((s) => s.raidId === raidId);
   assert.equal(rec.kills, 2);
@@ -233,7 +221,7 @@ test("creation race: two browsers racing for one raid id, only one wins and stor
   assert.equal(loserNext.status, 403);
 });
 
-test("anonymous pulls require complete summary headers and an ENCOUNTER_START in the log prefix; failures store nothing", async () => {
+test("uploads require complete summary headers and an ENCOUNTER_START in the log prefix; failures store nothing", async () => {
   const missingStart = [
     "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n",
     "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n" +
@@ -252,29 +240,32 @@ test("anonymous pulls require complete summary headers and an ENCOUNTER_START in
     assert.ok(!list.json.sessions.some((s) => s.raidId === raidId));
     assert.ok(!res.text.includes(key));
   }
-  // Anonymous uploads without headers are rejected (only legacy owner uploads may omit them).
+  // Uploads without summary headers are rejected, including start-only logs.
   const noHeadersRaid = hit();
   const log = syntheticLog();
   const noHeaders = await putAnon(server.base, noHeadersRaid, 1, hit(), gz(log), { noHeaders: true });
   assert.equal(noHeaders.status, 400);
-  assert.equal(noHeaders.json.error, "anonymous uploads require pull summary headers");
-  // Partial header sets are rejected for owner and anonymous uploads.
+  assert.equal(noHeaders.json.error, "uploads require pull summary headers");
+  const pullsAfter = await get(server.base, `/api/raids/${noHeadersRaid}`);
+  assert.deepEqual(pullsAfter.json.pulls, []);
+  // Partial header sets are rejected.
   const partialRaid = hit();
   const partial = await putAnon(server.base, partialRaid, 1, hit(), gz(log), { headers: { "X-Pull-End": "" } });
   assert.equal(partial.status, 400);
-  // An owner upload with a start but no matching end still uploads as unknown summary.
-  const ownerRaid = hit();
+  // A start-only log with all four summary headers stores the declared summary.
+  const startRaid = hit();
+  const key = hit();
   const startOnly = Buffer.from(
     "11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n" +
       '11/16/2026 20:00:00.000  ENCOUNTER_START,1,"Only Start",1,5,1\n',
     "utf8",
   );
-  const owner = await putToken(server.base, ownerRaid, 1, gz(startOnly), TOKEN, { noHeaders: true });
-  assert.equal(owner.status, 201);
-  const listed = (await get(server.base, `/api/raids/${ownerRaid}`)).json.pulls[0];
+  const started = await putAnon(server.base, startRaid, 1, key, gz(startOnly));
+  assert.equal(started.status, 201);
+  const listed = (await get(server.base, `/api/raids/${startRaid}`)).json.pulls[0];
   assert.equal(listed.boss, "Only Start");
-  assert.equal(listed.result, "");
-  assert.equal(listed.durationMs, null);
+  assert.equal(listed.result, "kill");
+  assert.equal(listed.durationMs, 60000);
 });
 
 test("streaming PUT metadata and fingerprint are identical across request-body chunk splits", async () => {
@@ -389,10 +380,11 @@ test("metadata limits: very long and multibyte names are truncated safely below 
   assert.ok(!cleanMetaText("a\nb\tc").includes("\n"));
 });
 
-test("paging over 250 sessions is newest first and terminates with R2 cursors", { timeout: 180000 }, async () => {
+test("paging sessions is newest first and terminates with R2 cursors", { timeout: 180000 }, async () => {
   const baseTime = Date.UTC(2026, 0, 1, 0, 0, 0);
-  // Owner token is exempt from anonymous limits; upload 250 single-pull sessions.
-  for (let i = 0; i < 250; i++) {
+  // Stay within the daily session cap while covering several pages.
+  const total = 80;
+  for (let i = 0; i < total; i++) {
     const raidId = hit();
     const d = new Date(baseTime + i * 60000);
     const mm = d.getUTCMonth() + 1;
@@ -407,21 +399,22 @@ test("paging over 250 sessions is newest first and terminates with R2 cursors", 
       dur: 1000 + i,
       success: i % 7 === 0 ? 0 : 1,
     });
-    const res = await putToken(server.base, raidId, 1, gz(log));
+    const res = await putAnon(server.base, raidId, 1, hit(), gz(log));
     assert.equal(res.status, 201, `session ${i}`);
   }
   // One session with two pulls proves aggregation of kills/wipes/time.
   const multi = hit();
-  assert.equal((await putToken(server.base, multi, 1, gz(syntheticLog({
+  const multiKey = hit();
+  assert.equal((await putAnon(server.base, multi, 1, multiKey, gz(syntheticLog({
     zone: "Multi Zone", boss: "Multi Boss", start: "12/01/2026 10:00:00.000", dur: 10000, success: 1,
   })))).status, 201);
-  assert.equal((await putToken(server.base, multi, 2, gz(syntheticLog({
+  assert.equal((await putAnon(server.base, multi, 2, multiKey, gz(syntheticLog({
     zone: "Multi Zone", boss: "Multi Boss", start: "12/01/2026 10:05:00.000", dur: 20000, success: 0,
   })))).status, 201);
 
   const { sessions, pages } = await allSessions(server.base, 20);
-  assert.ok(sessions.length >= 251, `sessions ${sessions.length}`);
-  assert.ok(pages >= 13, `pages ${pages}`);
+  assert.ok(sessions.length >= total + 1, `sessions ${sessions.length}`);
+  assert.ok(pages >= 5, `pages ${pages}`);
   const unique = new Set(sessions.map((s) => s.raidId));
   assert.equal(unique.size, sessions.length);
   // The newest session sits at the top and aggregates two pulls.
@@ -482,13 +475,11 @@ test("helper and browser cut the same fixture into byte-identical raw pulls", { 
     const logs = path.join(tmp, "logs");
     fs.mkdirSync(logs);
     fs.writeFileSync(path.join(logs, "WoWCombatLog.txt"), bytes);
-    const tokenFile = path.join(tmp, "token");
-    fs.writeFileSync(tokenFile, "dummy-token-for-parity\n", { mode: 0o600 });
     const state = path.join(tmp, "state");
     fs.mkdirSync(state);
     const child = spawn(
       helperBin,
-      [logs, "--url", `http://127.0.0.1:${srv.address().port}`, "--token-file", tokenFile, "--from-start"],
+      ["stream", logs, "--url", `http://127.0.0.1:${srv.address().port}`, "--from-start"],
       { env: { ...process.env, XDG_STATE_HOME: state, HOME: tmp }, stdio: ["ignore", "ignore", "pipe"] },
     );
     try {
@@ -517,107 +508,88 @@ test("helper and browser cut the same fixture into byte-identical raw pulls", { 
   }
 });
 
-test("legacy raid without a record stays unlisted until owner re-upload creates the record", async () => {
+function putR2Object(persistDir, key, bytes) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cs-r2-put-"));
+  const file = path.join(tmp, "object");
+  fs.writeFileSync(file, bytes);
+  try {
+    execFileSync(
+      path.join(workerDir, "node_modules", ".bin", "wrangler"),
+      ["r2", "object", "put", `${EXAMPLE_BUCKET}/${key}`, "--local", "--persist-to", persistDir, "--file", file,
+        "--content-type", "application/gzip"],
+      { cwd: workerDir, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" }, stdio: "ignore" },
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+test("legacy raid without a record stays viewable but rejects writes and claims", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cs-legacy-"));
   const raidId = hit();
   const log = syntheticLog({ zone: "Legacy Zone", boss: "Legacy Boss", dur: 45000 });
-  const gzPath = path.join(tmp, "pull.gz");
-  fs.writeFileSync(gzPath, gz(log));
-  const wranglerBin = path.join(workerDir, "node_modules", ".bin", "wrangler");
-  execFileSync(
-    wranglerBin,
-    [
-      "r2", "object", "put",
-      `${EXAMPLE_BUCKET}/raids/${raidId}/pulls/001.txt.gz`,
-      "--local", "--persist-to", tmp, "--file", gzPath,
-      "--content-type", "application/gzip",
-    ],
-    { cwd: workerDir, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" }, stdio: "ignore" },
-  );
+  putR2Object(tmp, `raids/${raidId}/pulls/001.txt.gz`, gz(log));
   const legacy = await startWorker({ stateDir: tmp });
   try {
-    let list = await get(legacy.base, "/api/sessions");
-    assert.ok(!list.json.sessions.some((s) => s.raidId === raidId), "legacy raid is not listed automatically");
-    const denied = await putAnon(legacy.base, raidId, 2, hit(), gz(log));
-    assert.equal(denied.status, 403);
-    assert.equal(denied.json.error, "forbidden");
-    const backfill = await putToken(legacy.base, raidId, 1, gz(log));
-    assert.equal(backfill.status, 201);
-    list = await get(legacy.base, "/api/sessions");
-    const rec = list.json.sessions.find((s) => s.raidId === raidId);
-    assert.ok(rec, "record created by owner re-upload");
-    assert.equal(rec.zone, "Legacy Zone");
-    assert.deepEqual(rec.bosses, ["Legacy Boss"]);
-    assert.equal(rec.kills, 1);
-    assert.equal(rec.totalFightMs, 45000);
+    // Legacy pulls remain readable and listed for the raid.
     const pulls = await get(legacy.base, `/api/raids/${raidId}`);
     assert.deepEqual(pulls.json.pulls.map((p) => p.pull), [1]);
-    // Re-uploading the same pull unchanged is idempotent for the listing.
-    const again = await putToken(legacy.base, raidId, 1, gz(log));
-    assert.equal(again.status, 201);
-    list = await get(legacy.base, "/api/sessions");
-    assert.equal(list.json.sessions.filter((s) => s.raidId === raidId).length, 1);
+    const rawRes = await fetch(`${legacy.base}/api/raids/${raidId}/pulls/1/raw`);
+    assert.equal(rawRes.status, 200);
+    assert.deepEqual(zlib.gunzipSync(Buffer.from(await rawRes.arrayBuffer())), log);
+    const sessionList = await get(legacy.base, "/api/sessions");
+    assert.ok(!sessionList.json.sessions.some((s) => s.raidId === raidId), "no anchor means not in sessions");
+    // Re-claiming or modifying the legacy raid is refused and stores nothing.
+    for (const [n, body] of [[2, syntheticLog({ zone: "Legacy Zone", boss: "New Boss" })], [1, log]]) {
+      const denied = await putAnon(legacy.base, raidId, n, hit(), gz(body));
+      assert.equal(denied.status, 403, `legacy ${n}`);
+      assert.equal(denied.json.error, "forbidden");
+    }
+    const after = await get(legacy.base, `/api/raids/${raidId}`);
+    assert.deepEqual(after.json.pulls.map((p) => p.pull), [1]);
   } finally {
     await legacy.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("old raid pulls 1 and 2, new pull 3 with owner token, then re-uploads of 1 and 2 end as one complete entry", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cs-live-raid-"));
+test("old owner record stays listed and viewable but rejects writes and re-uploads", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cs-owner-record-"));
   const raidId = hit();
-  const log1 = syntheticLog({ zone: "Live Zone", boss: "Live Boss", start: "11/16/2026 20:00:00.000", dur: 10000, success: 1 });
-  const log2 = syntheticLog({ zone: "Live Zone", boss: "Live Boss", start: "11/16/2026 20:05:00.000", dur: 20000, success: 0 });
-  const log3 = syntheticLog({ zone: "Live Zone", boss: "Live Boss", start: "11/16/2026 20:10:00.000", dur: 30000, success: 1 });
-  const wranglerBin = path.join(workerDir, "node_modules", ".bin", "wrangler");
-  for (const [n, log] of [[1, log1], [2, log2]]) {
-    const f = path.join(tmp, `pull${n}.gz`);
-    fs.writeFileSync(f, gz(log));
-    execFileSync(
-      wranglerBin,
-      [
-        "r2", "object", "put",
-        `${EXAMPLE_BUCKET}/raids/${raidId}/pulls/${String(n).padStart(3, "0")}.txt.gz`,
-        "--local", "--persist-to", tmp, "--file", f,
-        "--content-type", "application/gzip",
-      ],
-      { cwd: workerDir, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" }, stdio: "ignore" },
-    );
+  const log1 = syntheticLog({ zone: "Old Zone", boss: "Old Boss", start: "11/16/2026 20:00:00.000", dur: 10000, success: 1 });
+  const key = hit();
+  // Create a valid session first so its anchor and pull exist.
+  const first = await startWorker({ stateDir: tmp });
+  let listedBefore;
+  try {
+    const up = await putAnon(first.base, raidId, 1, key, gz(log1));
+    assert.equal(up.status, 201);
+    listedBefore = (await get(first.base, "/api/sessions")).json.sessions.find((s) => s.raidId === raidId);
+    assert.ok(listedBefore);
+  } finally {
+    await first.stop();
   }
+  // Replace the record with the old owner shape (no editKeyHash).
+  const record = JSON.stringify({ v: 1, created: new Date().toISOString(), owner: true });
+  putR2Object(tmp, `raids/${raidId}/record.json`, record);
   const legacy = await startWorker({ stateDir: tmp });
   try {
-    let list = await get(legacy.base, "/api/sessions");
-    assert.ok(!list.json.sessions.some((s) => s.raidId === raidId));
-    // New pull 3 arrives first with the owner token.
-    assert.equal((await putToken(legacy.base, raidId, 3, gz(log3))).status, 201);
-    list = await get(legacy.base, "/api/sessions");
-    let entries = list.json.sessions.filter((s) => s.raidId === raidId);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].startMs, Date.UTC(2026, 10, 16, 20, 10, 0));
-    assert.equal(entries[0].kills + entries[0].wipes, 1);
-
-    // Re-upload the old pulls unchanged with the owner token.
-    assert.equal((await putToken(legacy.base, raidId, 1, gz(log1))).status, 201);
-    assert.equal((await putToken(legacy.base, raidId, 2, gz(log2))).status, 201);
-    list = await get(legacy.base, "/api/sessions");
-    entries = list.json.sessions.filter((s) => s.raidId === raidId);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].startMs, Date.UTC(2026, 10, 16, 20, 0, 0));
-    assert.equal(entries[0].kills, 2);
-    assert.equal(entries[0].wipes, 1);
-    assert.equal(entries[0].totalFightMs, 60000);
-    assert.deepEqual(entries[0].bosses, ["Live Boss"]);
-    assert.equal(entries[0].fingerprint, sha256(log1));
+    const list = await get(legacy.base, "/api/sessions");
+    const found = list.json.sessions.find((s) => s.raidId === raidId);
+    assert.ok(found, "old owner record session stays listed");
+    assert.equal(found.bosses[0], "Old Boss");
     const pulls = await get(legacy.base, `/api/raids/${raidId}`);
-    assert.deepEqual(pulls.json.pulls.map((p) => p.pull), [1, 2, 3]);
-    // Re-uploading all three again stays one list entry with the same totals.
-    assert.equal((await putToken(legacy.base, raidId, 1, gz(log1))).status, 201);
-    assert.equal((await putToken(legacy.base, raidId, 2, gz(log2))).status, 201);
-    assert.equal((await putToken(legacy.base, raidId, 3, gz(log3))).status, 201);
-    list = await get(legacy.base, "/api/sessions");
-    entries = list.json.sessions.filter((s) => s.raidId === raidId);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].totalFightMs, 60000);
+    assert.deepEqual(pulls.json.pulls.map((p) => p.pull), [1]);
+    const rawRes = await fetch(`${legacy.base}/api/raids/${raidId}/pulls/1/raw`);
+    assert.equal(rawRes.status, 200);
+    assert.deepEqual(zlib.gunzipSync(Buffer.from(await rawRes.arrayBuffer())), log1);
+    const denied = await putAnon(legacy.base, raidId, 2, hit(), gz(syntheticLog({ zone: "Old Zone", boss: "New Boss" })));
+    assert.equal(denied.status, 403);
+    assert.equal(denied.json.error, "forbidden");
+    const replace = await putAnon(legacy.base, raidId, 1, hit(), gz(log1));
+    assert.equal(replace.status, 403);
+    const after = await get(legacy.base, `/api/raids/${raidId}`);
+    assert.deepEqual(after.json.pulls.map((p) => p.pull), [1]);
   } finally {
     await legacy.stop();
     fs.rmSync(tmp, { recursive: true, force: true });

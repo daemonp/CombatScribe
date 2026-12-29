@@ -13,7 +13,7 @@ export const MAX_COMPRESSED_MIB = MAX_GZIP_MIB;
 export const MAX_DECOMPRESSED_MIB = MAX_RAW_MIB;
 export const MAX_PULL_NUMBER = 999;
 
-// Abuse limits for anonymous uploads (the owner token is exempt).
+// Abuse limits for uploads.
 export const RATE_CREATE_LIMIT = 10; // per 60 s per hashed client address
 export const RATE_CREATE_PERIOD = 60;
 export const RATE_UPLOAD_LIMIT = 120; // per 60 s per hashed client address

@@ -1,4 +1,4 @@
-// Unit tests with an in-memory R2 for anonymous accounting bounds and
+// Unit tests with an in-memory R2 for upload accounting bounds and
 // retry-consistency after record-write failures.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -25,8 +25,6 @@ import {
   claimUpload,
   finishUploadRecords,
 } from "../src/upload.ts";
-
-const TOKEN = "unit-test-owner-token-dummy";
 
 class FakeR2 {
   constructor() {
@@ -141,20 +139,17 @@ function syntheticLog(zone, boss, start = "11/16/2026 20:00:00.000", dur = 1000,
 
 async function simulateUpload(bucket, {
   raidId,
-  editKey = null,
-  owner = false,
+  editKey = crypto.randomBytes(16).toString("hex"),
   n = 1,
   log = syntheticLog("Retry Zone", "Retry Boss"),
 }) {
-  const env = { LOGS: bucket, INGEST_TOKEN: TOKEN };
-  const headers = { "Content-Type": "application/gzip", "CF-Connecting-IP": "198.51.100.9" };
-  if (owner) headers.Authorization = `Bearer ${TOKEN}`;
-  else headers["X-Edit-Key"] = editKey;
+  const env = { LOGS: bucket };
+  const headers = { "Content-Type": "application/gzip", "CF-Connecting-IP": "198.51.100.9", "X-Edit-Key": editKey };
   const request = new Request(`http://127.0.0.1/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
     headers,
   });
-  const auth = await authorizeUpload(request, env, raidId, owner);
+  const auth = await authorizeUpload(request, env, raidId);
   await checkPublicCaps(env, auth, log.length);
   const summary = summarizeLog(log);
   const fingerprint = await sha256Hex(log);
@@ -254,15 +249,21 @@ test("concurrent shard update refusal retries instead of losing an increment", a
   assert.equal(summary.totalBytes, 777);
 });
 
-test("retry after record write failure is consistent and listed: owner upload", async () => {
+test("retry after record write failure is consistent and listed", async () => {
   const bucket = new FakeR2();
-  const raidId = "1".repeat(32);
+  const raidId = "2".repeat(32);
+  const editKey = crypto.randomBytes(16).toString("hex");
   bucket.failPutOnce = (key) => key.startsWith("sessions/");
-  await assert.rejects(() => simulateUpload(bucket, { raidId, owner: true }), /injected put failure/);
-  assert.ok(bucket.store.has(`raids/${raidId}/pulls/001.txt.gz`), "raw pull was stored");
+  await assert.rejects(
+    () => simulateUpload(bucket, { raidId, editKey }),
+    /injected put failure/,
+  );
+  assert.ok(bucket.store.has(`raids/${raidId}/pulls/001.txt.gz`));
   assert.equal((await listSessions(bucket, undefined)).sessions.length, 0);
+  // Usage was recorded before the failed anchor write, so the retry only adds bytes.
+  const beforeRetry = await anonUsageSummary(bucket);
 
-  const retried = await simulateUpload(bucket, { raidId, owner: true });
+  const retried = await simulateUpload(bucket, { raidId, editKey });
   const page = await listSessions(bucket, undefined);
   assert.equal(page.sessions.length, 1);
   const entry = page.sessions[0];
@@ -274,48 +275,58 @@ test("retry after record write failure is consistent and listed: owner upload", 
   assert.equal(entry.fingerprint, retried.fingerprint);
   const check = await checkFingerprint(bucket, retried.fingerprint);
   assert.equal(check.duplicate, true);
-  assert.equal(check.raidId, raidId);
-});
-
-test("retry after record write failure is consistent and listed: anonymous upload", async () => {
-  const bucket = new FakeR2();
-  const raidId = "2".repeat(32);
-  const editKey = crypto.randomBytes(16).toString("hex");
-  bucket.failPutOnce = (key) => key.startsWith("sessions/");
-  await assert.rejects(
-    () => simulateUpload(bucket, { raidId, editKey, owner: false }),
-    /injected put failure/,
-  );
-  assert.ok(bucket.store.has(`raids/${raidId}/pulls/001.txt.gz`));
-  assert.equal((await listSessions(bucket, undefined)).sessions.length, 0);
-  // Usage was recorded before the failed anchor write, so the retry only adds bytes.
-  const beforeRetry = await anonUsageSummary(bucket);
-
-  const retried = await simulateUpload(bucket, { raidId, editKey, owner: false });
-  const page = await listSessions(bucket, undefined);
-  assert.equal(page.sessions.length, 1);
-  assert.equal(page.sessions[0].raidId, raidId);
-  assert.equal(page.sessions[0].fingerprint, retried.fingerprint);
-  const check = await checkFingerprint(bucket, retried.fingerprint);
-  assert.equal(check.duplicate, true);
   const afterRetry = await anonUsageSummary(bucket);
   assert.equal(afterRetry.daySessions, beforeRetry.daySessions, "session counted once");
 });
 
-test("retry repairs a fingerprint index lost after anchor creation for owner and anonymous", async () => {
-  for (const owner of [true, false]) {
-    const bucket = new FakeR2();
-    const raidId = (owner ? "3" : "4").repeat(32);
-    const editKey = owner ? null : crypto.randomBytes(16).toString("hex");
-    bucket.failPutOnce = (key) => key.startsWith("fingerprints/");
-    await assert.rejects(
-      () => simulateUpload(bucket, { raidId, editKey, owner }),
-      /injected put failure/,
-    );
-    const retried = await simulateUpload(bucket, { raidId, editKey, owner });
-    assert.equal((await listSessions(bucket, undefined)).sessions.length, 1);
-    const check = await checkFingerprint(bucket, retried.fingerprint);
-    assert.equal(check.duplicate, true, `owner=${owner} fingerprint repaired on retry`);
-    assert.equal(check.raidId, raidId);
+test("old owner records and legacy pulls reject writes and claims in authorization", async () => {
+  const envFor = (bucket) => ({ LOGS: bucket });
+  const request = (raidId, key) => new Request(`http://127.0.0.1/api/raids/${raidId}/pulls/2`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/gzip", "X-Edit-Key": key },
+  });
+  // Old owner record: owner:true and no editKeyHash.
+  const ownerBucket = new FakeR2();
+  const ownerRaid = "5".repeat(32);
+  await ownerBucket.put(`raids/${ownerRaid}/record.json`, JSON.stringify({ v: 1, created: "2026-01-01T00:00:00.000Z", owner: true }));
+  for (const key of ["a".repeat(32), "b".repeat(32)]) {
+    await assert.rejects(() => authorizeUpload(request(ownerRaid, key), envFor(ownerBucket), ownerRaid), (err) => {
+      assert.equal(err.status, 403);
+      return true;
+    });
   }
+  // Legacy raid without a record but with existing pulls: cannot be claimed.
+  const legacyBucket = new FakeR2();
+  const legacyRaid = "6".repeat(32);
+  await legacyBucket.put(`raids/${legacyRaid}/pulls/001.txt.gz`, new Uint8Array([1, 2, 3]));
+  await assert.rejects(() => authorizeUpload(request(legacyRaid, "c".repeat(32)), envFor(legacyBucket), legacyRaid), (err) => {
+    assert.equal(err.status, 403);
+    return true;
+  });
+  // Read-only mode refuses all uploads, including an existing raid with the right key.
+  const readOnlyBucket = new FakeR2();
+  const readOnlyRaid = "7".repeat(32);
+  await simulateUpload(readOnlyBucket, { raidId: readOnlyRaid, editKey: "d".repeat(32) });
+  const readOnlyEnv = { LOGS: readOnlyBucket, PUBLIC_UPLOADS: "false" };
+  await assert.rejects(() => authorizeUpload(request(readOnlyRaid, "d".repeat(32)), readOnlyEnv, readOnlyRaid), (err) => {
+    assert.equal(err.status, 403);
+    assert.match(err.message, /closed/);
+    return true;
+  });
+});
+
+test("retry repairs a fingerprint index lost after anchor creation", async () => {
+  const bucket = new FakeR2();
+  const raidId = "4".repeat(32);
+  const editKey = crypto.randomBytes(16).toString("hex");
+  bucket.failPutOnce = (key) => key.startsWith("fingerprints/");
+  await assert.rejects(
+    () => simulateUpload(bucket, { raidId, editKey }),
+    /injected put failure/,
+  );
+  const retried = await simulateUpload(bucket, { raidId, editKey });
+  assert.equal((await listSessions(bucket, undefined)).sessions.length, 1);
+  const check = await checkFingerprint(bucket, retried.fingerprint);
+  assert.equal(check.duplicate, true, "fingerprint repaired on retry");
+  assert.equal(check.raidId, raidId);
 });

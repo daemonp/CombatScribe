@@ -16,7 +16,7 @@ export interface PullSummary {
   hasStart: boolean;
   hasEnd: boolean;
   validEncounter: boolean;
-  // False for legacy/owner uploads that sent no uploader summary headers.
+  // False only for internal summary parsing without uploader headers.
   summaryComplete: boolean;
 }
 
@@ -381,8 +381,8 @@ const HEADER_END = "X-Pull-End";
 const HEADER_FINGERPRINT = "X-Pull-Fingerprint";
 
 // Uploader-declared summary. All four headers must be present and valid
-// together; an absent set returns null so the caller can apply the owner
-// compatibility rule. Values are strictly bounded and never echoed in errors.
+// together; an absent set returns null and the caller rejects the upload.
+// Values are strictly bounded and never echoed in errors.
 export function parseUploadSummaryHeaders(headers: Headers): UploadSummaryHeaders | null {
   const resRaw = headers.get(HEADER_RESULT);
   const durRaw = headers.get(HEADER_DURATION);

@@ -10,7 +10,6 @@ import {
   REPORT_CSS_PATH,
   REPORT_JS_PATH,
 } from "./parser-assets";
-import { getIdentity } from "./identity";
 import {
   MAX_COMPRESSED_BYTES,
   MAX_COMPRESSED_MIB,
@@ -24,7 +23,7 @@ import {
   pullMetadata,
   UploadHeaderError,
 } from "./logmeta";
-import type { PullSummary } from "./logmeta";
+import type { PullSummary, UploadSummaryHeaders } from "./logmeta";
 import { checkFingerprint, deleteRaidRecord, listSessions, publicUploadsEnabled } from "./sessions";
 import {
   authorizeUpload,
@@ -36,7 +35,6 @@ import {
 
 export interface Env {
   LOGS: R2Bucket;
-  INGEST_TOKEN: string;
   PUBLIC_UPLOADS?: string;
   RATE_CREATE?: RateLimit;
   RATE_UPLOAD?: RateLimit;
@@ -149,7 +147,7 @@ function rawKey(raidId: string, n: number): string {
 
 function uploadSummaryFromPrefix(
   prefix: PullSummary,
-  uploader: ReturnType<typeof parseUploadSummaryHeaders>,
+  uploader: UploadSummaryHeaders,
 ): { summary: PullSummary; fingerprint: string } {
   if (!prefix.hasStart || !prefix.validEncounter) {
     throw new HttpError(400, "pull must contain an ENCOUNTER_START with a boss name and timestamp");
@@ -158,15 +156,15 @@ function uploadSummaryFromPrefix(
     summary: {
       zone: prefix.zone,
       boss: prefix.boss,
-      result: uploader ? uploader.result : "",
+      result: uploader.result,
       startMs: prefix.startMs,
-      durationMs: uploader ? uploader.durationMs : 0,
+      durationMs: uploader.durationMs,
       hasStart: true,
-      hasEnd: uploader ? uploader.hasEnd : false,
+      hasEnd: uploader.hasEnd,
       validEncounter: true,
-      summaryComplete: uploader !== null,
+      summaryComplete: true,
     },
-    fingerprint: uploader ? uploader.fingerprint : "",
+    fingerprint: uploader.fingerprint,
   };
 }
 
@@ -176,7 +174,7 @@ async function storeBufferedUpload(
   n: number,
   auth: Awaited<ReturnType<typeof authorizeUpload>>,
   prefix: PullSummary,
-  uploader: ReturnType<typeof parseUploadSummaryHeaders>,
+  uploader: UploadSummaryHeaders,
   compressed: Uint8Array,
 ): Promise<Response> {
   const { summary, fingerprint } = uploadSummaryFromPrefix(prefix, uploader);
@@ -207,7 +205,7 @@ async function handlePutKnownLength(
   raidId: string,
   n: number,
   auth: Awaited<ReturnType<typeof authorizeUpload>>,
-  uploader: ReturnType<typeof parseUploadSummaryHeaders>,
+  uploader: UploadSummaryHeaders,
   totalLen: number,
 ): Promise<Response> {
   if (totalLen === 0) throw new HttpError(400, "request body is empty");
@@ -291,17 +289,17 @@ async function handlePut(
   env: Env,
   raidId: string,
   n: number,
-  isOwner: boolean,
 ): Promise<Response> {
-  const auth = await authorizeUpload(request, env, raidId, isOwner);
+  const auth = await authorizeUpload(request, env, raidId);
   const declared = request.headers.get("Content-Length");
   if (declared !== null && Number(declared) > MAX_COMPRESSED_BYTES) {
     throw new HttpError(413, `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`);
   }
-  const uploader = parseUploadSummaryHeaders(request.headers);
-  if (!isOwner && uploader === null) {
-    throw new HttpError(400, "anonymous uploads require pull summary headers");
+  const parsedUploader = parseUploadSummaryHeaders(request.headers);
+  if (parsedUploader === null) {
+    throw new HttpError(400, "uploads require pull summary headers");
   }
+  const uploader: UploadSummaryHeaders = parsedUploader;
   if (declared !== null && /^[0-9]+$/.test(declared)) {
     const totalLen = Number(declared);
     if (!Number.isSafeInteger(totalLen)) {
@@ -532,18 +530,9 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if ((m = /^\/api\/raids\/([^/]+)\/pulls\/([^/]+)$/.exec(path))) {
     if (request.method === "PUT") {
-      const identity = await getIdentity(request, env);
-      const isOwner = !!identity?.isOwner;
-      const authHeader = request.headers.get("Authorization");
-      if (authHeader !== null && !isOwner) {
-        return errorJson(401, "unauthorized", { "WWW-Authenticate": "Bearer" });
-      }
-      if (!isOwner && request.headers.get("X-Edit-Key") === null) {
-        return errorJson(401, "unauthorized", { "WWW-Authenticate": "Bearer" });
-      }
       const raidId = parseRaidId(m[1]);
       const n = parsePullNumber(m[2]);
-      return handlePut(request, env, raidId, n, isOwner);
+      return handlePut(request, env, raidId, n);
     }
     const raidId = parseRaidId(m[1]);
     parsePullNumber(m[2]);

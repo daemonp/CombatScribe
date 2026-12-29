@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { chromiumAvailable, launchChromium, sleep } from "./cdp.mjs";
-import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { startWorker, testdataDir, summaryHeadersFor } from "./server.mjs";
 
 const hasChromium = chromiumAvailable();
 const context = fs.readFileSync(path.join(testdataDir, "context_prefix_pull.txt"));
@@ -129,7 +129,7 @@ async function installControl(devtools) {
 async function putPull(raidId, n, body) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    headers: summaryHeadersFor(body),
     body: zlib.gzipSync(body),
   });
   assert.equal(res.status, 201, `upload pull ${n}`);

@@ -10,7 +10,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { exampleConfig, exampleConfigText } from "./config.mjs";
-import { MAX_UPLOAD_PREFIX_BYTES } from "../src/logmeta.ts";
+import { MAX_UPLOAD_PREFIX_BYTES, summarizeLog } from "../src/logmeta.ts";
 import { PARSER_WORKER_PATH, PARSER_WASM_PATH, REPORT_CSS_PATH, REPORT_JS_PATH, HOME_CSS_PATH, HOME_JS_PATH } from "../src/parser-assets.ts";
 import { launchChromium } from "./cdp.mjs";
 
@@ -19,9 +19,13 @@ const workerDir = path.resolve(here, "..");
 const repoDir = path.resolve(workerDir, "..");
 const testdata = path.join(repoDir, "parser", "testdata");
 
-// Obviously fake local-only token, passed to wrangler dev with --var.
-const TOKEN = "test-token-not-a-secret-dummy";
-const OTHER_TOKEN = "not-the-token-dummy";
+// Fixed test edit key; every upload uses X-Edit-Key.
+const EDIT_KEY = "0123456789abcdef0123456789abcdef";
+const OTHER_KEY = "fedcba9876543210fedcba9876543210";
+let ipCounter = 1;
+function nextIp() {
+  return `198.51.100.${(ipCounter++ % 250) + 1}`;
+}
 const RAID = "0123456789abcdef0123456789abcdef";
 const RAID2 = "abcdef0123456789abcdef0123456789";
 const MISSING_RAID = "ffffffffffffffffffffffffffffffff";
@@ -111,7 +115,6 @@ async function startWorker() {
       "--log-level", "none",
       "--show-interactive-dev-session=false",
       "--persist-to", stateDir,
-      "--var", `INGEST_TOKEN:${TOKEN}`,
     ],
     {
       cwd: workerDir,
@@ -201,9 +204,23 @@ after(async () => {
   if (server) await server.stop();
 });
 
-function putPull(raidId, n, body, token = TOKEN, extraHeaders = {}) {
-  const headers = { "Content-Type": "application/gzip", ...extraHeaders };
-  if (token !== null) headers.Authorization = `Bearer ${token}`;
+function summaryHeaders(body) {
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(body ?? []);
+  let log = raw;
+  try { log = zlib.gunzipSync(raw); } catch {}
+  let summary = null;
+  try { summary = summarizeLog(log); } catch {}
+  return {
+    "X-Pull-Result": summary && summary.validEncounter ? (summary.result || "kill") : "kill",
+    "X-Pull-Duration-Ms": String(summary && summary.validEncounter ? summary.durationMs : 0),
+    "X-Pull-End": "1",
+    "X-Pull-Fingerprint": crypto.createHash("sha256").update(log).digest("hex"),
+  };
+}
+
+function putPull(raidId, n, body, key = EDIT_KEY, extraHeaders = {}) {
+  const headers = { "Content-Type": "application/gzip", "CF-Connecting-IP": nextIp(), ...summaryHeaders(body), ...extraHeaders };
+  if (key !== null) headers["X-Edit-Key"] = key;
   return fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
     headers,
@@ -219,8 +236,8 @@ async function read(res) {
   return { status: res.status, headers: res.headers, text, json };
 }
 
-async function put(raidId, n, body, token = TOKEN) {
-  return read(await putPull(raidId, n, body, token));
+async function put(raidId, n, body, key = EDIT_KEY) {
+  return read(await putPull(raidId, n, body, key));
 }
 
 async function get(url) {
@@ -264,11 +281,11 @@ test("upload, list, raw download with ETag/304, and re-upload replaces", async (
   const firstEtag = first.etag;
   assert.ok(firstEtag);
   assert.ok(!Number.isNaN(Date.parse(first.uploaded)));
-  // Owner upload without summary headers keeps log-derived fields and NEVER guesses a result.
+  const sfkSummary = summarizeLog(sfk);
   assert.equal(first.boss, "Razorclaw the Butcher");
   assert.equal(first.zone, "Shadowfang Keep");
-  assert.equal(first.result, "");
-  assert.equal(first.durationMs, null);
+  assert.equal(first.result, sfkSummary.result);
+  assert.equal(first.durationMs, sfkSummary.durationMs);
   assert.ok(first.startMs > 0);
 
   // Removed server parse endpoint and legacy lazy endpoints.
@@ -320,44 +337,53 @@ test("upload, list, raw download with ETag/304, and re-upload replaces", async (
   assert.equal(third.parsed.encounter.name, "Razorclaw the Butcher");
 });
 
-test("auth: PUT requires the exact bearer token", async () => {
-  const cases = [
-    [null, 401],
-    ["wrong-token-dummy", 401],
-    ["test-token-not-a-secret-dummy-extra", 401],
-    ["", 401],
-    [OTHER_TOKEN, 401],
-  ];
-  for (const [token, status] of cases) {
-    const res = await put(RAID2, 7, gz(sfk), token);
-    assert.equal(res.status, status, `token ${JSON.stringify(token)}`);
-    assert.equal(res.json.error, "unauthorized");
+test("upload access: PUT requires X-Edit-Key and ignores Authorization", async () => {
+  const body = gz(sfk);
+  // Missing or malformed edit keys are rejected before storing anything.
+  const missing = await read(await fetch(`${server.base}/api/raids/${RAID2}/pulls/7`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/gzip", ...summaryHeaders(body) },
+    body,
+  }));
+  assert.equal(missing.status, 403);
+  assert.equal(missing.json.error, "forbidden");
+  for (const key of ["", "not-a-key", "ABCDEF0123456789abcdef0123456789"]) {
+    const res = await read(await fetch(`${server.base}/api/raids/${RAID2}/pulls/7`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/gzip", "X-Edit-Key": key, ...summaryHeaders(body) },
+      body,
+    }));
+    assert.equal(res.status, 403, key);
+    assert.equal(res.json.error, "forbidden");
   }
-  // Wrong scheme.
-  let raw = await fetch(`${server.base}/api/raids/${RAID2}/pulls/7`, {
+  // Authorization alone or alongside a missing key is ignored.
+  const bearerOnly = await read(await fetch(`${server.base}/api/raids/${RAID2}/pulls/7`, {
     method: "PUT",
-    headers: { Authorization: `Basic ${TOKEN}`, "Content-Type": "application/gzip" },
-    body: gz(sfk),
-  });
-  assert.equal(raw.status, 401);
-  raw = await fetch(`${server.base}/api/raids/${RAID2}/pulls/7`, {
-    method: "PUT",
-    headers: { Authorization: `bearer ${TOKEN}`, "Content-Type": "application/gzip" },
-    body: gz(sfk),
-  });
-  assert.equal(raw.status, 401);
-
-  // Unauthenticated PUT is 401 even when the raid id is invalid.
-  const badIdNoAuth = await put("not-a-raid-id", 1, gz(sfk), null);
-  assert.equal(badIdNoAuth.status, 401);
-
+    headers: { "Content-Type": "application/gzip", Authorization: "ignored-scheme anything", ...summaryHeaders(body) },
+    body,
+  }));
+  assert.equal(bearerOnly.status, 403);
+  // Invalid raid ids are a bad request once a key is present.
+  const badId = await put("not-a-raid-id", 1, body);
+  assert.equal(badId.status, 400);
   // Nothing was stored by the rejected uploads.
   let list = await get(`${server.base}/api/raids/${RAID2}`);
   assert.deepEqual(list.json.pulls, []);
-
-  // Correct token works.
-  const ok = await put(RAID2, 7, gz(sfk));
+  // A key with an unrelated Authorization header still works.
+  const ok = await read(await fetch(`${server.base}/api/raids/${RAID2}/pulls/7`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/gzip",
+      "CF-Connecting-IP": nextIp(),
+      "X-Edit-Key": EDIT_KEY,
+      Authorization: "ignored-scheme ignored",
+      ...summaryHeaders(body),
+    },
+    body,
+  }));
   assert.equal(ok.status, 201);
+  const wrong = await put(RAID2, 8, body, OTHER_KEY);
+  assert.equal(wrong.status, 403);
   list = await get(`${server.base}/api/raids/${RAID2}`);
   assert.deepEqual(list.json.pulls.map((p) => p.pull), [7]);
 });
@@ -458,7 +484,7 @@ test("rejects bad gzip, invalid UTF-8 in the prefix, non-Forever logs, missing s
 
   res = await read(await fetch(`${server.base}/api/raids/${badRaid}/pulls/1`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}` },
+    headers: { "X-Edit-Key": EDIT_KEY, ...summaryHeaders(Buffer.alloc(0)) },
     body: Buffer.alloc(0),
   }));
   assert.equal(res.status, 400);
@@ -498,7 +524,7 @@ test("caps compressed uploads at 8 MiB and limits prefix decompression to a fixe
   });
   const raw = await fetch(`${server.base}/api/raids/${bombRaid}/pulls/1`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}` },
+    headers: { "X-Edit-Key": EDIT_KEY, ...summaryHeaders(Buffer.alloc(0)) },
     body: stream,
     duplex: "half",
   });
@@ -542,7 +568,7 @@ test("streaming PUT validates gzip across small request-body chunks", async () =
   });
   const raw = await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    headers: { "X-Edit-Key": EDIT_KEY, "CF-Connecting-IP": nextIp(), "Content-Type": "application/gzip", ...summaryHeaders(gzBytes) },
     body: stream,
     duplex: "half",
   });
@@ -616,7 +642,8 @@ test("uploader summary headers are strictly validated, stored in list metadata, 
   let res = await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
     method: "PUT",
     headers: {
-      Authorization: `Bearer ${TOKEN}`,
+      "X-Edit-Key": EDIT_KEY,
+      "CF-Connecting-IP": nextIp(),
       "Content-Type": "application/gzip",
       "X-Pull-Result": "wipe",
       "X-Pull-Duration-Ms": "123456",
@@ -635,7 +662,7 @@ test("uploader summary headers are strictly validated, stored in list metadata, 
   assert.equal(listed.startMs, Date.UTC(2026, 10, 16, 23, 19, 59, 550));
   assert.ok(listed.etag);
 
-  // Partial sets (even for owner uploads) are rejected.
+  // Partial sets are rejected.
   for (const headers of [
     { "X-Pull-Result": "kill" },
     { "X-Pull-Result": "kill", "X-Pull-Duration-Ms": "1000" },
@@ -644,7 +671,7 @@ test("uploader summary headers are strictly validated, stored in list metadata, 
   ]) {
     const r = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/2`, {
       method: "PUT",
-      headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip", ...headers },
+      headers: { "X-Edit-Key": EDIT_KEY, "Content-Type": "application/gzip", ...headers },
       body: gz(sfk),
     }));
     assert.equal(r.status, 400, JSON.stringify(headers));
@@ -654,7 +681,7 @@ test("uploader summary headers are strictly validated, stored in list metadata, 
   // Invalid values reject with generic errors and never echo the payload.
   const payload = "<script>alert(1)</script>";
   const baseHeaders = () => ({
-    Authorization: `Bearer ${TOKEN}`,
+    "X-Edit-Key": EDIT_KEY,
     "Content-Type": "application/gzip",
     "X-Pull-Result": "kill",
     "X-Pull-Duration-Ms": "1000",
@@ -745,7 +772,7 @@ function rawHttpPut(raidId, n, headers, bodyParts, { abortAfterMs = 0 } = {}) {
       const lines = [
         `PUT /api/raids/${raidId}/pulls/${n} HTTP/1.1`,
         `Host: 127.0.0.1:${port}`,
-        `Authorization: Bearer ${TOKEN}`,
+        `X-Edit-Key: ${EDIT_KEY}`,
         "Connection: close",
       ];
       for (const [k, v] of Object.entries(headers)) lines.push(`${k}: ${v}`);
@@ -771,7 +798,7 @@ test("streaming upload rejects short and aborted bodies without storing or overw
   const original = gz(sfk);
   const up = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    headers: { "X-Edit-Key": EDIT_KEY, "Content-Type": "application/gzip", ...summaryHeaders(original) },
     body: original,
   }));
   assert.equal(up.status, 201, up.text);
@@ -811,22 +838,22 @@ test("streaming upload rejects short and aborted bodies without storing or overw
   // Validation failure on an existing slot must not overwrite the stored pull.
   let bad = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    headers: { "X-Edit-Key": EDIT_KEY, "Content-Type": "application/gzip", ...summaryHeaders(gz(acl)) },
     body: gz(acl),
   }));
-  assert.equal(bad.status, 201); // owner old-helper compatible upload replaces when valid
+  assert.equal(bad.status, 201);
   // Now send invalid gzip/invalid headers to slot 1; it must not overwrite.
   const validBytes = gz(sfk);
   const currentList = (await get(`${server.base}/api/raids/${raidId}`)).json;
   bad = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    headers: { "X-Edit-Key": EDIT_KEY, "Content-Type": "application/gzip", ...summaryHeaders(Buffer.from("not gzip")) },
     body: Buffer.from("not gzip"),
   }));
   assert.equal(bad.status, 400);
   const badHeaders = await read(await fetch(`${server.base}/api/raids/${raidId}/pulls/1`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip", "X-Pull-Result": "bogus" },
+    headers: { "X-Edit-Key": EDIT_KEY, "Content-Type": "application/gzip", ...summaryHeaders(validBytes), "X-Pull-Result": "bogus" },
     body: validBytes,
   }));
   assert.equal(badHeaders.status, 400);
@@ -834,7 +861,7 @@ test("streaming upload rejects short and aborted bodies without storing or overw
   assert.equal(finalList.pulls[0].etag, currentList.pulls[0].etag, "invalid uploads do not overwrite");
 });
 
-test("ownership failure never stores or overwrites a pull", async () => {
+test("wrong edit key never stores or overwrites a pull", async () => {
   const raidId = "8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c";
   const keyA = crypto.randomBytes(16).toString("hex");
   const keyB = crypto.randomBytes(16).toString("hex");

@@ -8,7 +8,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
 import { launchChromium, sleep } from "./cdp.mjs";
-import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { startWorker, testdataDir, summaryHeadersFor } from "./server.mjs";
 
 const outBase = process.env.SCREENSHOT_DIR || path.join(os.tmpdir(), "csl-screens");
 for (const d of ["1440", "1024", "390"]) {
@@ -187,7 +187,7 @@ function writeLog(name, bytes) {
 async function putPull(raidId, n, body) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    headers: summaryHeadersFor(body),
     body: zlib.gzipSync(body),
   });
   if (res.status !== 201) throw new Error("put pull failed " + res.status + " " + (await res.text()));

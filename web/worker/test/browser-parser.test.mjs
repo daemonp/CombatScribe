@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { chromiumAvailable, launchChromium, sleep } from "./cdp.mjs";
-import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { startWorker, testdataDir, EDIT_KEY } from "./server.mjs";
 
 const hasChromium = chromiumAvailable();
 const context = fs.readFileSync(path.join(testdataDir, "context_prefix_pull.txt"));
@@ -87,7 +87,7 @@ async function uploadPull(raidId, n, body, headers = {}) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
     headers: {
-      Authorization: `Bearer ${TOKEN}`,
+      "X-Edit-Key": EDIT_KEY,
       "Content-Type": "application/gzip",
       "X-Pull-Result": "kill",
       "X-Pull-Duration-Ms": "60000",

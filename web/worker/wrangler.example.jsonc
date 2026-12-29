@@ -25,7 +25,7 @@
     }
   ],
   "vars": {
-    // Set to "false" to close browser uploads (the owner token still works).
+    // Set to "false" to close uploads and serve the site read-only.
     "PUBLIC_UPLOADS": "true"
   },
   "ratelimits": [
@@ -41,10 +41,6 @@
       "simple": { "limit": 120, "period": 60 }
     }
   ],
-  "secrets": {
-    // Set with: npx wrangler secret put INGEST_TOKEN
-    "required": ["INGEST_TOKEN"]
-  },
   "dev": {
     "ip": "127.0.0.1",
     "host": "127.0.0.1",

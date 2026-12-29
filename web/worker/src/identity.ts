@@ -1,19 +1,4 @@
-// Single identity plug point.
-//
-// Today the only identity is the owner, proved by INGEST_TOKEN. Everything
-// else is anonymous. To add Cloudflare Access later, verify the Access JWT /
-// email PIN here and return { id, displayName, isOwner } for a verified user;
-// callers only consume this shape and never store or expose the email/id to
-// other visitors.
-export interface Identity {
-  id: string;
-  displayName: string;
-  isOwner: boolean;
-}
-
-export interface IdentityEnv {
-  INGEST_TOKEN?: string;
-}
+// Edit-key helpers for per-session write access.
 
 function hex(bytes: Uint8Array): string {
   let out = "";
@@ -35,25 +20,6 @@ function timingSafeEqual(a: ArrayBuffer | Uint8Array, b: ArrayBuffer | Uint8Arra
   let diff = 0;
   for (let i = 0; i < aa.length; i++) diff |= aa[i] ^ bb[i];
   return diff === 0;
-}
-
-export async function getIdentity(
-  request: Request,
-  env: IdentityEnv,
-): Promise<Identity | null> {
-  const secret = env.INGEST_TOKEN;
-  if (!secret) return null;
-  const header = request.headers.get("Authorization") ?? "";
-  if (!header.startsWith("Bearer ")) return null;
-  const token = header.slice("Bearer ".length).trim();
-  if (token.length === 0) return null;
-  const enc = new TextEncoder();
-  const [a, b] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(token)),
-    crypto.subtle.digest("SHA-256", enc.encode(secret)),
-  ]);
-  if (!timingSafeEqual(new Uint8Array(a), new Uint8Array(b))) return null;
-  return { id: "owner", displayName: "Owner", isOwner: true };
 }
 
 export async function hashEditKey(key: string): Promise<string> {

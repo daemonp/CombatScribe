@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { startWorker, testdataDir, summaryHeadersFor } from "./server.mjs";
 import { chromiumAvailable, launchChromium } from "./cdp.mjs";
 import { PARSER_VERSION } from "../src/parser-assets.ts";
 
@@ -40,8 +40,7 @@ async function putPull(raidId, n, body, extraHeaders = {}) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
     headers: {
-      Authorization: `Bearer ${TOKEN}`,
-      "Content-Type": "application/gzip",
+      ...summaryHeadersFor(body),
       ...extraHeaders,
     },
     body: zlib.gzipSync(body),

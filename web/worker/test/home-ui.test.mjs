@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { chromiumAvailable, launchChromium, sleep } from "./cdp.mjs";
-import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { startWorker, testdataDir } from "./server.mjs";
 
 const hasChromium = chromiumAvailable();
 const fixture = fs.readFileSync(path.join(testdataDir, "context_prefix_pull.txt"));

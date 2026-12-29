@@ -1,4 +1,4 @@
-// R2-only storage for ownership records, immutable session anchors, per-pull
+// R2-only storage for session records, immutable session anchors, per-pull
 // summary metadata, fingerprints and anonymous abuse counters.
 import {
   ANON_USAGE_SHARDS,
@@ -14,7 +14,6 @@ export interface RaidRecord {
   v: 1;
   created: string;
   editKeyHash?: string;
-  owner?: boolean;
   anchorKey?: string;
   anchorStart?: number;
   etag?: string;
@@ -83,7 +82,6 @@ export async function getRaidRecord(
     etag: obj.etag,
   };
   if (typeof r.editKeyHash === "string") record.editKeyHash = r.editKeyHash;
-  if (r.owner === true) record.owner = true;
   if (typeof r.anchorKey === "string") record.anchorKey = r.anchorKey;
   if (typeof r.anchorStart === "number") record.anchorStart = r.anchorStart;
   return record;

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { chromiumAvailable, launchChromium, sleep } from "./cdp.mjs";
-import { startWorker, testdataDir, TOKEN } from "./server.mjs";
+import { startWorker, testdataDir, summaryHeadersFor } from "./server.mjs";
 import { retryDelayMs } from "../src/report.ts";
 
 const sfk = fs.readFileSync(path.join(testdataDir, "sfk_boss_tail.txt"));
@@ -89,7 +89,7 @@ async function waitUntil(fn, timeout = 10000, label = "condition") {
 async function putPull(raidId, n, body) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/gzip" },
+    headers: summaryHeadersFor(body),
     body: zlib.gzipSync(body),
   });
   assert.equal(res.status, 201, `upload pull ${n}`);
@@ -1033,12 +1033,11 @@ test("overview: default view, partial loading state, combined totals, pull table
   let dmgSub = await cdp.evaluate('document.getElementById("overview-damage-sub").textContent');
   assert.match(dmgSub, /^Partial data — /);
   const tableBefore = await cdp.evaluate('document.getElementById("overview-pulls").textContent');
-  // The pull table renders boss/result from list metadata before parsing;
-  // owner uploads without headers must show Unknown, not a guessed wipe.
+  // The pull table renders boss/result from summary metadata before parsing.
   assert.match(tableBefore, /Fenrus the Devourer/);
   assert.match(tableBefore, /The Ashen Warden/);
   assert.match(tableBefore, /Razorclaw the Butcher/);
-  assert.match(tableBefore, /Unknown/);
+  assert.ok(/Kill|Wipe/.test(tableBefore));
   assert.ok(!tableBefore.includes("Loading encounter…"), "metadata row should render before parsing");
 
   releasePull1();

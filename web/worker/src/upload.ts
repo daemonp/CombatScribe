@@ -1,5 +1,4 @@
 // Upload authorization, anonymous abuse limits and session record bookkeeping.
-import type { IdentityEnv } from "./identity.ts";
 import { editKeyMatches, hashEditKey } from "./identity.ts";
 import type { PullSummary } from "./logmeta.ts";
 import {
@@ -21,7 +20,7 @@ import {
 } from "./sessions.ts";
 import type { AnchorMeta, RaidRecord } from "./sessions.ts";
 
-export interface UploadEnv extends IdentityEnv {
+export interface UploadEnv {
   LOGS: R2Bucket;
   PUBLIC_UPLOADS?: string;
   RATE_CREATE?: RateLimit;
@@ -40,7 +39,6 @@ export class UploadError extends Error {
 }
 
 export interface UploadAuth {
-  owner: boolean;
   record: RaidRecord | null;
   isNew: boolean;
   editKeyHash: string | null;
@@ -63,28 +61,12 @@ export function checkOrigin(request: Request): void {
   }
 }
 
-function hex(bytes: Uint8Array): string {
-  let out = "";
-  for (const b of bytes) out += b.toString(16).padStart(2, "0");
-  return out;
-}
 
-// The rate limiter never sees the raw address: its key is an HMAC-SHA-256
-// keyed by the server secret (INGEST_TOKEN) over the action and client address.
-async function rateKey(env: UploadEnv, request: Request, kind: string): Promise<string> {
-  const secret = env.INGEST_TOKEN;
-  if (!secret) throw new UploadError(500, "internal error");
+// The rate limiter never sees the raw address: its key is a SHA-256 digest
+// over the action and client address.
+async function rateKey(_env: UploadEnv, request: Request, kind: string): Promise<string> {
   const ip = request.headers.get("CF-Connecting-IP") ?? "local";
-  const enc = new TextEncoder();
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const mac = await crypto.subtle.sign("HMAC", cryptoKey, enc.encode(`rate:${kind}:${ip}`));
-  return hex(new Uint8Array(mac));
+  return sha256Hex(`rate:${kind}:${ip}`);
 }
 
 async function enforceRate(
@@ -114,42 +96,31 @@ export async function authorizeUpload(
   request: Request,
   env: UploadEnv,
   raidId: string,
-  isOwner: boolean,
 ): Promise<UploadAuth> {
   checkOrigin(request);
-  if (!isOwner) {
-    if (!publicUploadsEnabled(env)) {
-      throw new UploadError(403, "public uploads are closed");
-    }
-    await enforceRate(env, env.RATE_UPLOAD, request, "upload", "too many uploads; try again later");
+  if (!publicUploadsEnabled(env)) {
+    throw new UploadError(403, "public uploads are closed");
   }
+  await enforceRate(env, env.RATE_UPLOAD, request, "upload", "too many uploads; try again later");
 
   const record = await getRaidRecord(env.LOGS, raidId);
   if (record) {
-    if (isOwner) {
-      return { owner: true, record, isNew: false, editKeyHash: null, editKey: null };
-    }
     const key = editKeyFromRequest(request);
     if (!record.editKeyHash || !(await editKeyMatches(key, record.editKeyHash))) {
       throw new UploadError(403, "forbidden");
     }
-    return { owner: false, record, isNew: false, editKeyHash: record.editKeyHash, editKey: key };
-  }
-
-  if (isOwner) {
-    return { owner: true, record: null, isNew: true, editKeyHash: null, editKey: null };
+    return { record, isNew: false, editKeyHash: record.editKeyHash, editKey: key };
   }
 
   const key = editKeyFromRequest(request);
-  // An existing raid without a record (legacy helper raid) belongs to the
-  // owner token; anonymous uploads can only create a brand-new raid id.
+  // An existing raid without a record (legacy helper raid) cannot be claimed
+  // or modified; uploads can only create a brand-new raid id.
   const existing = await env.LOGS.list({ prefix: `raids/${raidId}/pulls/`, limit: 1 });
   if (existing.objects.length > 0) {
     throw new UploadError(403, "forbidden");
   }
   await enforceRate(env, env.RATE_CREATE, request, "create", "too many new sessions; try again later");
   return {
-    owner: false,
     record: null,
     isNew: true,
     editKeyHash: await hashEditKey(key),
@@ -162,7 +133,6 @@ export async function checkPublicCaps(
   auth: UploadAuth,
   compressedBytes: number,
 ): Promise<void> {
-  if (auth.owner) return;
   const usage = await anonUsageSummary(env.LOGS);
   const error = anonCapError(usage, compressedBytes, auth.isNew);
   if (error) throw new UploadError(403, error);
@@ -177,12 +147,12 @@ export async function claimUpload(
   if (!auth.isNew && auth.record) {
     return { record: auth.record, created: false };
   }
+  if (!auth.editKeyHash) throw new UploadError(500, "internal error");
   const record: RaidRecord = {
     v: 1,
     created: new Date().toISOString(),
+    editKeyHash: auth.editKeyHash,
   };
-  if (auth.owner) record.owner = true;
-  if (auth.editKeyHash) record.editKeyHash = auth.editKeyHash;
   if (summary.validEncounter) {
     record.anchorKey = anchorKeyFor(summary.startMs, raidId);
     record.anchorStart = summary.startMs;
@@ -193,10 +163,8 @@ export async function claimUpload(
   // Conditional write refused: another request created the record first.
   const winner = await getRaidRecord(env.LOGS, raidId);
   if (!winner) throw new UploadError(500, "internal error");
-  if (!auth.owner) {
-    if (!auth.editKey || !winner.editKeyHash || !(await editKeyMatches(auth.editKey, winner.editKeyHash))) {
-      throw new UploadError(403, "forbidden");
-    }
+  if (!auth.editKey || !winner.editKeyHash || !(await editKeyMatches(auth.editKey, winner.editKeyHash))) {
+    throw new UploadError(403, "forbidden");
   }
   return { record: winner, created: false };
 }
@@ -309,15 +277,13 @@ async function ensureAnchor(
 export async function finishUploadRecords(
   env: UploadEnv,
   raidId: string,
-  auth: UploadAuth,
+  _auth: UploadAuth,
   claim: UploadClaim,
   summary: PullSummary,
   fingerprint: string,
   compressedBytes: number,
 ): Promise<void> {
-  if (!auth.owner) {
-    await recordAnonUsage(env.LOGS, compressedBytes, claim.created);
-  }
+  await recordAnonUsage(env.LOGS, compressedBytes, claim.created);
   await ensureAnchor(env, raidId, claim.record, summary, fingerprint);
 }
 

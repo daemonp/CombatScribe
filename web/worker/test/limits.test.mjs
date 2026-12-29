@@ -1,9 +1,12 @@
-// Abuse limits, PUBLIC_UPLOADS switch, owner exemption and throttling.
+// Abuse limits, PUBLIC_UPLOADS read-only switch and throttling.
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import zlib from "node:zlib";
-import { startWorker, TOKEN } from "./server.mjs";
+import { startWorker } from "./server.mjs";
 import { MAX_ANON_SESSIONS_PER_DAY } from "../src/limits.ts";
 
 function gz(buf) {
@@ -28,13 +31,10 @@ async function put(base, raidId, n, key, body, opts = {}) {
   const headers = { "Content-Type": "application/gzip" };
   if (opts.ip) headers["CF-Connecting-IP"] = opts.ip;
   if (key !== null) headers["X-Edit-Key"] = key;
-  if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
-  if (!opts.token) {
-    headers["X-Pull-Result"] = opts.result || "kill";
-    headers["X-Pull-Duration-Ms"] = String(opts.duration ?? 60000);
-    headers["X-Pull-End"] = "1";
-    headers["X-Pull-Fingerprint"] = crypto.createHash("sha256").update(body).digest("hex");
-  }
+  headers["X-Pull-Result"] = opts.result || "kill";
+  headers["X-Pull-Duration-Ms"] = String(opts.duration ?? 60000);
+  headers["X-Pull-End"] = "1";
+  headers["X-Pull-Fingerprint"] = crypto.createHash("sha256").update(body).digest("hex");
   const res = await fetch(`${base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT",
     headers,
@@ -59,30 +59,54 @@ after(async () => {
   if (closedServer) await closedServer.stop();
 });
 
-test("PUBLIC_UPLOADS=false closes anonymous uploads but keeps the owner token working", async () => {
-  closedServer = await startWorker({ vars: { PUBLIC_UPLOADS: "false" } });
-  const base = closedServer.base;
-  const cfg = await getJson(base, "/api/config");
-  assert.deepEqual(cfg.json, { uploadsOpen: false });
-  const raidId = hit();
-  const key = hit();
-  const closed = await put(base, raidId, 1, key, gz(synth("Closed Zone", "Closed Boss")), { ip: "192.0.2.1" });
-  assert.equal(closed.status, 403);
-  assert.equal(closed.json.error, "public uploads are closed");
-  assert.ok(!closed.text.includes(key));
-  const pulls = await getJson(base, `/api/raids/${raidId}`);
-  assert.deepEqual(pulls.json.pulls, []);
-  const ownerRaid = hit();
-  const ok = await put(base, ownerRaid, 1, null, gz(synth("Owner Zone", "Owner Boss")), { token: TOKEN });
-  assert.equal(ok.status, 201);
-  const list = await getJson(base, "/api/sessions");
-  assert.ok(list.json.sessions.some((s) => s.raidId === ownerRaid));
-  assert.ok(!list.json.sessions.some((s) => s.raidId === raidId));
-  await closedServer.stop();
-  closedServer = null;
+test("PUBLIC_UPLOADS=false makes the service read-only for every upload", async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "cs-readonly-"));
+  const open = await startWorker({ stateDir });
+  const existing = hit();
+  const existingKey = hit();
+  try {
+    const seeded = await put(open.base, existing, 1, existingKey, gz(synth("Seed Zone", "Seed Boss")), { ip: "192.0.2.2" });
+    assert.equal(seeded.status, 201);
+  } finally {
+    await open.stop();
+  }
+  try {
+    closedServer = await startWorker({ stateDir, vars: { PUBLIC_UPLOADS: "false" } });
+    const base = closedServer.base;
+    const cfg = await getJson(base, "/api/config");
+    assert.deepEqual(cfg.json, { uploadsOpen: false });
+    // Existing sessions stay listed and viewable.
+    const list = await getJson(base, "/api/sessions");
+    const found = list.json.sessions.find((s) => s.raidId === existing);
+    assert.ok(found, "existing session stays listed");
+    const raw = await fetch(`${base}/api/raids/${existing}/pulls/1/raw`);
+    assert.equal(raw.status, 200);
+    await raw.arrayBuffer();
+    // Existing edit key and new uploads are both refused.
+    const closedExisting = await put(base, existing, 2, existingKey, gz(synth("Seed Zone", "Seed Boss")), { ip: "192.0.2.2" });
+    assert.equal(closedExisting.status, 403);
+    assert.equal(closedExisting.json.error, "public uploads are closed");
+    assert.ok(!closedExisting.text.includes(existingKey));
+    const raidId = hit();
+    const key = hit();
+    const closed = await put(base, raidId, 1, key, gz(synth("Closed Zone", "Closed Boss")), { ip: "192.0.2.1" });
+    assert.equal(closed.status, 403);
+    assert.equal(closed.json.error, "public uploads are closed");
+    assert.ok(!closed.text.includes(key));
+    const pulls = await getJson(base, `/api/raids/${raidId}`);
+    assert.deepEqual(pulls.json.pulls, []);
+    const existingPulls = await getJson(base, `/api/raids/${existing}`);
+    assert.deepEqual(existingPulls.json.pulls.map((p) => p.pull), [1]);
+    const after = await getJson(base, "/api/sessions");
+    assert.ok(!after.json.sessions.some((s) => s.raidId === raidId));
+    await closedServer.stop();
+    closedServer = null;
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });
 
-test("rate limits and daily session cap fail closed; owner is exempt", { timeout: 180000 }, async () => {
+test("rate limits and daily session cap fail closed", { timeout: 180000 }, async () => {
   limitedServer = await startWorker();
   const base = limitedServer.base;
   const body = gz(synth("Limit Zone", "Limit Boss"));
@@ -150,10 +174,11 @@ test("rate limits and daily session cap fail closed; owner is exempt", { timeout
   const postCapExisting = await put(base, rateRaid, 122, rateKey, body, { ip: "203.0.113.13" });
   assert.equal(postCapExisting.status, 201);
 
-  // Owner token remains exempt from the cap and can create a new session.
-  const exemptRaid = hit();
-  const exempt = await put(base, exemptRaid, 1, null, gz(synth("Exempt Zone", "Exempt Boss", 1, 1000, "12/31/2026 23:00:00.000")), { token: TOKEN });
-  assert.equal(exempt.status, 201);
+  // A fresh key cannot create another session once the daily cap is hit.
+  const cappedRaid = hit();
+  const capped = await put(base, cappedRaid, 1, hit(), gz(synth("Capped Zone", "Capped Boss", 1, 1000, "12/31/2026 23:00:00.000")), { ip: "203.0.115.1" });
+  assert.equal(capped.status, 403);
+  assert.equal(capped.json.error, "daily anonymous session limit reached");
   const list = await getJson(base, "/api/sessions");
-  assert.ok(list.json.sessions.some((s) => s.raidId === exemptRaid));
+  assert.ok(!list.json.sessions.some((s) => s.raidId === cappedRaid));
 });

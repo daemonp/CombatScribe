@@ -1,18 +1,44 @@
 // Starts `wrangler dev` on an ephemeral 127.0.0.1 port with a temp state dir
-// and a dummy ingest token, and tears down the whole wrangler/workerd tree.
+// and tears down the whole wrangler/workerd tree.
 import { spawn, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { exampleConfig } from "./config.mjs";
+import { summarizeLog } from "../src/logmeta.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const workerDir = path.resolve(here, "..");
 export const repoDir = path.resolve(workerDir, "..");
 export const testdataDir = path.join(repoDir, "parser", "testdata");
-export const TOKEN = "test-token-not-a-secret-dummy";
+export const EDIT_KEY = "0123456789abcdef0123456789abcdef";
+
+let testIpCounter = 1;
+function nextTestIp() {
+  return `198.51.100.${(testIpCounter++ % 250) + 1}`;
+}
+
+export function summaryHeadersFor(body, key = EDIT_KEY) {
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(body ?? []);
+  let log = raw;
+  try { log = zlib.gunzipSync(raw); } catch {}
+  let summary = null;
+  try { summary = summarizeLog(log); } catch {}
+  const headers = {
+    "Content-Type": "application/gzip",
+    "CF-Connecting-IP": nextTestIp(),
+    "X-Edit-Key": key,
+    "X-Pull-Result": summary && summary.validEncounter ? (summary.result || "kill") : "kill",
+    "X-Pull-Duration-Ms": String(summary && summary.validEncounter ? summary.durationMs : 0),
+    "X-Pull-End": "1",
+    "X-Pull-Fingerprint": crypto.createHash("sha256").update(log).digest("hex"),
+  };
+  return headers;
+}
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -46,7 +72,6 @@ export async function startWorker(options = {}) {
   const configPath = path.join(stateDir, "wrangler.test.json");
   fs.writeFileSync(configPath, JSON.stringify(testConfig, null, 2));
   const bin = path.join(workerDir, "node_modules", ".bin", "wrangler");
-  const token = options.token ?? TOKEN;
   const extraVars = options.vars ?? {};
   const logLevel = options.logLevel ?? "none";
   const args = [
@@ -58,7 +83,6 @@ export async function startWorker(options = {}) {
     "--log-level", logLevel,
     "--show-interactive-dev-session=false",
     "--persist-to", stateDir,
-    "--var", `INGEST_TOKEN:${token}`,
   ];
   for (const [key, value] of Object.entries(extraVars)) args.push("--var", `${key}:${value}`);
   const child = spawn(
