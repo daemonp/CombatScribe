@@ -258,6 +258,22 @@ git.
   and the timed dispel list), the player detail Utility section shows spell,
   target and count summaries, and the Timeline and Events log filters spend
   Dispel like the other event types.
+- The Consumes tab offers the four PR #4 views in order: Raid Overview
+  (collapsible per-player rows with class icon/colour/total, canonical
+  category order with coloured dots and totals, items sorted by count then
+  name, and the exact use times in each expanded row), Player Breakdown
+  (ranked bars that open the player's Consumable Usage detail), Encounter
+  Matrix (player by used-category counts in category order, with a sticky
+  player column that scrolls inside its own box at 390 px), and Timeline
+  (category sidebar filter, Bars/Ticks mode, one class-coloured lane per
+  category and player, bars for aura intervals and ticks for instant uses,
+  hover/keyboard tooltips with exact times). It reuses the Timeline label
+  column and lane code, shows the missing pre-pull uses note once, and lays
+  combined fight selections end to end with boundary lines and a note that
+  time between fights and trash are not shown. The existing main
+  `consumableUses` and lazy `auras` intervals/consumeCategories already
+  supply everything these views need, so no parser JSON change or
+  PARSER_VERSION bump was required.
 - `GET /api/raids/:raidId` returns per-fight list metadata (`pull`, `size`,
   `etag`, `uploaded`, `boss`, `zone`, `result`, `startMs`, `durationMs`),
   each pull's `roster`, plus `now`, `heartbeatAt`, `heartbeatEnded` and

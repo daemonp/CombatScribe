@@ -682,7 +682,7 @@
     },
     eventsUi: { mode: "all", types: { damage: true, healing: true, death: true, dispel: true, interrupt: true, resurrect: true }, player: "all", offset: 0, limit: 100, rows: [], total: 0, hasMore: false, signature: "" },
     deathsUi: { mode: "player", window: 10, player: "all", rows: [], total: 0, hasMore: false, data: null, expanded: null, signature: "" },
-    consumesUi: { mode: "raid", selected: null }
+    consumesUi: { mode: "overview", collapsed: {}, tracked: new Set(), viewMode: "bars" }
   };
   var GROUPS = { all: "All Combat", kills: "All Kills", wipes: "All Wipes" };
   var pullNodes = new Map();
@@ -2821,7 +2821,8 @@
       labelNode.type = "button";
       labelNode.className = "lane-label aura-lane-label " + (opts.cls || "");
       labelNode.title = "Open " + opts.label + " details";
-      labelNode.setAttribute("aria-label", "Open " + opts.label + " details" + (opts.count !== undefined ? ", " + opts.count + (opts.count === 1 ? " dispel" : " dispels") : ""));
+      var unitName = opts.countUnit || "use";
+      labelNode.setAttribute("aria-label", "Open " + opts.label + " details" + (opts.count !== undefined && opts.count !== null ? ", " + opts.count + " " + unitName + (opts.count === 1 ? "" : "s") : ""));
       labelNode.addEventListener("click", opts.onLabelClick);
     } else {
       labelNode = document.createElement("span");
@@ -3025,6 +3026,7 @@
             return addLaneRow(dispelGroup, {
               label: laneItem.caster,
               count: laneItem.count,
+              countUnit: "dispel",
               cls: cls,
               plotClass: "dispel-plot",
               svgClass: "dispel-lane-svg",
@@ -4969,19 +4971,23 @@
     var cls = classFor(p);
     var duration = src.duration;
     detailDialog.className = "detail-dialog " + classCss(cls);
-    var modeTitle = state.detailMode === "dispels" ? " - Dispel Breakdown" : state.detailMode === "interrupts" ? " - Interrupt Breakdown" : "";
+    var modeTitle = state.detailMode === "dispels" ? " - Dispel Breakdown" : state.detailMode === "interrupts" ? " - Interrupt Breakdown" : state.detailMode === "consumables" ? " - Consumable Usage" : "";
     detailTitle.textContent = p.name + modeTitle;
     detailClass.textContent = (cls ? cls.toUpperCase() : "Unknown class") + (src.scope === "combined" ? " · COMBINED ACROSS " + src.pulls.length + (src.pulls.length === 1 ? " FIGHT" : " FIGHTS") : "");
     detailIcon.src = iconUrl(cls);
     detailIcon.hidden = false;
     detailBody.textContent = "";
     var lazyDetail = detailLazyData();
-    if (state.detailMode === "dispels" || state.detailMode === "interrupts") {
+    if (state.detailMode === "dispels" || state.detailMode === "interrupts" || state.detailMode === "consumables") {
       var breakdownInfo = lazyDetail && lazyDetail.info ? buildInfoSection(lazyDetail.info) : null;
       if (breakdownInfo) detailBody.appendChild(breakdownInfo);
-      var breakdownKey = state.detailMode === "dispels" ? "dispels" : "interrupts";
-      var breakdownLabel = state.detailMode === "dispels" ? "Dispels" : "Interrupts";
-      detailBody.appendChild(buildSpellTargetBreakdown(p.name, src.pulls, breakdownKey, breakdownLabel));
+      if (state.detailMode === "consumables") {
+        detailBody.appendChild(buildConsumeUsageDetail(p.name, src.pulls));
+      } else {
+        var breakdownKey = state.detailMode === "dispels" ? "dispels" : "interrupts";
+        var breakdownLabel = state.detailMode === "dispels" ? "Dispels" : "Interrupts";
+        detailBody.appendChild(buildSpellTargetBreakdown(p.name, src.pulls, breakdownKey, breakdownLabel));
+      }
       return;
     }
     if (src.scope === "pull" && src.n !== null) {
@@ -5051,7 +5057,7 @@
     if (scope !== "combined" && scope !== "pull") {
       scope = (isOverviewView() || isGroupView()) ? "combined" : "pull";
     }
-    if (mode !== "dispels" && mode !== "interrupts") mode = "all";
+    if (mode !== "dispels" && mode !== "interrupts" && mode !== "consumables") mode = "all";
     state.detailScope = scope;
     state.detailMode = mode;
     var src = detailSource();
@@ -5785,120 +5791,831 @@
     if (buffsBodyEl) buffsBodyEl.textContent = "";
   }
 
-  function consumeCategoryClass(category) {
+  var CONSUME_CATEGORY_ORDER = [
+    "Flasks", "Elixirs", "Potions", "Food & Drink", "Weapon Buffs",
+    "Jujus", "Blasted Lands", "Zanza", "Scrolls", "Engineering",
+    "Bandages", "Utility", "Other"
+  ];
+  var CONSUME_SHORT_LABELS = {
+    "Flasks": "Flask", "Elixirs": "Elixir", "Potions": "Potion",
+    "Food & Drink": "Food", "Weapon Buffs": "Weap.", "Jujus": "Juju",
+    "Blasted Lands": "BL", "Zanza": "Zanza", "Scrolls": "Scroll",
+    "Engineering": "Eng.", "Bandages": "Band.", "Utility": "Util.", "Other": "Other"
+  };
+  var CONSUME_CATEGORY_COLORS = {
+    "Flasks": "#a335ee", "Elixirs": "#1ec81e", "Potions": "#ff5050",
+    "Food & Drink": "#d2a55a", "Weapon Buffs": "#b4b4b4", "Jujus": "#00c8c8",
+    "Blasted Lands": "#c88c32", "Zanza": "#ffb400", "Scrolls": "#b4c8ff",
+    "Engineering": "#ff7800", "Bandages": "#ffc8c8", "Utility": "#c8c8c8",
+    "Other": "#8c8c8c"
+  };
+  var CONSUME_CHART_PALETTE = ["#ffd159", "#8ce6ff", "#ff8c8c", "#8cffa6", "#b58cff", "#ff8cd1"];
+
+  function consumeCategorySlug(category) {
     var slug = String(category).toLowerCase().replace(/[^a-z]+/g, "-");
-    return "cons-tag cons-" + (slug || "other");
+    return slug || "other";
   }
 
-  function collectConsumableUses(parsed) {
+  function consumeCategoryClass(category) {
+    return "cons-tag cons-" + consumeCategorySlug(category);
+  }
+
+  function consumeCategoryColor(category) {
+    return CONSUME_CATEGORY_COLORS[category] || CONSUME_CATEGORY_COLORS.Other;
+  }
+
+  function consumeCategoryShort(category) {
+    return CONSUME_SHORT_LABELS[category] || String(category);
+  }
+
+  function consumeCategoryRank(category) {
+    var idx = CONSUME_CATEGORY_ORDER.indexOf(category);
+    return idx < 0 ? 99 : idx;
+  }
+
+  function compareText(a, b) {
+    var sa = String(a);
+    var sb = String(b);
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
+  }
+
+  function collectConsumableData(parsed) {
     var uses = [];
-    for (var pi = 0; pi < parsed.length; pi++) {
-      var data = parsed[pi].data;
-      var list = safeConsumableUses(data);
-      if (list.length > 0) {
-        for (var i = 0; i < list.length; i++) uses.push({ t: list[i][0], player: list[i][1], category: list[i][2], item: list[i][3], count: 1 });
+    var fights = [];
+    var boundaries = [];
+    var offset = 0;
+    var list = Array.isArray(parsed) ? parsed : [];
+    for (var pi = 0; pi < list.length; pi++) {
+      var p = list[pi];
+      var dur = durationOf(p.data);
+      fights.push({ pull: p.n, start: offset, end: offset + dur, duration: dur });
+      if (offset > 0) boundaries.push(offset);
+      var rawUses = safeConsumableUses(p.data);
+      if (rawUses.length > 0) {
+        for (var ui = 0; ui < rawUses.length; ui++) {
+          var u = rawUses[ui];
+          uses.push({
+            t: offset + u[0], localT: u[0], player: u[1], category: u[2], item: u[3],
+            pull: p.n, count: 1
+          });
+        }
       } else {
-        var rows = safeConsumables(data);
-        for (var r = 0; r < rows.length; r++) {
-          var count = rows[r][3] > 0 ? rows[r][3] : 1;
-          for (var c = 0; c < count; c++) uses.push({ t: null, player: rows[r][0], category: rows[r][1], item: rows[r][2], count: count });
+        var rows = safeConsumables(p.data);
+        for (var ri = 0; ri < rows.length; ri++) {
+          var count = rows[ri][3] > 0 ? rows[ri][3] : 1;
+          for (var ci = 0; ci < count; ci++) {
+            uses.push({
+              t: null, localT: null, player: rows[ri][0], category: rows[ri][1], item: rows[ri][2],
+              pull: p.n, count: 1
+            });
+          }
+        }
+      }
+      offset += dur;
+    }
+    return {
+      uses: uses,
+      fights: fights,
+      boundaries: boundaries,
+      duration: offset,
+      combined: list.length > 1 || isGroupView()
+    };
+  }
+
+  function consumeUseTimesText(times, combined) {
+    if (!times || times.length === 0) return "";
+    var sorted = times.slice().sort(function (a, b) {
+      if (a.pull !== b.pull) return a.pull - b.pull;
+      return nonNeg(a.localT) - nonNeg(b.localT);
+    });
+    var parts = [];
+    var lastLabel = null;
+    for (var i = 0; i < sorted.length; i++) {
+      var t = sorted[i];
+      if (t.localT === null) continue;
+      var clock = fmtClock(t.localT);
+      var label = combined ? "P" + t.pull + " " + clock : clock;
+      if (label !== lastLabel) { parts.push(label); lastLabel = label; }
+    }
+    return parts.join(", ");
+  }
+
+  function buildConsumeOverview(uses) {
+    var byPlayer = new Map();
+    for (var i = 0; i < uses.length; i++) {
+      var u = uses[i];
+      var p = byPlayer.get(u.player);
+      if (!p) {
+        p = { player: u.player, cls: state.classes.get(u.player) || "", total: 0, categories: new Map() };
+        byPlayer.set(u.player, p);
+      }
+      p.total += u.count || 1;
+      var c = p.categories.get(u.category);
+      if (!c) {
+        c = { category: u.category, total: 0, items: new Map() };
+        p.categories.set(u.category, c);
+      }
+      c.total += u.count || 1;
+      var it = c.items.get(u.item);
+      if (!it) {
+        it = { name: u.item, count: 0, times: [] };
+        c.items.set(u.item, it);
+      }
+      it.count += u.count || 1;
+      if (u.localT !== null) it.times.push({ pull: u.pull, localT: u.localT, t: u.t });
+    }
+    var out = [];
+    byPlayer.forEach(function (p) {
+      var cats = Array.from(p.categories.values());
+      cats.sort(function (a, b) { return consumeCategoryRank(a.category) - consumeCategoryRank(b.category) || compareText(a.category, b.category); });
+      for (var ci = 0; ci < cats.length; ci++) {
+        var items = Array.from(cats[ci].items.values());
+        items.sort(function (a, b) { return b.count - a.count || compareText(a.name, b.name); });
+        cats[ci].items = items;
+      }
+      out.push({ player: p.player, cls: p.cls, total: p.total, categories: cats });
+    });
+    out.sort(function (a, b) { return b.total - a.total || compareText(a.player, b.player); });
+    return out;
+  }
+
+  function buildConsumeBreakdown(uses) {
+    var counts = new Map();
+    for (var i = 0; i < uses.length; i++) {
+      var u = uses[i];
+      counts.set(u.player, (counts.get(u.player) || 0) + (u.count || 1));
+    }
+    var rows = [];
+    counts.forEach(function (value, player) {
+      rows.push({ player: player, cls: state.classes.get(player) || "", value: value });
+    });
+    rows.sort(function (a, b) { return b.value - a.value || compareText(a.player, b.player); });
+    var total = 0;
+    for (var ti = 0; ti < rows.length; ti++) total += rows[ti].value;
+    var top = rows.length > 0 ? rows[0].value : 1;
+    for (var j = 0; j < rows.length; j++) {
+      rows[j].percent = top > 0 ? (rows[j].value / top) * 100 : 0;
+      rows[j].share = total > 0 ? (rows[j].value / total) * 100 : 0;
+    }
+    return { rows: rows, total: total };
+  }
+
+  function buildConsumeMatrix(uses) {
+    var used = new Set();
+    var builders = new Map();
+    for (var i = 0; i < uses.length; i++) {
+      var u = uses[i];
+      used.add(u.category);
+      var b = builders.get(u.player);
+      if (!b) {
+        b = { player: u.player, cls: state.classes.get(u.player) || "", counts: new Map() };
+        builders.set(u.player, b);
+      }
+      b.counts.set(u.category, (b.counts.get(u.category) || 0) + (u.count || 1));
+    }
+    var categories = CONSUME_CATEGORY_ORDER.filter(function (cat) { return used.has(cat); });
+    var extra = [];
+    used.forEach(function (cat) { if (CONSUME_CATEGORY_ORDER.indexOf(cat) === -1) extra.push(cat); });
+    extra.sort(compareText);
+    categories = categories.concat(extra);
+    var rows = [];
+    builders.forEach(function (b) {
+      var aligned = [];
+      var total = 0;
+      for (var ci = 0; ci < categories.length; ci++) {
+        var count = b.counts.get(categories[ci]) || 0;
+        total += count;
+        aligned.push(count);
+      }
+      rows.push({ player: b.player, cls: b.cls, counts: aligned, total: total });
+    });
+    rows.sort(function (a, b) { return b.total - a.total || compareText(a.player, b.player); });
+    return { categories: categories, rows: rows };
+  }
+
+  function consumeIntervalsForParsed(parsed) {
+    var segments = [];
+    var offset = 0;
+    var pullList = Array.isArray(parsed) ? parsed : [];
+    for (var pi = 0; pi < pullList.length; pi++) {
+      var p = pullList[pi];
+      var dur = durationOf(p.data);
+      segments.push({ pull: p.n, start: offset, end: offset + dur });
+      offset += dur;
+    }
+    var intervalRows = [];
+    var auraCategory = new Map();
+    var missingAura = false;
+    for (var si = 0; si < pullList.length; si++) {
+      var entry = lazyFor(pullList[si].n);
+      if (!entry.aurasLoaded) { missingAura = true; continue; }
+      var ad = entry.auras;
+      if (!ad || typeof ad !== "object") continue;
+      var seg = segments[si];
+      var cats = Array.isArray(ad.consumeCategories) ? ad.consumeCategories : [];
+      for (var ci = 0; ci < cats.length; ci++) {
+        if (Array.isArray(cats[ci]) && typeof cats[ci][0] === "string" && typeof cats[ci][1] === "string") {
+          auraCategory.set(cats[ci][0], cats[ci][1]);
+        }
+      }
+      var ivs = Array.isArray(ad.intervals) ? ad.intervals : [];
+      for (var ii = 0; ii < ivs.length; ii++) {
+        var row = ivs[ii];
+        if (!Array.isArray(row) || typeof row[0] !== "string" || !Array.isArray(row[1])) continue;
+        var auraName = row[0];
+        var category = auraCategory.get(auraName) || "";
+        for (var k = 0; k < row[1].length; k++) {
+          var iv = row[1][k];
+          if (!Array.isArray(iv) || typeof iv[0] !== "string") continue;
+          var start = nonNeg(iv[1]);
+          var end = nonNeg(iv[2]);
+          if (end <= start) continue;
+          intervalRows.push({
+            aura: auraName, category: category, player: iv[0],
+            start: seg.start + start, end: seg.start + end,
+            localStart: start, localEnd: end, pull: pullList[si].n
+          });
         }
       }
     }
-    return uses;
+    return { intervals: intervalRows, auraCategory: auraCategory, missing: missingAura };
+  }
+
+  function buildConsumeLayout(data, intervalData, tracked) {
+    var categoriesSeen = new Set();
+    for (var i = 0; i < data.uses.length; i++) categoriesSeen.add(data.uses[i].category);
+    intervalData.auraCategory.forEach(function (cat) { categoriesSeen.add(cat); });
+    var available = [];
+    for (var ci = 0; ci < CONSUME_CATEGORY_ORDER.length; ci++) {
+      if (categoriesSeen.has(CONSUME_CATEGORY_ORDER[ci])) available.push(CONSUME_CATEGORY_ORDER[ci]);
+    }
+    categoriesSeen.forEach(function (cat) {
+      if (CONSUME_CATEGORY_ORDER.indexOf(cat) === -1) available.push(cat);
+    });
+    var unknown = available.slice(CONSUME_CATEGORY_ORDER.length).sort(compareText);
+    available = available.slice(0, CONSUME_CATEGORY_ORDER.length).concat(unknown);
+    var groups = [];
+    var paletteIndex = 0;
+    for (var ai = 0; ai < available.length; ai++) {
+      var cat = available[ai];
+      var color = CONSUME_CHART_PALETTE[paletteIndex % CONSUME_CHART_PALETTE.length];
+      if (!tracked.has(cat)) continue;
+      paletteIndex++;
+      var auraNames = [];
+      intervalData.auraCategory.forEach(function (mapped, aura) { if (mapped === cat) auraNames.push(aura); });
+      var hasIntervals = false;
+      var intervalPlayers = new Set();
+      var barsByPlayer = new Map();
+      for (var bi = 0; bi < intervalData.intervals.length; bi++) {
+        var iv = intervalData.intervals[bi];
+        if (iv.category !== cat) continue;
+        hasIntervals = true;
+        intervalPlayers.add(iv.player);
+        if (!barsByPlayer.has(iv.player)) barsByPlayer.set(iv.player, []);
+        barsByPlayer.get(iv.player).push(iv);
+      }
+      if (state.consumesUi.viewMode === "ticks") {
+        hasIntervals = false;
+        barsByPlayer = new Map();
+        intervalPlayers = new Set();
+      }
+      var intervalNameSet = new Set();
+      for (var ni = 0; ni < intervalData.intervals.length; ni++) intervalNameSet.add(intervalData.intervals[ni].aura);
+      var catUses = [];
+      for (var ui = 0; ui < data.uses.length; ui++) if (data.uses[ui].category === cat) catUses.push(data.uses[ui]);
+      var playerSet = new Set();
+      intervalPlayers.forEach(function (pl) { playerSet.add(pl); });
+      for (var pu = 0; pu < catUses.length; pu++) playerSet.add(catUses[pu].player);
+      var players = Array.from(playerSet).sort(compareText);
+      if (players.length === 0) continue;
+      var lanes = [];
+      for (var pli = 0; pli < players.length; pli++) {
+        var player = players[pli];
+        var playerUses = catUses.filter(function (u) { return u.player === player; });
+        var bars = (barsByPlayer.get(player) || []).slice().sort(function (a, b) { return a.start - b.start || compareText(a.aura, b.aura); });
+        var ticks = [];
+        for (var ti = 0; ti < playerUses.length; ti++) {
+          var use = playerUses[ti];
+          if (hasIntervals && intervalNameSet.has(use.item)) continue;
+          if (use.t === null) continue;
+          ticks.push(use);
+        }
+        ticks.sort(function (a, b) { return a.t - b.t || compareText(a.item, b.item); });
+        lanes.push({ player: player, cls: state.classes.get(player) || "", uses: playerUses.length, bars: bars, ticks: ticks });
+      }
+      groups.push({
+        category: cat, displayName: cat, color: CONSUME_CATEGORY_COLORS[cat] || CONSUME_CATEGORY_COLORS.Other,
+        palette: color, hasIntervals: hasIntervals, players: players, lanes: lanes,
+        total: catUses.length, intervalNames: intervalNameSet
+      });
+    }
+    return { available: available, groups: groups };
+  }
+
+  function renderConsumeOverview(container, collection) {
+    var overview = buildConsumeOverview(collection.uses);
+    var wrap = el("div", "", "cons-overview");
+    for (var i = 0; i < overview.length; i++) {
+      var row = overview[i];
+      var collapsed = !!state.consumesUi.collapsed[row.player];
+      var section = el("section", "", "cons-player-section");
+      var header = document.createElement("button");
+      header.type = "button";
+      header.className = "cons-player-header " + classCss(row.cls);
+      header.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      header.setAttribute("data-player", row.player);
+      header.appendChild(el("span", collapsed ? ">" : "v", "cons-arrow"));
+      var img = document.createElement("img");
+      img.className = "cons-class-icon class-icon";
+      img.src = iconUrl(row.cls);
+      img.alt = "";
+      img.width = 20; img.height = 20; img.draggable = false;
+      header.appendChild(img);
+      header.appendChild(el("span", row.player, "cons-player-name"));
+      header.appendChild(el("span", row.total + (row.total === 1 ? " use" : " uses"), "cons-player-total"));
+      (function (playerName) {
+        header.addEventListener("click", function () {
+          state.consumesUi.collapsed[playerName] = !state.consumesUi.collapsed[playerName];
+          renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
+        });
+      })(row.player);
+      section.appendChild(header);
+      if (!collapsed) {
+        var body = el("div", "", "cons-player-body");
+        for (var ci = 0; ci < row.categories.length; ci++) {
+          var cat = row.categories[ci];
+          var catRow = el("div", "", "cons-cat-row");
+          catRow.setAttribute("data-category", cat.category);
+          catRow.appendChild(el("span", "", "cons-dot cons-tag cons-" + consumeCategorySlug(cat.category)));
+          catRow.appendChild(el("span", cat.category, "cons-cat-name"));
+          catRow.appendChild(el("span", String(cat.total), "cons-cat-total"));
+          body.appendChild(catRow);
+          for (var ii = 0; ii < cat.items.length; ii++) {
+            var item = cat.items[ii];
+            var itemRow = el("div", "", "cons-item-row");
+            itemRow.setAttribute("data-item", item.name);
+            itemRow.appendChild(el("span", item.name, "cons-item-name"));
+            var times = consumeUseTimesText(item.times, collection.combined);
+            if (times) itemRow.appendChild(el("span", times, "cons-item-times"));
+            itemRow.appendChild(el("span", String(item.count), "cons-item-count"));
+            body.appendChild(itemRow);
+          }
+        }
+        section.appendChild(body);
+      }
+      wrap.appendChild(section);
+    }
+    container.appendChild(wrap);
+  }
+
+  function consumeBarSvg(value, max) {
+    var svg = svgEl("svg");
+    svg.setAttribute("class", "cons-bar-svg u-bar");
+    svg.setAttribute("viewBox", "0 0 100 10");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    var fill = svgEl("rect");
+    fill.setAttribute("class", "cons-bar-fill u-fill");
+    fill.setAttribute("x", "0");
+    fill.setAttribute("y", "0");
+    fill.setAttribute("height", "10");
+    fill.setAttribute("width", (max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0).toFixed(1));
+    svg.appendChild(fill);
+    return svg;
+  }
+
+  function renderConsumeBreakdown(container, collection, scope) {
+    var data = buildConsumeBreakdown(collection.uses);
+    if (data.rows.length === 0) {
+      container.appendChild(el("div", "No consumable usage recorded", "empty"));
+      return;
+    }
+    var head = el("div", "", "meter-cols cons-breakdown-cols");
+    var labels = [
+      ["", "c-rank"], ["", "c-icon"], ["PLAYER", "c-name"], ["", "c-bar"], ["USES", "c-total"], ["SHARE", "c-pct"]
+    ];
+    for (var li = 0; li < labels.length; li++) head.appendChild(el("span", labels[li][0], labels[li][1]));
+    container.appendChild(head);
+    var list = el("div", "", "cons-breakdown-list");
+    var max = data.rows.length > 0 ? data.rows[0].value : 1;
+    for (var i = 0; i < data.rows.length; i++) {
+      var row = data.rows[i];
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "meter-row cons-breakdown-row " + classCss(row.cls);
+      btn.setAttribute("data-player", row.player);
+      btn.appendChild(el("span", (i + 1) + ".", "c-rank"));
+      var img = document.createElement("img");
+      img.className = "class-icon c-icon";
+      img.src = iconUrl(row.cls);
+      img.alt = "";
+      img.width = 20; img.height = 20; img.draggable = false;
+      btn.appendChild(img);
+      btn.appendChild(el("span", row.player, "pname c-name"));
+      btn.appendChild(consumeBarSvg(row.value, max));
+      btn.appendChild(el("span", fmt(row.value), "c-total"));
+      btn.appendChild(el("span", fmtOne(row.share) + "%", "c-pct"));
+      (function (playerName) {
+        btn.addEventListener("click", function () { openDetail(playerName, false, scope, "consumables"); });
+      })(row.player);
+      list.appendChild(btn);
+    }
+    container.appendChild(list);
+  }
+
+  function renderConsumeMatrix(container, collection, scope) {
+    var matrix = buildConsumeMatrix(collection.uses);
+    if (matrix.rows.length === 0) {
+      container.appendChild(el("div", "No consumable usage recorded", "empty"));
+      return;
+    }
+    var scroll = el("div", "", "cons-matrix-scroll");
+    var table = document.createElement("table");
+    table.className = "data cons-matrix-table";
+    var thead = document.createElement("thead");
+    var htr = document.createElement("tr");
+    var thPlayer = document.createElement("th");
+    thPlayer.className = "cons-matrix-player";
+    thPlayer.textContent = "PLAYER";
+    htr.appendChild(thPlayer);
+    for (var ci = 0; ci < matrix.categories.length; ci++) {
+      var cat = matrix.categories[ci];
+      var th = document.createElement("th");
+      th.className = "cons-matrix-cat";
+      th.textContent = consumeCategoryShort(cat);
+      th.title = cat;
+      th.setAttribute("data-category", cat);
+      htr.appendChild(th);
+    }
+    var thTotal = document.createElement("th");
+    thTotal.className = "cons-matrix-total";
+    thTotal.textContent = "TOTAL";
+    htr.appendChild(thTotal);
+    thead.appendChild(htr);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    for (var ri = 0; ri < matrix.rows.length; ri++) {
+      var row = matrix.rows[ri];
+      var tr = document.createElement("tr");
+      tr.setAttribute("data-player", row.player);
+      var tdPlayer = document.createElement("th");
+      tdPlayer.scope = "row";
+      tdPlayer.className = "cons-matrix-player " + classCss(row.cls);
+      var pbtn = document.createElement("button");
+      pbtn.type = "button";
+      pbtn.className = "cons-matrix-player-btn";
+      var pimg = document.createElement("img");
+      pimg.className = "class-icon";
+      pimg.src = iconUrl(row.cls);
+      pimg.alt = "";
+      pimg.width = 18; pimg.height = 18; pimg.draggable = false;
+      pbtn.appendChild(pimg);
+      pbtn.appendChild(el("span", row.player, "cons-matrix-player-name"));
+      (function (playerName) {
+        pbtn.addEventListener("click", function () { openDetail(playerName, false, scope, "consumables"); });
+      })(row.player);
+      tdPlayer.appendChild(pbtn);
+      tr.appendChild(tdPlayer);
+      for (var k = 0; k < matrix.categories.length; k++) {
+        var td = document.createElement("td");
+        var val = row.counts[k] || 0;
+        td.className = "cons-matrix-cell num" + (val === 0 ? " zero" : "");
+        td.textContent = val === 0 ? "-" : fmt(val);
+        tr.appendChild(td);
+      }
+      var tdT = document.createElement("td");
+      tdT.className = "cons-matrix-cell cons-matrix-total num";
+      tdT.textContent = fmt(row.total);
+      tr.appendChild(tdT);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    container.appendChild(scroll);
+  }
+
+  function renderConsumeTimeline(container, parsed, collection, scope) {
+    var intervalData = consumeIntervalsForParsed(parsed);
+    if (intervalData.missing) {
+      var parsedForLoad = Array.isArray(parsed) ? parsed.slice() : [];
+      for (var li = 0; li < parsedForLoad.length; li++) {
+        (function (pullNo) {
+          var ent = lazyFor(pullNo);
+          if (ent.aurasLoaded) return;
+          loadPullAuras(pullNo).then(function () {
+            if (state.consumesUi.mode !== "timeline" || state.pullTab !== "consumes") return;
+            if (!consumablesBodyEl || !consumablesBodyEl.isConnected) return;
+            renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
+          });
+        })(parsedForLoad[li].n);
+      }
+    }
+    var layout = buildConsumeLayout(collection, intervalData, state.consumesUi.tracked);
+    var body = el("div", "", "cons-timeline-body");
+    var sidebar = el("aside", "", "cons-sidebar");
+    sidebar.appendChild(el("div", "VIEW MODE", "cons-sidebar-label"));
+    var modeRow = el("div", "", "cons-mode-row");
+    var modeButtons = [["bars", "Bars"], ["ticks", "Ticks"]];
+    for (var mi = 0; mi < modeButtons.length; mi++) {
+      (function (key, label) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "filter-btn cons-mode-btn";
+        btn.textContent = label;
+        btn.setAttribute("aria-pressed", state.consumesUi.viewMode === key ? "true" : "false");
+        btn.addEventListener("click", function () {
+          state.consumesUi.viewMode = key;
+          renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
+        });
+        modeRow.appendChild(btn);
+      })(modeButtons[mi][0], modeButtons[mi][1]);
+    }
+    sidebar.appendChild(modeRow);
+    sidebar.appendChild(el("div", "", "cons-sidebar-rule"));
+    sidebar.appendChild(el("div", "CATEGORIES", "cons-sidebar-label"));
+    var catList = el("div", "", "cons-cat-list");
+    for (var ai = 0; ai < layout.available.length; ai++) {
+      (function (cat) {
+        var tracked = state.consumesUi.tracked.has(cat);
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cons-cat-option" + (tracked ? " tracked" : "");
+        btn.setAttribute("aria-pressed", tracked ? "true" : "false");
+        btn.setAttribute("data-category", cat);
+        btn.appendChild(el("span", "", "cons-dot cons-tag cons-" + consumeCategorySlug(cat)));
+        btn.appendChild(el("span", (tracked ? "[x] " : "[ ] ") + cat, "cons-cat-option-label"));
+        btn.addEventListener("click", function () {
+          if (state.consumesUi.tracked.has(cat)) state.consumesUi.tracked.delete(cat);
+          else state.consumesUi.tracked.add(cat);
+          renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
+        });
+        catList.appendChild(btn);
+      })(layout.available[ai]);
+    }
+    sidebar.appendChild(catList);
+    var actions = el("div", "", "cons-sidebar-actions");
+    var allSelected = layout.available.length > 0 && layout.available.every(function (cat) { return state.consumesUi.tracked.has(cat); });
+    if (!allSelected && layout.available.length > 0) {
+      var selectAllBtn = document.createElement("button");
+      selectAllBtn.type = "button";
+      selectAllBtn.className = "filter-btn cons-select-all";
+      selectAllBtn.textContent = "Select All";
+      selectAllBtn.addEventListener("click", function () {
+        for (var c = 0; c < layout.available.length; c++) state.consumesUi.tracked.add(layout.available[c]);
+        renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
+      });
+      actions.appendChild(selectAllBtn);
+    }
+    if (state.consumesUi.tracked.size > 0) {
+      var clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "filter-btn cons-clear-all";
+      clearBtn.textContent = "Clear All";
+      clearBtn.addEventListener("click", function () {
+        state.consumesUi.tracked.clear();
+        renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
+      });
+      actions.appendChild(clearBtn);
+    }
+    sidebar.appendChild(actions);
+    body.appendChild(sidebar);
+
+    var chartWrap = el("div", "", "cons-timeline-chart timeline-trackers");
+    if (collection.combined) {
+      chartWrap.appendChild(el("div", "Fights are laid end to end on this axis; time between fights and trash are not shown. Food, flasks and other uses before a pull are missing.", "cons-combined-note"));
+    }
+    if (layout.groups.length === 0) {
+      chartWrap.appendChild(el("div", "Select categories from the sidebar to view consumable usage on the timeline", "empty cons-timeline-empty"));
+    } else {
+      var axisRows = el("div", "", "lane-rows cons-axis-rows");
+      var axisRow = el("div", "", "lane-row cons-axis-row");
+      axisRow.appendChild(el("span", "", "lane-label cons-axis-label"));
+      var axisPlot = el("div", "", "lane-plot cons-time-axis");
+      var ticks = [0, 0.25, 0.5, 0.75, 1];
+      for (var ti = 0; ti < ticks.length; ti++) {
+        var span = el("span", fmtClock(collection.duration * ticks[ti]), "cons-axis-tick");
+        axisPlot.appendChild(span);
+      }
+      axisRow.appendChild(axisPlot);
+      axisRow.appendChild(el("span", "", "lane-right"));
+      axisRows.appendChild(axisRow);
+      chartWrap.appendChild(axisRows);
+      var duration = collection.duration;
+      var spanDur = Math.max(duration, 1);
+      for (var gi = 0; gi < layout.groups.length; gi++) {
+        var group = layout.groups[gi];
+        var groupUses = group.total;
+        var lg = createLaneGroup(chartWrap, {
+          key: "consume-" + consumeCategorySlug(group.category),
+          title: group.displayName,
+          summary: groupUses + (groupUses === 1 ? " use" : " uses"),
+          className: "consume-cat-group",
+          readout: true
+        });
+        lg.group.setAttribute("data-category", group.category);
+        var dot = el("span", "", "cons-dot cons-tag cons-" + consumeCategorySlug(group.category));
+        lg.head.insertBefore(dot, lg.head.firstChild);
+        for (var pli = 0; pli < group.lanes.length; pli++) {
+          var lane = group.lanes[pli];
+          var laneCls = classCss(lane.cls);
+          var laneScope = scope;
+          var laneRow = (function (laneItem, cls) {
+            return addLaneRow(lg, {
+              label: laneItem.player,
+              count: laneItem.uses,
+              cls: cls,
+              plotClass: "cons-plot",
+              svgClass: "cons-lane-svg",
+              interactive: true,
+              className: "consume-lane-row",
+              onLabelClick: function () { openDetail(laneItem.player, false, laneScope, "consumables"); }
+            });
+          })(lane, laneCls);
+          laneRow.row.setAttribute("data-player", lane.player);
+          laneRow.row.setAttribute("data-category", group.category);
+          laneRow.row.setAttribute("data-count", String(lane.uses));
+          for (var bi = 0; bi < collection.boundaries.length; bi++) {
+            var bsec = collection.boundaries[bi];
+            var bline = svgEl("line");
+            bline.setAttribute("class", "lane-boundary cons-boundary");
+            var bx = duration > 0 ? (bsec / duration) * 1000 : 0;
+            bline.setAttribute("x1", bx.toFixed(2));
+            bline.setAttribute("x2", bx.toFixed(2));
+            bline.setAttribute("y1", "0");
+            bline.setAttribute("y2", "20");
+            laneRow.svg.appendChild(bline);
+          }
+          function bindConsumeTip(groupObj, mark, text) {
+            var hovered = false, focused = false;
+            function sync() { setLaneReadout(groupObj, hovered || focused ? text : ""); }
+            mark.addEventListener("pointerenter", function () { hovered = true; sync(); });
+            mark.addEventListener("pointerleave", function () { hovered = false; sync(); });
+            mark.addEventListener("focus", function () { focused = true; sync(); });
+            mark.addEventListener("blur", function () { focused = false; sync(); });
+          }
+          for (var bai = 0; bai < lane.bars.length; bai++) {
+            var bar = lane.bars[bai];
+            if (bar.end < 0 || bar.start > duration) continue;
+            var bs = Math.max(0, bar.start);
+            var be = Math.min(duration, bar.end);
+            if (be <= bs) continue;
+            var bx0 = (bs / spanDur) * 1000;
+            var bw = Math.max(0.4, ((be - bs) / spanDur) * 1000);
+            var barRect = svgEl("rect");
+            barRect.setAttribute("class", "cons-bar " + laneCls);
+            barRect.setAttribute("x", bx0.toFixed(2));
+            barRect.setAttribute("y", "4");
+            barRect.setAttribute("width", bw.toFixed(2));
+            barRect.setAttribute("height", "12");
+            barRect.setAttribute("rx", "1");
+            barRect.setAttribute("tabindex", "0");
+            barRect.setAttribute("role", "img");
+            barRect.setAttribute("data-player", bar.player);
+            barRect.setAttribute("data-category", group.category);
+            barRect.setAttribute("data-item", bar.aura);
+            barRect.setAttribute("data-pull", String(bar.pull));
+            var barText = (collection.combined ? "Pull " + bar.pull + " · " : "") +
+              fmtClock(bar.start) + " to " + fmtClock(bar.end) + " · " + bar.player + " · " + group.displayName + ": " + bar.aura;
+            barRect.setAttribute("aria-label", barText);
+            var btitle = svgEl("title");
+            btitle.textContent = barText;
+            barRect.appendChild(btitle);
+            bindConsumeTip(lg, barRect, barText);
+            laneRow.svg.appendChild(barRect);
+          }
+          for (var tki = 0; tki < lane.ticks.length; tki++) {
+            var tickUse = lane.ticks[tki];
+            if (tickUse.t === null || tickUse.t < 0 || tickUse.t > duration) continue;
+            var tx = (tickUse.t / spanDur) * 1000;
+            var tick = svgEl("rect");
+            tick.setAttribute("class", "lane-mark cons-tick " + laneCls);
+            tick.setAttribute("x", (tx - 4).toFixed(2));
+            tick.setAttribute("y", "6");
+            tick.setAttribute("width", "8");
+            tick.setAttribute("height", "8");
+            tick.setAttribute("rx", "1");
+            tick.setAttribute("tabindex", "0");
+            tick.setAttribute("role", "img");
+            tick.setAttribute("data-time", tickUse.t.toFixed(3));
+            tick.setAttribute("data-local-time", tickUse.localT.toFixed(3));
+            tick.setAttribute("data-player", tickUse.player);
+            tick.setAttribute("data-category", group.category);
+            tick.setAttribute("data-item", tickUse.item);
+            tick.setAttribute("data-pull", String(tickUse.pull));
+            var tickText = (collection.combined ? "Pull " + tickUse.pull + " · " : "") +
+              fmtClock(tickUse.t) + " · " + tickUse.player + " · " + group.displayName + ": " + tickUse.item;
+            tick.setAttribute("aria-label", tickText);
+            var ttitle = svgEl("title");
+            ttitle.textContent = tickText;
+            tick.appendChild(ttitle);
+            bindConsumeTip(lg, tick, tickText);
+            laneRow.svg.appendChild(tick);
+          }
+        }
+      }
+    }
+    body.appendChild(chartWrap);
+    container.appendChild(body);
+    var cw = chartWrap.clientWidth || (window.innerWidth < 640 ? 360 : 900);
+    setLaneAxisClass(chartWrap, cw < 520 ? 78 : 112);
+  }
+
+  function buildConsumeUsageDetail(playerName, pulls) {
+    var collection = collectConsumableData(pulls);
+    var uses = collection.uses.filter(function (u) { return u.player === playerName; });
+    var root = el("div", "", "detail-breakdown detail-consumables");
+    root.appendChild(el("div", "Total Consumable Uses: " + fmt(uses.length), "section-sub breakdown-total"));
+    if (uses.length === 0) {
+      root.appendChild(el("div", "No consumables used", "detail-empty"));
+      return detailSection("Consumable Usage", "", root);
+    }
+    var byCat = new Map();
+    for (var i = 0; i < uses.length; i++) {
+      var u = uses[i];
+      if (!byCat.has(u.category)) byCat.set(u.category, new Map());
+      var items = byCat.get(u.category);
+      if (!items.has(u.item)) items.set(u.item, { name: u.item, count: 0, times: [] });
+      var it = items.get(u.item);
+      it.count += u.count || 1;
+      if (u.localT !== null) it.times.push({ pull: u.pull, localT: u.localT, t: u.t });
+    }
+    var cats = Array.from(byCat.keys()).sort(function (a, b) { return consumeCategoryRank(a) - consumeCategoryRank(b) || compareText(a, b); });
+    for (var ci = 0; ci < cats.length; ci++) {
+      var cat = cats[ci];
+      var itemMap = byCat.get(cat);
+      var itemsArr = Array.from(itemMap.values()).sort(function (a, b) { return b.count - a.count || compareText(a.name, b.name); });
+      var catTotal = itemsArr.reduce(function (a, x) { return a + x.count; }, 0);
+      var catHead = el("div", "", "cons-detail-cat");
+      catHead.appendChild(el("span", "", "cons-dot cons-tag cons-" + consumeCategorySlug(cat)));
+      catHead.appendChild(el("span", cat, "cons-detail-cat-name"));
+      catHead.appendChild(el("span", "(" + catTotal + ")", "cons-detail-cat-total"));
+      root.appendChild(catHead);
+      for (var ii = 0; ii < itemsArr.length; ii++) {
+        var item = itemsArr[ii];
+        var itemRow = el("div", "", "cons-detail-item");
+        itemRow.appendChild(el("span", item.name, "cons-detail-item-name"));
+        var times = consumeUseTimesText(item.times, collection.combined);
+        if (times) itemRow.appendChild(el("span", times, "cons-detail-item-times"));
+        itemRow.appendChild(el("span", String(item.count), "cons-detail-item-count"));
+        root.appendChild(itemRow);
+      }
+    }
+    return detailSection("Consumable Usage", "", root);
   }
 
   function renderConsumablesTab(data) {
     consumablesBodyEl.textContent = "";
     var parsed = selectedParsedForMeters();
-    var uses = collectConsumableUses(parsed);
-    var partial = "Partial data: only consumable uses recorded inside this pull are available; uses before the pull are missing.";
-    for (var pi = 0; pi < parsed.length; pi++) {
-      var p = parsed[pi].data.partial;
-      if (p && typeof p.consumables === "string") partial = "Partial data: " + p.consumables;
-    }
+    var collection = collectConsumableData(parsed);
+    var uses = collection.uses;
+    var scope = isGroupView() || isOverviewView() ? "combined" : "pull";
     var head = el("div", "", "panel-head");
     var ht = el("div", "", "panel-head-text");
     ht.appendChild(el("h2", "CONSUMES"));
-    ht.appendChild(el("span", uses.length + (uses.length === 1 ? " use" : " uses"), "panel-sub"));
+    var subText = fmt(uses.length) + (uses.length === 1 ? " use" : " uses");
+    if (collection.combined && collection.fights.length > 0) subText += " · combined across " + collection.fights.length + (collection.fights.length === 1 ? " fight" : " fights");
+    ht.appendChild(el("span", subText, "panel-sub"));
     head.appendChild(ht);
-    var tools = el("div", "", "meter-head-tools");
-    var modes = [["raid", "Raid overview"], ["player", "By player"]];
+    consumablesBodyEl.appendChild(head);
+
+    var viewTabs = el("div", "", "cons-view-tabs");
+    var modes = [
+      ["overview", "Raid Overview"],
+      ["breakdown", "Player Breakdown"],
+      ["matrix", "Encounter Matrix"],
+      ["timeline", "Timeline"]
+    ];
     for (var m = 0; m < modes.length; m++) {
       (function (key, label) {
-        var btn = el("button", label, "filter-btn");
+        var btn = document.createElement("button");
         btn.type = "button";
+        btn.className = "filter-btn cons-view-tab";
+        btn.textContent = label;
+        btn.setAttribute("data-view", key);
         btn.setAttribute("aria-pressed", state.consumesUi.mode === key ? "true" : "false");
-        btn.addEventListener("click", function () { state.consumesUi.mode = key; renderConsumablesTab(data); });
-        tools.appendChild(btn);
+        btn.addEventListener("click", function () {
+          state.consumesUi.mode = key;
+          renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
+        });
+        viewTabs.appendChild(btn);
       })(modes[m][0], modes[m][1]);
     }
-    head.appendChild(tools);
-    consumablesBodyEl.appendChild(head);
-    consumablesBodyEl.appendChild(el("div", partial, "note-banner"));
+    consumablesBodyEl.appendChild(viewTabs);
+
+    consumablesBodyEl.appendChild(el("div", "Partial data: uses before the pull are missing; only consumable uses recorded inside the encounter are listed.", "note-banner cons-partial"));
     if (uses.length === 0) {
       consumablesBodyEl.appendChild(el("div", "No consumable usage recorded", "empty"));
       return;
     }
-    if (state.consumesUi.mode === "player") {
-      var byPlayer = new Map();
-      for (var i = 0; i < uses.length; i++) {
-        var u = uses[i];
-        if (!byPlayer.has(u.player)) byPlayer.set(u.player, new Map());
-        var key = u.category + "\u0000" + u.item;
-        var agg = byPlayer.get(u.player).get(key);
-        if (!agg) { agg = { category: u.category, item: u.item, uses: 0, times: [] }; byPlayer.get(u.player).set(key, agg); }
-        agg.uses += u.count || 1;
-        if (u.t !== null) agg.times.push(u.t);
-      }
-      var names = Array.from(byPlayer.keys()).sort(function (a, b) { return a.localeCompare(b); });
-      var stack = el("div", "", "tab-stack");
-      for (var n = 0; n < names.length; n++) {
-        var pname = names[n];
-        var list = Array.from(byPlayer.get(pname).values()).sort(function (a, b) { return b.uses - a.uses || a.category.localeCompare(b.category) || a.item.localeCompare(b.item); });
-        var total = list.reduce(function (a, x) { return a + x.uses; }, 0);
-        var cols = [{ label: "Category", cls: "" }, { label: "Item", cls: "ability" }, { label: "Uses", cls: "num" }, { label: "Times", cls: "ability" }];
-        var rows = list.map(function (x) {
-          return [el("span", x.category, consumeCategoryClass(x.category)), x.item, fmt(x.uses), x.times.length > 0 ? x.times.map(function (tt) { return fmtClock(tt); }).join(", ") : "—"];
-        });
-        var panel = el("section", "", "panel sub-panel");
-        panel.appendChild(el("div", pname + " · " + fmt(total) + (total === 1 ? " use" : " uses"), "section-sub"));
-        panel.appendChild(buildTable(cols, rows, "cons-table"));
-        stack.appendChild(panel);
-      }
-      consumablesBodyEl.appendChild(stack);
-      return;
+    if (state.consumesUi.mode === "breakdown") {
+      renderConsumeBreakdown(consumablesBodyEl, collection, scope);
+    } else if (state.consumesUi.mode === "matrix") {
+      renderConsumeMatrix(consumablesBodyEl, collection, scope);
+    } else if (state.consumesUi.mode === "timeline") {
+      renderConsumeTimeline(consumablesBodyEl, parsed, collection, scope);
+    } else {
+      renderConsumeOverview(consumablesBodyEl, collection);
     }
-    // Raid overview: chronological uses plus category summaries
-    var catMap = new Map();
-    for (var ci = 0; ci < uses.length; ci++) {
-      var cu = uses[ci];
-      catMap.set(cu.category, (catMap.get(cu.category) || 0) + (cu.count || 1));
-    }
-    var catRow = el("div", "", "cons-tabs");
-    Array.from(catMap.entries()).sort(function (a, b) { return b[1] - a[1] || String(a[0]).localeCompare(String(b[0])); }).forEach(function (e) {
-      var tag = el("span", e[0] + " · " + fmt(e[1]), consumeCategoryClass(e[0]));
-      catRow.appendChild(tag);
-    });
-    consumablesBodyEl.appendChild(catRow);
-    var body = el("div", "", "cons-grid");
-    var sorted = uses.slice().sort(function (a, b) {
-      if (a.t === null || b.t === null) return a.player.localeCompare(b.player) || a.category.localeCompare(b.category) || a.item.localeCompare(b.item);
-      return a.t - b.t || a.player.localeCompare(b.player);
-    });
-    for (var ui = 0; ui < sorted.length; ui++) {
-      var use = sorted[ui];
-      var row = el("div", "", "cons-row");
-      row.appendChild(el("span", use.t !== null ? fmtClock(use.t) : "—", "cons-time"));
-      var mid = el("span", "", "cons-use");
-      mid.appendChild(el("span", use.player, "cons-player " + classCss(state.classes.get(use.player) || "")));
-      mid.appendChild(document.createTextNode(" · " + use.item + " "));
-      mid.appendChild(el("span", use.category, consumeCategoryClass(use.category)));
-      row.appendChild(mid);
-      row.appendChild(el("span", (use.count > 1 ? "×" + fmt(use.count) : "1 use"), "cons-time"));
-      body.appendChild(row);
-    }
-    consumablesBodyEl.appendChild(body);
   }
 
   function deathsForView(parsed) {

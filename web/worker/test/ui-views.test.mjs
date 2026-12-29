@@ -478,8 +478,8 @@ test("PR4 tabs: utility, death log, timeline auras/zoom, consumes, events agains
   assert.match(text, /Restore Mana/);
   assert.match(text, /Potions/);
   assert.match(text, /0:49|0:4\d/);
-  await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body .filter-btn")).find(function (b) { return b.textContent === "By player"; }).click(); true');
-  await cdp.waitFor('document.getElementById("consumables-body").innerText.includes("Thraxx")');
+  await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body .cons-view-tab")).find(function (b) { return b.textContent === "Player Breakdown"; }).click(); true');
+  await cdp.waitFor('document.querySelectorAll("#consumables-body .cons-breakdown-row").length > 0 && document.getElementById("consumables-body").innerText.includes("Thraxx")');
 
   // Events: real /events rows, filters, and no refetch when switching tabs.
   await clickTab("events");
