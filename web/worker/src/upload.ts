@@ -145,6 +145,26 @@ export async function authorizeUpload(
   };
 }
 
+// Loot writes require an existing raid record and its edit key, use the
+// normal upload rate limiter, and can never create a raid.
+export async function authorizeLootEdit(
+  request: Request,
+  env: UploadEnv,
+  raidId: string,
+): Promise<UploadAuth> {
+  checkOrigin(request);
+  if (!publicUploadsEnabled(env)) {
+    throw new UploadError(403, "public uploads are closed");
+  }
+  await enforceRate(env, env.RATE_UPLOAD, request, "upload", "too many uploads; try again later");
+  const key = editKeyFromRequest(request);
+  const record = await getRaidRecord(env.LOGS, raidId);
+  if (!record || !record.editKeyHash || !(await editKeyMatches(key, record.editKeyHash))) {
+    throw new UploadError(403, "forbidden");
+  }
+  return { record, isNew: false, editKeyHash: record.editKeyHash, editKey: key };
+}
+
 export async function authorizeHeartbeat(
   request: Request,
   env: UploadEnv,

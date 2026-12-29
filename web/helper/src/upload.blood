@@ -249,7 +249,7 @@ priv fn upload_pull(
     .Failed { fatal: false, detail: "upload loop ended" }
 }
 
-pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host, std.sys.Clock, std.sys.Fs } fails { AppError, std.sys.IoError } {
     let st = try {
         std.sys.Fs.stat(file_path)?
     } catch {
@@ -272,6 +272,9 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
         fail AppError { msg: "No boss pulls found. Only pulls with ENCOUNTER_START and ENCOUNTER_END are uploaded." }
     }
 
+    let state_dir = resolve_state_dir()?
+    let game_root = game_root_from_log_file(file_path)
+    let touched: Vec<str> = Vec.new()
     let cfg_path = temp_config_path()?
     defer remove_quiet(cfg_path)
     let data_path = "${cfg_path}.gz"
@@ -297,6 +300,7 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
                 uploaded_pulls: 0,
                 duplicate: true,
             })
+            touched.push(existing.clone())
             si += 1
             continue
         }
@@ -322,11 +326,16 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
             }
             std.sys.Stdio.write_out("uploading session ${si + 1}/${sessions.len()} pull ${pi + 1}/${sess.pull_indices.len()} (${info.boss})\n") ?? ()
             write_private_file(data_path, gz)?
+            let true_start = wall_ms_to_epoch_ms(info.start_ms)
+            let true_end = wall_ms_to_epoch_ms(info.end_ms)
             let meta = UploadMeta {
                 result: info.result.clone(),
                 duration_ms: info.duration_ms,
                 fingerprint,
                 roster,
+                boss: info.boss.clone(),
+                start_ms: true_start,
+                end_ms: true_end,
             }
             let outcome = upload_pull(base_url, cfg_path, data_path, raid_id, n, edit_key, meta)?
             remove_quiet(data_path)
@@ -334,6 +343,19 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
                 .Success => {
                     uploaded_count += 1
                     std.sys.Stdio.write_out("uploaded pull ${n}: ${base_url}/r/${raid_id}\n") ?? ()
+                    remember_report_fight(
+                        state_dir.clone(),
+                        raid_id.clone(),
+                        edit_key.clone(),
+                        base_url.clone(),
+                        ReportFight {
+                            pull: n,
+                            boss: info.boss.clone(),
+                            start_ms: true_start,
+                            end_ms: true_end,
+                            result: info.result.clone(),
+                        },
+                    )
                     pi += 1
                 },
                 .Failed { fatal, detail } => {
@@ -354,6 +376,7 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
                 uploaded_pulls: uploaded_count,
                 duplicate: false,
             })
+            touched.push(raid_id.clone())
         }
         if session_failed {
             failed_sessions += 1
@@ -402,6 +425,10 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
         }
         ol += 1
     }
+    if game_root is .Some(root) {
+        loot_after_upload(state_dir.clone(), base_url.clone(), root, touched)
+    }
+    prune_report_records(state_dir.clone(), now_secs())
     if failed_sessions > 0 || failed_pulls > 0 || skipped_pulls > 0 {
         let detail = if failure_detail.len() > 0 { failure_detail } else { "some pulls could not be uploaded" }
         std.sys.Stdio.eprintln("failed: ${failed_sessions} session(s), ${failed_pulls} pull(s) not uploaded ($detail)")

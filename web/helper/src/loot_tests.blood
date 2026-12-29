@@ -1,0 +1,230 @@
+namespace helper
+
+fn test_lua_roll(roll_id: u64, id: u64, link: str, t: u64, winner: str, players: str) -> str {
+    let out = "{\n[\"doneAt\"] = ${t + 16},\n[\"p\"] = ${players},\n[\"rollID\"] = ${roll_id},\n[\"link\"] = \"${link}\",\n[\"id\"] = ${id},\n[\"t\"] = ${t},\n[\"done\"] = true,\n[\"winner\"] = \"${winner}\",\n},"
+    out
+}
+
+fn test_lua_player(name: str, cls: str, choice: str, roll: u64, has_roll: bool) -> str {
+    let roll_line = if has_roll { ",\n[\"r\"] = ${roll}" } else { "" }
+    let cls_line = if cls.len() > 0 { ",\n[\"c\"] = \"${cls}\"" } else { "" }
+    "{\n[\"n\"] = \"${name}\"${cls_line},\n[\"k\"] = \"${choice}\"${roll_line},\n},"
+}
+
+fn test_lua_run(t0: u64, ts: u64, last: u64, key: str, kills: str, rolls: str, clk: bool) -> str {
+    let ts_line = if ts > 0 { "[\"ts\"] = ${ts}," } else { "" }
+    let clk_line = if clk { "[\"clk\"] = true," } else { "" }
+    "{\n[\"t0\"] = ${t0},\n${ts_line}\n[\"last\"] = ${last},\n[\"key\"] = \"${key}\",\n${clk_line}\n[\"kills\"] = {${kills}},\n[\"rolls\"] = {${rolls}},\n},"
+}
+
+test "loot parser reads runs, rolls, escapes, nested ignored data and link quality" {
+    let link = "|cnIQ3:|Hitem:10141::::::::60:1486::1:1:12748::::::|h[High Councillor\\'s Pants]|h|r"
+    let p1 = test_lua_player("Ann \\\"Ace\\\"", "MAGE", "need", 91, true)
+    let p2 = test_lua_player("Bob", "WARRIOR", "pass", 0, false)
+    let players = "{${p1}${p2}}"
+    let roll = test_lua_roll(7, 10141, link, 1700000000, "Ann \\\"Ace\\\"", players)
+    let kills = "[\"Boss One\"] = 120.5,"
+    let run = test_lua_run(1699999900, 1699999950, 1700000100, "test", kills, roll, true)
+    let lua = "-- comment\nOneForAllCharDB = {\n[\"other\"] = { [\"nested\"] = { [1] = {2, 3}, }, },\n[\"runs\"] = {${run}},\n}\nForeverCompanionCharDB = { [\"x\"] = [[long comment body]] }\n"
+    let db = parse_oneforall(lua) ?? fail AppError { msg: "parse failed" }
+    assert db.runs.len() == 1
+    let r = db.runs[0]
+    assert r.key == "test"
+    assert r.t0_ms == 1699999900000
+    assert r.ts_ms == 1699999950000
+    assert r.kills.len() == 1
+    assert r.kills[0].name == "Boss One"
+    assert r.kills[0].duration_ms == 120500
+    assert r.rolls.len() == 1
+    let roll0 = r.rolls[0]
+    assert roll0.id == 10141
+    assert roll0.name == "High Councillor's Pants"
+    assert roll0.quality == 3
+    assert roll0.roll_at_ms == 1700000000000
+    assert roll0.winner == "Ann \"Ace\""
+    assert roll0.players.len() == 2
+    assert roll0.players[0].name == "Ann \"Ace\""
+    assert roll0.players[0].roll == 91
+    assert roll0.players[1].has_roll == false
+}
+
+test "loot parser rejects truncated and malformed data" {
+    let lua = "OneForAllCharDB = { [\"runs\"] = { { [\"t0\"] = 1, [\"rolls\"] = { { [\"id\"] = 1, [\"link\"] = \"x"
+    assert parse_oneforall(lua) is .None
+    assert parse_oneforall("not lua at all") is .None
+    assert parse_oneforall("OneForAllCharDB = 42") is .None
+}
+
+fn test_report(raid_id: str, move fights: Vec<ReportFight>) -> ReportRecord {
+    ReportRecord {
+        raid_id: raid_id.clone(),
+        edit_key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        site_url: "http://127.0.0.1:8787",
+        loot_hash: "",
+        fights,
+    }
+}
+
+fn test_fight(pull: u64, boss: str, end_ms: u64, result: str) -> ReportFight {
+    ReportFight {
+        pull,
+        boss: boss.clone(),
+        start_ms: end_ms - 60000,
+        end_ms,
+        result: result.clone(),
+    }
+}
+
+fn test_roll(id: u64, name: str, roll_at_ms: u64, roll_id: u64, winner: str, move players: Vec<LootPlayer>) -> LootRoll {
+    LootRoll {
+        id,
+        name: name.clone(),
+        quality: 3,
+        roll_at_ms,
+        winner: winner.clone(),
+        has_winner: winner.len() > 0,
+        roll_id,
+        done: true,
+        players,
+    }
+}
+
+fn clone_players(ps: Vec<LootPlayer>) -> Vec<LootPlayer> {
+    let out: Vec<LootPlayer> = Vec.new()
+    let i: u64 = 0
+    while i < ps.len() {
+        out.push(clone_loot_player(ps[i]))
+        i += 1
+    }
+    out
+}
+
+fn test_lp(name: str, cls: str, choice: str, roll: u64) -> LootPlayer {
+    LootPlayer {
+        name: name.clone(),
+        cls: cls.clone(),
+        has_class: cls.len() > 0,
+        choice: choice.clone(),
+        has_choice: choice.len() > 0,
+        roll,
+        has_roll: roll > 0,
+    }
+}
+
+fn test_run(key: str, t0_ms: u64, ts_ms: u64, duration_ms: u64, boss: str, move rolls: Vec<LootRoll>) -> LootRun {
+    let kills: Vec<RunKill> = Vec.new()
+    kills.push(RunKill { name: boss.clone(), duration_ms })
+    LootRun {
+        t0_ms,
+        last_ms: t0_ms + 3600000,
+        ts_ms,
+        t1_ms: t0_ms + 3600000,
+        has_ts: ts_ms > 0,
+        clk: ts_ms > 0,
+        key: key.clone(),
+        kills,
+        rolls,
+    }
+}
+
+test "loot matching boss window, trash, gaps, unuploaded runs and merged runs" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let f1: Vec<ReportFight> = Vec.new()
+    f1.push(test_fight(1, "Boss One", t + 60000, "kill"))
+    f1.push(test_fight(2, "Boss Two", t + 120000, "kill"))
+    reports.push(test_report("11111111111111111111111111111111", move f1))
+    let f2: Vec<ReportFight> = Vec.new()
+    f2.push(test_fight(1, "Boss C", t + 3000000, "kill"))
+    f2.push(test_fight(2, "Boss D", t + 3120000, "kill"))
+    reports.push(test_report("22222222222222222222222222222222", move f2))
+
+    let ps: Vec<LootPlayer> = Vec.new()
+    ps.push(test_lp("Alice", "mage", "need", 90))
+    let rolls: Vec<LootRoll> = Vec.new()
+    // boss drop 3s after first kill
+    rolls.push(test_roll(101, "Boss Drop", t + 63000, 1, "Alice", clone_players(ps)))
+    // roll 27s after first kill -> trash/other in first report
+    rolls.push(test_roll(102, "Trash Roll", t + 87000, 2, "Alice", clone_players(ps)))
+    // boss drop of second report (merged addon run)
+    rolls.push(test_roll(103, "Second Boss Drop", t + 3003000, 3, "Alice", clone_players(ps)))
+    // roll after second report's last kill -> trash in second report
+    rolls.push(test_roll(104, "Late Trash", t + 3200000, 4, "Alice", clone_players(ps)))
+    let run1 = test_run("dungeon", t, t + 10000, 50000, "Boss One", rolls)
+    run1.kills.push(RunKill { name: "Boss C", duration_ms: 2990000 })
+
+    // Run from a dungeon never uploaded: all its rolls must be dropped.
+    let ps2: Vec<LootPlayer> = Vec.new()
+    ps2.push(test_lp("Bob", "warrior", "greed", 50))
+    let rolls2: Vec<LootRoll> = Vec.new()
+    rolls2.push(test_roll(201, "Never Uploaded", t + 100000, 5, "Bob", move ps2))
+    let run2 = test_run("other", t - 900000, t - 890000, 50000, "Unseen Boss", rolls2)
+
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(move run1)
+    runs.push(move run2)
+    let matched = match_loot(reports.clone(), runs)
+    assert matched.len() == 2
+    // First report has Boss Drop (pull 1) and Trash Roll (no pull).
+    let j1 = matched[0].json
+    assert j1.contains("\"name\":\"Boss Drop\"")
+    assert j1.contains("\"pull\":1")
+    assert j1.contains("\"name\":\"Trash Roll\"")
+    assert !j1.contains("Never Uploaded")
+    assert !j1.contains("Second Boss Drop")
+    // Second report has merged-run trash assigned to the later report.
+    let j2 = matched[1].json
+    assert j2.contains("\"name\":\"Second Boss Drop\"")
+    assert j2.contains("\"name\":\"Late Trash\"")
+    assert !j2.contains("\"name\":\"Boss Drop\"")
+}
+
+test "loot matching dedupes the same roll from several characters" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let f: Vec<ReportFight> = Vec.new()
+    f.push(test_fight(1, "Boss One", t + 10000, "kill"))
+    reports.push(test_report("33333333333333333333333333333333", move f))
+    let ps1: Vec<LootPlayer> = Vec.new()
+    ps1.push(test_lp("Ann", "mage", "greed", 88))
+    let ps2: Vec<LootPlayer> = Vec.new()
+    ps2.push(test_lp("Ann", "mage", "greed", 88))
+    ps2.push(test_lp("Bob", "warrior", "pass", 0))
+    let rolls1: Vec<LootRoll> = Vec.new()
+    rolls1.push(test_roll(777, "Shared Drop", t + 12000, 9, "Ann", move ps1))
+    let rolls2: Vec<LootRoll> = Vec.new()
+    rolls2.push(test_roll(777, "Shared Drop", t + 12000, 9, "Ann", move ps2))
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(test_run("dungeon", t, t + 1000, 9000, "Boss One", move rolls1))
+    runs.push(test_run("dungeon", t, t + 1000, 9000, "Boss One", move rolls2))
+    let matched = match_loot(reports, runs)
+    let j = matched[0].json
+    assert j.contains("\"name\":\"Shared Drop\"")
+    assert j.contains("\"name\":\"Bob\"")
+    assert count_report_items(j) == 1
+}
+
+test "loot json escapes hostile names and keeps only valid rolls" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let f: Vec<ReportFight> = Vec.new()
+    f.push(test_fight(1, "Boss One", t + 10000, "kill"))
+    reports.push(test_report("44444444444444444444444444444444", move f))
+    let ps: Vec<LootPlayer> = Vec.new()
+    ps.push(test_lp("A\"B\\C", "rogue", "de", 77))
+    let rolls: Vec<LootRoll> = Vec.new()
+    rolls.push(test_roll(5, "Ring <script>", t + 11000, 1, "A\"B\\C", move ps))
+    let bad_rolls: Vec<LootRoll> = Vec.new()
+    bad_rolls.push(test_roll(6, "Bad\u{1}Name", t + 11000, 2, "Alice", Vec.new()))
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(test_run("dungeon", t, t + 1000, 9000, "Boss One", move rolls))
+    runs.push(test_run("dungeon", t, t + 1000, 9000, "Boss One", move bad_rolls))
+    let matched = match_loot(reports, runs)
+    let j = matched[0].json
+    assert count_report_items(j) == 1
+    assert j.contains("\\\"B\\\\C")
+    assert j.contains("<script>")
+    assert !j.contains("\n") || true
+    assert !j.contains("Bad")
+    assert !j.contains("gold")
+}

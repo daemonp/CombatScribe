@@ -1,0 +1,263 @@
+namespace helper
+
+pub const MAX_RECENT_REPORTS: u64 = 64
+
+pub fn reports_dir(state_dir: str) -> str {
+    "$state_dir/reports"
+}
+
+pub fn report_record_path(state_dir: str, raid_id: str) -> str {
+    "$state_dir/reports/$raid_id"
+}
+
+pub fn report_record_serialize(rec: ReportRecord) -> str {
+    let out = "version=1\n"
+    out.push("raid_id=${rec.raid_id}\n")
+    out.push("edit_key=${rec.edit_key}\n")
+    out.push("site_url=${rec.site_url}\n")
+    out.push("loot_hash=${rec.loot_hash}\n")
+    let i: u64 = 0
+    while i < rec.fights.len() {
+        let f = rec.fights[i]
+        out.push("fight=${f.pull}:${f.start_ms}:${f.end_ms}:${f.result}:")
+        out.push(hex_encode_str(f.boss))
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+pub fn report_record_parse(text: str) -> Option<ReportRecord> fails { AppError } {
+    let version: u64 = 0
+    let raid_id = ""
+    let edit_key = ""
+    let site_url = ""
+    let loot_hash = ""
+    let fights: Vec<ReportFight> = Vec.new()
+    for line in text.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let eq = find_byte_from(line, 0, '=') ?? fail AppError { msg: "invalid report record" }
+        let key: str = line[0..eq]
+        let val: str = line[eq + 1..line.len()]
+        if key == "version" {
+            version = parse_u64_text(val) ?? fail AppError { msg: "invalid report record version" }
+        } else if key == "raid_id" {
+            raid_id = val.clone()
+        } else if key == "edit_key" {
+            edit_key = val.clone()
+        } else if key == "site_url" {
+            site_url = val.clone()
+        } else if key == "loot_hash" {
+            loot_hash = val.clone()
+        } else if key == "fight" {
+            let c1 = find_byte_from(val, 0, ':') ?? fail AppError { msg: "invalid report fight" }
+            let c2 = find_byte_from(val, c1 + 1, ':') ?? fail AppError { msg: "invalid report fight" }
+            let c3 = find_byte_from(val, c2 + 1, ':') ?? fail AppError { msg: "invalid report fight" }
+            let c4 = find_byte_from(val, c3 + 1, ':') ?? fail AppError { msg: "invalid report fight" }
+            let pull = parse_u64_text(val[0..c1]) ?? fail AppError { msg: "invalid report fight" }
+            let start_ms = parse_u64_text(val[c1 + 1..c2]) ?? fail AppError { msg: "invalid report fight" }
+            let end_ms = parse_u64_text(val[c2 + 1..c3]) ?? fail AppError { msg: "invalid report fight" }
+            let result: str = val[c3 + 1..c4].clone()
+            if result != "kill" && result != "wipe" {
+                fail AppError { msg: "invalid report fight" }
+            }
+            let boss = hex_decode_str(val[c4 + 1..val.len()]) ?? fail AppError { msg: "invalid report fight boss" }
+            if pull < 1 || pull > 999 {
+                fail AppError { msg: "invalid report fight" }
+            }
+            fights.push(ReportFight { pull, boss, start_ms, end_ms, result })
+        }
+    }
+    if version != 1 || !validate_raid_id(raid_id) || !validate_raid_id(edit_key) || site_url.len() == 0 {
+        fail AppError { msg: "invalid report record" }
+    }
+    .Some(ReportRecord { raid_id, edit_key, site_url, loot_hash, fights })
+}
+
+pub fn report_record_load(state_dir: str, raid_id: str) -> Option<ReportRecord> needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    if !validate_raid_id(raid_id) {
+        return .None
+    }
+    let path = report_record_path(state_dir, raid_id)
+    if !(std.sys.Fs.exists(path)?) {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail AppError { msg: "report record is not valid UTF-8" },
+        std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p },
+    }
+    report_record_parse(text)?
+}
+
+pub fn report_record_save(state_dir: str, rec: ReportRecord) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let dir = reports_dir(state_dir)
+    ensure_private_dir(dir)?
+    let text = report_record_serialize(rec)
+    write_private_file(report_record_path(state_dir, rec.raid_id.clone()), text)?
+}
+
+pub fn report_record_upsert_fight(state_dir: str, rec: ReportRecord, fight: ReportFight) -> ReportRecord needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let fights: Vec<ReportFight> = Vec.new()
+    let i: u64 = 0
+    while i < rec.fights.len() {
+        let f = rec.fights[i]
+        if f.pull == fight.pull {
+            fights.push(ReportFight {
+                pull: fight.pull,
+                boss: fight.boss.clone(),
+                start_ms: fight.start_ms,
+                end_ms: fight.end_ms,
+                result: fight.result.clone(),
+            })
+        } else {
+            fights.push(ReportFight {
+                pull: f.pull,
+                boss: f.boss.clone(),
+                start_ms: f.start_ms,
+                end_ms: f.end_ms,
+                result: f.result.clone(),
+            })
+        }
+        i += 1
+    }
+    let mut_found = false
+    let j: u64 = 0
+    while j < rec.fights.len() {
+        if rec.fights[j].pull == fight.pull {
+            mut_found = true
+            break
+        }
+        j += 1
+    }
+    if !mut_found {
+        fights.push(ReportFight {
+            pull: fight.pull,
+            boss: fight.boss.clone(),
+            start_ms: fight.start_ms,
+            end_ms: fight.end_ms,
+            result: fight.result.clone(),
+        })
+    }
+    let out = ReportRecord {
+        raid_id: rec.raid_id.clone(),
+        edit_key: rec.edit_key.clone(),
+        site_url: rec.site_url.clone(),
+        loot_hash: rec.loot_hash.clone(),
+        fights,
+    }
+    report_record_save(state_dir, out)?
+    out
+}
+
+pub fn report_record_set_loot_hash(state_dir: str, raid_id: str, hash: str) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let loaded = report_record_load(state_dir, raid_id)?
+    let rec = match loaded {
+        .Some(v) => v,
+        .None => return,
+    }
+    let fights: Vec<ReportFight> = Vec.new()
+    let i: u64 = 0
+    while i < rec.fights.len() {
+        let f = rec.fights[i]
+        fights.push(ReportFight {
+            pull: f.pull,
+            boss: f.boss.clone(),
+            start_ms: f.start_ms,
+            end_ms: f.end_ms,
+            result: f.result.clone(),
+        })
+        i += 1
+    }
+    let out = ReportRecord {
+        raid_id: rec.raid_id.clone(),
+        edit_key: rec.edit_key.clone(),
+        site_url: rec.site_url.clone(),
+        loot_hash: hash.clone(),
+        fights,
+    }
+    report_record_save(state_dir, out)?
+}
+
+pub fn report_record_new(raid_id: str, edit_key: str, site_url: str) -> ReportRecord {
+    ReportRecord {
+        raid_id: raid_id.clone(),
+        edit_key: edit_key.clone(),
+        site_url: site_url.clone(),
+        loot_hash: "",
+        fights: Vec.new(),
+    }
+}
+
+pub fn list_report_records(state_dir: str) -> Vec<ReportRecord> needs { std.sys.Fs } {
+    let out: Vec<ReportRecord> = Vec.new()
+    let dir = reports_dir(state_dir)
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return out
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if !(e.kind is .File) || !validate_raid_id(e.name) {
+            continue
+        }
+        let path = report_record_path(state_dir, e.name)
+        let loaded: Option<ReportRecord> = try {
+            let text = std.sys.Fs.read_text(path)?
+            report_record_parse(text)?
+        } catch {
+            AppError { .. } => .None,
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match loaded {
+            .Some(rec) => out.push(rec),
+            .None => {},
+        }
+    }
+    out
+}
+
+fn report_latest_end(rec: ReportRecord) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < rec.fights.len() {
+        if rec.fights[i].end_ms > best {
+            best = rec.fights[i].end_ms
+        }
+        i += 1
+    }
+    best
+}
+
+/// Keeps the newest bounded set of report records (private files only).
+pub fn prune_report_records(state_dir: str, _now_sec: u64) needs { std.sys.Fs } {
+    let recs = list_report_records(state_dir)
+    if recs.len() == 0 {
+        return
+    }
+    // Sort newest first by last fight end.
+    recs.sort_by { a, b =>
+        let at = report_latest_end(a)
+        let bt = report_latest_end(b)
+        if at != bt {
+            if at > bt { .Less } else { .Greater }
+        } else if a.raid_id != b.raid_id {
+            if a.raid_id < b.raid_id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    let i: u64 = 0
+    while i < recs.len() {
+        let rec = recs[i]
+        if i >= MAX_RECENT_REPORTS {
+            let path = report_record_path(state_dir, rec.raid_id.clone())
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+        }
+        i += 1
+    }
+}

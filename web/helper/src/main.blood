@@ -73,6 +73,7 @@ enum CliAction {
     Usage { msg: str },
     Stream { args: StreamArgs },
     Upload { file: str, url: str },
+    Loot { logs_dir: str, url: str },
 }
 
 pub struct LogChoice {
@@ -105,19 +106,24 @@ priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
 }
 
 fn top_help() -> str {
-    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
+    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file and matching loot\n  loot <Logs directory> --url <site>\n      send new OneForAll loot for recent reports this helper holds keys for\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
 }
 
 fn stream_help() -> str {
-    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
+    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report. OneForAll loot is sent for\nrecent reports without delaying fight uploads.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
 }
 
 fn upload_help() -> str {
-    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each dungeon run\ngets its own report link (a new map or run copy, or a gap over 4 hours,\nstarts a new report); pulls already uploaded are skipped.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each dungeon run\ngets its own report link (a new map or run copy, or a gap over 4 hours,\nstarts a new report); pulls already uploaded are skipped. When the log is in
+a game Logs folder, matching OneForAll loot is sent too.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+}
+
+fn loot_help() -> str {
+    "usage: helper loot <Logs directory> --url <site>\n\nLook for new OneForAll loot rolls for recent reports this helper holds the\nedit keys for and send them. Prints one plain line per report.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
 }
 
 fn usage_line() -> str {
-    "use \"helper stream <Logs directory> --url <site> [--from-start] [--resume]\" or \"helper upload <log file> --url <site>\""
+    "use \"helper stream <Logs directory> --url <site> [--from-start] [--resume]\", \"helper upload <log file> --url <site>\" or \"helper loot <Logs directory> --url <site>\""
 }
 
 priv fn wants_help(raw: Vec<str>) -> bool {
@@ -245,6 +251,49 @@ priv fn parse_upload_args(raw: Vec<str>) -> CliAction {
     .Upload { file: file_path, url: trim_trailing_slashes(url) }
 }
 
+priv fn parse_loot_args(raw: Vec<str>) -> CliAction {
+    let logs_dir = ""
+    let url = ""
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--url" {
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${loot_help()}" }
+            }
+            url = raw[i].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            return .Usage { msg: "unknown option: $a\n${loot_help()}" }
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
+    }
+    if positional.len() == 0 {
+        return .Usage { msg: "missing Logs directory\n${loot_help()}" }
+    }
+    if positional.len() > 1 {
+        return .Usage { msg: "expected one Logs directory, got ${positional.len()}\n${loot_help()}" }
+    }
+    logs_dir = positional[0].clone()
+    if url.len() == 0 {
+        return .Usage { msg: "missing --url\n${loot_help()}" }
+    }
+    if validate_url(url) is .Some(err) {
+        return .Usage { msg: err }
+    }
+    .Loot { logs_dir, url: trim_trailing_slashes(url) }
+}
+
 priv fn parse_cli(raw: Vec<str>) -> CliAction {
     if has_removed_option(raw) {
         return .Usage { msg: "--token-file is not supported; uploads use X-Edit-Key automatically. ${usage_line()}" }
@@ -264,6 +313,12 @@ priv fn parse_cli(raw: Vec<str>) -> CliAction {
             return .Help { text: upload_help() }
         }
         return parse_upload_args(raw)
+    }
+    if first == "loot" {
+        if wants_help(raw) {
+            return .Help { text: loot_help() }
+        }
+        return parse_loot_args(raw)
     }
     if first == "--help" || first == "-h" {
         return .Help { text: top_help() }
@@ -767,7 +822,9 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
     let dest = pending_path(s.state_dir, s.raid_id, n)
     write_private_file(dest, gz)?
     let meta_path = pending_meta_path(s.state_dir, s.raid_id, n)
-    let meta = "result=${result}\nduration_ms=${duration_ms}\nend=1\nfingerprint=${fingerprint}\n"
+    let true_start = wall_ms_to_epoch_ms(cut_start_ms)
+    let true_end = wall_ms_to_epoch_ms(if cut_end_ms > 0 { cut_end_ms } else { cut_start_ms + duration_ms })
+    let meta = "result=${result}\nduration_ms=${duration_ms}\nend=1\nfingerprint=${fingerprint}\nboss_hex=${hex_encode_str(boss.clone())}\nstart_ms=${true_start}\nend_ms=${true_end}\n"
     if roster.len() > 0 {
         meta.push("roster=${roster}\n")
     }
@@ -1246,11 +1303,28 @@ priv fn upload_pending(
                         remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
                         say("uploaded pull ${item.n}: ${report_url(s.base_url, item.raid)}")
                         note_upload(mut run, item.raid)
+                        if meta.boss.len() > 0 && meta.end_ms > 0 {
+                            let rec_site = if s.site_url.len() > 0 { s.site_url.clone() } else { s.base_url.clone() }
+                            remember_report_fight(
+                                s.state_dir.clone(),
+                                item.raid.clone(),
+                                edit_key.clone(),
+                                rec_site,
+                                ReportFight {
+                                    pull: item.n,
+                                    boss: meta.boss.clone(),
+                                    start_ms: meta.start_ms,
+                                    end_ms: meta.end_ms,
+                                    result: meta.result.clone(),
+                                },
+                            )
+                        }
                         if item.raid == s.raid_id && !s.claimed {
                             s.claimed = true
                             let _ = previous_state_clear(s.state_dir) ?? ()
                             save_session_state(mut s)?
                         }
+                        prune_report_records(s.state_dir.clone(), now_secs())
                         s.retry_key = ""
                         s.retry_attempts = 0
                         s.retry_next_sec = 0
@@ -1630,6 +1704,10 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
     say_report(s.base_url, s.raid_id)
     prepare_log(mut s)?
     say_report(s.base_url, s.raid_id)
+    let loot_game_root = game_root_from_logs_dir(args.logs_dir.clone())
+    let loot_watcher = loot_watcher_new()
+    prune_report_records(s.state_dir.clone(), now_secs())
+    let first_loot_tick = true
     let hb_cfg = std.path.join(s.state_dir, "heartbeat.config")
     let hb_child: Option<std.sys.IoChild> = .None
     while true {
@@ -1677,6 +1755,20 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             abort_heartbeat(move hb_child, hb_cfg)
             return 130
         }
+        let force_loot = first_loot_tick
+        first_loot_tick = false
+        let loot_root_arg: Option<str> = match loot_game_root {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
+        stream_loot_tick(
+            s.state_dir.clone(),
+            s.base_url.clone(),
+            s.site_url.clone(),
+            loot_root_arg,
+            mut loot_watcher,
+            force_loot,
+        )
         if run.stopping {
             break
         }
@@ -1729,6 +1821,18 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         abort_heartbeat(move ended_child, hb_cfg)
         return 130
     }
+    let loot_root_arg: Option<str> = match loot_game_root {
+        .Some(r) => .Some(r.clone()),
+        .None => .None,
+    }
+    stream_loot_tick(
+        s.state_dir.clone(),
+        s.base_url.clone(),
+        s.site_url.clone(),
+        loot_root_arg,
+        mut loot_watcher,
+        true,
+    )
     // The ended heartbeat runs while pending fights drain; wait at most two
     // seconds for it inside the existing shutdown grace.
     let wait_until = now_ms() + 2000
@@ -1774,6 +1878,31 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .Upload { file, url } => {
             let code = try {
                 run_upload(file, url)?
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
+        },
+        .Loot { logs_dir, url } => {
+            let code = try {
+                let lst = try {
+                    std.sys.Fs.stat(logs_dir.clone())?
+                } catch {
+                    std.sys.IoError { kind, path } => fail AppError { msg: "cannot access Logs directory $path: ${std.sys.IoKind.message(kind)}" },
+                }
+                if !(lst.kind is .Dir) {
+                    fail AppError { msg: "Logs path is not a directory: $logs_dir" }
+                }
+                let game_root = game_root_from_logs_dir(logs_dir.clone()) ?? fail AppError { msg: "cannot find the game folder above $logs_dir" }
+                let state_dir = resolve_state_dir()?
+                loot_command(state_dir, url.clone(), url, game_root)
             } catch {
                 AppError { msg } => {
                     std.sys.Stdio.eprintln("error: $msg")

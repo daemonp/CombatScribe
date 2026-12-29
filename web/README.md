@@ -35,6 +35,13 @@ Forever combat logs. Three pieces:
   fights, not trash, but uploaded pulls contain combat log text including
   character names. Anyone with the report link or the session list can read
   them. There is no sign-in, and `noindex` headers are not access control.
+- **Loot is public too.** When the helper is given a game `Logs` folder with
+  OneForAll SavedVariables, or when `helper loot` runs, it uploads item drops
+  and rolls for recent reports: item id, name, quality, roll time, winner,
+  and each player's name, class, choice and roll. No gold, account or realm
+  folder names, trash counts or other addon data are sent. Reports with no
+  loot keep the Loot tab hidden; the tab and boss-drop lists render all text
+  with `textContent` and make no external requests.
 - Only logs from the selected boss pulls are kept in R2; the full log file is
   never uploaded. Uploads are rate-limited per Cloudflare location and capped
   per day/total. Each raid is claimed by the first upload's `X-Edit-Key`; the
@@ -67,13 +74,17 @@ worker/            TypeScript Worker (API, home page, report page, no framework)
   public/assets/   committed hashed wasm, parser worker, report/home scripts and styles
   public/_headers  immutable cache headers for hashed assets
   src/index.ts     API routes, upload prefix check/streaming storage, raw GET, list
+  src/loot.ts      loot document validation, deterministic union and serialization
   src/logmeta.ts   bounded gzip/UTF-8/Forever upload prefix scanner
   src/home.ts      / HTML shell (external hashed home script/styles)
   src/report.ts    /r/:raidId HTML shell (external hashed report script/styles)
   src/client/      report/home scripts, styles, markup, pull cutter
   src/browser/     browser parser Web Worker and main-thread parser/cache runtime
   test/            Worker HTTP, browser and unit tests
-helper/            Blood live-log tailer and uploader
+helper/            Blood live-log tailer and uploader (plus OneForAll loot sync)
+  src/loot.blood   OneForAll SavedVariables reader and roll-to-report matching
+  src/reports.blood private recent-report records for late loot and keys
+  src/lootsync.blood file-change watcher and loot uploads
   stage-src.sh     stages helper/src plus blood/src parser modules for build
 ```
 
@@ -207,10 +218,18 @@ BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./build.sh
 # or upload one saved log:
 ./out/helper upload "/path/to/WoWCombatLog.txt" \
   --url https://your-worker.example
+./out/helper loot "/path/to/WoW/Logs" \
+  --url https://your-worker.example
 ```
 
 The helper generates a random 128-bit edit key per raid and stores it only in
-the private state file (stream mode). `helper stream` starts a new report by
+the private 0600 report record/state. Both `stream` and `upload` also send
+matching OneForAll loot when they see a game `Logs` folder (a sibling `WTF`
+folder with `<account>/<realm>/<character>/SavedVariables/OneForAll.lua`);
+`loot` sends new loot for all recent reports whose keys the helper still
+holds, one plain line per report. No OneForAll file is reported once and
+skipped. Loot uploads are best-effort and never delay or break fight uploads.
+`helper stream` starts a new report by
 default, skips fights already finished at startup and prints a one-line
 stderr hint with the previous link when the last report had a recent fight;
 `--resume` continues the last saved report with its key and catches up fights
@@ -325,11 +344,59 @@ Objects are stored in the `LOGS` bucket:
 - `raids/<raidId>/rosters/<nnn>.json`: one roster per stored pull; metadata has
   `v="1"`, `r=<compact JSON [[name,class],...]>` (at most 3000 bytes, sorted by
   class then name). The session roster is the union across its fight rosters.
+- `raids/<raidId>/loot.json`: optional loot document for the whole report,
+  `{"v":1,"items":[...]}` with only the fields below. Written by the edit-key
+  holder and merged as a union with the existing object; missing or shrunk
+  addon data never removes items already stored.
 
-One `list` with prefix `raids/<raidId>/` and `startAfter` `raids/<raidId>/pulls/`
-returns pull metadata, `record.json`, rosters and `status.json` in a single
-Class A operation (following R2 cursors with `include: ["customMetadata"]` for
-raids past 1000 keys). `GET /api/raids/:raidId` uses the same single list.
+One `list` with prefix `raids/<raidId>/` returns pull metadata, `record.json`,
+rosters, `status.json` and loot version (etag) in a single Class A operation
+(following R2 cursors with `include: ["customMetadata"]` for raids past 1000
+keys). `GET /api/raids/:raidId` uses the same single list and includes
+`lootVersion` (`null` or the loot object's etag); the session list response is
+not changed. Polling the report listing therefore costs no extra R2 reads, and
+the page fetches `GET /api/raids/:raidId/loot` only when `lootVersion` changes.
+
+## Loot matching and stored shape
+
+- Source: `<game>/WTF/Account/<account>/<realm>/<character>/SavedVariables/OneForAll.lua`
+  (`OneForAllCharDB.runs`, newest first). The helper reads every character
+  file on the PC and never executes Lua; a parse failure (including a
+  mid-write file), oversized file (> 8 MiB) or missing file keeps what was
+  already known and is retried later. Files are checked by a cheap
+  size/mtime stat and re-read only when they change.
+- Each addon run is matched to uploaded reports by boss name and run kill time
+  (`run.ts` or old non-`clk` `run.t0` plus the kill duration), within five
+  minutes. Boss drops are rolls starting from 1 s before to 15 s after a
+  killer's `ENCOUNTER_END` (`roll.t * 1000` Unix ms against the local log
+  timestamp converted through the machine timezone/DST); other rolls in a
+  matched run are Trash and other for that report. In the full real data 54
+  boss drops fell within 15 s (53 at 0-3.6 s and one late drop at 10.9 s) and
+  the next closest roll was at 27.0 s (see the helper README for the measured
+  distribution). An addon run that matches no
+  uploaded report is dropped. If one addon run merged two reports we split,
+  boss drops go to the report whose kill they follow and other rolls split at
+  the midpoint between the two reports' matched kills. Duplicate rolls seen in
+  several characters' files are merged by item/time/pull with players and
+  classes unioned. `t` is Unix time while combat logs are local wall clock;
+  conversion uses the local zone and DST, tested under a non-UTC `TZ`.
+- Stored JSON: `{"v":1,"items":[{"id","name","quality","rollAt","pull","winner","players":[{"name","class","choice","roll"}]}]}`
+  where `quality` is 0-6, `rollAt` is Unix milliseconds, `pull` is the kill
+  pull number or `null` for Trash and other, `winner` is a name or `null`,
+  class is the nine lowercase class names or `null`, choice is
+  `need|greed|de|pass` or `null`, and roll is 1-100 or `null`. The Worker
+  rejects any extra field, wrong type or value, over 256 KiB, over 200 items
+  or over 40 players per item with 400/413. `PUT /api/raids/:raidId/loot`
+  requires an existing raid record and its `X-Edit-Key`, uses the same upload
+  rate limiter and anonymous storage caps, and merges with the stored document
+  using conditional R2 writes so concurrent writers cannot lose items. It is
+  idempotent (`changed:false` when the canonical union is unchanged).
+  `GET /api/raids/:raidId/loot` is public, `no-store`, and 404 when no loot
+  exists. The page lists loot by boss pull in kill order then Trash and other,
+  shows each kill's drops with winner, colours quality and class, expands to
+  everyone's choice/roll highest first, handles all passed, still rolling and
+  no winner, filters to the selected boss in pull view, and hides the tab when
+  there is no loot.
 
 ### Raid summaries and list reads
 
@@ -482,9 +549,17 @@ Success: `201` with `{"ok":true,"pull":n,"size":<stored bytes>,"etag":"\"<md5>\"
 
 Other routes:
 
-- `GET /api/raids/:raidId` -> `{"pulls":[{pull,size,etag,uploaded,boss,zone,result,startMs,durationMs,roster}],now,heartbeatAt,heartbeatEnded,live}`
+- `GET /api/raids/:raidId` -> `{"pulls":[{pull,size,etag,uploaded,boss,zone,result,startMs,durationMs,roster}],now,heartbeatAt,heartbeatEnded,live,lootVersion}`
   sorted by pull number, cached for 15 seconds (bypass with `?fresh=<ms>`).
   Unknown raids return an empty list.
+- `PUT /api/raids/:raidId/loot`: `X-Edit-Key` required, JSON body per the
+  stored shape above, strict validation and caps (256 KiB, 200 items, 40
+  players), existing raid record only, upload rate limiter and anonymous
+  storage caps, deterministic union merge with conditional R2 retries,
+  idempotent. `GET /api/raids/:raidId/loot` returns the stored document
+  publicly (`no-store`) or 404. Loot writes invalidate the raid's shared list
+  cache entry so `lootVersion` advances; session list reads ignore loot
+  objects.
 - `POST /api/raids/:raidId/heartbeat`: `X-Edit-Key` required, body is exactly
   `{"state":"live"}` or `{"state":"ended"}` (at most 64 bytes, no other
   fields, server clock only), rate limited via the upload rate binding. It
@@ -520,6 +595,11 @@ Other routes:
   MiB limits when parsing.
 - IndexedDB cache is bounded (64 MiB, LRU) and fail-open; private windows or
   full storage simply disable persistent caching for that session.
+- Loot matching is heuristic: OneForAll keeps at most 100 runs/60 rolls per
+  run, reports without an addon kill match get no loot, and a roll that a
+  player opened much later than 15 s after a kill is treated as Trash and
+  other. The helper keeps at most 64 recent report records for late loot;
+  older keys are pruned.
 
 ## Licences
 

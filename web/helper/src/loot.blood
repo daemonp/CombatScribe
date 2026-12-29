@@ -1,0 +1,1886 @@
+namespace helper
+
+const MAX_LOOT_FILE_BYTES: u64 = 8 * 1024 * 1024
+const MAX_LUA_DEPTH: u64 = 48
+const MAX_LUA_STRING: u64 = 1024 * 1024
+pub const LOOT_MATCH_WINDOW_MS: u64 = 15000
+const ROLL_BEFORE_KILL_SLACK_MS: u64 = 1000
+const KILL_MATCH_TOLERANCE_MS: u64 = 300000
+
+pub struct LootParseError {
+    pub msg: str,
+}
+
+pub struct LuaParser {
+    s: str,
+    i: u64,
+    n: u64,
+    depth: u64,
+}
+
+pub struct LootPlayer {
+    pub name: str,
+    pub cls: str,
+    pub has_class: bool,
+    pub choice: str,
+    pub has_choice: bool,
+    pub roll: u64,
+    pub has_roll: bool,
+}
+
+pub struct LootRoll {
+    pub id: u64,
+    pub name: str,
+    pub quality: u64,
+    pub roll_at_ms: u64,
+    pub winner: str,
+    pub has_winner: bool,
+    pub roll_id: u64,
+    pub done: bool,
+    pub players: Vec<LootPlayer>,
+}
+
+pub struct RunKill {
+    pub name: str,
+    pub duration_ms: u64,
+}
+
+pub struct LootRun {
+    pub t0_ms: u64,
+    pub last_ms: u64,
+    pub ts_ms: u64,
+    pub t1_ms: u64,
+    pub has_ts: bool,
+    pub clk: bool,
+    pub key: str,
+    pub kills: Vec<RunKill>,
+    pub rolls: Vec<LootRoll>,
+}
+
+pub struct LootDb {
+    pub runs: Vec<LootRun>,
+}
+
+pub struct ReportFight {
+    pub pull: u64,
+    pub boss: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub result: str,
+}
+
+pub struct ReportRecord {
+    pub raid_id: str,
+    pub edit_key: str,
+    pub site_url: str,
+    pub loot_hash: str,
+    pub fights: Vec<ReportFight>,
+}
+
+pub struct LootItem {
+    pub id: u64,
+    pub name: str,
+    pub quality: u64,
+    pub roll_at_ms: u64,
+    pub pull: u64,
+    pub has_pull: bool,
+    pub winner: str,
+    pub has_winner: bool,
+    pub roll_id: u64,
+    pub players: Vec<LootPlayer>,
+}
+
+pub struct ReportLoot {
+    pub raid_id: str,
+    pub json: str,
+    pub item_count: u64,
+}
+
+pub struct MatchStats {
+    pub matched_boss: u64,
+    pub matched_trash: u64,
+    pub unmatched_roll: u64,
+}
+
+priv fn at_end(p: LuaParser) -> bool {
+    p.i >= p.n
+}
+
+priv fn peek(p: LuaParser) -> u8 {
+    if p.i >= p.n {
+        return 0
+    }
+    p.s.byte(p.i)
+}
+
+priv fn skip_ws(mut p: LuaParser) {
+    loop {
+        if p.i >= p.n {
+            break
+        }
+        let c = p.s.byte(p.i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            p.i += 1
+            continue
+        }
+        if c == '-' && p.i + 1 < p.n && p.s.byte(p.i + 1) == '-' {
+            p.i += 2
+            // Long comment --[[ ... ]] or --[=[ ... ]=]
+            if p.i < p.n && p.s.byte(p.i) == '[' {
+                let j = p.i + 1
+                let eq: u64 = 0
+                while j < p.n && p.s.byte(j) == '=' {
+                    eq += 1
+                    j += 1
+                }
+                if j < p.n && p.s.byte(j) == '[' {
+                    p.i = j + 1
+                    loop {
+                        if p.i >= p.n {
+                            break
+                        }
+                        if p.s.byte(p.i) == ']' {
+                            let k = p.i + 1
+                            let e2: u64 = 0
+                            while k < p.n && p.s.byte(k) == '=' && e2 < eq {
+                                e2 += 1
+                                k += 1
+                            }
+                            if e2 == eq && k < p.n && p.s.byte(k) == ']' {
+                                p.i = k + 1
+                                break
+                            }
+                        }
+                        p.i += 1
+                    }
+                    continue
+                }
+            }
+            while p.i < p.n && p.s.byte(p.i) != '\n' {
+                p.i += 1
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn expect_byte(mut p: LuaParser, b: u8) -> () fails { LootParseError } {
+    skip_ws(mut p)
+    if p.i >= p.n || p.s.byte(p.i) != b {
+        fail LootParseError { msg: "unexpected token" }
+    }
+    p.i += 1
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn parse_ident(mut p: LuaParser) -> Option<str> fails { LootParseError } {
+    skip_ws(mut p)
+    if p.i >= p.n || !is_ident_start(p.s.byte(p.i)) {
+        return .None
+    }
+    let start = p.i
+    p.i += 1
+    while p.i < p.n && is_ident_char(p.s.byte(p.i)) {
+        p.i += 1
+    }
+    let s: str = p.s[start..p.i]
+    .Some(s.clone())
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7f {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ff {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp <= 0xffff {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp <= 0x10ffff {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn parse_string(mut p: LuaParser) -> str fails { LootParseError } {
+    skip_ws(mut p)
+    if p.i >= p.n {
+        fail LootParseError { msg: "unterminated string" }
+    }
+    let quote = p.s.byte(p.i)
+    if quote != '"' && quote != '\'' {
+        fail LootParseError { msg: "expected string" }
+    }
+    p.i += 1
+    let out = std.bytes.Bytes.with_capacity(64)
+    loop {
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated string" }
+        }
+        if out.len() > MAX_LUA_STRING {
+            fail LootParseError { msg: "string too long" }
+        }
+        let c = p.s.byte(p.i)
+        if c == quote {
+            p.i += 1
+            break
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            p.i += 1
+            continue
+        }
+        p.i += 1
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated escape" }
+        }
+        let e = p.s.byte(p.i)
+        p.i += 1
+        if e == 'n' {
+            out.push_byte('\n')
+        } else if e == 'r' {
+            out.push_byte('\r')
+        } else if e == 't' {
+            out.push_byte('\t')
+        } else if e == 'a' {
+            out.push_byte(7)
+        } else if e == 'b' {
+            out.push_byte(8)
+        } else if e == 'f' {
+            out.push_byte(12)
+        } else if e == 'v' {
+            out.push_byte(11)
+        } else if e == '\\' || e == '"' || e == '\'' {
+            out.push_byte(e)
+        } else if e == '\n' {
+            out.push_byte('\n')
+        } else if e == '\r' {
+            if p.i < p.n && p.s.byte(p.i) == '\n' {
+                p.i += 1
+            }
+            out.push_byte('\n')
+        } else if e == 'z' {
+            while p.i < p.n {
+                let w = p.s.byte(p.i)
+                if w == ' ' || w == '\t' || w == '\r' || w == '\n' {
+                    p.i += 1
+                } else {
+                    break
+                }
+            }
+        } else if e >= '0' && e <= '9' {
+            let v: u32 = (e - '0').to_u32()
+            let count: u64 = 1
+            while count < 3 && p.i < p.n {
+                let d = p.s.byte(p.i)
+                if d >= '0' && d <= '9' {
+                    v = v * 10 + (d - '0').to_u32()
+                    p.i += 1
+                    count += 1
+                } else {
+                    break
+                }
+            }
+            out.push_byte((v & 0xff).to_u8())
+        } else if e == 'x' {
+            if p.i + 2 > p.n {
+                fail LootParseError { msg: "bad hex escape" }
+            }
+            let h1 = hex_value(p.s.byte(p.i)) ?? fail LootParseError { msg: "bad hex escape" }
+            let h2 = hex_value(p.s.byte(p.i + 1)) ?? fail LootParseError { msg: "bad hex escape" }
+            out.push_byte((h1 << 4) | h2)
+            p.i += 2
+        } else if e == 'u' {
+            if p.i >= p.n || p.s.byte(p.i) != '{' {
+                fail LootParseError { msg: "bad unicode escape" }
+            }
+            p.i += 1
+            let cp: u32 = 0
+            let digits: u64 = 0
+            while p.i < p.n && p.s.byte(p.i) != '}' {
+                let h = hex_value(p.s.byte(p.i)) ?? fail LootParseError { msg: "bad unicode escape" }
+                if digits >= 6 {
+                    fail LootParseError { msg: "bad unicode escape" }
+                }
+                cp = cp * 16 + h.to_u32()
+                digits += 1
+                p.i += 1
+            }
+            if p.i >= p.n || digits == 0 {
+                fail LootParseError { msg: "bad unicode escape" }
+            }
+            p.i += 1
+            push_utf8(mut out, cp)
+        } else {
+            out.push_byte(e)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_number(mut p: LuaParser) -> f64 fails { LootParseError } {
+    skip_ws(mut p)
+    let start = p.i
+    if p.i < p.n && p.s.byte(p.i) == '-' {
+        p.i += 1
+    }
+    if p.i + 2 <= p.n && p.s.byte(p.i) == '0' && (p.s.byte(p.i + 1) == 'x' || p.s.byte(p.i + 1) == 'X') {
+        p.i += 2
+        let hstart = p.i
+        let v: u64 = 0
+        while p.i < p.n {
+            match hex_value(p.s.byte(p.i)) {
+                .Some(h) => {
+                    v = v * 16 + h.to_u64()
+                    p.i += 1
+                },
+                .None => break,
+            }
+        }
+        if p.i == hstart {
+            fail LootParseError { msg: "bad number" }
+        }
+        let neg = start < p.i && p.s.byte(start) == '-'
+        if neg {
+            return (0.0 - v.to_f64())
+        }
+        return v.to_f64()
+    }
+    let digits: u64 = 0
+    while p.i < p.n {
+        let c = p.s.byte(p.i)
+        if c >= '0' && c <= '9' {
+            digits += 1
+            p.i += 1
+        } else {
+            break
+        }
+    }
+    if p.i < p.n && p.s.byte(p.i) == '.' {
+        p.i += 1
+        while p.i < p.n {
+            let c = p.s.byte(p.i)
+            if c >= '0' && c <= '9' {
+                digits += 1
+                p.i += 1
+            } else {
+                break
+            }
+        }
+    }
+    if digits == 0 {
+        fail LootParseError { msg: "bad number" }
+    }
+    if p.i < p.n && (p.s.byte(p.i) == 'e' || p.s.byte(p.i) == 'E') {
+        p.i += 1
+        if p.i < p.n && (p.s.byte(p.i) == '+' || p.s.byte(p.i) == '-') {
+            p.i += 1
+        }
+        let ex: u64 = 0
+        while p.i < p.n {
+            let c = p.s.byte(p.i)
+            if c >= '0' && c <= '9' {
+                ex += 1
+                p.i += 1
+            } else {
+                break
+            }
+        }
+        if ex == 0 {
+            fail LootParseError { msg: "bad number" }
+        }
+    }
+    let token: str = p.s[start..p.i]
+    let v = try {
+        std.num.parse_f64(token.clone())?
+    } catch {
+        std.Malformed { .. } => fail LootParseError { msg: "bad number" },
+    }
+    v
+}
+
+priv fn parse_bool_or_nil(mut p: LuaParser) -> (bool, bool) fails { LootParseError } {
+    let ident = match parse_ident(mut p)? {
+        .Some(v) => v,
+        .None => fail LootParseError { msg: "unexpected token" },
+    }
+    if ident == "true" {
+        return (true, true)
+    }
+    if ident == "false" {
+        return (false, true)
+    }
+    if ident == "nil" {
+        return (false, false)
+    }
+    fail LootParseError { msg: "unexpected identifier" }
+}
+
+priv fn skip_value(mut p: LuaParser) fails { LootParseError } {
+    skip_ws(mut p)
+    if p.i >= p.n {
+        fail LootParseError { msg: "unexpected end of file" }
+    }
+    if p.depth >= MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    let c = p.s.byte(p.i)
+    if c == '"' || c == '\'' {
+        let _ = parse_string(mut p)?
+        return
+    }
+    if c == '[' {
+        // Lua long string [=[ ... ]=]
+        let j = p.i + 1
+        let eq: u64 = 0
+        while j < p.n && p.s.byte(j) == '=' {
+            eq += 1
+            j += 1
+        }
+        if j < p.n && p.s.byte(j) == '[' {
+            p.i = j + 1
+            loop {
+                if p.i >= p.n {
+                    fail LootParseError { msg: "unterminated long string" }
+                }
+                if p.s.byte(p.i) == ']' {
+                    let k = p.i + 1
+                    let e2: u64 = 0
+                    while k < p.n && p.s.byte(k) == '=' && e2 < eq {
+                        e2 += 1
+                        k += 1
+                    }
+                    if e2 == eq && k < p.n && p.s.byte(k) == ']' {
+                        p.i = k + 1
+                        return
+                    }
+                }
+                p.i += 1
+            }
+        }
+    }
+    if c == '{' {
+        p.i += 1
+        p.depth += 1
+        loop {
+            skip_ws(mut p)
+            if p.i >= p.n {
+                fail LootParseError { msg: "unterminated table" }
+            }
+            if p.s.byte(p.i) == '}' {
+                p.i += 1
+                p.depth -= 1
+                return
+            }
+            if p.s.byte(p.i) == '[' {
+                p.i += 1
+                skip_value(mut p)?
+                skip_ws(mut p)
+                if p.i >= p.n || p.s.byte(p.i) != ']' {
+                    fail LootParseError { msg: "bad table key" }
+                }
+                p.i += 1
+                expect_byte(mut p, '=')?
+                skip_value(mut p)?
+            } else {
+                let save = p.i
+                let ident = parse_ident(mut p)?
+                match ident {
+                    .Some(_) => {
+                        skip_ws(mut p)
+                        if p.i < p.n && p.s.byte(p.i) == '=' {
+                            p.i += 1
+                            skip_value(mut p)?
+                        } else {
+                            p.i = save
+                            skip_value(mut p)?
+                        }
+                    },
+                    .None => {
+                        p.i = save
+                        skip_value(mut p)?
+                    },
+                }
+            }
+            skip_ws(mut p)
+            if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+                p.i += 1
+            }
+        }
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        let _ = parse_number(mut p)?
+        return
+    }
+    if is_ident_start(c) {
+        let ident = parse_ident(mut p)? ?? fail LootParseError { msg: "unexpected token" }
+        if ident == "true" || ident == "false" || ident == "nil" {
+            return
+        }
+        fail LootParseError { msg: "unexpected identifier" }
+    }
+    fail LootParseError { msg: "unexpected token" }
+}
+
+priv fn read_key_name(mut p: LuaParser) -> Option<str> fails { LootParseError } {
+    skip_ws(mut p)
+    if p.i >= p.n {
+        return .None
+    }
+    if p.s.byte(p.i) == '[' {
+        p.i += 1
+        skip_ws(mut p)
+        let c = p.s.byte(p.i)
+        let key: Option<str> = if c == '"' || c == '\'' {
+            .Some(parse_string(mut p)?)
+        } else {
+            skip_value(mut p)?
+            .None
+        }
+        skip_ws(mut p)
+        if p.i >= p.n || p.s.byte(p.i) != ']' {
+            fail LootParseError { msg: "bad table key" }
+        }
+        p.i += 1
+        expect_byte(mut p, '=')?
+        return key
+    }
+    let save = p.i
+    let ident = parse_ident(mut p)?
+    match ident {
+        .Some(name) => {
+            skip_ws(mut p)
+            if p.i < p.n && p.s.byte(p.i) == '=' {
+                p.i += 1
+                return .Some(name)
+            }
+            p.i = save
+            return .None
+        },
+        .None => {
+            p.i = save
+            return .None
+        },
+    }
+}
+
+priv fn parse_player(mut p: LuaParser) -> LootPlayer fails { LootParseError } {
+    let name = ""
+    let cls = ""
+    let has_class = false
+    let choice = ""
+    let has_choice = false
+    let roll: u64 = 0
+    let has_roll = false
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated player table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        let k = match key {
+            .Some(k) => k,
+            .None => "",
+        }
+        if k == "n" {
+            let c = peek(p)
+            if c == '"' || c == '\'' {
+                name = parse_string(mut p)?
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "c" {
+            let c = peek(p)
+            if c == '"' || c == '\'' {
+                cls = parse_string(mut p)?
+                has_class = true
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "k" {
+            let c = peek(p)
+            if c == '"' || c == '\'' {
+                choice = parse_string(mut p)?
+                has_choice = true
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "r" {
+            let c = peek(p)
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v >= 0.0 {
+                    roll = v.to_u64()
+                    has_roll = true
+                }
+            } else {
+                skip_value(mut p)?
+            }
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+    }
+    p.depth -= 1
+    LootPlayer { name, cls, has_class, choice, has_choice, roll, has_roll }
+}
+
+priv fn parse_players(mut p: LuaParser) -> Vec<LootPlayer> fails { LootParseError } {
+    let out: Vec<LootPlayer> = Vec.new()
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated players table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        if p.i < p.n && p.s.byte(p.i) == '{' {
+            out.push(parse_player(mut p)?)
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+        let _ = key
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn find_text(haystack: str, needle: str) -> Option<u64> {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 {
+        return .Some(0)
+    }
+    if m > n {
+        return .None
+    }
+    let i: u64 = 0
+    while i + m <= n {
+        let j: u64 = 0
+        let ok = true
+        while j < m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn quality_from_link(link: str) -> u64 {
+    if find_text(link, "|cnIQ") is .Some(pos) {
+        let p = pos + 5
+        if p < link.len() {
+            let c = link.byte(p)
+            if c >= '0' && c <= '9' {
+                return (c - '0').to_u64()
+            }
+        }
+    }
+    if find_text(link, "|cff") is .Some(pos) {
+        let p = pos + 4
+        if p + 6 <= link.len() {
+            let color: str = link[p..p + 6].clone()
+            if color == "9d9d9d" {
+                return 0
+            }
+            if color == "ffffff" {
+                return 1
+            }
+            if color == "1eff00" {
+                return 2
+            }
+            if color == "0070dd" {
+                return 3
+            }
+            if color == "a335ee" {
+                return 4
+            }
+            if color == "ff8000" {
+                return 5
+            }
+            if color == "e6cc80" {
+                return 6
+            }
+        }
+    }
+    0
+}
+
+fn name_from_link(link: str) -> str {
+    match find_text(link, "[") {
+        .Some(a) => match find_text(link, "]") {
+            .Some(b) => {
+                if b > a {
+                    let name: str = link[a + 1..b]
+                    return name.clone()
+                }
+                ""
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn id_from_link(link: str) -> Option<u64> {
+    let pos = find_text(link, "Hitem:") ?? return .None
+    let mut_i = pos + 6
+    let n = link.len()
+    let start = mut_i
+    while mut_i < n {
+        let c = link.byte(mut_i)
+        if c >= '0' && c <= '9' {
+            mut_i += 1
+        } else {
+            break
+        }
+    }
+    if mut_i == start {
+        return .None
+    }
+    let digits: str = link[start..mut_i]
+    parse_u64_text(digits.clone())
+}
+
+priv fn parse_roll(mut p: LuaParser) -> LootRoll fails { LootParseError } {
+    let roll_id: u64 = 0
+    let item_id: u64 = 0
+    let has_id = false
+    let link = ""
+    let winner = ""
+    let has_winner = false
+    let roll_at_ms: u64 = 0
+    let has_time = false
+    let done = true
+    let players: Vec<LootPlayer> = Vec.new()
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated roll table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        let k = match key {
+            .Some(k) => k,
+            .None => "",
+        }
+        let c = peek(p)
+        if k == "t" {
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v >= 0.0 {
+                    roll_at_ms = (v * 1000.0 + 0.5).to_u64()
+                    has_time = true
+                }
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "rollID" {
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v >= 0.0 {
+                    roll_id = v.to_u64()
+                }
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "id" {
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v >= 0.0 {
+                    item_id = v.to_u64()
+                    has_id = true
+                }
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "link" {
+            if c == '"' || c == '\'' {
+                link = parse_string(mut p)?
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "winner" {
+            if c == '"' || c == '\'' {
+                winner = parse_string(mut p)?
+                has_winner = winner.len() > 0
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "done" {
+            if is_ident_start(c) {
+                let (val, has) = parse_bool_or_nil(mut p)?
+                done = has && val
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "p" {
+            if c == '{' {
+                players = parse_players(mut p)?
+            } else {
+                skip_value(mut p)?
+            }
+        } else if k == "doneAt" || k == "test" {
+            skip_value(mut p)?
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+    }
+    p.depth -= 1
+    if !has_id {
+        match id_from_link(link) {
+            .Some(v) => {
+                item_id = v
+                has_id = true
+            },
+            .None => {},
+        }
+    }
+    let name = name_from_link(link)
+    let quality = quality_from_link(link)
+    LootRoll {
+        id: item_id,
+        name,
+        quality,
+        roll_at_ms: if has_time { roll_at_ms } else { 0 },
+        winner,
+        has_winner,
+        roll_id,
+        done,
+        players,
+    }
+}
+
+priv fn parse_rolls(mut p: LuaParser) -> Vec<LootRoll> fails { LootParseError } {
+    let out: Vec<LootRoll> = Vec.new()
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated rolls table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        if p.i < p.n && p.s.byte(p.i) == '{' {
+            out.push(parse_roll(mut p)?)
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+        let _ = key
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn parse_kills(mut p: LuaParser) -> Vec<RunKill> fails { LootParseError } {
+    let out: Vec<RunKill> = Vec.new()
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated kills table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        let k = match key {
+            .Some(v) => v,
+            .None => "",
+        }
+        let c = peek(p)
+        if k.len() > 0 && (c == '-' || (c >= '0' && c <= '9')) {
+            let v = parse_number(mut p)?
+            if v >= 0.0 {
+                out.push(RunKill { name: k, duration_ms: (v * 1000.0 + 0.5).to_u64() })
+            }
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn parse_run(mut p: LuaParser) -> LootRun fails { LootParseError } {
+    let mut_r = LootRun {
+        t0_ms: 0,
+        last_ms: 0,
+        ts_ms: 0,
+        t1_ms: 0,
+        has_ts: false,
+        clk: false,
+        key: "",
+        kills: Vec.new(),
+        rolls: Vec.new(),
+    }
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated run table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        let k = match key {
+            .Some(v) => v,
+            .None => "",
+        }
+        let c = peek(p)
+        if k == "t0" {
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v >= 0.0 {
+                    mut_r.t0_ms = (v * 1000.0 + 0.5).to_u64()
+                }
+            } else { skip_value(mut p)? }
+        } else if k == "last" {
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v >= 0.0 {
+                    mut_r.last_ms = (v * 1000.0 + 0.5).to_u64()
+                }
+            } else { skip_value(mut p)? }
+        } else if k == "ts" {
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v > 0.0 {
+                    mut_r.ts_ms = (v * 1000.0 + 0.5).to_u64()
+                    mut_r.has_ts = true
+                }
+            } else { skip_value(mut p)? }
+        } else if k == "t1" {
+            if c == '-' || (c >= '0' && c <= '9') {
+                let v = parse_number(mut p)?
+                if v > 0.0 {
+                    mut_r.t1_ms = (v * 1000.0 + 0.5).to_u64()
+                }
+            } else { skip_value(mut p)? }
+        } else if k == "clk" {
+            if is_ident_start(c) {
+                let (val, has) = parse_bool_or_nil(mut p)?
+                mut_r.clk = has && val
+            } else { skip_value(mut p)? }
+        } else if k == "key" {
+            if c == '"' || c == '\'' {
+                mut_r.key = parse_string(mut p)?
+            } else { skip_value(mut p)? }
+        } else if k == "kills" {
+            if c == '{' {
+                mut_r.kills = parse_kills(mut p)?
+            } else { skip_value(mut p)? }
+        } else if k == "rolls" {
+            if c == '{' {
+                mut_r.rolls = parse_rolls(mut p)?
+            } else { skip_value(mut p)? }
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+    }
+    p.depth -= 1
+    mut_r
+}
+
+priv fn parse_runs(mut p: LuaParser) -> Vec<LootRun> fails { LootParseError } {
+    let out: Vec<LootRun> = Vec.new()
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated runs table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        if p.i < p.n && p.s.byte(p.i) == '{' {
+            out.push(parse_run(mut p)?)
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+        let _ = key
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn parse_char_db(mut p: LuaParser) -> Vec<LootRun> fails { LootParseError } {
+    let runs: Vec<LootRun> = Vec.new()
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated character table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        let key = read_key_name(mut p)?
+        skip_ws(mut p)
+        let k = match key {
+            .Some(v) => v,
+            .None => "",
+        }
+        if k == "runs" && peek(p) == '{' {
+            let more = parse_runs(mut p)?
+            for r in move more {
+                runs.push(r)
+            }
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+    }
+    p.depth -= 1
+    runs
+}
+
+priv fn parse_oneforall_fail(text: str) -> LootDb fails { LootParseError } {
+    if text.len() > MAX_LOOT_FILE_BYTES {
+        fail LootParseError { msg: "saved variables file is too large" }
+    }
+    let p = LuaParser { s: text.clone(), i: 0, n: text.len(), depth: 0 }
+        // Skip a UTF-8 BOM if present.
+    if p.n >= 3 && p.s.byte(0) == 0xef && p.s.byte(1) == 0xbb && p.s.byte(2) == 0xbf {
+        p.i = 3
+    }
+    let runs: Vec<LootRun> = Vec.new()
+    // Parse top-level assignments; only OneForAllCharDB is kept.
+    loop {
+        skip_ws(mut p)
+        if at_end(p) {
+            break
+        }
+        let name_opt = parse_ident(mut p)?
+        let name = match name_opt {
+            .Some(v) => v,
+            .None => fail LootParseError { msg: "expected assignment" },
+        }
+        expect_byte(mut p, '=')?
+        skip_ws(mut p)
+        if name == "OneForAllCharDB" {
+            if peek(p) != '{' {
+                fail LootParseError { msg: "OneForAllCharDB is not a table" }
+            }
+            let more = parse_char_db(mut p)?
+            for r in move more {
+                runs.push(r)
+            }
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (peek(p) == ';' || peek(p) == ',') {
+            p.i += 1
+        }
+    }
+    LootDb { runs }
+}
+
+/// Parses a OneForAll SavedVariables file without executing any Lua.
+pub fn parse_oneforall(text: str) -> Option<LootDb> {
+    let db = try {
+        .Some(parse_oneforall_fail(text)?)
+    } catch {
+        LootParseError { .. } => .None,
+    }
+    db
+}
+
+pub fn is_valid_loot_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 80 {
+        return false
+    }
+    if trim_text(name) != name {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn class_lower(cls: str) -> str {
+    let low = ""
+    let i: u64 = 0
+    while i < cls.len() {
+        let c = cls.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            c = c + 32
+        }
+        low.push_byte(c)
+        i += 1
+    }
+    if low == "warrior" || low == "paladin" || low == "hunter" || low == "rogue" || low == "priest" || low == "shaman" || low == "mage" || low == "warlock" || low == "druid" {
+        low
+    } else {
+        ""
+    }
+}
+
+fn valid_choice(choice: str) -> bool {
+    choice == "need" || choice == "greed" || choice == "de" || choice == "pass"
+}
+
+// ---------------------------------------------------------------------------
+// Matching rolls to reports
+// ---------------------------------------------------------------------------
+
+pub fn wall_ms_to_epoch_ms(wall_ms: u64) -> u64 needs { std.sys.Clock } {
+    if wall_ms == 0 {
+        return 0
+    }
+    let ms = wall_ms % 1000
+    let base_sec = (wall_ms / 1000).to_i64()
+    let mut_sec = base_sec
+    let i: u64 = 0
+    while i < 4 {
+        let ts = std.time.Timestamp { ns: mut_sec * 1000000000 }
+        let off = try {
+            std.sys.Clock.zone_offset(ts)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        let next = base_sec - off
+        if next == mut_sec {
+            break
+        }
+        mut_sec = next
+        i += 1
+    }
+    if mut_sec < 0 {
+        return 0
+    }
+    (mut_sec.to_u64()) * 1000 + ms
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else if a < b { a } else { b }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+struct LinkedReport {
+    raid_idx: u64,
+    min_kill_ms: u64,
+    max_kill_ms: u64,
+    score: u64,
+}
+
+priv fn report_kills(rec: ReportRecord) -> Vec<ReportKill> {
+    let kills: Vec<ReportKill> = Vec.new()
+    let i: u64 = 0
+    while i < rec.fights.len() {
+        let f = rec.fights[i]
+        if f.result == "kill" {
+            kills.push(ReportKill { pull: f.pull, boss: f.boss.clone(), end_ms: f.end_ms })
+        }
+        i += 1
+    }
+    kills
+}
+
+pub struct ReportKill {
+    pub pull: u64,
+    pub boss: str,
+    pub end_ms: u64,
+}
+
+struct RunInfo {
+    start_ms: u64,
+    end_ms: u64,
+    kills: Vec<RunKillTime>,
+}
+
+struct RunKillTime {
+    name: str,
+    time_ms: u64,
+    has_time: bool,
+}
+
+priv fn run_info(run: LootRun) -> RunInfo {
+    let start = min_u64(run.t0_ms, run.ts_ms)
+    let mut_end = max_u64(run.last_ms, run.t1_ms)
+    let base = if run.ts_ms > 0 { run.ts_ms } else if !run.clk { run.t0_ms } else { 0 }
+    let kts: Vec<RunKillTime> = Vec.new()
+    let i: u64 = 0
+    while i < run.kills.len() {
+        let k = run.kills[i]
+        let has_time = base > 0
+        let t = if has_time { base + k.duration_ms } else { 0 }
+        if has_time {
+            mut_end = max_u64(mut_end, t)
+            if start == 0 || t < start {
+                start = t
+            }
+        }
+        kts.push(RunKillTime { name: k.name.clone(), time_ms: t, has_time })
+        i += 1
+    }
+    RunInfo { start_ms: start, end_ms: mut_end, kills: kts }
+}
+
+priv fn link_reports(run: LootRun, reports: Vec<ReportRecord>) -> Vec<LinkedReport> {
+    let out: Vec<LinkedReport> = Vec.new()
+    let info = run_info(run)
+    let ri: u64 = 0
+    while ri < reports.len() {
+        let rec = reports[ri]
+        let kills = report_kills(rec)
+        let mut_score: u64 = 0
+        let matched: u64 = 0
+        let min_k: u64 = 0
+        let max_k: u64 = 0
+        let ki: u64 = 0
+        while ki < kills.len() {
+            let rk = kills[ki]
+            let mut_best: u64 = 0
+            let mut_hit = false
+            let rki: u64 = 0
+            while rki < info.kills.len() {
+                let ak = info.kills[rki]
+                if ak.name == rk.boss {
+                    if ak.has_time {
+                        let diff = abs_diff(ak.time_ms, rk.end_ms)
+                        if diff <= KILL_MATCH_TOLERANCE_MS {
+                            if !mut_hit || diff < mut_best {
+                                mut_best = diff
+                                mut_hit = true
+                            }
+                        }
+                    } else {
+                        // Old run without a usable clock: require the kill to
+                        // fall within the run's recorded span.
+                        let lo = if info.start_ms > 300000 { info.start_ms - 300000 } else { 0 }
+                        let hi = info.end_ms + 300000
+                        if rk.end_ms >= lo && rk.end_ms <= hi {
+                            let diff = abs_diff(rk.end_ms, info.start_ms)
+                            if !mut_hit || diff < mut_best {
+                                mut_best = diff
+                                mut_hit = true
+                            }
+                        }
+                    }
+                }
+                rki += 1
+            }
+            if mut_hit {
+                matched += 1
+                mut_score += mut_best
+                min_k = min_u64(min_k, rk.end_ms)
+                if rk.end_ms > max_k {
+                    max_k = rk.end_ms
+                }
+            }
+            ki += 1
+        }
+        if matched > 0 {
+            out.push(LinkedReport {
+                raid_idx: ri,
+                min_kill_ms: min_k,
+                max_kill_ms: max_k,
+                score: mut_score / matched,
+            })
+        }
+        ri += 1
+    }
+    // Sort by earliest matched kill, stable enough for a deterministic rule.
+    out.sort_by { a, b =>
+        if a.min_kill_ms != b.min_kill_ms {
+            if a.min_kill_ms < b.min_kill_ms { .Less } else { .Greater }
+        } else if a.raid_idx != b.raid_idx {
+            if a.raid_idx < b.raid_idx { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+fn player_key(name: str) -> str {
+    name.clone()
+}
+
+fn clone_player(p: LootPlayer) -> LootPlayer {
+    LootPlayer {
+        name: p.name.clone(),
+        cls: p.cls.clone(),
+        has_class: p.has_class,
+        choice: p.choice.clone(),
+        has_choice: p.has_choice,
+        roll: p.roll,
+        has_roll: p.has_roll,
+    }
+}
+
+fn clone_item(it: LootItem) -> LootItem {
+    let ps: Vec<LootPlayer> = Vec.new()
+    let i: u64 = 0
+    while i < it.players.len() {
+        ps.push(clone_player(it.players[i]))
+        i += 1
+    }
+    LootItem {
+        id: it.id,
+        name: it.name.clone(),
+        quality: it.quality,
+        roll_at_ms: it.roll_at_ms,
+        pull: it.pull,
+        has_pull: it.has_pull,
+        winner: it.winner.clone(),
+        has_winner: it.has_winner,
+        roll_id: it.roll_id,
+        players: ps,
+    }
+}
+
+priv fn merge_player(a: LootPlayer, b: LootPlayer) -> LootPlayer {
+    let cls = if a.has_class { a.cls.clone() } else if b.has_class { b.cls.clone() } else { "" }
+    let has_class = cls.len() > 0
+    let choice = if !a.has_choice { b.choice.clone() } else if !b.has_choice { a.choice.clone() } else if a.choice <= b.choice { a.choice.clone() } else { b.choice.clone() }
+    let has_choice = choice.len() > 0
+    let roll = if !a.has_roll { b.roll } else if !b.has_roll { a.roll } else if a.roll >= b.roll { a.roll } else { b.roll }
+    let has_roll = a.has_roll || b.has_roll
+    LootPlayer {
+        name: a.name.clone(),
+        cls,
+        has_class,
+        choice,
+        has_choice,
+        roll,
+        has_roll,
+    }
+}
+
+fn item_key(it: LootItem) -> str {
+    let pull: u64 = if it.has_pull { it.pull } else { 0 }
+    "${it.id}|${it.roll_at_ms}|${pull}|${it.roll_id}"
+}
+
+fn add_player(mut list: Vec<LootPlayer>, move p: LootPlayer) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].name == p.name {
+            let merged = merge_player(list[i], p)
+            list[i] = merged
+            return
+        }
+        i += 1
+    }
+    list.push(p)
+}
+
+fn merge_item(move target: LootItem, incoming: LootItem) -> LootItem {
+    if incoming.has_winner && (!target.has_winner || incoming.winner < target.winner) {
+        target.winner = incoming.winner.clone()
+        target.has_winner = true
+    }
+    if incoming.quality > target.quality {
+        target.quality = incoming.quality
+    }
+    let i: u64 = 0
+    while i < incoming.players.len() {
+        add_player(mut target.players, clone_player(incoming.players[i]))
+        i += 1
+    }
+    target
+}
+
+priv fn sanitize_roll(roll: LootRoll) -> Option<LootItem> {
+    if !is_valid_loot_name(roll.name) {
+        return .None
+    }
+    if roll.id == 0 || roll.roll_at_ms == 0 || roll.quality > 6 {
+        return .None
+    }
+    let mut_winner = ""
+    let mut_has_winner = false
+    if roll.has_winner && is_valid_loot_name(roll.winner) {
+        mut_winner = roll.winner.clone()
+        mut_has_winner = true
+    }
+    let ps: Vec<LootPlayer> = Vec.new()
+    let i: u64 = 0
+    while i < roll.players.len() {
+        let p = roll.players[i]
+        if is_valid_loot_name(p.name) {
+            let low = class_lower(p.cls)
+            let has_class = low.len() > 0
+            let choice = if p.has_choice && valid_choice(p.choice) { p.choice.clone() } else { "" }
+            let has_choice = choice.len() > 0
+            let has_roll = p.has_roll && p.roll >= 1 && p.roll <= 100
+            add_player(mut ps, LootPlayer {
+                name: p.name.clone(),
+                cls: low,
+                has_class,
+                choice,
+                has_choice,
+                roll: if has_roll { p.roll } else { 0 },
+                has_roll,
+            })
+        }
+        i += 1
+    }
+    .Some(LootItem {
+        id: roll.id,
+        name: roll.name.clone(),
+        quality: roll.quality,
+        roll_at_ms: roll.roll_at_ms,
+        pull: 0,
+        has_pull: false,
+        winner: mut_winner,
+        has_winner: mut_has_winner,
+        roll_id: roll.roll_id,
+        players: ps,
+    })
+}
+
+fn add_item(mut items: Vec<LootItem>, move item: LootItem) {
+    let k = item_key(item)
+    let i: u64 = 0
+    while i < items.len() {
+        if item_key(items[i]) == k {
+            let cur = clone_item(items[i])
+            let merged = merge_item(cur, item)
+            items[i] = merged
+            return
+        }
+        i += 1
+    }
+    items.push(item)
+}
+
+pub fn match_loot(reports: Vec<ReportRecord>, runs: Vec<LootRun>) -> Vec<ReportLoot> {
+    let all_items: Vec<Vec<LootItem>> = Vec.new()
+    let ri: u64 = 0
+    while ri < reports.len() {
+        let empty: Vec<LootItem> = Vec.new()
+        all_items.push(empty)
+        ri += 1
+    }
+    let run_idx: u64 = 0
+    while run_idx < runs.len() {
+        let run = runs[run_idx]
+        let linked = link_reports(run, reports)
+        if linked.len() > 0 {
+            let ri2: u64 = 0
+            while ri2 < run.rolls.len() {
+                let roll = run.rolls[ri2]
+                let ri3 = ri2 + 1
+                ri2 = ri3
+                let item_opt = sanitize_roll(roll)
+                if item_opt is .Some(base_item) {
+                    // Boss drops: within the short window after a kill of a linked report.
+                    let mut_boss_report: u64 = 999999
+                    let mut_boss_pull: u64 = 0
+                    let mut_boss_dist: u64 = 0
+                    let li: u64 = 0
+                    while li < linked.len() {
+                        let rec_idx = linked[li].raid_idx
+                        let rec = reports[rec_idx]
+                        let kills = report_kills(rec)
+                        let ki: u64 = 0
+                        while ki < kills.len() {
+                            let rk = kills[ki]
+                            if base_item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= rk.end_ms && base_item.roll_at_ms <= rk.end_ms + LOOT_MATCH_WINDOW_MS {
+                                let dist = abs_diff(base_item.roll_at_ms, rk.end_ms)
+                                if mut_boss_report == 999999 || dist < mut_boss_dist {
+                                    mut_boss_report = rec_idx
+                                    mut_boss_pull = rk.pull
+                                    mut_boss_dist = dist
+                                }
+                            }
+                            ki += 1
+                        }
+                        li += 1
+                    }
+                    if mut_boss_report != 999999 {
+                        let item = LootItem {
+                            id: base_item.id,
+                            name: base_item.name.clone(),
+                            quality: base_item.quality,
+                            roll_at_ms: base_item.roll_at_ms,
+                            pull: mut_boss_pull,
+                            has_pull: true,
+                            winner: base_item.winner.clone(),
+                            has_winner: base_item.has_winner,
+                            roll_id: base_item.roll_id,
+                            players: base_item.players,
+                        }
+                        add_item(mut all_items[mut_boss_report], item)
+                    } else {
+                        // Trash and other: split merged addon runs by the midpoint
+                        // between consecutive reports' matched kills.
+                        let mut_target: u64 = 0
+                        let first = linked[0]
+                        if linked.len() == 1 {
+                            mut_target = first.raid_idx
+                        } else {
+                            let mut_chosen = linked[0].raid_idx
+                            let li2: u64 = 1
+                            while li2 < linked.len() {
+                                let prev = linked[li2 - 1]
+                                let cur = linked[li2]
+                                let boundary = (prev.max_kill_ms + cur.min_kill_ms) / 2
+                                if base_item.roll_at_ms >= boundary {
+                                    mut_chosen = cur.raid_idx
+                                }
+                                li2 += 1
+                            }
+                            mut_target = mut_chosen
+                        }
+                        let item = LootItem {
+                            id: base_item.id,
+                            name: base_item.name.clone(),
+                            quality: base_item.quality,
+                            roll_at_ms: base_item.roll_at_ms,
+                            pull: 0,
+                            has_pull: false,
+                            winner: base_item.winner.clone(),
+                            has_winner: base_item.has_winner,
+                            roll_id: base_item.roll_id,
+                            players: base_item.players,
+                        }
+                        add_item(mut all_items[mut_target], item)
+                    }
+                }
+            }
+        }
+        run_idx += 1
+    }
+    let out: Vec<ReportLoot> = Vec.new()
+    let i: u64 = 0
+    while i < reports.len() {
+        let items = all_items[i]
+        let json = loot_json(items.clone())
+        out.push(ReportLoot {
+            raid_id: reports[i].raid_id.clone(),
+            json,
+            item_count: items.len(),
+        })
+        i += 1
+    }
+    out
+}
+
+fn json_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 || b == 0x7f {
+            out.push("\\u00")
+            let hex = "0123456789abcdef"
+            out.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+            out.push(hex[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+fn push_json_str(mut out: str, s: str) {
+    out.push_byte('"')
+    out.push(json_escape(s))
+    out.push_byte('"')
+}
+
+fn item_before(a: LootItem, b: LootItem) -> bool {
+    if a.roll_at_ms != b.roll_at_ms {
+        return a.roll_at_ms < b.roll_at_ms
+    }
+    let ap = if a.has_pull { a.pull } else { 9999 }
+    let bp = if b.has_pull { b.pull } else { 9999 }
+    if ap != bp {
+        return ap < bp
+    }
+    if a.id != b.id {
+        return a.id < b.id
+    }
+    a.name < b.name
+}
+
+fn player_before(a: LootPlayer, b: LootPlayer) -> bool {
+    a.name < b.name
+}
+
+pub fn loot_json(items: Vec<LootItem>) -> str {
+    let sorted = items.clone()
+    sorted.sort_by { a, b =>
+        if item_before(a, b) { .Less } else if item_before(b, a) { .Greater } else { .Equal }
+    }
+    let out = "{\"v\":1,\"items\":["
+    let i: u64 = 0
+    while i < sorted.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let it = sorted[i]
+        out.push("{\"id\":")
+        out.push_u64(it.id)
+        out.push(",\"name\":")
+        push_json_str(mut out, it.name)
+        out.push(",\"quality\":")
+        out.push_u64(it.quality)
+        out.push(",\"rollAt\":")
+        out.push_u64(it.roll_at_ms)
+        out.push(",\"pull\":")
+        if it.has_pull {
+            out.push_u64(it.pull)
+        } else {
+            out.push("null")
+        }
+        out.push(",\"winner\":")
+        if it.has_winner {
+            push_json_str(mut out, it.winner)
+        } else {
+            out.push("null")
+        }
+        out.push(",\"players\":[")
+        let ps = it.players.clone()
+        ps.sort_by { a, b =>
+            if player_before(a, b) { .Less } else if player_before(b, a) { .Greater } else { .Equal }
+        }
+        let pi: u64 = 0
+        while pi < ps.len() {
+            if pi > 0 {
+                out.push_byte(',')
+            }
+            let p = ps[pi]
+            out.push("{\"name\":")
+            push_json_str(mut out, p.name)
+            out.push(",\"class\":")
+            if p.has_class {
+                push_json_str(mut out, p.cls)
+            } else {
+                out.push("null")
+            }
+            out.push(",\"choice\":")
+            if p.has_choice {
+                push_json_str(mut out, p.choice)
+            } else {
+                out.push("null")
+            }
+            out.push(",\"roll\":")
+            if p.has_roll {
+                out.push_u64(p.roll)
+            } else {
+                out.push("null")
+            }
+            out.push_byte('}')
+            pi += 1
+        }
+        out.push("]}")
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+pub fn count_report_items(json: str) -> u64 {
+    // Count `"id":` occurrences: one per item object; players never carry id.
+    let n = json.len()
+    let needle = "\"id\":"
+    let i: u64 = 0
+    let mut_count: u64 = 0
+    while i + needle.len() <= n {
+        if json.byte(i) == needle.byte(0) && find_text(json[i..n], needle) is .Some(0) {
+            mut_count += 1
+            i += needle.len()
+        } else {
+            i += 1
+        }
+    }
+    mut_count
+}
+
+pub fn clone_loot_player(p: LootPlayer) -> LootPlayer {
+    clone_player(p)
+}
+
+pub fn clone_loot_run(r: LootRun) -> LootRun {
+    let kills: Vec<RunKill> = Vec.new()
+    let i: u64 = 0
+    while i < r.kills.len() {
+        kills.push(RunKill { name: r.kills[i].name.clone(), duration_ms: r.kills[i].duration_ms })
+        i += 1
+    }
+    let rolls: Vec<LootRoll> = Vec.new()
+    let j: u64 = 0
+    while j < r.rolls.len() {
+        let src = r.rolls[j]
+        let ps: Vec<LootPlayer> = Vec.new()
+        let k: u64 = 0
+        while k < src.players.len() {
+            ps.push(clone_player(src.players[k]))
+            k += 1
+        }
+        rolls.push(LootRoll {
+            id: src.id,
+            name: src.name.clone(),
+            quality: src.quality,
+            roll_at_ms: src.roll_at_ms,
+            winner: src.winner.clone(),
+            has_winner: src.has_winner,
+            roll_id: src.roll_id,
+            done: src.done,
+            players: ps,
+        })
+        j += 1
+    }
+    LootRun {
+        t0_ms: r.t0_ms,
+        last_ms: r.last_ms,
+        ts_ms: r.ts_ms,
+        t1_ms: r.t1_ms,
+        has_ts: r.has_ts,
+        clk: r.clk,
+        key: r.key.clone(),
+        kills,
+        rolls,
+    }
+}

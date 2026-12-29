@@ -1109,7 +1109,11 @@ async function scenarioUploadInputHandling() {
   cutter.finish();
   assert.ok(raw.equals(Buffer.from(browserPulls[0].bytes)), "CRLF pull normalizes like browser");
   assertParsedMatches("upload CRLF partial last line parsed", await getParsed(raid, 1), lfBytes);
-  assert.ok(!fs.existsSync(path.join(stateRoot, "combatscribe-live-helper")), "upload does not touch stream state");
+  const helperState = path.join(stateRoot, "combatscribe-live-helper");
+  assert.ok(!fs.existsSync(path.join(helperState, "state")), "upload does not write stream state");
+  assert.ok(fs.existsSync(path.join(helperState, "reports", raid)), "upload keeps a recent report key for later loot");
+  assert.equal(fs.statSync(helperState).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(helperState, "reports", raid)).mode & 0o777, 0o600);
 
   const badCases = [
     ["hello world\n", /not a WoW: Forever combat log/],
@@ -1122,7 +1126,7 @@ async function scenarioUploadInputHandling() {
     r = await runOnce(["upload", p, "--url", server.base], { envExtra: baseEnv });
     assert.notEqual(r.code, 0, `bad case ${i}`);
     assert.match(r.stderr, re, `bad case ${i}`);
-    assert.ok(!fs.existsSync(path.join(stateRoot, "combatscribe-live-helper")));
+    assert.deepEqual(fs.readdirSync(path.join(helperState, "reports")), [raid], `bad case ${i} adds no report record`);
   }
 }
 
@@ -2711,6 +2715,350 @@ async function scenarioUploadDuplicateAfterSplit() {
   assert.deepEqual((await listPulls(oldRaid)).map((p) => p.boss), ["Dup A1"], "old report unchanged");
 }
 
+
+async function getLoot(raidId) {
+  const res = await fetch(`${server.base}/api/raids/${raidId}/loot`);
+  if (res.status === 404) { await res.text(); return null; }
+  assert.equal(res.status, 200, `GET loot ${raidId}: ${res.status}`);
+  return await res.json();
+}
+
+async function waitLoot(raidId, check, what, timeoutMs = 15000) {
+  return waitFor(async () => {
+    const doc = await getLoot(raidId);
+    if (doc && check(doc)) return doc;
+    return null;
+  }, timeoutMs, what);
+}
+
+function ofaPlayer(name, cls, choice, roll) {
+  const parts = [`["n"] = "${name}"`];
+  if (cls) parts.push(`["c"] = "${cls}"`);
+  if (choice) parts.push(`["k"] = "${choice}"`);
+  if (roll > 0) parts.push(`["r"] = ${roll}`);
+  return `{ ${parts.join(", ")} }`;
+}
+
+function ofaRoll({ t, id, name, quality = 3, winner = "", players = [], rollID = 1, done = true }) {
+  const color = quality === 2 ? "|cnIQ2:" : quality === 4 ? "|cnIQ4:" : "|cnIQ3:";
+  const link = `${color}|Hitem:${id}::::::::60:1486::1:::::::|h[${name}]|h|r`;
+  const ps = players.map((p) => ofaPlayer(p.name, p.cls, p.choice, p.roll || 0)).join(", ");
+  const winnerLine = winner ? `["winner"] = "${winner}",` : "";
+  const doneLine = done ? `["done"] = true,` : "";
+  return `{ ["t"] = ${t}, ["rollID"] = ${rollID}, ["id"] = ${id}, ["link"] = "${link}", ${doneLine} ${winnerLine} ["p"] = { ${ps} } }`;
+}
+
+function ofaRun({ t0, ts, last = ts + 120, key = "dungeon", kills = [], rolls = [], clk = true }) {
+  const killText = kills.map((k) => `["${k.name}"] = ${k.duration}`).join(", ");
+  const rollText = rolls.map((r) => ofaRoll(r)).join(",\n");
+  const clkText = clk ? `["clk"] = true,` : "";
+  return `{ ["t0"] = ${t0}, ["ts"] = ${ts}, ["last"] = ${last}, ["key"] = "${key}", ${clkText} ["kills"] = { ${killText} }, ["rolls"] = {\n${rollText}\n} }`;
+}
+
+function ofaLua(runs) {
+  const runText = runs.map((r) => ofaRun(r)).join(",\n");
+  return `OneForAllCharDB = {\n["runs"] = {\n${runText}\n},\n}\n`;
+}
+
+function makeGame(name) {
+  const root = fs.mkdtempSync(path.join(tempRoot, `${name}-`));
+  const game = path.join(root, "Game");
+  const logsDir = path.join(game, "Logs");
+  const savedRoot = path.join(game, "WTF", "Account", "testacct", "realm", "char1", "SavedVariables");
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.mkdirSync(savedRoot, { recursive: true });
+  const stateRoot = path.join(root, "state root");
+  fs.mkdirSync(stateRoot, { recursive: true });
+  return { root, game, logsDir, savedRoot, oneforall: path.join(savedRoot, "OneForAll.lua"), stateRoot };
+}
+
+function writeOFA(game, runs) {
+  fs.mkdirSync(path.dirname(game.oneforall), { recursive: true });
+  fs.writeFileSync(game.oneforall, ofaLua(runs));
+}
+
+function reportFromOutput(stdout, index = 0) {
+  return uniqueLinks(stdout)[index].split("/r/")[1];
+}
+
+function reportsInState(stateDir) {
+  const dir = path.join(stateDir, "reports");
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((n) => /^[0-9a-f]{32}$/.test(n));
+}
+
+async function scenarioLootUploadCommandsAndShrink() {
+  console.log("scenario: upload sends loot, duplicate resends new loot, shrink never erases, loot command lines");
+  const g = makeGame("loot-upload");
+  const startMs = Date.UTC(2026, 11, 10, 20, 0, 0);
+  const killMs = startMs + 60000;
+  const killSec = Math.floor(killMs / 1000);
+  const log = inventedLog({ zone: "Loot Zone", mapId: 101, server: 7001, uid: 5001, boss: "Loot Boss", startMs, durationMs: 60000, success: 1, id: 1 });
+  const logPath = path.join(g.logsDir, "WoWCombatLog-loot.txt");
+  fs.writeFileSync(logPath, log);
+  const rollBoss = {
+    t: killSec + 2, id: 1001, name: "Boss Ring", quality: 3, winner: "Alice", rollID: 1,
+    players: [
+      { name: "Alice", cls: "MAGE", choice: "need", roll: 91 },
+      { name: "Bob", cls: "WARRIOR", choice: "greed", roll: 42 },
+    ],
+  };
+  const rollTrash = {
+    t: killSec + 60, id: 1002, name: "Trash Cloth", quality: 2, winner: "Bob", rollID: 2,
+    players: [{ name: "Bob", cls: "WARRIOR", choice: "greed", roll: 61 }],
+  };
+  const run = { t0: killSec - 60, ts: killSec, last: killSec + 120, kills: [{ name: "Loot Boss", duration: 0 }], rolls: [rollBoss, rollTrash] };
+  writeOFA(g, [run]);
+
+  const env = { XDG_STATE_HOME: g.stateRoot };
+  let r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const raidId = reportFromOutput(r.stdout);
+  assert.match(r.stdout, /loot uploaded: 2 item\(s\)/);
+  const loot1 = await getLoot(raidId);
+  assert.equal(loot1.items.length, 2);
+  const bossItem = loot1.items.find((x) => x.name === "Boss Ring");
+  assert.equal(bossItem.pull, 1);
+  assert.equal(bossItem.quality, 3);
+  assert.equal(bossItem.winner, "Alice");
+  assert.deepEqual(bossItem.players.map((p) => [p.name, p.class, p.choice, p.roll]), [["Alice", "mage", "need", 91], ["Bob", "warrior", "greed", 42]]);
+  const trashItem = loot1.items.find((x) => x.name === "Trash Cloth");
+  assert.equal(trashItem.pull, null);
+  const stateDir = path.join(g.stateRoot, "combatscribe-live-helper");
+  assert.equal(fs.statSync(path.join(stateDir, "reports")).mode & 0o777, 0o700);
+  const recFile = path.join(stateDir, "reports", raidId);
+  assert.equal(fs.statSync(recFile).mode & 0o777, 0o600);
+  const recText = fs.readFileSync(recFile, "utf8");
+  assert.ok(recText.includes("site_url=" + server.base));
+  assert.ok(!recText.includes("Alice"), "record stores fight metadata, not loot details");
+
+  // Duplicate upload still sends new loot for the held report key.
+  const extra = {
+    t: killSec + 3, id: 1003, name: "Late Drop", quality: 4, winner: "Alice", rollID: 3,
+    players: [{ name: "Alice", cls: "MAGE", choice: "greed", roll: 88 }],
+  };
+  run.rolls.push(extra);
+  writeOFA(g, [run]);
+  r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stdout, /already uploaded/);
+  const loot2 = await waitLoot(raidId, (d) => d.items.some((x) => x.name === "Late Drop"), "duplicate upload loot");
+  assert.equal(loot2.items.length, 3);
+
+  // Several characters: same roll appears in a second file, deduped, extra player merged.
+  const otherSaved = path.join(g.game, "WTF", "Account", "testacct", "realm", "char2", "SavedVariables");
+  fs.mkdirSync(otherSaved, { recursive: true });
+  const mergedRoll = {
+    t: killSec + 2, id: 1001, name: "Boss Ring", quality: 3, winner: "Alice", rollID: 1,
+    players: [
+      { name: "Alice", cls: "MAGE", choice: "need", roll: 91 },
+      { name: "Bob", cls: "WARRIOR", choice: "greed", roll: 42 },
+      { name: "Cara", cls: "PRIEST", choice: "pass", roll: 0 },
+    ],
+  };
+  const run2 = { ...run, rolls: [mergedRoll] };
+  fs.writeFileSync(path.join(otherSaved, "OneForAll.lua"), ofaLua([run2]));
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const lineCount = r.stdout.split("\n").filter((l) => l.startsWith("loot for ")).length;
+  assert.equal(lineCount, 1, "one plain line per held report");
+  assert.match(r.stdout, /loot for .*: (sent 3 item\(s\)|up to date \(3 item\(s\)\))/);
+  const loot3 = await getLoot(raidId);
+  assert.equal(loot3.items.filter((x) => x.name === "Boss Ring").length, 1, "no duplicate across characters");
+  assert.ok(loot3.items.find((x) => x.name === "Boss Ring").players.some((p) => p.name === "Cara"));
+  fs.rmSync(path.join(otherSaved, "OneForAll.lua"));
+
+  // Shrunk addon data: only one old roll remains; server keeps everything.
+  const shrunkRun = { ...run, rolls: [rollTrash] };
+  writeOFA(g, [shrunkRun]);
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, r.stderr);
+  const loot4 = await getLoot(raidId);
+  assert.equal(loot4.items.length, 3, "shrunk data never erases stored loot");
+
+  // Truncated/mid-write file is ignored and old loot stays.
+  const fullTruncated = ofaLua([run]);
+  fs.writeFileSync(g.oneforall, fullTruncated.slice(0, Math.floor(fullTruncated.length / 2)));
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /not readable right now/);
+  assert.equal((await getLoot(raidId)).items.length, 3);
+
+  // Oversized file is ignored safely too.
+  fs.writeFileSync(g.oneforall, "OneForAllCharDB = { [\"runs\"] = { " + " ".repeat(8 * 1024 * 1024 + 100) + " } }");
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /not readable right now/);
+
+  // Missing OneForAll file: plain one-time message, exit 0.
+  fs.rmSync(g.oneforall);
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /no OneForAll saved data found/);
+  assert.equal((r.stdout.match(/no OneForAll saved data found/g) || []).length, 1);
+}
+
+async function scenarioLootStreamLateAndSplit() {
+  console.log("scenario: stream uploads late loot after reload, split reports, and loot after helper stopped");
+  const g = makeGame("loot-stream");
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  const logPath = path.join(g.logsDir, "WoWCombatLog-stream.txt");
+  const t0 = Date.UTC(2026, 11, 11, 20, 0, 0);
+  try {
+    const raidA = await h.raidId();
+    await waitFor(() => h.stdout.includes("no OneForAll saved data found"), 6000, "missing OneForAll notice");
+    assert.equal((h.stdout.match(/no OneForAll saved data found/g) || []).length, 1);
+    writeChunk(logPath, inventedLog({ zone: "Loot Stream Zone", mapId: 101, server: 7001, uid: 5001, boss: "Stream Boss A", startMs: t0, durationMs: 60000, success: 1, id: 1 }), "w");
+    await waitPulls(raidA, 1);
+    const killA = Math.floor((t0 + 60000) / 1000);
+    const runA = {
+      t0: killA - 60, ts: killA, last: killA + 200, kills: [{ name: "Stream Boss A", duration: 0 }], rolls: [
+        { t: killA + 2, id: 2001, name: "Stream Drop A", quality: 3, winner: "Alice", rollID: 1, players: [{ name: "Alice", cls: "MAGE", choice: "need", roll: 80 }] },
+        { t: killA + 40, id: 2002, name: "Stream Trash A", quality: 2, winner: "Bob", rollID: 2, players: [{ name: "Bob", cls: "WARRIOR", choice: "greed", roll: 55 }] },
+      ],
+    };
+    // Mid-write truncated file: keep old (none) and do not crash or upload.
+    fs.mkdirSync(path.dirname(g.oneforall), { recursive: true });
+    const fullA = ofaLua([runA]);
+    fs.writeFileSync(g.oneforall, fullA.slice(0, Math.floor(fullA.length / 2)));
+    await sleep(1600);
+    assert.equal(await getLoot(raidA), null, "truncated saved variables leave no loot");
+    h.assertRunning();
+    // Complete file: stream notices the change without a restart.
+    writeOFA(g, [runA]);
+    const lootA = await waitLoot(raidA, (d) => d.items.length === 2, "stream loot A", 12000);
+    assert.ok(lootA.items.some((x) => x.name === "Stream Drop A" && x.pull === 1));
+    assert.ok(lootA.items.some((x) => x.name === "Stream Trash A" && x.pull === null));
+    assert.match(h.stdout, /loot uploaded: 2 item\(s\) for/);
+
+    // Split run: new report gets its own boss drop; old report keeps its loot.
+    writeChunk(logPath, inventedLog({ zone: "Loot Stream Zone", mapId: 101, server: 7001, uid: 5002, boss: "Stream Boss B", startMs: t0 + 10 * 60000, durationMs: 60000, success: 1, id: 2 }));
+    await waitFor(() => /new run detected/.test(h.stdout), 8000, "stream split");
+    const raidB = reportFromOutput(h.stdout, 1);
+    assert.notEqual(raidB, raidA);
+    await waitPulls(raidB, 1);
+    const killB = Math.floor((t0 + 10 * 60000 + 60000) / 1000);
+    const runB = {
+      t0: killB - 60, ts: killB, last: killB + 200, kills: [{ name: "Stream Boss B", duration: 0 }], rolls: [
+        { t: killB + 2, id: 2003, name: "Stream Drop B", quality: 4, winner: "Cara", rollID: 3, players: [{ name: "Cara", cls: "PRIEST", choice: "need", roll: 95 }] },
+      ],
+    };
+    writeOFA(g, [runA, runB]);
+    const lootB = await waitLoot(raidB, (d) => d.items.some((x) => x.name === "Stream Drop B"), "stream loot B", 12000);
+    assert.equal(lootB.items.length, 1);
+    assert.equal((await getLoot(raidA)).items.length, 2, "earlier report unchanged by later loot");
+
+    // Loot arrives after the helper stopped and after a new report started.
+    await h.stop();
+    const lateRoll = { t: killA + 80, id: 2004, name: "After Stop Drop", quality: 3, winner: "Alice", rollID: 4, players: [{ name: "Alice", cls: "MAGE", choice: "need", roll: 70 }] };
+    const runALate = { ...runA, rolls: [...runA.rolls, lateRoll] };
+    writeOFA(g, [runALate, runB]);
+    const env = { XDG_STATE_HOME: g.stateRoot };
+    const r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+    assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+    const lootLate = await getLoot(raidA);
+    assert.equal(lootLate.items.length, 3);
+    assert.ok(lootLate.items.some((x) => x.name === "After Stop Drop"));
+    const lines = r.stdout.split("\n").filter((l) => l.startsWith("loot for "));
+    assert.equal(lines.length, 2, "one line for each recent held report");
+
+    // Stream also checks at startup for loot that arrived while it was stopped.
+    const startupRoll = { t: killA + 90, id: 2005, name: "Startup Late Drop", quality: 3, winner: "Alice", rollID: 5, players: [{ name: "Alice", cls: "MAGE", choice: "need", roll: 66 }] };
+    const runAStartup = { ...runA, rolls: [...runA.rolls, lateRoll, startupRoll] };
+    writeOFA(g, [runAStartup, runB]);
+    const h2 = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+    try {
+      await h2.raidId();
+      const lootStart = await waitLoot(raidA, (d) => d.items.some((x) => x.name === "Startup Late Drop"), "stream startup late loot", 12000);
+      assert.equal(lootStart.items.length, 4);
+    } finally {
+      await h2.stop();
+    }
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioLootTimezoneDst() {
+  console.log("scenario: loot matches local combat-log times across timezones and DST");
+  const g = makeGame("loot-tz");
+  // America/New_York: summer local 20:00 EDT = 00:00 UTC next day; winter 20:00 EST = 01:00 UTC next day.
+  const summerStartMs = Date.UTC(2026, 6, 1, 20, 0, 0);
+  const winterStartMs = Date.UTC(2026, 0, 15, 20, 0, 0);
+  const summerKillEpoch = Math.floor(Date.UTC(2026, 6, 2, 0, 1, 0) / 1000);
+  const winterKillEpoch = Math.floor(Date.UTC(2026, 0, 16, 1, 1, 0) / 1000);
+  const log = Buffer.concat([
+    inventedLog({ zone: "Summer Zone", mapId: 101, server: 7001, uid: 5001, boss: "Summer Boss", startMs: summerStartMs, durationMs: 60000, success: 1, id: 1 }),
+    inventedLog({ zone: "Winter Zone", mapId: 102, server: 7001, uid: 5002, boss: "Winter Boss", startMs: winterStartMs, durationMs: 60000, success: 1, id: 2 }),
+  ]);
+  const logPath = path.join(g.logsDir, "WoWCombatLog-tz.txt");
+  fs.writeFileSync(logPath, log);
+  const runs = [
+    {
+      t0: summerKillEpoch - 60, ts: summerKillEpoch, last: summerKillEpoch + 120, kills: [{ name: "Summer Boss", duration: 0 }],
+      rolls: [{ t: summerKillEpoch + 3, id: 3001, name: "Summer Drop", quality: 3, winner: "Alice", rollID: 1, players: [{ name: "Alice", cls: "MAGE", choice: "need", roll: 80 }] }],
+    },
+    {
+      t0: winterKillEpoch - 60, ts: winterKillEpoch, last: winterKillEpoch + 120, kills: [{ name: "Winter Boss", duration: 0 }],
+      rolls: [{ t: winterKillEpoch + 3, id: 3002, name: "Winter Drop", quality: 3, winner: "Bob", rollID: 2, players: [{ name: "Bob", cls: "WARRIOR", choice: "need", roll: 80 }] }],
+    },
+  ];
+  writeOFA(g, runs);
+  const r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: g.stateRoot, TZ: "America/New_York" } });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const links = uniqueLinks(r.stdout);
+  assert.equal(links.length, 2, r.stdout);
+  const a = links[0].split("/r/")[1];
+  const b = links[1].split("/r/")[1];
+  const la = await getLoot(a);
+  const lb = await getLoot(b);
+  assert.ok(la && la.items.some((x) => x.name === "Summer Drop" && x.pull === 1), JSON.stringify(la));
+  assert.ok(lb && lb.items.some((x) => x.name === "Winter Drop" && x.pull === 1), JSON.stringify(lb));
+  assert.equal(la.items.find((x) => x.name === "Summer Drop").pull, 1);
+  assert.equal(lb.items.find((x) => x.name === "Winter Drop").pull, 1);
+}
+
+async function scenarioLootMergedAddonRunSplit() {
+  console.log("scenario: one addon run merged across two split reports assigns boss drops and trash correctly");
+  const g = makeGame("loot-merged");
+  const t0 = Date.UTC(2026, 11, 12, 20, 0, 0);
+  const k1 = Math.floor((t0 + 60000) / 1000);
+  const t1 = t0 + 20 * 60000;
+  const k2 = Math.floor((t1 + 60000) / 1000);
+  const log = Buffer.concat([
+    inventedLog({ zone: "Merge Zone", mapId: 101, server: 7001, uid: 5001, boss: "Merge Boss A", startMs: t0, durationMs: 60000, success: 1, id: 1 }),
+    inventedLog({ zone: "Merge Zone", mapId: 101, server: 7001, uid: 5002, boss: "Merge Boss B", startMs: t1, durationMs: 60000, success: 1, id: 2 }),
+  ]);
+  const logPath = path.join(g.logsDir, "WoWCombatLog-merge.txt");
+  fs.writeFileSync(logPath, log);
+  const ps = [{ name: "Alice", cls: "MAGE", choice: "need", roll: 80 }];
+  const run = {
+    t0: k1 - 60, ts: k1, last: k2 + 200,
+    kills: [{ name: "Merge Boss A", duration: 0 }, { name: "Merge Boss B", duration: k2 - k1 }],
+    rolls: [
+      { t: k1 + 2, id: 4001, name: "Merge Boss Drop A", quality: 3, winner: "Alice", rollID: 1, players: ps },
+      { t: k1 + 40, id: 4002, name: "Merge Trash One", quality: 2, winner: "Alice", rollID: 2, players: ps },
+      { t: k2 + 2, id: 4003, name: "Merge Boss Drop B", quality: 3, winner: "Alice", rollID: 3, players: ps },
+      { t: k2 + 50, id: 4004, name: "Merge Trash Two", quality: 2, winner: "Alice", rollID: 4, players: ps },
+    ],
+  };
+  writeOFA(g, [run]);
+  const r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: g.stateRoot } });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const links = uniqueLinks(r.stdout);
+  assert.equal(links.length, 2, r.stdout);
+  const a = links[0].split("/r/")[1];
+  const b = links[1].split("/r/")[1];
+  const la = await getLoot(a);
+  const lb = await getLoot(b);
+  assert.ok(la && la.items.some((x) => x.name === "Merge Boss Drop A" && x.pull === 1), JSON.stringify(la));
+  assert.ok(la && la.items.some((x) => x.name === "Merge Trash One" && x.pull === null), JSON.stringify(la));
+  assert.ok(!la.items.some((x) => x.name === "Merge Boss Drop B" || x.name === "Merge Trash Two"), JSON.stringify(la));
+  assert.ok(lb && lb.items.some((x) => x.name === "Merge Boss Drop B" && x.pull === 1), JSON.stringify(lb));
+  assert.ok(lb && lb.items.some((x) => x.name === "Merge Trash Two" && x.pull === null), JSON.stringify(lb));
+  assert.ok(!lb.items.some((x) => x.name === "Merge Boss Drop A" || x.name === "Merge Trash One"), JSON.stringify(lb));
+}
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -2758,6 +3106,10 @@ async function main() {
     scenarioResumeAcrossSplitAndOldState,
     scenarioResumeAfterSplitUnclaimed,
     scenarioUploadDuplicateAfterSplit,
+    scenarioLootUploadCommandsAndShrink,
+    scenarioLootStreamLateAndSplit,
+    scenarioLootTimezoneDst,
+    scenarioLootMergedAddonRunSplit,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,

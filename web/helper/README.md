@@ -4,8 +4,10 @@ A small Blood command-line uploader for World of Warcraft: Forever combat
 logs. It cuts boss pulls with the same context and prefix rules as the
 browser, sends the four upload summary headers (result, duration, end marker
 and raw-pull SHA-256 fingerprint) and uploads each finished pull as gzipped
-raw text to the combatscribe-live Worker. The browser parses pull logs; the
-Worker validates a small prefix and trusts the summary headers.
+raw text to the combatscribe-live Worker. It also reads the OneForAll addon's
+SavedVariables (read-only, never executing Lua) and uploads loot rolls for
+recent reports. The browser parses pull logs; the Worker validates a small
+prefix and trusts the summary headers.
 
 ## Build
 
@@ -31,9 +33,11 @@ HOME=/writable/home \
 ```sh
 helper/out/helper stream <Logs directory> --url <site> [--from-start] [--resume]
 helper/out/helper upload <log file> --url <site>
+helper/out/helper loot <Logs directory> --url <site>
 helper/out/helper --help
 helper/out/helper stream --help
 helper/out/helper upload --help
+helper/out/helper loot --help
 ```
 
 Both modes share the same pull cutter, context prefix builder and session
@@ -45,10 +49,12 @@ stderr with exit 2.
 
 Uploads use `X-Edit-Key`, not a token file. The helper generates a random
 128-bit key (32 lowercase hex characters) per raid from the OS random source,
-writes it to the private 0600 state before the first upload in stream mode and
-passes it to curl through a transient 0600 `--config` file. The key never
-appears in argv, stdout or stderr. Upload mode keeps its key in memory and
-does not read or write stream state, so it is safe alongside a running stream.
+writes it to the private 0600 state/private report record before the first
+upload and passes it to curl through a transient 0600 `--config` file. The key
+never appears in argv, stdout or stderr. Upload mode keeps its key in memory
+and only adds a 0600 recent-report record under `reports/`; it never reads or
+writes the stream `state`, pending or failed files, so it is safe alongside a
+running stream.
 
 Both modes run the staged CombatScribe parser on each finished pull (the same
 wasm parser the browser uses) and send the deduced roster as
@@ -77,6 +83,11 @@ While stream is running, a split sends an ended heartbeat for the old report,
 starts a new report with its own key and pull numbers from 1, mentions the new
 run in one line with the new link, and keeps old pending pulls uploading to
 the old report with its key. Shutdown lists every report from the session.
+Stream also stats the OneForAll files about once a second without re-reading
+unchanged files; when a file changes it matches and uploads loot for recent
+reports whose keys it holds, including old reports from earlier runs or after
+a split. It checks at startup and on Ctrl+C. Loot work runs after fight
+uploads, never blocks them, and failures only warn and retry later.
 The run identity (map, copy, killed bosses, last pull end) is stored in state;
 `--resume` behaves the same across splits and old state without an identity
 adopts the first resumed pull without splitting.
@@ -127,6 +138,18 @@ Two signals are watched:
 - Second `SIGINT`/`SIGTERM`: quit at once with exit 130. Pending files and
   state stay valid because pending writes and state updates are atomic.
 
+### loot
+
+`loot <Logs directory> --url <site>` looks for the game's OneForAll files at
+`<Logs directory>/../WTF/Account/<account>/<realm>/<character>/SavedVariables/OneForAll.lua`
+and sends any new loot for recent reports whose edit keys are in the private
+`reports/` records for that site. It prints one plain line per report
+(`loot for <link>: sent N item(s)` / `up to date (N item(s))` / `none`). A
+missing OneForAll file prints one plain message and exits 0; a truncated or
+oversized file is skipped with a plain message, and stored loot is never
+erased because the Worker unions uploads. A failed upload prints a plain line
+and exits 1; other reports are still attempted.
+
 ### upload
 
 `upload` reads one combat log file incrementally (never holding the whole file
@@ -140,17 +163,40 @@ Before uploading a session it checks `/api/sessions/check?fp=<fingerprint>`
 for the first pull; a duplicate prints the existing report link and uploads
 nothing. It prints per-pull progress and each report line, then a short
 summary and one `report:` line per session. Exit 0 means every session was
-uploaded or already existed. Network errors, 429 and 5xx retry a bounded five
-times, honouring `Retry-After`; 403/quota/closed responses show the server
-reason and stop without endless retry; other failures give a failure summary
-and nonzero exit. Missing files, directories, non-Forever logs, empty logs and
-logs with no boss pulls are reported clearly with nonzero exit.
+uploaded or already existed. When the log sits in a game `Logs` folder
+(`<game>/Logs/<file>.txt` with a sibling `WTF` folder), `upload` also matches
+the OneForAll rolls for the reports it uploaded or found as duplicates whose
+key is held in the recent-report records, and sends their loot. It prints one
+`loot uploaded:` line per changed report. Network errors, 429 and 5xx retry a
+bounded five times, honouring `Retry-After`; 403/quota/closed responses show
+the server reason and stop without endless retry; other failures give a
+failure summary and nonzero exit. Missing files, directories, non-Forever
+logs, empty logs and logs with no boss pulls are reported clearly with nonzero
+exit.
 
-## State directory (stream mode)
+## Loot matching in the helper
+
+The reader parses `OneForAllCharDB.runs` from every character's
+`SavedVariables/OneForAll.lua` under the game `WTF/Account` tree. Each run is
+matched to report records by boss name and kill time (within 5 minutes). A
+roll `t` is Unix seconds; combat-log timestamps are local wall clock, so the
+helper converts each report kill's local timestamp with the machine timezone
+and DST rules. Boss drops are rolls from 1 second before to 15 seconds after a
+kill's `ENCOUNTER_END`; on the full real data 54 boss drops fell inside 15 s
+(53 at 0.0-3.6 s, one late drop at 10.9 s) and the nearest other roll was at
+27.0 s (next at 30.0 s), so 15 s cleanly separates them. Other rolls in a
+matched addon run are Trash and other. Rolls from runs with no uploaded report
+are dropped. If one addon run merged two reports we split, boss drops attach
+to the matching kill and other rolls split at the midpoint between the
+reports' matched kills. Duplicate rolls across characters merge with player
+and class union. Only item id/name/quality/roll time, pull, winner and each
+player's name/class/choice/roll are uploaded.
+
+## State directory
 
 `$XDG_STATE_HOME/combatscribe-live-helper`, or
 `$HOME/.local/state/combatscribe-live-helper` when `XDG_STATE_HOME` is unset.
-The directory is created mode 0700.
+The directory is created mode 0700 and is used by stream, upload and loot.
 
 - `state` (0600): schema version 2, current raid id, current edit key, saved
   `site_url`, run identity (`run_initialized`, `run_map_id`, `run_copy`,
@@ -175,8 +221,13 @@ The directory is created mode 0700.
 - `failed/<raid>-pull-<n>.txt.gz` (0600): pulls kept locally after a 4xx
   response, a skipped oversized/overflow pull, or an old pending file from a
   state without edit keys. The helper reports the path and keeps reading.
+- `reports/<raid_id>` (0600, directory `reports/` 0700): bounded recent-report
+  records (64 newest by last fight) with raid id, edit key, site URL, fight
+  pulls with kill times/boss/result and the last loot hash. Used by `stream`,
+  `upload` and `loot` to send late loot after a run ends or the helper stops.
 - `curl.config` and `heartbeat.config` (0600): transient configs holding
-  `X-Edit-Key` for fight uploads and heartbeats, removed after each request.
+  `X-Edit-Key` for fight uploads, loot uploads and heartbeats, removed after
+  each request.
 
 A state file from version 1 has no edit key. A default start migrates it
 cleanly by starting a new report, printing one line and moving all old pending
@@ -243,7 +294,10 @@ contents change.
   to complete in stream mode.
 - The helper does not rotate or delete old `failed/` files, and a single
   writer is assumed per state directory. Upload mode uses only unique temp
-  files and reads no state.
+  files and never writes stream state, though it may add a recent-report
+  record for later loot. OneForAll files over 8 MiB or mid-write/truncated
+  files are skipped until they change or a 30 s retry; the addon keeps at
+  most 100 runs and 60 rolls per run.
 
 ## Tests
 

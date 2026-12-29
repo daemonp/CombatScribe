@@ -30,3 +30,7 @@ export const MAX_METADATA_TOTAL_BYTES = 8000; // leave headroom below 8,192
 export const SESSION_PAGE_SIZE = 20;
 export const PARSER_CACHE_LIMIT_BYTES = 64 * 1024 * 1024;
 export const MAX_SESSION_GAP_MS = 4 * 60 * 60 * 1000; // 4 hours, same idea as helper raid reuse
+
+// Loot documents (one R2 object per report).
+export const MAX_LOOT_BYTES = 256 * 1024;
+export const MAX_LOOT_ITEMS = 200;

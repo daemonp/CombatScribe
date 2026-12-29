@@ -1,0 +1,225 @@
+// Per-report loot document: strict validation, deterministic merging and
+// canonical serialization. Only the fields listed here can be stored; the
+// Worker never sees addon files or raw archives.
+export const LOOT_VERSION = 1;
+export const MAX_LOOT_NAME_CHARS = 80;
+export const MAX_LOOT_CLASSES = [
+  "warrior", "paladin", "hunter", "rogue", "priest",
+  "shaman", "mage", "warlock", "druid",
+] as const;
+export const LOOT_CHOICES = ["need", "greed", "de", "pass"] as const;
+export const MAX_LOOT_QUALITY = 6;
+export const MAX_LOOT_ROLL = 100;
+
+export type LootChoice = (typeof LOOT_CHOICES)[number];
+export type LootClass = (typeof MAX_LOOT_CLASSES)[number];
+
+export interface LootPlayer {
+  name: string;
+  class: LootClass | null;
+  choice: LootChoice | null;
+  roll: number | null;
+}
+
+export interface LootItem {
+  id: number;
+  name: string;
+  quality: number;
+  rollAt: number;
+  pull: number | null;
+  winner: string | null;
+  players: LootPlayer[];
+}
+
+export interface LootDocument {
+  v: 1;
+  items: LootItem[];
+}
+
+export class LootValidationError extends Error {}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function exactKeys(obj: Record<string, unknown>, expected: string[], where: string): void {
+  const keys = Object.keys(obj);
+  for (const key of keys) {
+    if (!expected.includes(key)) throw new LootValidationError(`${where}: unexpected field`);
+  }
+  for (const key of expected) {
+    if (!(key in obj)) throw new LootValidationError(`${where}: missing field ${key}`);
+  }
+}
+
+function validName(v: unknown, where: string): string {
+  if (typeof v !== "string") throw new LootValidationError(`${where}: name must be a string`);
+  const name = v;
+  if (name.length === 0 || name.length > MAX_LOOT_NAME_CHARS) {
+    throw new LootValidationError(`${where}: invalid name length`);
+  }
+  if (name !== name.trim()) throw new LootValidationError(`${where}: name has surrounding whitespace`);
+  let bytes = 0;
+  for (const ch of name) {
+    const cp = ch.codePointAt(0)!;
+    if (cp < 0x20 || cp === 0x7f) throw new LootValidationError(`${where}: name has control characters`);
+    bytes += new TextEncoder().encode(ch).length;
+    if (bytes > 240) throw new LootValidationError(`${where}: name is too long`);
+  }
+  return name;
+}
+
+function parseItem(raw: unknown, where: string): LootItem {
+  if (!isPlainObject(raw)) throw new LootValidationError(`${where}: item must be an object`);
+  exactKeys(raw, ["id", "name", "quality", "rollAt", "pull", "winner", "players"], where);
+  const id = raw.id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || id > 1_000_000_000) {
+    throw new LootValidationError(`${where}: invalid item id`);
+  }
+  const name = validName(raw.name, `${where}.name`);
+  const quality = raw.quality;
+  if (typeof quality !== "number" || !Number.isSafeInteger(quality) || quality < 0 || quality > MAX_LOOT_QUALITY) {
+    throw new LootValidationError(`${where}: invalid quality`);
+  }
+  const rollAt = raw.rollAt;
+  if (typeof rollAt !== "number" || !Number.isSafeInteger(rollAt) || rollAt < 0 || rollAt > 4_102_444_800_000) {
+    throw new LootValidationError(`${where}: invalid roll time`);
+  }
+  let pull: number | null = null;
+  if (raw.pull !== null) {
+    if (typeof raw.pull !== "number" || !Number.isSafeInteger(raw.pull) || raw.pull < 1 || raw.pull > 999) {
+      throw new LootValidationError(`${where}: invalid pull`);
+    }
+    pull = raw.pull;
+  }
+  let winner: string | null = null;
+  if (raw.winner !== null) winner = validName(raw.winner, `${where}.winner`);
+  if (!Array.isArray(raw.players)) throw new LootValidationError(`${where}: players must be an array`);
+  if (raw.players.length > 40) throw new LootValidationError(`${where}: too many players`);
+  const seen = new Set<string>();
+  const players: LootPlayer[] = [];
+  for (let i = 0; i < raw.players.length; i++) {
+    const p = raw.players[i];
+    const pw = `${where}.players[${i}]`;
+    if (!isPlainObject(p)) throw new LootValidationError(`${pw}: player must be an object`);
+    exactKeys(p, ["name", "class", "choice", "roll"], pw);
+    const pn = validName(p.name, `${pw}.name`);
+    if (seen.has(pn)) throw new LootValidationError(`${pw}: duplicate player`);
+    seen.add(pn);
+    let cls: LootClass | null = null;
+    if (p.class !== null) {
+      if (typeof p.class !== "string" || !(MAX_LOOT_CLASSES as readonly string[]).includes(p.class)) {
+        throw new LootValidationError(`${pw}: invalid class`);
+      }
+      cls = p.class as LootClass;
+    }
+    let choice: LootChoice | null = null;
+    if (p.choice !== null) {
+      if (typeof p.choice !== "string" || !(LOOT_CHOICES as readonly string[]).includes(p.choice)) {
+        throw new LootValidationError(`${pw}: invalid choice`);
+      }
+      choice = p.choice as LootChoice;
+    }
+    let roll: number | null = null;
+    if (p.roll !== null) {
+      if (typeof p.roll !== "number" || !Number.isSafeInteger(p.roll) || p.roll < 1 || p.roll > MAX_LOOT_ROLL) {
+        throw new LootValidationError(`${pw}: invalid roll`);
+      }
+      roll = p.roll;
+    }
+    players.push({ name: pn, class: cls, choice, roll });
+  }
+  return { id, name, quality, rollAt, pull, winner, players };
+}
+
+/** Strictly validates one loot JSON document. */
+export function validateLootDocument(raw: unknown, maxItems: number): LootDocument {
+  if (!isPlainObject(raw)) throw new LootValidationError("loot must be an object");
+  exactKeys(raw, ["v", "items"], "loot");
+  if (raw.v !== LOOT_VERSION) throw new LootValidationError("unsupported loot version");
+  if (!Array.isArray(raw.items)) throw new LootValidationError("items must be an array");
+  if (raw.items.length > maxItems) throw new LootValidationError("too many items");
+  const items: LootItem[] = [];
+  for (let i = 0; i < raw.items.length; i++) items.push(parseItem(raw.items[i], `items[${i}]`));
+  return { v: LOOT_VERSION, items };
+}
+
+export function lootItemKey(item: Pick<LootItem, "id" | "rollAt" | "pull">): string {
+  return `${item.id}|${item.rollAt}|${item.pull === null ? "" : item.pull}`;
+}
+
+function mergeChoice(a: LootChoice | null, b: LootChoice | null): LootChoice | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return a <= b ? a : b;
+}
+
+function mergeClass(a: LootClass | null, b: LootClass | null): LootClass | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return a <= b ? a : b;
+}
+
+function mergePlayer(a: LootPlayer, b: LootPlayer): LootPlayer {
+  return {
+    name: a.name,
+    class: mergeClass(a.class, b.class),
+    choice: mergeChoice(a.choice, b.choice),
+    roll: a.roll === null ? b.roll : (b.roll === null ? a.roll : Math.max(a.roll, b.roll)),
+  };
+}
+
+function mergeItem(a: LootItem, b: LootItem): LootItem {
+  const byName = new Map<string, LootPlayer>();
+  for (const p of a.players) byName.set(p.name, { ...p });
+  for (const p of b.players) {
+    const prev = byName.get(p.name);
+    byName.set(p.name, prev ? mergePlayer(prev, p) : { ...p });
+  }
+  const players = Array.from(byName.values()).sort((x, y) => x.name < y.name ? -1 : x.name > y.name ? 1 : 0);
+  const winner = a.winner !== null ? (b.winner !== null && b.winner < a.winner ? b.winner : a.winner)
+    : b.winner;
+  return {
+    id: a.id,
+    name: a.name,
+    quality: Math.max(a.quality, b.quality),
+    rollAt: a.rollAt,
+    pull: a.pull,
+    winner,
+    players,
+  };
+}
+
+function compareItems(a: LootItem, b: LootItem): number {
+  if (a.rollAt !== b.rollAt) return a.rollAt - b.rollAt;
+  if (a.pull !== b.pull) {
+    if (a.pull === null) return 1;
+    if (b.pull === null) return -1;
+    return a.pull - b.pull;
+  }
+  if (a.id !== b.id) return a.id - b.id;
+  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+  return 0;
+}
+
+function normalizeDocument(items: LootItem[]): LootDocument {
+  const map = new Map<string, LootItem>();
+  for (const item of items) {
+    const key = lootItemKey(item);
+    const prev = map.get(key);
+    map.set(key, prev ? mergeItem(prev, item) : item);
+  }
+  return { v: LOOT_VERSION, items: Array.from(map.values()).sort(compareItems) };
+}
+
+/** Commutative union: missing/shrunk updates never erase stored loot. */
+export function mergeLootDocuments(existing: LootDocument | null, incoming: LootDocument): LootDocument {
+  const all: LootItem[] = [];
+  if (existing) for (const item of existing.items) all.push(item);
+  for (const item of incoming.items) all.push(item);
+  return normalizeDocument(all);
+}
+
+export function serializeLootDocument(doc: LootDocument): string {
+  return JSON.stringify(normalizeDocument(doc.items));
+}

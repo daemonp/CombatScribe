@@ -555,6 +555,8 @@
   var consumablesBodyEl = document.getElementById("consumables-body");
   var deathlogBodyEl = document.getElementById("deathlog-body");
   var eventsBodyEl = document.getElementById("events-body");
+  var lootBodyEl = document.getElementById("loot-body");
+  var pullLootEl = document.getElementById("pull-loot");
   var timelinePartialEl = document.getElementById("timeline-partial");
   var curveChartEl = document.getElementById("fight-curve-chart");
   var curvePeaksEl = document.getElementById("curve-peaks");
@@ -579,6 +581,7 @@
     deathlog: document.getElementById("tab-deathlog"),
     timeline: document.getElementById("tab-timeline"),
     consumes: document.getElementById("tab-consumes"),
+    loot: document.getElementById("tab-loot"),
     events: document.getElementById("tab-events"),
     buffs: document.getElementById("tab-buffs")
   };
@@ -631,6 +634,10 @@
     refreshStopped: false,
     refreshQueued: false,
     lastChangeAt: 0,
+    loot: null,
+    lootVersion: null,
+    lootFetchVersion: null,
+    lootOpen: {},
     serverNowBase: 0,
     serverNowPerf: 0,
     heartbeatAt: null,
@@ -1539,6 +1546,293 @@
     if (merged.friendlyDamage > 0) stats.appendChild(statBlock("Friendly damage", fmt(merged.friendlyDamage), "excluded from damage done"));
     hero.appendChild(stats);
     summaryEl.appendChild(hero);
+  }
+
+  // ── Loot ────────────────────────────────────────────────────────────────
+
+  var LOOT_CLASSES = {
+    warrior: 1, paladin: 1, hunter: 1, rogue: 1, priest: 1,
+    shaman: 1, mage: 1, warlock: 1, druid: 1
+  };
+
+  function lootItems() {
+    return Array.isArray(state.loot) ? state.loot : [];
+  }
+
+  function lootHasItems() {
+    return lootItems().length > 0;
+  }
+
+  function lootClassSlug(cls) {
+    if (typeof cls !== "string") return "unknown";
+    var l = cls.toLowerCase();
+    return LOOT_CLASSES[l] ? l : "unknown";
+  }
+
+  function lootQuality(q) {
+    var n = Number(q);
+    return Number.isInteger(n) && n >= 0 && n <= 6 ? n : 0;
+  }
+
+  function lootChoiceLabel(k) {
+    if (k === "need") return "Need";
+    if (k === "greed") return "Greed";
+    if (k === "de") return "Disenchant";
+    if (k === "pass") return "Pass";
+    return "";
+  }
+
+  function lootWinnerClass(item) {
+    var ps = Array.isArray(item.players) ? item.players : [];
+    for (var i = 0; i < ps.length; i++) {
+      if (ps[i] && ps[i].name === item.winner) return lootClassSlug(ps[i].class);
+    }
+    return "unknown";
+  }
+
+  function lootWinnerInfo(item) {
+    if (item && typeof item.winner === "string" && item.winner.length > 0) {
+      return { text: item.winner, cls: "loot-winner cls-" + lootWinnerClass(item) };
+    }
+    var ps = item && Array.isArray(item.players) ? item.players : [];
+    var allPass = ps.length > 0;
+    var complete = ps.length > 0;
+    for (var i = 0; i < ps.length; i++) {
+      var p = ps[i] && typeof ps[i] === "object" ? ps[i] : {};
+      if (p.choice !== "pass") allPass = false;
+      if (p.roll === null || p.roll === undefined) complete = false;
+    }
+    if (allPass) return { text: "All passed", cls: "loot-winner loot-none" };
+    if (!complete) return { text: "Still rolling", cls: "loot-winner loot-rolling" };
+    return { text: "No winner", cls: "loot-winner loot-none" };
+  }
+
+  function lootSortedPlayers(item) {
+    var ps = item && Array.isArray(item.players) ? item.players.slice() : [];
+    ps.sort(function (a, b) {
+      var ar = a && typeof a.roll === "number" && isFinite(a.roll) ? a.roll : -1;
+      var br = b && typeof b.roll === "number" && isFinite(b.roll) ? b.roll : -1;
+      if (ar !== br) return br - ar;
+      var an = a && typeof a.name === "string" ? a.name : "";
+      var bn = b && typeof b.name === "string" ? b.name : "";
+      return an < bn ? -1 : an > bn ? 1 : 0;
+    });
+    return ps;
+  }
+
+  function makeLootItem(item, contextKey) {
+    var wrap = el("div", "", "loot-item-wrap");
+    var key = contextKey + ":" + (item.pull === null || item.pull === undefined ? "t" : item.pull) + ":" +
+      Number(item.rollAt || 0) + ":" + Number(item.id || 0);
+    var open = !!state.lootOpen[key];
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "loot-item";
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+    var caret = el("span", open ? "-" : "+", "loot-caret");
+    caret.setAttribute("aria-hidden", "true");
+    btn.appendChild(caret);
+    var name = cleanStr(item.name) || "Unknown item";
+    var q = lootQuality(item.quality);
+    btn.appendChild(el("span", name, "loot-name loot-q-" + q));
+    var info = lootWinnerInfo(item);
+    btn.appendChild(el("span", cleanStr(info.text), info.cls));
+    btn.addEventListener("click", function () {
+      state.lootOpen[key] = !state.lootOpen[key];
+      render();
+    });
+    wrap.appendChild(btn);
+    var detail = el("div", "", "loot-detail");
+    detail.hidden = !open;
+    if (open) {
+      var ps = lootSortedPlayers(item);
+      if (ps.length === 0) {
+        detail.appendChild(el("div", "No rolls recorded.", "loot-note"));
+      } else {
+        var list = el("div", "", "loot-players");
+        list.setAttribute("role", "list");
+        for (var i = 0; i < ps.length; i++) {
+          var p = ps[i] && typeof ps[i] === "object" ? ps[i] : {};
+          var row = el("div", "", "loot-player-row");
+          row.setAttribute("role", "list-item");
+          var pcls = lootClassSlug(p.class);
+          var isWinner = item.winner && p.name === item.winner;
+          row.appendChild(el("span", cleanStr(p.name) || "Unknown", "loot-player-name cls-" + pcls + (isWinner ? " loot-player-winner" : "")));
+          var choice = lootChoiceLabel(p.choice);
+          row.appendChild(el("span", cleanStr(choice) || "No choice", "loot-player-choice" + (choice ? " choice-" + p.choice : "")));
+          var rollVal = typeof p.roll === "number" && isFinite(p.roll) ? String(p.roll) : "";
+          row.appendChild(el("span", rollVal || "—", "loot-player-roll"));
+          list.appendChild(row);
+        }
+        detail.appendChild(list);
+      }
+    }
+    wrap.appendChild(detail);
+    return wrap;
+  }
+
+  function lootBossLabel(pull) {
+    var meta = state.meta.get(pull);
+    if (meta && meta.boss) return cleanStr(meta.boss);
+    var data = state.parsed.get(pull);
+    if (data && data.encounter && typeof data.encounter === "object" && data.encounter.name) return cleanStr(data.encounter.name);
+    return "Boss pull " + pull;
+  }
+
+  function lootIsKillPull(pull) {
+    var meta = state.meta.get(pull);
+    if (meta && meta.result) return meta.result === "kill";
+    var data = state.parsed.get(pull);
+    return !!(data && data.encounter && data.encounter.kill);
+  }
+
+  function lootGroups() {
+    var items = lootItems();
+    var groups = [];
+    var byPull = {};
+    var pulls = state.pulls.slice().sort(function (a, b) { return a - b; });
+    for (var i = 0; i < pulls.length; i++) {
+      var pn = pulls[i];
+      if (!lootIsKillPull(pn)) continue;
+      var g = { pull: pn, boss: lootBossLabel(pn), items: [] };
+      groups.push(g);
+      byPull[String(pn)] = g;
+    }
+    var trash = { pull: null, boss: "Trash and other", items: [] };
+    for (var j = 0; j < items.length; j++) {
+      var it = items[j];
+      if (!it || typeof it !== "object") continue;
+      if (it.pull === null || it.pull === undefined) {
+        trash.items.push(it);
+        continue;
+      }
+      var key = String(it.pull);
+      if (byPull[key]) {
+        byPull[key].items.push(it);
+      } else if (state.pulls.indexOf(Number(it.pull)) !== -1) {
+        var extra = { pull: Number(it.pull), boss: lootBossLabel(Number(it.pull)), items: [it] };
+        byPull[key] = extra;
+        groups.push(extra);
+      } else {
+        trash.items.push(it);
+      }
+    }
+    groups.sort(function (a, b) { return a.pull - b.pull; });
+    if (trash.items.length > 0) groups.push(trash);
+    return groups;
+  }
+
+  function renderLootGroup(group, contextKey, container) {
+    var section = document.createElement("section");
+    section.className = "loot-group";
+    var head = el("div", "", "loot-group-head");
+    head.appendChild(el("h2", group.boss, "loot-boss"));
+    head.appendChild(el("span", group.items.length + (group.items.length === 1 ? " item" : " items"), "panel-sub"));
+    section.appendChild(head);
+    var list = el("div", "", "loot-list");
+    for (var i = 0; i < group.items.length; i++) {
+      list.appendChild(makeLootItem(group.items[i], contextKey));
+    }
+    section.appendChild(list);
+    container.appendChild(section);
+  }
+
+  function renderLootTab() {
+    if (!lootBodyEl) return;
+    lootBodyEl.textContent = "";
+    if (!lootHasItems()) return;
+    var filteredPull = selectedPullNumber();
+    var groups = lootGroups();
+    var root = document.createElement("div");
+    root.className = "loot-tab-body";
+    var intro = el("div", "", "loot-tab-head");
+    var label = filteredPull !== null ? ("Loot from " + lootBossLabel(filteredPull)) : "Loot from this session";
+    intro.appendChild(el("span", label, "loot-tab-title"));
+    if (filteredPull !== null) {
+      var allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = "link-btn";
+      allBtn.textContent = "ALL LOOT";
+      allBtn.addEventListener("click", function () { selectView("all", false, true); });
+      intro.appendChild(allBtn);
+    }
+    root.appendChild(intro);
+    if (filteredPull !== null) {
+      groups = groups.filter(function (g) { return g.pull === filteredPull; });
+    }
+    if (groups.length === 0) {
+      root.appendChild(el("div", "No loot for this fight.", "loot-note"));
+    } else {
+      for (var i = 0; i < groups.length; i++) {
+        if (groups[i].items.length === 0) continue;
+        renderLootGroup(groups[i], "tab", root);
+      }
+    }
+    lootBodyEl.appendChild(root);
+  }
+
+  function renderPullLoot(n) {
+    if (!pullLootEl) return;
+    pullLootEl.textContent = "";
+    pullLootEl.hidden = true;
+    if (n === null || !lootHasItems() || !lootIsKillPull(n)) return;
+    var items = [];
+    var all = lootItems();
+    for (var i = 0; i < all.length; i++) {
+      if (all[i] && all[i].pull === n) items.push(all[i]);
+    }
+    if (items.length === 0) return;
+    pullLootEl.hidden = false;
+    var panel = el("section", "", "panel loot-drop-panel");
+    var head = el("div", "", "panel-head");
+    var headText = el("div", "", "panel-head-text");
+    headText.appendChild(el("h2", "LOOT", ""));
+    headText.appendChild(el("span", "Drops from this kill", "panel-sub"));
+    head.appendChild(headText);
+    panel.appendChild(head);
+    var list = el("div", "", "loot-list");
+    for (var j = 0; j < items.length; j++) {
+      list.appendChild(makeLootItem(items[j], "pull"));
+    }
+    panel.appendChild(list);
+    pullLootEl.appendChild(panel);
+  }
+
+  function applyLootVersion(version) {
+    var v = typeof version === "string" && version.length > 0 ? version : null;
+    if (v === null) {
+      if (state.lootVersion !== null || state.loot !== null || state.lootFetchVersion !== null) {
+        state.lootVersion = null;
+        state.lootFetchVersion = null;
+        state.loot = null;
+        state.lootOpen = {};
+        if (state.pullTab === "loot") state.pullTab = "meters";
+        return true;
+      }
+      return false;
+    }
+    if (v === state.lootVersion) return false;
+    state.lootVersion = v;
+    state.lootFetchVersion = v;
+    fetch(apiBase + "/loot")
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (body) {
+        if (state.lootFetchVersion !== v) return;
+        var items = body && Array.isArray(body.items) ? body.items : [];
+        state.loot = items;
+        state.lootOpen = {};
+        render();
+      })
+      .catch(function () {
+        if (state.lootFetchVersion === v) {
+          state.lootFetchVersion = null;
+          state.lootVersion = null;
+        }
+      });
+    return true;
   }
 
   function statBlock(label, value, sub) {
@@ -6988,11 +7282,13 @@
   }
 
   function renderPullTabs(data) {
+    var hasLoot = lootHasItems();
+    if (state.pullTab === "loot" && !hasLoot) state.pullTab = "meters";
     if (!tabPanels[state.pullTab]) state.pullTab = "meters";
     for (var i = 0; i < tabButtons.length; i++) {
       var btn = tabButtons[i];
       var key = btn.getAttribute("data-tab");
-      btn.hidden = false;
+      btn.hidden = key === "loot" && !hasLoot;
       btn.setAttribute("aria-selected", key === state.pullTab ? "true" : "false");
       btn.tabIndex = key === state.pullTab ? 0 : -1;
       if (tabPanels[key]) tabPanels[key].hidden = key !== state.pullTab;
@@ -7027,6 +7323,8 @@
       }
     } else if (state.pullTab === "consumes") {
       renderConsumablesTab(data);
+    } else if (state.pullTab === "loot") {
+      renderLootTab();
     } else if (state.pullTab === "events") {
       renderEventsTab(data);
     }
@@ -7175,6 +7473,7 @@
     clearMeterTooltipIfHidden();
     if (isOverview) {
       pullTabsEl.hidden = true;
+      if (pullLootEl) { pullLootEl.hidden = true; pullLootEl.textContent = ""; }
       renderOverview();
       if (state.detailName !== null && detailDialog.open) {
         var overviewDetail = detailSource();
@@ -7188,6 +7487,7 @@
       var key = selectedGroupKey();
       document.title = GROUPS[key] + " — CombatScribe";
       renderGroupSummary(selectedParsedForMeters(), key);
+      renderPullLoot(null);
       renderPullTabs(null);
       return;
     }
@@ -7199,6 +7499,7 @@
       pullTabsEl.hidden = true;
       for (var fk in tabPanels) { if (Object.prototype.hasOwnProperty.call(tabPanels, fk)) tabPanels[fk].hidden = true; }
       clearPullPanels();
+      if (pullLootEl) { pullLootEl.hidden = true; pullLootEl.textContent = ""; }
       return;
     }
     var data = state.parsed.get(n);
@@ -7211,6 +7512,7 @@
       pullTabsEl.hidden = true;
       for (var pk in tabPanels) { if (Object.prototype.hasOwnProperty.call(tabPanels, pk)) tabPanels[pk].hidden = true; }
       clearPullPanels();
+      if (pullLootEl) { pullLootEl.hidden = true; pullLootEl.textContent = ""; }
       return;
     }
     var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
@@ -7219,6 +7521,7 @@
     document.title = bossName + (zoneName ? " — " + zoneName : "") + " · Pull " + n + " — CombatScribe";
     var players = safePlayers(data);
     renderSummary(data, n);
+    renderPullLoot(n);
     renderPullTabs(data);
     if (state.detailName !== null) {
       if (findPlayer(players, state.detailName)) renderDetail();
@@ -7547,7 +7850,8 @@
         applyServerNow(body && body.now);
         var changed = applyList(body);
         var liveChanged = applyHeartbeat(body);
-        if (changed || liveChanged || state.lastChangeAt === 0) state.lastChangeAt = Date.now();
+        var lootChanged = applyLootVersion(body && body.lootVersion);
+        if (changed || liveChanged || lootChanged || state.lastChangeAt === 0) state.lastChangeAt = Date.now();
         if (!state.live && state.lastChangeAt > 0 && Date.now() - state.lastChangeAt >= 30 * 60 * 1000) {
           state.refreshStopped = true;
         } else if (state.live) {
@@ -7564,7 +7868,7 @@
           setStatus("Pulls: " + state.pulls.length + " · " + (state.live ? "live · checking every 15s" : "checking every 60s"), false);
         }
         updateLastUpdated();
-        if (changed) render();
+        if (changed || lootChanged) render();
         pump();
       })
       .catch(function (err) {

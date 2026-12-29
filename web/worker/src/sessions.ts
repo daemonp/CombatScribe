@@ -514,14 +514,12 @@ export function parseHeartbeatMetadata(meta: Record<string, string> | undefined)
 // cursors for raids with more than 1000 keys.
 export async function listRaidObjects(bucket: R2Bucket, raidId: string): Promise<R2Object[]> {
   const prefix = `raids/${raidId}/`;
-  const startAfter = `raids/${raidId}/pulls/`;
   const out: R2Object[] = [];
   let cursor: string | undefined;
   for (;;) {
     const listed = await bucket.list({
       prefix,
       cursor,
-      startAfter: cursor === undefined ? startAfter : undefined,
       limit: 1000,
       include: ["customMetadata"],
     });
@@ -552,6 +550,7 @@ export interface RaidListView {
   heartbeatAt: number | null;
   heartbeatEnded: boolean;
   live: boolean;
+  lootVersion: string | null;
 }
 
 function metadataNumber(raw: unknown): number | null {
@@ -572,11 +571,17 @@ export async function listRaidPulls(
   const pullRe = new RegExp(`^raids/${raidId}/pulls/(\\d{3})\\.txt\\.gz$`);
   const rosterRe = new RegExp(`^raids/${raidId}/rosters/(\\d{3})\\.json$`);
   const heartbeatRe = new RegExp(`^raids/${raidId}/status\\.json$`);
+  const lootRe = new RegExp(`^raids/${raidId}/loot\\.json$`);
   const rosterMap = new Map<number, RosterEntry[]>();
   const rosterCache = new Map<string, RosterEntry[]>();
   let heartbeatAt: number | null = null;
   let heartbeatEnded = false;
+  let lootVersion: string | null = null;
   for (const obj of objects) {
+    if (lootRe.test(obj.key)) {
+      lootVersion = obj.etag || obj.httpEtag || null;
+      continue;
+    }
     if (rosterRe.test(obj.key)) {
       const m = rosterRe.exec(obj.key)!;
       const meta = obj.customMetadata;
@@ -617,7 +622,7 @@ export async function listRaidPulls(
   }
   pulls.sort((a, b) => a.pull - b.pull);
   const live = heartbeatAt !== null && !heartbeatEnded && heartbeatIsLive(heartbeatAt, heartbeatEnded, now);
-  return { pulls, now, heartbeatAt, heartbeatEnded, live };
+  return { pulls, now, heartbeatAt, heartbeatEnded, live, lootVersion };
 }
 
 // ---------------------------------------------------------------------------

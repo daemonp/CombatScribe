@@ -5,6 +5,9 @@ pub struct UploadMeta {
     pub duration_ms: u64,
     pub fingerprint: str,
     pub roster: str,
+    pub boss: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 pub enum CurlOutcome {
@@ -26,6 +29,9 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
     let meta_end = ""
     let meta_fp = ""
     let meta_roster = ""
+    let meta_boss_hex = ""
+    let meta_start_ms = ""
+    let meta_end_ms = ""
     for mline in text.split("\n") {
         if mline.len() == 0 {
             continue
@@ -43,6 +49,12 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
             meta_fp = mval.clone()
         } else if mkey == "roster" {
             meta_roster = mval.clone()
+        } else if mkey == "boss_hex" {
+            meta_boss_hex = mval.clone()
+        } else if mkey == "start_ms" {
+            meta_start_ms = mval.clone()
+        } else if mkey == "end_ms" {
+            meta_end_ms = mval.clone()
         }
     }
     let result_ok = meta_result == "kill" || meta_result == "wipe"
@@ -51,11 +63,15 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
         .None => false,
     }
     if result_ok && duration_ok && meta_end == "1" && validate_hex64(meta_fp) {
+        let boss = hex_decode_str(meta_boss_hex) ?? ""
         return .Some(UploadMeta {
             result: meta_result,
             duration_ms: parse_u64_text(meta_duration) ?? 0,
             fingerprint: meta_fp,
             roster: meta_roster,
+            boss,
+            start_ms: parse_u64_text(meta_start_ms) ?? 0,
+            end_ms: parse_u64_text(meta_end_ms) ?? 0,
         })
     }
     .None
@@ -169,6 +185,44 @@ pub fn spawn_put(
     std.sys.arg(mut cmd, "=http,https")
     std.sys.arg(mut cmd, "--include")
     let url = "${base_url}/api/raids/${raid_id}/pulls/${n}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_put_loot(
+    base_url: str,
+    cfg_path: str,
+    data_path: str,
+    raid_id: str,
+    edit_key: str,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "PUT")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    let data_arg = "@${data_path}"
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, data_arg)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "2")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "8")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/raids/${raid_id}/loot"
     std.sys.arg(mut cmd, "--url")
     std.sys.arg(mut cmd, url)
     let opts = std.sys.SpawnOptions.piped()

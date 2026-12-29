@@ -13,6 +13,8 @@ import {
 import {
   MAX_COMPRESSED_BYTES,
   MAX_COMPRESSED_MIB,
+  MAX_LOOT_BYTES,
+  MAX_LOOT_ITEMS,
 } from "./limits";
 import {
   cleanMetaText,
@@ -33,6 +35,7 @@ import {
   putHeartbeat,
   putLiveHeartbeat,
   putRoster,
+  recordAnonUsage,
   refreshRaidSummary,
 } from "./sessions";
 import {
@@ -49,12 +52,20 @@ import {
 import {
   allowFreshBypass,
   authorizeHeartbeat,
+  authorizeLootEdit,
   authorizeUpload,
   checkPublicCaps,
   claimUpload,
   finishUploadRecords,
   UploadError,
 } from "./upload";
+import {
+  LootValidationError,
+  mergeLootDocuments,
+  serializeLootDocument,
+  validateLootDocument,
+  type LootDocument,
+} from "./loot";
 
 export interface Env {
   LOGS: R2Bucket;
@@ -106,12 +117,12 @@ function methodNotAllowed(allow: string): Response {
 // Request body and gzip helpers
 // ---------------------------------------------------------------------------
 
-async function readBodyCapped(request: Request, max: number): Promise<Uint8Array> {
+async function readBodyCapped(request: Request, max: number, limitMessage = `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`): Promise<Uint8Array> {
   if (!request.body) return new Uint8Array(0);
   const declared = request.headers.get("Content-Length");
   if (declared !== null && /^[0-9]+$/.test(declared) && Number(declared) <= max) {
     const buf = new Uint8Array(await request.arrayBuffer());
-    if (buf.byteLength > max) throw new HttpError(413, `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`);
+    if (buf.byteLength > max) throw new HttpError(413, limitMessage);
     return buf;
   }
   const reader = request.body.getReader();
@@ -140,7 +151,7 @@ async function readBodyCapped(request: Request, max: number): Promise<Uint8Array
       // already released or cancelled
     }
   }
-  if (over) throw new HttpError(413, `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`);
+  if (over) throw new HttpError(413, limitMessage);
   if (chunks.length === 0) return new Uint8Array(0);
   if (chunks.length === 1) return chunks[0];
   const out = new Uint8Array(total);
@@ -419,6 +430,95 @@ async function handleGetRaw(
   } as ResponseInit);
 }
 
+function lootObjectKey(raidId: string): string {
+  return `raids/${raidId}/loot.json`;
+}
+
+async function handleGetLoot(env: Env, raidId: string): Promise<Response> {
+  const obj = await env.LOGS.get(lootObjectKey(raidId));
+  if (!obj) throw new HttpError(404, "loot not found");
+  const headers = baseHeaders("application/json; charset=utf-8");
+  return new Response(obj.body as unknown as BodyInit, { status: 200, headers });
+}
+
+async function handlePutLoot(
+  request: Request,
+  env: Env,
+  raidId: string,
+  purger?: SharedCachePurger | null,
+): Promise<Response> {
+  const auth = await authorizeLootEdit(request, env, raidId);
+  const declared = request.headers.get("Content-Length");
+  if (declared !== null && /^[0-9]+$/.test(declared) && Number(declared) > MAX_LOOT_BYTES) {
+    throw new HttpError(413, "loot upload exceeds 256 KiB limit");
+  }
+  const bytes = await readBodyCapped(request, MAX_LOOT_BYTES, "loot upload exceeds 256 KiB limit");
+  if (bytes.length === 0) throw new HttpError(400, "loot body is empty");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new HttpError(400, "loot body is not valid UTF-8");
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "loot body is not valid JSON");
+  }
+  let incoming: LootDocument;
+  try {
+    incoming = validateLootDocument(raw, MAX_LOOT_ITEMS);
+  } catch (err) {
+    if (err instanceof LootValidationError) throw new HttpError(400, err.message);
+    throw err;
+  }
+  await checkPublicCaps(env, auth, bytes.length);
+  const key = lootObjectKey(raidId);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const existingObj = await env.LOGS.get(key);
+    let existing: LootDocument | null = null;
+    let existingText: string | null = null;
+    if (existingObj) {
+      try {
+        existingText = await existingObj.text();
+        existing = validateLootDocument(JSON.parse(existingText), MAX_LOOT_ITEMS);
+      } catch {
+        existing = null;
+        existingText = null;
+      }
+    }
+    const merged = mergeLootDocuments(existing, incoming);
+    const out = serializeLootDocument(merged);
+    const outBytes = new TextEncoder().encode(out);
+    if (outBytes.length > MAX_LOOT_BYTES) {
+      throw new HttpError(413, "loot upload exceeds 256 KiB limit");
+    }
+    if (existingObj && existingText === out) {
+      return json(200, { ok: true, items: merged.items.length, size: outBytes.length, changed: false });
+    }
+    await checkPublicCaps(env, auth, outBytes.length);
+    let stored: R2Object | null;
+    try {
+      stored = await env.LOGS.put(key, out, {
+        httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+        customMetadata: { v: "1" },
+        ...(existingObj
+          ? { onlyIf: { etagMatches: existingObj.etag } }
+          : { onlyIf: new Headers({ "If-None-Match": "*" }) }),
+      });
+    } catch {
+      stored = null;
+    }
+    if (stored) {
+      await recordAnonUsage(env.LOGS, outBytes.length, false).catch(() => undefined);
+      await invalidateSharedCache(defaultSharedCache(), raidId, purger);
+      return json(200, { ok: true, items: merged.items.length, size: outBytes.length, changed: true });
+    }
+  }
+  throw new HttpError(503, "loot could not be stored; try again");
+}
+
 const FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#202225"/><path d="M32 7 55 16v17c0 13-9 21-23 24C18 54 9 46 9 33V16z" fill="#26324b" stroke="#5a82ff" stroke-width="3"/><path d="M42 24c-2-4-6-6-10-6-7 0-13 5-13 14s6 14 13 14c5 0 9-2 11-6" fill="none" stroke="#f2bf33" stroke-width="5" stroke-linecap="round"/></svg>';
 
 function isLocalHost(hostname: string): boolean {
@@ -614,6 +714,13 @@ async function route(
   const url = new URL(request.url);
   const path = url.pathname;
   let m: RegExpExecArray | null;
+
+  if ((m = /^\/api\/raids\/([^/]+)\/loot$/.exec(path))) {
+    const raidId = parseRaidId(m[1]);
+    if (request.method === "GET") return handleGetLoot(env, raidId);
+    if (request.method === "PUT") return handlePutLoot(request, env, raidId, purger);
+    return methodNotAllowed("GET, PUT");
+  }
 
   if ((m = /^\/api\/raids\/([^/]+)\/heartbeat$/.exec(path))) {
     if (request.method !== "POST") return methodNotAllowed("POST");
