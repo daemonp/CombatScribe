@@ -34,20 +34,6 @@ test "url trailing slash trim" {
     assert trim_trailing_slashes("https://example.test/base/") == "https://example.test/base"
 }
 
-test "token validation rejects config-breaking characters" {
-    assert validate_token("dummy-token_1") is .None
-    assert validate_token("") is .Some(_)
-    assert validate_token("has space") is .Some(_)
-    assert validate_token("quote\"here") is .Some(_)
-    assert validate_token("back\\slash") is .Some(_)
-}
-
-test "strip line endings only at end" {
-    assert strip_line_endings("abc\n") == "abc"
-    assert strip_line_endings("abc\r\n") == "abc"
-    assert strip_line_endings("a b\n") == "a b"
-}
-
 test "raid id shape" {
     assert validate_raid_id("0123456789abcdef0123456789abcdef")
     assert !validate_raid_id("0123456789ABCDEF0123456789abcdef")

@@ -1,7 +1,14 @@
 namespace helper
 
-pub struct State {
+pub struct RaidKey {
     pub raid_id: str,
+    pub edit_key: str,
+}
+
+pub struct State {
+    pub version: u64,
+    pub raid_id: str,
+    pub edit_key: str,
     pub next_pull: u64,
     pub last_pull_sec: u64,
     pub log_name: str,
@@ -11,11 +18,14 @@ pub struct State {
     pub log_dev: u64,
     pub head_hash: u64,
     pub has_log: bool,
+    pub raid_keys: Vec<RaidKey>,
 }
 
 pub fn new_state(raid_id: str, now: u64) -> State {
     State {
+        version: 2,
         raid_id: raid_id.clone(),
+        edit_key: "",
         next_pull: 1,
         last_pull_sec: now,
         log_name: "",
@@ -25,6 +35,7 @@ pub fn new_state(raid_id: str, now: u64) -> State {
         log_dev: 0,
         head_hash: 0,
         has_log: false,
+        raid_keys: Vec.new(),
     }
 }
 
@@ -37,12 +48,44 @@ pub fn now_secs() -> u64 needs { std.sys.Clock } {
 }
 
 pub fn new_raid_id() -> str needs { std.sys.Random } fails { AppError } {
-    let fresh = try {
-        std.sys.Random.bytes(16)?
-    } catch {
-        std.os.Errno { code } => fail AppError { msg: "secure random failed (errno $code)" },
+    random_hex32()?
+}
+
+pub fn new_edit_key() -> str needs { std.sys.Random } fails { AppError } {
+    random_hex32()?
+}
+
+pub fn state_is_legacy(s: State) -> bool {
+    s.version < 2 || s.edit_key.len() == 0
+}
+
+pub fn state_lookup_key(s: State, raid_id: str) -> Option<str> {
+    if s.raid_id == raid_id && s.edit_key.len() > 0 {
+        return .Some(s.edit_key.clone())
     }
-    hex_encode_bytes(fresh)
+    let i: u64 = 0
+    while i < s.raid_keys.len() {
+        if s.raid_keys[i].raid_id == raid_id {
+            return .Some(s.raid_keys[i].edit_key.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn state_remember_key(mut keys: Vec<RaidKey>, raid_id: str, edit_key: str) {
+    if raid_id.len() == 0 || edit_key.len() == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i].raid_id == raid_id {
+            keys[i].edit_key = edit_key.clone()
+            return
+        }
+        i += 1
+    }
+    keys.push(RaidKey { raid_id: raid_id.clone(), edit_key: edit_key.clone() })
 }
 
 pub fn state_file_path(state_dir: str) -> str {
@@ -75,8 +118,9 @@ pub fn failed_path(state_dir: str, raid_id: str, n: u64) -> str {
 
 pub fn state_serialize(s: State) -> str {
     let out = ""
-    out.push("version=1\n")
+    out.push("version=${s.version}\n")
     out.push("raid_id=${s.raid_id}\n")
+    out.push("edit_key=${s.edit_key}\n")
     out.push("next_pull=${s.next_pull}\n")
     out.push("last_pull_sec=${s.last_pull_sec}\n")
     out.push("log_name_hex=")
@@ -88,11 +132,18 @@ pub fn state_serialize(s: State) -> str {
     out.push("log_dev=${s.log_dev}\n")
     out.push("head_hash=${s.head_hash}\n")
     out.push("has_log=${s.has_log}\n")
+    let i: u64 = 0
+    while i < s.raid_keys.len() {
+        out.push("raid_key=${s.raid_keys[i].raid_id}:${s.raid_keys[i].edit_key}\n")
+        i += 1
+    }
     out
 }
 
 pub fn state_parse(text: str) -> State fails { AppError } {
+    let version: u64 = 1
     let raid_id = ""
+    let edit_key = ""
     let next_pull: u64 = 0
     let last_pull_sec: u64 = 0
     let log_name = ""
@@ -102,6 +153,7 @@ pub fn state_parse(text: str) -> State fails { AppError } {
     let log_dev: u64 = 0
     let head_hash: u64 = 0
     let has_log = false
+    let raid_keys: Vec<RaidKey> = Vec.new()
     for line in text.split("\n") {
         if line.len() == 0 {
             continue
@@ -110,11 +162,14 @@ pub fn state_parse(text: str) -> State fails { AppError } {
         let key: str = line[0..eq]
         let val: str = line[eq + 1..line.len()]
         if key == "version" {
-            if val != "1" {
+            version = parse_u64_text(val) ?? fail AppError { msg: "unsupported state file version" }
+            if version != 1 && version != 2 {
                 fail AppError { msg: "unsupported state file version" }
             }
         } else if key == "raid_id" {
             raid_id = val.clone()
+        } else if key == "edit_key" {
+            edit_key = val.clone()
         } else if key == "next_pull" {
             next_pull = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: next_pull" }
         } else if key == "last_pull_sec" {
@@ -133,16 +188,29 @@ pub fn state_parse(text: str) -> State fails { AppError } {
             head_hash = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: head_hash" }
         } else if key == "has_log" {
             has_log = val == "true"
+        } else if key == "raid_key" {
+            let colon = find_byte_from(val, 0, ':') ?? fail AppError { msg: "invalid state file: raid_key" }
+            let rk_raid: str = val[0..colon]
+            let rk_key: str = val[colon + 1..val.len()]
+            if !validate_raid_id(rk_raid) || !validate_raid_id(rk_key) {
+                fail AppError { msg: "invalid state file: raid_key" }
+            }
+            state_remember_key(mut raid_keys, rk_raid.clone(), rk_key.clone())
         }
     }
     if !validate_raid_id(raid_id) {
         fail AppError { msg: "invalid state file: raid_id" }
     }
+    if version >= 2 && !validate_raid_id(edit_key) {
+        fail AppError { msg: "invalid state file: edit_key" }
+    }
     if next_pull < 1 {
         fail AppError { msg: "invalid state file: next_pull" }
     }
     State {
+        version,
         raid_id,
+        edit_key,
         next_pull,
         last_pull_sec,
         log_name,
@@ -152,6 +220,7 @@ pub fn state_parse(text: str) -> State fails { AppError } {
         log_dev,
         head_hash,
         has_log,
+        raid_keys,
     }
 }
 
@@ -169,12 +238,6 @@ pub fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { AppError, std.
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd, 448)?
     }
-}
-
-pub fn ensure_private_parent(base: str, child: str) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(base)?
-    let dir = std.path.join(base, child)
-    ensure_private_dir(dir)?
 }
 
 pub fn resolve_state_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError, std.sys.IoError } {
@@ -276,8 +339,7 @@ pub fn pending_list(state_dir: str) -> Vec<PendingItem> needs { std.sys.Fs } fai
 }
 
 /// Removes pending files for the current raid that were written before the
-/// state advanced past them (an interrupted enqueue). Files for other raids
-/// are left untouched.
+/// state advanced past them (an interrupted enqueue).
 pub fn reconcile_pending(state_dir: str, raid_id: str, next_pull: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let rdir = pending_raid_dir(state_dir, raid_id)
     if !(std.sys.Fs.exists(rdir)?) {
@@ -308,10 +370,86 @@ pub fn ensure_pending_raid_dir(state_dir: str, raid_id: str) needs { std.sys.Fs 
     ensure_private_dir(rdir)?
 }
 
+fn remove_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.remove(path)?
+    }
+}
+
 pub fn save_failed(state_dir: str, raid_id: str, n: u64, bytes: [u8]) -> str needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
     let root = failed_root(state_dir)
     ensure_private_dir(root)?
     let path = failed_path(state_dir, raid_id, n)
     write_private_file(path, bytes)?
     path
+}
+
+/// Moves every pending pull into failed/ (used for states with no edit key).
+pub fn move_pending_to_failed(state_dir: str) -> u64 needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let items = pending_list(state_dir)?
+    let moved: u64 = 0
+    let idx: u64 = 0
+    while idx < items.len() {
+        let item = items[idx]
+        let root = failed_root(state_dir)
+        ensure_private_dir(root)?
+        let dest = failed_path(state_dir, item.raid, item.n)
+        remove_if_exists(dest)?
+        std.sys.Fs.rename(item.path, dest)?
+        remove_if_exists(pending_meta_path(state_dir, item.raid, item.n))?
+        moved += 1
+        idx += 1
+    }
+    moved
+}
+
+pub fn pending_raids(state_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let raids: Vec<str> = Vec.new()
+    let items = pending_list(state_dir) ?? return raids
+    let i: u64 = 0
+    while i < items.len() {
+        let r = items[i].raid
+        let seen = false
+        let j: u64 = 0
+        while j < raids.len() {
+            if raids[j] == r {
+                seen = true
+                break
+            }
+            j += 1
+        }
+        if !seen {
+            raids.push(r.clone())
+        }
+        i += 1
+    }
+    raids
+}
+
+/// Retains keys only for raids that still have pending pulls.
+pub fn retain_pending_keys(state_dir: str, keys: Vec<RaidKey>) -> Vec<RaidKey> needs { std.sys.Fs } {
+    let needed = pending_raids(state_dir)
+    let out: Vec<RaidKey> = Vec.new()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let want = false
+        let j: u64 = 0
+        while j < needed.len() {
+            if needed[j] == k.raid_id {
+                want = true
+                break
+            }
+            j += 1
+        }
+        if want {
+            out.push(RaidKey { raid_id: k.raid_id.clone(), edit_key: k.edit_key.clone() })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn remember_key(mut keys: Vec<RaidKey>, raid_id: str, edit_key: str) {
+    state_remember_key(mut keys, raid_id, edit_key)
 }

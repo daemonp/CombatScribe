@@ -1,0 +1,538 @@
+namespace helper
+
+pub const MAX_SESSION_GAP_MS: u64 = 4 * 60 * 60 * 1000
+
+pub struct CutPull {
+    pub number: u64,
+    pub boss: str,
+    pub zone: str,
+    pub result: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub complete: bool,
+    pub oversized: bool,
+    pub prefix: str,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub size: u64,
+    pub raw: std.bytes.Bytes,
+}
+
+pub struct PullInfo {
+    pub number: u64,
+    pub boss: str,
+    pub zone: str,
+    pub result: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub complete: bool,
+    pub prefix: str,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub size: u64,
+}
+
+pub struct Cutter {
+    ctx: Context,
+    active: bool,
+    oversized: bool,
+    total_bytes: u64,
+    prefix: str,
+    zone_name: str,
+    collect_raw: bool,
+    raw: std.bytes.Bytes,
+    pull_count: u64,
+    cur_number: u64,
+    cur_start_id: str,
+    cur_boss: str,
+    cur_zone: str,
+    cur_result: str,
+    cur_start_ms: u64,
+    cur_end_ms: u64,
+    cur_duration_ms: u64,
+    cur_has_end: bool,
+    cur_start_offset: u64,
+    cur_last_end: u64,
+    has_non_empty: bool,
+    first_non_empty: str,
+}
+
+pub struct SessionGroup {
+    pub zone: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub bosses: Vec<str>,
+    pub kills: u64,
+    pub wipes: u64,
+    pub total_duration_ms: u64,
+    pub total_bytes: u64,
+    pub pull_indices: Vec<u64>,
+}
+
+/// Creates a cutter that starts numbering pulls at `next_pull`.
+pub fn cutter_new(collect_raw: bool, next_pull: u64) -> Cutter {
+    Cutter {
+        ctx: context_new(),
+        active: false,
+        oversized: false,
+        total_bytes: 0,
+        prefix: "",
+        zone_name: "",
+        collect_raw,
+        raw: std.bytes.Bytes.new(),
+        pull_count: if next_pull > 0 { next_pull - 1 } else { 0 },
+        cur_number: 0,
+        cur_start_id: "",
+        cur_boss: "",
+        cur_zone: "",
+        cur_result: "",
+        cur_start_ms: 0,
+        cur_end_ms: 0,
+        cur_duration_ms: 0,
+        cur_has_end: false,
+        cur_start_offset: 0,
+        cur_last_end: 0,
+        has_non_empty: false,
+        first_non_empty: "",
+    }
+}
+
+pub fn cutter_is_active(c: Cutter) -> bool {
+    c.active
+}
+
+pub fn cutter_first_non_empty(c: Cutter) -> str {
+    c.first_non_empty.clone()
+}
+
+pub fn cutter_has_non_empty(c: Cutter) -> bool {
+    c.has_non_empty
+}
+
+fn update_zone(mut c: Cutter, line: str) {
+    match nth_field(line, 2) {
+        .Some(zf) => {
+            let zn = unquote_csv(zf)
+            if zn.len() > 0 {
+                c.zone_name = zn.clone()
+                if c.active {
+                    c.cur_zone = zn
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Rebuilds context from lines before a saved offset without cutting pulls.
+pub fn cutter_observe_only(mut c: Cutter, line: str) {
+    let ev = event_name(line) ?? ""
+    context_observe(mut c.ctx, line, ev)
+    if ev == "ZONE_CHANGE" {
+        update_zone(mut c, line)
+    }
+}
+
+fn append_line(mut c: Cutter, line: str) -> bool {
+    let add = line.len() + 1
+    if c.total_bytes + add > MAX_RAW_BYTES {
+        c.oversized = true
+        c.total_bytes = 0
+        c.raw.clear()
+        return false
+    }
+    c.total_bytes += add
+    if c.collect_raw {
+        c.raw.push_str(line)
+        c.raw.push_byte('\n')
+    }
+    true
+}
+
+fn finish_current(mut c: Cutter, end_offset: u64) -> CutPull {
+    let was_oversized = c.oversized || c.total_bytes > MAX_RAW_BYTES
+    let complete = c.cur_has_end
+    let size = if was_oversized { 0 } else { c.total_bytes }
+    let prefix = c.prefix.clone()
+    let raw_taken = if c.collect_raw {
+        std.mem.replace(mut c.raw, std.bytes.Bytes.new())
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let out = CutPull {
+        number: c.cur_number,
+        boss: c.cur_boss.clone(),
+        zone: c.cur_zone.clone(),
+        result: c.cur_result.clone(),
+        start_ms: c.cur_start_ms,
+        end_ms: c.cur_end_ms,
+        duration_ms: c.cur_duration_ms,
+        complete,
+        oversized: was_oversized,
+        prefix,
+        start_offset: c.cur_start_offset,
+        end_offset,
+        size,
+        raw: raw_taken,
+    }
+    c.active = false
+    c.oversized = false
+    c.total_bytes = 0
+    c.prefix = ""
+    c.cur_number = 0
+    c.cur_start_id = ""
+    c.cur_boss = ""
+    c.cur_zone = ""
+    c.cur_result = ""
+    c.cur_start_ms = 0
+    c.cur_end_ms = 0
+    c.cur_duration_ms = 0
+    c.cur_has_end = false
+    c.cur_start_offset = 0
+    c.cur_last_end = 0
+    out
+}
+
+/// Feeds one line to the cutter. Returns a finished pull when this line closes one.
+pub fn cutter_line(mut c: Cutter, line: str, line_start: u64, line_end: u64) -> Option<CutPull> {
+    if !c.has_non_empty && trim_text(line).len() > 0 {
+        c.has_non_empty = true
+        c.first_non_empty = line.clone()
+    }
+    let ev = event_name(line) ?? ""
+    if ev == "ENCOUNTER_START" {
+        let out: Option<CutPull> = .None
+        if c.active {
+            out = .Some(finish_current(mut c, line_start))
+        }
+        c.active = true
+        c.oversized = false
+        c.total_bytes = 0
+        c.pull_count += 1
+        c.prefix = build_prefix(c.ctx, line)
+        c.cur_number = c.pull_count
+        c.cur_start_offset = line_start
+        c.cur_last_end = line_end
+        c.cur_start_id = trim_text(nth_field(line, 1) ?? "")
+        c.cur_boss = unquote_csv(nth_field(line, 2) ?? "")
+        c.cur_zone = c.zone_name.clone()
+        c.cur_result = ""
+        c.cur_start_ms = timestamp_ms(line)
+        c.cur_end_ms = 0
+        c.cur_duration_ms = 0
+        c.cur_has_end = false
+        let start_len = c.prefix.len() + line.len() + 1
+        if start_len > MAX_RAW_BYTES {
+            c.oversized = true
+            c.total_bytes = 0
+            c.raw.clear()
+        } else {
+            c.total_bytes = start_len
+            if c.collect_raw {
+                c.raw.clear()
+                c.raw.push_str(c.prefix.clone())
+                c.raw.push_str(line)
+                c.raw.push_byte('\n')
+            } else {
+                c.raw.clear()
+            }
+        }
+        return out
+    }
+    if c.active {
+        if ev == "ENCOUNTER_END" {
+            if !c.oversized {
+                let _ = append_line(mut c, line)
+            }
+            let end_id = trim_text(nth_field(line, 1) ?? "")
+            let end_name = unquote_csv(nth_field(line, 2) ?? "")
+            let success_opt: Option<f64> = .None
+            match nth_field(line, 5) {
+                .Some(v) => { success_opt = parse_f64_text(v) },
+                .None => {},
+            }
+            match success_opt {
+                .Some(success) => {
+                    if !c.cur_has_end {
+                        let match_id = end_id.len() > 0 && end_id == c.cur_start_id
+                        let match_name = end_id.len() == 0 && end_name.len() > 0 && end_name == c.cur_boss
+                        if (match_id || match_name) && (end_name.len() > 0 || c.cur_boss.len() > 0) {
+                            let dur_opt: Option<f64> = .None
+                            match nth_field(line, 6) {
+                                .Some(v) => { dur_opt = parse_f64_text(v) },
+                                .None => {},
+                            }
+                            let d: f64 = match dur_opt {
+                                .Some(v) => if v >= 0.0 { v } else { 0.0 },
+                                .None => 0.0,
+                            }
+                            let end_ms = timestamp_ms(line)
+                            let final_dur = if d == 0.0 && end_ms > 0 && end_ms >= c.cur_start_ms {
+                                (end_ms - c.cur_start_ms).to_f64()
+                            } else {
+                                d
+                            }
+                            c.cur_has_end = true
+                            c.cur_result = if success != 0.0 { "kill" } else { "wipe" }
+                            c.cur_duration_ms = std.f64.floor(final_dur).to_u64()
+                            c.cur_end_ms = if end_ms > 0 { end_ms } else { c.cur_start_ms + c.cur_duration_ms }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            return .Some(finish_current(mut c, line_end))
+        }
+        if !c.oversized {
+            let _ = append_line(mut c, line)
+        }
+        context_observe(mut c.ctx, line, ev)
+        if ev == "ZONE_CHANGE" {
+            update_zone(mut c, line)
+        }
+        c.cur_last_end = line_end
+        return .None
+    }
+    context_observe(mut c.ctx, line, ev)
+    if ev == "ZONE_CHANGE" {
+        update_zone(mut c, line)
+    }
+    .None
+}
+
+/// Ends-of-file finish: closes an open pull as incomplete.
+pub fn cutter_finish(mut c: Cutter, file_offset: u64) -> Option<CutPull> {
+    if !c.active {
+        return .None
+    }
+    let end = if c.cur_last_end > 0 { c.cur_last_end } else { file_offset }
+    .Some(finish_current(mut c, end))
+}
+
+pub fn cutter_renumber_active(mut c: Cutter, next_pull: u64) {
+    if c.active {
+        c.pull_count = next_pull
+        c.cur_number = next_pull
+    } else {
+        c.pull_count = if next_pull > 0 { next_pull - 1 } else { 0 }
+    }
+}
+
+pub fn cutter_reset(mut c: Cutter, next_pull: u64) {
+    c.ctx = context_new()
+    c.active = false
+    c.oversized = false
+    c.total_bytes = 0
+    c.prefix = ""
+    c.zone_name = ""
+    c.raw.clear()
+    c.pull_count = if next_pull > 0 { next_pull - 1 } else { 0 }
+    c.cur_number = 0
+    c.cur_start_id = ""
+    c.cur_boss = ""
+    c.cur_zone = ""
+    c.cur_result = ""
+    c.cur_start_ms = 0
+    c.cur_end_ms = 0
+    c.cur_duration_ms = 0
+    c.cur_has_end = false
+    c.cur_start_offset = 0
+    c.cur_last_end = 0
+    c.has_non_empty = false
+    c.first_non_empty = ""
+}
+
+pub fn pull_info(cut: CutPull) -> PullInfo {
+    PullInfo {
+        number: cut.number,
+        boss: cut.boss.clone(),
+        zone: cut.zone.clone(),
+        result: cut.result.clone(),
+        start_ms: cut.start_ms,
+        end_ms: cut.end_ms,
+        duration_ms: cut.duration_ms,
+        complete: cut.complete,
+        prefix: cut.prefix.clone(),
+        start_offset: cut.start_offset,
+        end_offset: cut.end_offset,
+        size: cut.size,
+    }
+}
+
+/// Matches the browser's session grouping exactly.
+pub fn group_sessions(pulls: Vec<PullInfo>, max_gap_ms: u64) -> Vec<SessionGroup> {
+    let sessions: Vec<SessionGroup> = Vec.new()
+    let have_current = false
+    let cur = SessionGroup {
+        zone: "",
+        start_ms: 0,
+        end_ms: 0,
+        bosses: Vec.new(),
+        kills: 0,
+        wipes: 0,
+        total_duration_ms: 0,
+        total_bytes: 0,
+        pull_indices: Vec.new(),
+    }
+    let prev_end: u64 = 0
+    let i: u64 = 0
+    while i < pulls.len() {
+        let p = pulls[i]
+        if p.complete && p.result.len() > 0 {
+            let same = if have_current {
+                cur.zone == p.zone && p.start_ms > 0 && prev_end > 0 &&
+                    p.start_ms >= prev_end && p.start_ms - prev_end <= max_gap_ms
+            } else {
+                false
+            }
+            if !same {
+                if have_current {
+                    sessions.push(cur)
+                }
+                cur = SessionGroup {
+                    zone: p.zone.clone(),
+                    start_ms: p.start_ms,
+                    end_ms: if p.end_ms > 0 { p.end_ms } else { p.start_ms + p.duration_ms },
+                    bosses: Vec.new(),
+                    kills: 0,
+                    wipes: 0,
+                    total_duration_ms: 0,
+                    total_bytes: 0,
+                    pull_indices: Vec.new(),
+                }
+                have_current = true
+            }
+            let has_boss = false
+            let bi: u64 = 0
+            while bi < cur.bosses.len() {
+                if cur.bosses[bi] == p.boss {
+                    has_boss = true
+                    break
+                }
+                bi += 1
+            }
+            if !has_boss {
+                cur.bosses.push(p.boss.clone())
+            }
+            if p.result == "kill" {
+                cur.kills += 1
+            } else if p.result == "wipe" {
+                cur.wipes += 1
+            }
+            cur.total_duration_ms += p.duration_ms
+            cur.total_bytes += p.size
+            cur.pull_indices.push(i)
+            let p_end = if p.end_ms > 0 { p.end_ms } else { p.start_ms + p.duration_ms }
+            if p_end > cur.end_ms {
+                cur.end_ms = p_end
+            }
+            if p.start_ms > 0 {
+                if cur.start_ms > 0 {
+                    if p.start_ms < cur.start_ms {
+                        cur.start_ms = p.start_ms
+                    }
+                } else {
+                    cur.start_ms = p.start_ms
+                }
+            }
+            prev_end = p_end
+        }
+        i += 1
+    }
+    if have_current {
+        sessions.push(cur)
+    }
+    sessions
+}
+
+/// Mirrors the browser's Forever first-line check.
+pub fn is_forever_first_line(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_space_char(line.byte(i)) {
+        i += 1
+    }
+    let start = i
+    let digits: u64 = 0
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' && digits < 3 {
+        i += 1
+        digits += 1
+    }
+    if digits < 1 || digits > 2 || i >= n || line.byte(i) != '/' {
+        return false
+    }
+    i += 1
+    digits = 0
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' && digits < 3 {
+        i += 1
+        digits += 1
+    }
+    if digits < 1 || digits > 2 || i >= n || line.byte(i) != '/' {
+        return false
+    }
+    i += 1
+    digits = 0
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' {
+        i += 1
+        digits += 1
+    }
+    if digits != 4 {
+        return false
+    }
+    if i >= n || !is_space_char(line.byte(i)) {
+        return false
+    }
+    i > start
+}
+
+pub fn looks_like_vanilla(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_space_char(line.byte(i)) {
+        i += 1
+    }
+    let digits: u64 = 0
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' && digits < 3 {
+        i += 1
+        digits += 1
+    }
+    if digits < 1 || digits > 2 || i >= n || line.byte(i) != '/' {
+        return false
+    }
+    i += 1
+    digits = 0
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' && digits < 3 {
+        i += 1
+        digits += 1
+    }
+    if digits < 1 || digits > 2 {
+        return false
+    }
+    if i >= n || !is_space_char(line.byte(i)) {
+        return false
+    }
+    while i < n && is_space_char(line.byte(i)) {
+        i += 1
+    }
+    digits = 0
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' && digits < 3 {
+        i += 1
+        digits += 1
+    }
+    if digits < 1 || digits > 2 || i >= n || line.byte(i) != ':' {
+        return false
+    }
+    i += 1
+    digits = 0
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' && digits < 3 {
+        i += 1
+        digits += 1
+    }
+    digits >= 1 && digits <= 2
+}
+
+priv fn is_space_char(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}

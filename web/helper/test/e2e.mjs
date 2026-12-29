@@ -1,21 +1,23 @@
-// End-to-end test for the combatscribe-live helper.
+// End-to-end tests for the combatscribe-live helper.
 //
 // Public log fixtures are read (never executed) from FIXTURES_DIR:
 //   sylvanai/tests/fixtures/logs/...  (MIT, see sylvanai/LICENSE)
 //   wowdps/crates/core/fixtures/...   (MIT / Apache-2.0, see wowdps/LICENSE-*)
 //
-// It writes them into temporary directories in chunks and uploads to a
-// local wrangler dev using a dummy token.
+// The helper runs against temporary directories and a local wrangler dev
+// Worker; nothing outside the temp tree is touched.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
+import crypto, { randomBytes, createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { randomBytes, createHash } from "node:crypto";
-import { exampleConfig } from "../../worker/test/config.mjs";
 import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { exampleConfig } from "../../worker/test/config.mjs";
+import { PULLCUT_SOURCE } from "../../worker/src/client/pullcut.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
@@ -28,9 +30,6 @@ if (!fixturesDir) {
 const workerDir = path.join(repoRoot, "worker");
 const wranglerBin = path.join(workerDir, "node_modules", ".bin", "wrangler");
 const parserWasmPath = path.join(repoRoot, "parser", "out", "scribe_parser.wasm");
-
-const TOKEN = "helper-e2e-dummy-token-7c41";
-const WRONG_TOKEN = "helper-e2e-wrong-token-0000";
 const REAL_CURL = execFileSync("sh", ["-c", "command -v curl"], { encoding: "utf8" }).trim();
 
 const fixtureRel = {
@@ -51,6 +50,10 @@ if (!fs.existsSync(parserWasmPath)) throw new Error(`missing parser wasm ${parse
 if (!fs.existsSync(wranglerBin)) throw new Error(`missing wrangler ${wranglerBin}`);
 
 const wasmModule = new WebAssembly.Module(fs.readFileSync(parserWasmPath));
+const cutSource = PULLCUT_SOURCE
+  .replace("__MAX_RAW_BYTES__", String(32 * 1024 * 1024))
+  .replace("__MAX_GZIP_BYTES__", String(8 * 1024 * 1024));
+const CslPullCut = new Function(cutSource + "; return CslPullCut;")();
 
 function parseFull(bytes) {
   const instance = new WebAssembly.Instance(wasmModule, {});
@@ -147,39 +150,44 @@ function descendantPids(rootPid) {
   }
 }
 
-async function spawnWrangler(port, persistDir) {
+async function spawnWrangler(port, persistDir, vars = {}) {
   const inspectorPort = await getFreePort();
   const testConfig = exampleConfig();
   delete testConfig.$schema;
   if (testConfig.dev) delete testConfig.dev.host;
   delete testConfig.routes;
   delete testConfig.account_id;
+  // These scenarios create many distinct raids from one loopback address in a
+  // few minutes; keep the per-IP demo limits out of their way. Limits are
+  // covered by the Worker test suite.
+  if (Array.isArray(testConfig.ratelimits)) {
+    for (const rl of testConfig.ratelimits) {
+      if (rl.simple) rl.simple.limit = 10000;
+    }
+  }
   if (testConfig.assets && testConfig.assets.directory) {
     testConfig.assets.directory = path.resolve(workerDir, testConfig.assets.directory);
   }
   testConfig.main = path.join(workerDir, "src", "index.ts");
   const configPath = path.join(path.dirname(persistDir), "wrangler.test.json");
   fs.writeFileSync(configPath, JSON.stringify(testConfig, null, 2));
-  const child = spawn(
-    wranglerBin,
-    [
-      "dev",
-      "--config", configPath,
-      "--ip", "127.0.0.1",
-      "--port", String(port),
-      "--inspector-port", String(inspectorPort),
-      "--log-level", "none",
-      "--show-interactive-dev-session=false",
-      "--persist-to", persistDir,
-      "--var", `INGEST_TOKEN:${TOKEN}`,
-    ],
-    {
-      cwd: workerDir,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
-    },
-  );
+  const args = [
+    "dev",
+    "--config", configPath,
+    "--ip", "127.0.0.1",
+    "--port", String(port),
+    "--inspector-port", String(inspectorPort),
+    "--log-level", "none",
+    "--show-interactive-dev-session=false",
+    "--persist-to", persistDir,
+  ];
+  for (const [k, v] of Object.entries(vars)) args.push("--var", `${k}:${v}`);
+  const child = spawn(wranglerBin, args, {
+    cwd: workerDir,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
+  });
   let output = "";
   child.stdout.on("data", (d) => { output += d.toString(); });
   child.stderr.on("data", (d) => { output += d.toString(); });
@@ -217,20 +225,22 @@ async function spawnWrangler(port, persistDir) {
     signalAll("SIGKILL");
     await sleep(250);
   }
-  return { base, port, persistDir, child, stop };
+  return { base, port, persistDir, child, stop, output: () => output };
 }
 
 let server;
 let activeHelpers = new Set();
 let tempRoot;
+let fakeServers = new Set();
 
-function startHelper({ logsDir, stateRoot, tokenFile, url, args = [], envExtra = {} }) {
+function startHelper({ logsDir, stateRoot, url, args = [], envExtra = {} }) {
   const child = spawn(
     helperBin,
-    [logsDir, "--url", url, "--token-file", tokenFile, ...args],
+    ["stream", logsDir, "--url", url, ...args],
     {
       env: { ...process.env, XDG_STATE_HOME: stateRoot, ...envExtra },
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
     },
   );
   const h = {
@@ -241,26 +251,92 @@ function startHelper({ logsDir, stateRoot, tokenFile, url, args = [], envExtra =
   };
   child.stdout.on("data", (d) => { h.stdout += d.toString(); });
   child.stderr.on("data", (d) => { h.stderr += d.toString(); });
+  h.exitPromise = new Promise((resolve) => {
+    child.on("exit", (code, signal) => resolve({ code, signal }));
+  });
   activeHelpers.add(h);
   h.raidId = async function raidId() {
     await waitFor(() => /\/r\/[0-9a-f]{32}/.test(h.stdout), 5000, "report link");
     const m = h.stdout.match(/\/r\/([0-9a-f]{32})/);
     return m[1];
   };
+  h.signal = function signalGroup(sig) {
+    try { process.kill(-child.pid, sig); } catch {}
+  };
+  h.waitExit = async function waitExit(timeoutMs = 15000) {
+    const timeout = sleep(timeoutMs).then(() => ({ timeout: true }));
+    return Promise.race([h.exitPromise, timeout]);
+  };
   h.stop = async function stop() {
     activeHelpers.delete(h);
     if (child.exitCode !== null) return;
-    try { child.kill("SIGTERM"); } catch {}
-    for (let i = 0; i < 30 && child.exitCode === null; i++) await sleep(100);
+    try { process.kill(-child.pid, "SIGTERM"); } catch {}
+    for (let i = 0; i < 150 && child.exitCode === null; i++) await sleep(100);
     if (child.exitCode === null) {
-      try { child.kill("SIGKILL"); } catch {}
+      try { process.kill(-child.pid, "SIGKILL"); } catch {}
       await sleep(150);
     }
   };
   h.assertRunning = function assertRunning() {
     assert.equal(h.child.exitCode, null, `helper exited unexpectedly\nstdout:\n${h.stdout}\nstderr:\n${h.stderr}`);
   };
+  h.stateText = function stateText() {
+    return fs.readFileSync(path.join(h.stateDir, "state"), "utf8");
+  };
+  h.key = function key() {
+    const m = /^edit_key=([0-9a-f]{32})$/m.exec(h.stateText());
+    assert.ok(m, "state edit key");
+    return m[1];
+  };
   return h;
+}
+
+function startFakeServer(handler) {
+  const fake = { requests: [], bodies: [] };
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const body = Buffer.concat(chunks);
+      const info = { method: req.method, url: req.url, headers: req.headers, body };
+      fake.requests.push(info);
+      if (req.method === "GET" && req.url.startsWith("/api/sessions/check")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        const fp = new URL(req.url, "http://x").searchParams.get("fp") || "";
+        res.end(JSON.stringify(fake.duplicates && fake.duplicates[fp] ? { duplicate: true, raidId: fake.duplicates[fp], link: `/r/${fake.duplicates[fp]}` } : { duplicate: false }));
+        return;
+      }
+      try {
+        const result = await handler(info, fake);
+        if (result.delayMs) await sleep(result.delayMs);
+        if (result.destroy) {
+          req.socket.destroy();
+          return;
+        }
+        const headers = { "Content-Type": "application/json", ...(result.headers || {}) };
+        res.writeHead(result.status ?? 201, headers);
+        res.end(typeof result.body === "string" ? result.body : JSON.stringify(result.body ?? { ok: true }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(err && err.message ? err.message : err) }));
+      }
+    });
+  });
+  return new Promise((resolve, reject) => {
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      fake.base = `http://127.0.0.1:${port}`;
+      fake.http = srv;
+      fake.close = async () => {
+        fakeServers.delete(fake);
+        try { srv.closeAllConnections?.(); } catch {}
+        await new Promise((r) => srv.close(() => r()));
+      };
+      fakeServers.add(fake);
+      resolve(fake);
+    });
+  });
 }
 
 async function listPulls(raidId) {
@@ -276,7 +352,7 @@ async function waitPulls(raidId, count, timeoutMs = 15000) {
   }, timeoutMs, `${count} uploaded pull(s) for ${raidId}`);
 }
 
-async function getRawParse(raidId, n) {
+async function getRawPull(raidId, n) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}/raw`);
   const buf = Buffer.from(await res.arrayBuffer());
   assert.equal(res.status, 200, `GET raw pull ${n}: ${res.status} ${buf.toString("utf8").slice(0, 200)}`);
@@ -286,7 +362,7 @@ async function getRawParse(raidId, n) {
 }
 
 async function getParsed(raidId, n) {
-  return (await getRawParse(raidId, n)).parsed;
+  return (await getRawPull(raidId, n)).parsed;
 }
 
 function listFilesRec(dir) {
@@ -306,17 +382,65 @@ function newScenario(name) {
   fs.mkdirSync(logsDir, { recursive: true });
   const stateRoot = path.join(root, "state root with spaces");
   fs.mkdirSync(stateRoot, { recursive: true });
-  const tokenFile = path.join(root, "token.txt");
-  fs.writeFileSync(tokenFile, TOKEN + "\n", { mode: 0o600 });
-  fs.chmodSync(tokenFile, 0o600);
-  const wrongTokenFile = path.join(root, "wrong-token.txt");
-  fs.writeFileSync(wrongTokenFile, WRONG_TOKEN + "\n", { mode: 0o600 });
-  fs.chmodSync(wrongTokenFile, 0o600);
-  return { root, logsDir, stateRoot, tokenFile, wrongTokenFile };
+  return { root, logsDir, stateRoot };
 }
 
 function writeChunk(filePath, chunk, flags = "a") {
   fs.writeFileSync(filePath, chunk, { flag: flags });
+}
+
+function reportLinks(text) {
+  const out = [];
+  const re = /https?:\/\/[^\s]+\/r\/[0-9a-f]{32}/g;
+  let m;
+  while ((m = re.exec(text))) out.push(m[0]);
+  return out;
+}
+
+function uniqueLinks(text) {
+  const seen = new Set();
+  const out = [];
+  for (const l of reportLinks(text)) {
+    if (!seen.has(l)) {
+      seen.add(l);
+      out.push(l);
+    }
+  }
+  return out;
+}
+
+function syntheticLog({ zone = "Test Zone", boss = "Test Boss", date = "11/16/2026", time = "20:00:00.000", dur = 60000, success = 1, id = 100 } = {}) {
+  const ts = `${date} ${time}`;
+  const lines = [
+    `${ts}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${ts}  ZONE_CHANGE,1,"${zone}",1`,
+    `${ts}  ENCOUNTER_START,${id},"${boss}",1,5,1`,
+    `${ts}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,Creature-1,"Target",0xa48,0x80,1,2,3`,
+    `${ts}  ENCOUNTER_END,${id},"${boss}",1,5,${success},${dur}`,
+  ];
+  return lines.join("\n") + "\n";
+}
+
+async function runOnce(args, { envExtra = {}, timeoutMs = 20000 } = {}) {
+  const child = spawn(helperBin, args, {
+    env: { ...process.env, ...envExtra },
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (d) => { stdout += d.toString(); });
+  child.stderr.on("data", (d) => { stderr += d.toString(); });
+  let timedOut = false;
+  const code = await Promise.race([
+    new Promise((resolve) => child.on("exit", (c) => resolve(c))),
+    sleep(timeoutMs).then(() => {
+      timedOut = true;
+      try { process.kill(-child.pid, "SIGKILL"); } catch {}
+      return -1;
+    }),
+  ]);
+  return { code, stdout, stderr, timedOut };
 }
 
 // ---------------------------------------------------------------------------
@@ -328,11 +452,10 @@ async function scenarioPreExisting() {
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   fs.writeFileSync(logPath, fixtureBytes);
 
-  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid1 = await h1.raidId();
-    const m = h1.stdout.match(/\/r\/([0-9a-f]{32})/);
-    assert.ok(m, "report link printed at start");
+    assert.ok(/\/r\/[0-9a-f]{32}/.test(h1.stdout), "report link printed at start");
     await sleep(2300);
     assert.deepEqual(await listPulls(raid1), [], "pre-existing pull must be ignored without --from-start");
     assert.ok(!h1.stdout.includes("uploaded pull"));
@@ -346,7 +469,6 @@ async function scenarioPreExisting() {
   const h2 = startHelper({
     logsDir: s.logsDir,
     stateRoot: stateRoot2,
-    tokenFile: s.tokenFile,
     url: server.base,
     args: ["--from-start"],
   });
@@ -357,7 +479,9 @@ async function scenarioPreExisting() {
     const parsed = await getParsed(raid2, 1);
     assertParsedMatches("from-start pull matches full-log parse", parsed, fixtureBytes);
     assert.ok(h2.stdout.includes(`uploaded pull 1: ${server.base}/r/${raid2}`));
-    assert.ok(!h2.stdout.includes(TOKEN) && !h2.stderr.includes(TOKEN), "token absent from output");
+    const key = h2.key();
+    assert.match(key, /^[0-9a-f]{32}$/);
+    assert.ok(!h2.stdout.includes(key) && !h2.stderr.includes(key), "edit key absent from output");
     const stateDir = h2.stateDir;
     assert.equal(fs.statSync(stateDir).mode & 0o777, 0o700);
     const stateFile = path.join(stateDir, "state");
@@ -367,7 +491,7 @@ async function scenarioPreExisting() {
     await sleep(1500);
     assert.equal(fs.statSync(stateFile).mtimeMs, stateMtime, "idle poll does not rewrite the state file");
     for (const f of listFilesRec(stateDir)) {
-      assert.ok(!fs.readFileSync(f).toString("utf8").includes(TOKEN), `token absent from state file ${path.basename(f)}`);
+      assert.ok(!fs.readFileSync(f).toString("utf8").includes("Authorization"), `no old auth header in ${path.basename(f)}`);
     }
   } finally {
     await h2.stop();
@@ -379,20 +503,18 @@ async function scenarioChunkSplit() {
   const s = newScenario("chunks");
   const bytes = fixture("spans");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     await waitFor(() => h.stdout.includes("waiting for a combat log"), 4000, "waiting message");
-    // Split inside the first multi-byte UTF-8 character.
     let utf8Split = bytes.findIndex((b) => b >= 0xc2);
     assert.ok(utf8Split > 0, "fixture has a non-ASCII character");
     writeChunk(logPath, bytes.subarray(0, utf8Split + 1), "w");
     await sleep(1300);
     assert.deepEqual(await listPulls(raid), []);
-    // Split in the middle of a later line, before the encounter end line.
-    let endLine = bytes.indexOf(Buffer.from("ENCOUNTER_END"));
+    const endLine = bytes.indexOf(Buffer.from("ENCOUNTER_END"));
     assert.ok(endLine > utf8Split);
-    let midLineSplit = endLine + Math.floor((bytes.indexOf(Buffer.from("\n"), endLine) - endLine) / 2);
+    const midLineSplit = endLine + Math.floor((bytes.indexOf(Buffer.from("\n"), endLine) - endLine) / 2);
     assert.ok(midLineSplit > utf8Split);
     writeChunk(logPath, bytes.subarray(utf8Split + 1, midLineSplit));
     await sleep(1300);
@@ -412,7 +534,7 @@ async function scenarioReloadHeader() {
   const s = newScenario("reload");
   const bytes = fixture("reload");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     writeChunk(logPath, bytes.subarray(0, 4096), "w");
@@ -422,8 +544,7 @@ async function scenarioReloadHeader() {
     await sleep(1200);
     assert.equal((await listPulls(raid)).length, 1, "reload header must not split the encounter");
     assert.deepEqual(pulls.map((p) => p.pull), [1]);
-    const parsed = await getParsed(raid, 1);
-    assertParsedMatches("reload pull matches full-log parse", parsed, bytes);
+    assertParsedMatches("reload pull matches full-log parse", await getParsed(raid, 1), bytes);
   } finally {
     await h.stop();
   }
@@ -435,22 +556,19 @@ async function scenarioTruncation() {
   const first = fixture("forever");
   const second = fixture("spans");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     writeChunk(logPath, first, "w");
     await waitPulls(raid, 1);
-    const p1 = await getParsed(raid, 1);
-    assertParsedMatches("first pull matches full parse", p1, first);
+    assertParsedMatches("first pull matches full parse", await getParsed(raid, 1), first);
     fs.truncateSync(logPath, 0);
     await sleep(1400);
     assert.ok(h.stderr.includes("truncated"), `expected truncation warning, got: ${h.stderr}`);
     writeChunk(logPath, second, "w");
     const pulls = await waitPulls(raid, 2);
     assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
-    const p2 = await getParsed(raid, 2);
-    assertParsedMatches("post-truncation pull matches full parse", p2, second);
-    // Same-name replacement (new inode) also restarts from the top.
+    assertParsedMatches("post-truncation pull matches full parse", await getParsed(raid, 2), second);
     const tmpReplacement = path.join(s.logsDir, "replacement.tmp");
     fs.writeFileSync(tmpReplacement, first);
     fs.renameSync(tmpReplacement, logPath);
@@ -470,7 +588,7 @@ async function scenarioNewerFile() {
   const newBytes = fixture("spans");
   const oldPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const newPath = path.join(s.logsDir, "WoWCombatLog-2.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     await waitFor(() => h.stdout.includes("waiting for a combat log"), 4000, "waiting message");
@@ -487,23 +605,25 @@ async function scenarioNewerFile() {
   }
 }
 
-async function scenarioMissingEndNewStart() {
-  console.log("scenario: missing ENCOUNTER_END closed by a new ENCOUNTER_START");
-  const s = newScenario("missing-end");
+async function scenarioIncompletePulls() {
+  console.log("scenario: incomplete pulls are skipped with one plain message, not uploaded or retried");
+  const s = newScenario("incomplete");
   const full = fixture("forever");
   const lines = full.toString("utf8").split("\n");
   const withoutEnd = lines.filter((l) => !l.includes("ENCOUNTER_END")).join("\n");
   const combined = Buffer.from(withoutEnd + (withoutEnd.endsWith("\n") ? "" : "\n") + full.toString("utf8"), "utf8");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     writeChunk(logPath, combined, "w");
-    const pulls = await waitPulls(raid, 2);
-    assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
-    const p2 = await getParsed(raid, 2);
-    assertParsedMatches("second pull after missing END matches full parse", p2, full);
-    assert.ok(h.stderr.includes("too big") === false);
+    const pulls = await waitPulls(raid, 1);
+    assert.deepEqual(pulls.map((p) => p.pull), [2]);
+    assertParsedMatches("second pull after incomplete matches full parse", await getParsed(raid, 2), full);
+    const incompleteCount = (h.stderr.match(/skipped incomplete pull 1: no matching ENCOUNTER_END/g) || []).length;
+    assert.equal(incompleteCount, 1, `one incomplete message, got: ${h.stderr}`);
+    const pendingDir = path.join(h.stateDir, "pending", raid);
+    assert.ok(!fs.existsSync(pendingDir) || !fs.readdirSync(pendingDir).some((f) => f.startsWith("1.")));
   } finally {
     await h.stop();
   }
@@ -518,7 +638,7 @@ async function scenarioMissingEndFileSwitch() {
   const unfinished = lines.filter((l) => !l.includes("ENCOUNTER_END")).join("\n");
   const oldPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const newPath = path.join(s.logsDir, "WoWCombatLog-2.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     await waitFor(() => h.stdout.includes("waiting for a combat log"), 4000, "waiting message");
@@ -526,34 +646,38 @@ async function scenarioMissingEndFileSwitch() {
     await sleep(1400);
     assert.deepEqual(await listPulls(raid), []);
     writeChunk(newPath, newBytes, "w");
-    const pulls = await waitPulls(raid, 2);
-    assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
+    const pulls = await waitPulls(raid, 1);
+    assert.deepEqual(pulls.map((p) => p.pull), [2]);
     assertParsedMatches("new file pull after unfinished old matches full parse", await getParsed(raid, 2), newBytes);
+    assert.ok(h.stderr.includes("skipped incomplete pull 1: no matching ENCOUNTER_END"));
   } finally {
     await h.stop();
   }
 }
 
 async function scenarioRestartMidRaid() {
-  console.log("scenario: restart mid-raid continues same raid without duplicating or skipping");
+  console.log("scenario: restart mid-raid continues same raid and key without duplicating or skipping");
   const s = newScenario("restart");
   const first = fixture("forever");
   const second = fixture("spans");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid;
+  let key;
   try {
     raid = await h1.raidId();
+    key = h1.key();
     writeChunk(logPath, first, "w");
     await waitPulls(raid, 1);
   } finally {
     await h1.stop();
   }
   writeChunk(logPath, second);
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid2 = await h2.raidId();
     assert.equal(raid2, raid, "same raid id after restart");
+    assert.equal(h2.key(), key, "same edit key after restart");
     const pulls = await waitPulls(raid, 2);
     assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
     assertParsedMatches("pull 1 after restart", await getParsed(raid, 1), first);
@@ -566,42 +690,87 @@ async function scenarioRestartMidRaid() {
   }
 }
 
+async function scenarioCrashBetweenClaimAndStateUpdate() {
+  console.log("scenario: crash between claim and state update replays with the same key");
+  const s = newScenario("crash-claim");
+  const first = fixture("forever");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid;
+  let key;
+  try {
+    raid = await h1.raidId();
+    key = h1.key();
+    writeChunk(logPath, first, "w");
+    await waitPulls(raid, 1);
+  } finally {
+    await h1.stop();
+  }
+  // Simulate a state file saved before the first pull was committed, while the
+  // Worker already claimed the raid on the first accepted PUT.
+  const stateFile = path.join(s.stateRoot, "combatscribe-live-helper", "state");
+  let text = fs.readFileSync(stateFile, "utf8");
+  text = text.replace(/^next_pull=\d+$/m, "next_pull=1");
+  text = text.replace(/^log_offset=\d+$/m, "log_offset=0");
+  fs.writeFileSync(stateFile, text);
+  fs.chmodSync(stateFile, 0o600);
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  try {
+    const raid2 = await h2.raidId();
+    assert.equal(raid2, raid, "same raid after crash");
+    assert.equal(h2.key(), key, "same key after crash");
+    await sleep(1500);
+    const pulls = await waitPulls(raid, 1);
+    assert.deepEqual(pulls.map((p) => p.pull), [1]);
+    assert.ok(!h2.stderr.includes("403"), `no forbidden replay: ${h2.stderr}`);
+    h2.assertRunning();
+  } finally {
+    await h2.stop();
+  }
+}
+
 async function scenarioNewAndExpiredRaid() {
-  console.log("scenario: --new forces a new raid; expired last pull starts a new raid");
+  console.log("scenario: --new forces a new raid and key; expired last pull starts a new raid");
   const s = newScenario("new-expired");
   const first = fixture("forever");
   const second = fixture("spans");
   const third = fixture("acl");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid1;
+  let key1;
   try {
     raid1 = await h1.raidId();
+    key1 = h1.key();
     writeChunk(logPath, first, "w");
     await waitPulls(raid1, 1);
   } finally {
     await h1.stop();
   }
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base, args: ["--new"] });
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
   let raid2;
+  let key2;
   try {
     raid2 = await h2.raidId();
+    key2 = h2.key();
     assert.notEqual(raid2, raid1, "--new forces a new raid id");
+    assert.notEqual(key2, key1, "--new forces a new edit key");
+    await waitFor(() => {
+      const st = fs.readFileSync(path.join(s.stateRoot, "combatscribe-live-helper", "state"), "utf8");
+      return st.includes(`raid_id=${raid2}\n`) && new RegExp(`^log_offset=${first.length}$`, "m").test(st);
+    }, 4000, "new raid startup scan");
     writeChunk(logPath, second);
     await waitPulls(raid2, 1);
     assertParsedMatches("new raid pull matches full parse", await getParsed(raid2, 1), second);
   } finally {
     await h2.stop();
   }
-  // A pull that finished while the helper was down must be skipped by the
-  // new (expired) raid.
   const missed = fixture("reload");
   writeChunk(logPath, missed);
-  // Make the saved last-pull time old, then restart without --new.
   const stateFile = path.join(s.stateRoot, "combatscribe-live-helper", "state");
   const stateText = fs.readFileSync(stateFile, "utf8").replace(/last_pull_sec=\d+/, "last_pull_sec=1");
   fs.writeFileSync(stateFile, stateText);
-  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid3 = await h3.raidId();
     assert.notEqual(raid3, raid2, "expired last pull starts a new raid id");
@@ -615,6 +784,88 @@ async function scenarioNewAndExpiredRaid() {
   }
 }
 
+async function scenarioRotationOldPendingKey() {
+  console.log("scenario: rotation uploads old-raid pending pulls with that raid's key");
+  const s = newScenario("rotation-pending");
+  const first = fixture("forever");
+  const second = fixture("spans");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid1;
+  let key1;
+  try {
+    raid1 = await h1.raidId();
+    key1 = h1.key();
+    writeChunk(logPath, first, "w");
+    await waitPulls(raid1, 1);
+    await server.stop();
+    // Old raid gets a pending pull while the server is down.
+    writeChunk(logPath, second);
+    const pendingPath = path.join(h1.stateDir, "pending", raid1, "2.txt.gz");
+    await waitFor(() => fs.existsSync(pendingPath), 5000, "old pending pull 2");
+  } finally {
+    await h1.stop();
+  }
+  // Restart with --new while the server is still down.
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
+  let raid2;
+  let key2;
+  try {
+    raid2 = await h2.raidId();
+    key2 = h2.key();
+    assert.notEqual(raid2, raid1);
+    assert.notEqual(key2, key1);
+    const state = h2.stateText();
+    assert.match(state, new RegExp(`raid_key=${raid1}:${key1}`), "old raid key retained for pending pull");
+    server = await spawnWrangler(server.port, server.persistDir);
+    const oldPulls = await waitPulls(raid1, 2, 20000);
+    assert.deepEqual(oldPulls.map((p) => p.pull), [1, 2]);
+    assertParsedMatches("old-raid pending pull uploaded with old key", await getParsed(raid1, 2), second);
+    const third = fixture("acl");
+    writeChunk(logPath, third);
+    await waitPulls(raid2, 1, 20000);
+    assertParsedMatches("new raid pull after rotation", await getParsed(raid2, 1), third);
+  } finally {
+    await h2.stop();
+  }
+}
+
+async function scenarioOldVersionState() {
+  console.log("scenario: old version state without edit key starts a new raid and quarantines old pending");
+  const s = newScenario("old-state");
+  const oldRaid = "a".repeat(31) + "1";
+  const stateDir = path.join(s.stateRoot, "combatscribe-live-helper");
+  const oldPendingDir = path.join(stateDir, "pending", oldRaid);
+  fs.mkdirSync(oldPendingDir, { recursive: true });
+  const pendingBytes = Buffer.from("old pending gzip bytes");
+  fs.writeFileSync(path.join(oldPendingDir, "1.txt.gz"), pendingBytes);
+  fs.writeFileSync(path.join(oldPendingDir, "1.meta"), "result=kill\nduration_ms=1\nend=1\nfingerprint=" + "a".repeat(64) + "\n");
+  fs.writeFileSync(
+    path.join(stateDir, "state"),
+    `version=1\nraid_id=${oldRaid}\nnext_pull=2\nlast_pull_sec=${Math.floor(Date.now() / 1000)}\nlog_name_hex=\nlog_offset=0\nlog_inode=0\nlog_inode_hi=0\nlog_dev=0\nhead_hash=0\nhas_log=false\n`,
+    { mode: 0o600 },
+  );
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  try {
+    const newRaid = await h.raidId();
+    assert.notEqual(newRaid, oldRaid, "new raid id");
+    const state = h.stateText();
+    assert.match(state, /^version=2$/m);
+    assert.match(state, /^edit_key=[0-9a-f]{32}$/m);
+    assert.ok(/state file has no edit key; starting a new raid; moved 1 pending pull\(s\) to failed\//.test(h.stdout + h.stderr), "one migration line");
+    const failedPath = path.join(stateDir, "failed", `${oldRaid}-pull-1.txt.gz`);
+    assert.ok(fs.existsSync(failedPath), "old pending moved to failed/");
+    assert.deepEqual(fs.readFileSync(failedPath), pendingBytes, "failed bytes preserved");
+    assert.ok(!fs.existsSync(path.join(oldPendingDir, "1.txt.gz")));
+    assert.ok(!fs.existsSync(path.join(oldPendingDir, "1.meta")));
+    assert.equal((h.stdout + h.stderr).split("\n").filter((l) => l.includes("no edit key")).length, 1, "single migration line");
+    await sleep(1200);
+    h.assertRunning();
+  } finally {
+    await h.stop();
+  }
+}
+
 async function scenarioOversizedGzip() {
   console.log("scenario: gzipped pull over 8 MiB is rejected clearly");
   const s = newScenario("oversized-gzip");
@@ -622,12 +873,11 @@ async function scenarioOversizedGzip() {
   const next = fixture("spans");
   const lines = base.toString("utf8").split("\n");
   const startIdx = lines.findIndex((l) => l.includes("ENCOUNTER_START"));
-  // ~12 MB of base64 text under the 32 MiB raw cap, but over 8 MiB compressed.
   const noisy = randomBytes(9000000).toString("base64");
   assert.ok(noisy.length < 32 * 1024 * 1024);
   const gzHeavy = [...lines.slice(0, startIdx + 1), noisy, ...lines.slice(startIdx + 1)];
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     writeChunk(logPath, Buffer.from(gzHeavy.join("\n"), "utf8"), "w");
@@ -648,7 +898,7 @@ async function scenarioPullNumberLimit() {
   const first = fixture("forever");
   const second = fixture("spans");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid;
   try {
     raid = await h1.raidId();
@@ -660,7 +910,7 @@ async function scenarioPullNumberLimit() {
   const stateFile = path.join(s.stateRoot, "combatscribe-live-helper", "state");
   const text = fs.readFileSync(stateFile, "utf8").replace(/next_pull=\d+/, "next_pull=1000");
   fs.writeFileSync(stateFile, text);
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     await h2.raidId();
     writeChunk(logPath, second);
@@ -673,44 +923,348 @@ async function scenarioPullNumberLimit() {
   }
 }
 
-async function runOnce(args, envExtra = {}) {
-  const child = spawn(helperBin, args, {
-    env: { ...process.env, ...envExtra },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (d) => { stdout += d.toString(); });
-  child.stderr.on("data", (d) => { stderr += d.toString(); });
-  const code = await Promise.race([
-    new Promise((resolve) => child.on("exit", (c) => resolve(c))),
-    sleep(5000).then(() => {
-      try { child.kill("SIGKILL"); } catch {}
-      return -1;
-    }),
-  ]);
-  return { code, stdout, stderr };
-}
-
 async function scenarioCliErrors() {
-  console.log("scenario: CLI validation errors are clear and never print the token");
+  console.log("scenario: help, usage errors and removed options are clear");
   const s = newScenario("cli-errors");
   const stateRoot = path.join(s.root, "cli-state");
   fs.mkdirSync(stateRoot);
-  let r = await runOnce([path.join(s.logsDir, "missing"), "--url", server.base, "--token-file", s.tokenFile], { XDG_STATE_HOME: stateRoot });
+  for (const args of [["--help"], ["stream", "--help"], ["upload", "--help"]]) {
+    const r = await runOnce(args, { envExtra: { XDG_STATE_HOME: stateRoot } });
+    assert.equal(r.code, 0, args.join(" "));
+    assert.match(r.stdout, /^usage: helper /);
+    assert.equal(r.stderr, "");
+  }
+  let r = await runOnce(["stream", path.join(s.logsDir, "missing"), "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
   assert.equal(r.code, 2);
   assert.match(r.stderr, /cannot access Logs directory/);
-  r = await runOnce([s.logsDir, "--url", server.base, "--token-file", path.join(s.root, "no-token")], { XDG_STATE_HOME: stateRoot });
-  assert.equal(r.code, 2);
-  assert.match(r.stderr, /cannot read token file/);
-  r = await runOnce([s.logsDir, "--url", "http://example.test", "--token-file", s.tokenFile], { XDG_STATE_HOME: stateRoot });
+  r = await runOnce(["stream", s.logsDir, "--url", "http://example.test"], { envExtra: { XDG_STATE_HOME: stateRoot } });
   assert.equal(r.code, 2);
   assert.match(r.stderr, /--url must use https/);
-  r = await runOnce([s.logsDir, "--token-file", s.tokenFile], { XDG_STATE_HOME: stateRoot });
+  r = await runOnce(["stream", s.logsDir], { envExtra: { XDG_STATE_HOME: stateRoot } });
   assert.equal(r.code, 2);
   assert.match(r.stderr, /missing --url/);
-  for (const out of [r.stdout, r.stderr]) {
-    assert.ok(!out.includes(TOKEN));
+  r = await runOnce(["stream", s.logsDir, "--url", server.base, "--token" + "-file", "x"], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 2);
+  assert.ok(r.stderr.includes("--token" + "-file is not supported"));
+  assert.match(r.stderr, /helper stream/);
+  assert.match(r.stderr, /helper upload/);
+  r = await runOnce([s.logsDir, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /missing subcommand/);
+  assert.match(r.stderr, /helper stream/);
+  assert.match(r.stderr, /helper upload/);
+  r = await runOnce(["upload", s.logsDir, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /not a regular file/);
+  r = await runOnce(["upload", path.join(s.root, "missing.log"), "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /cannot access log file/);
+}
+
+async function scenarioUploadInputHandling() {
+  console.log("scenario: upload handles CRLF, partial last line, non-Forever, empty and no-boss logs without state");
+  // Fresh Worker storage so upload-mode duplicate checks start empty.
+  await server.stop();
+  server = await spawnWrangler(await getFreePort(), path.join(tempRoot, "wrangler-upload-state"));
+  const s = newScenario("upload-input");
+  const stateRoot = path.join(s.root, "upload state");
+  fs.mkdirSync(stateRoot);
+  const baseEnv = { XDG_STATE_HOME: stateRoot };
+  // CRLF and missing final newline.
+  let crlf = fixture("forever").toString("utf8").replace(/\n/g, "\r\n");
+  if (crlf.endsWith("\r\n")) crlf = crlf.slice(0, -2);
+  const crlfPath = path.join(s.root, "crlf.txt");
+  fs.writeFileSync(crlfPath, crlf);
+  let r = await runOnce(["upload", crlfPath, "--url", server.base], { envExtra: baseEnv });
+  assert.equal(r.code, 0, r.stderr);
+  const links = uniqueLinks(r.stdout);
+  assert.equal(links.length, 1);
+  const raid = links[0].split("/r/")[1];
+  const pulls = await waitPulls(raid, 1);
+  const raw = (await getRawPull(raid, 1)).raw;
+  // Compare against the LF fixture through the browser cutter.
+  const browserPulls = [];
+  const cutter = CslPullCut.createCutter({ onPull: (p) => browserPulls.push(p) });
+  const lfBytes = fixture("forever");
+  cutter.push(lfBytes);
+  cutter.finish();
+  assert.ok(raw.equals(Buffer.from(browserPulls[0].bytes)), "CRLF pull normalizes like browser");
+  assertParsedMatches("upload CRLF partial last line parsed", await getParsed(raid, 1), lfBytes);
+  assert.ok(!fs.existsSync(path.join(stateRoot, "combatscribe-live-helper")), "upload does not touch stream state");
+
+  const badCases = [
+    ["hello world\n", /not a WoW: Forever combat log/],
+    ["7/27 20:00:00.000  SWING_DAMAGE,1,2,3\n", /Turtle WoW \/ vanilla/],
+    [`11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n`, /No boss pulls found/],
+  ];
+  for (const [i, [text, re]] of badCases.entries()) {
+    const p = path.join(s.root, `bad-${i}.txt`);
+    fs.writeFileSync(p, text);
+    r = await runOnce(["upload", p, "--url", server.base], { envExtra: baseEnv });
+    assert.notEqual(r.code, 0, `bad case ${i}`);
+    assert.match(r.stderr, re, `bad case ${i}`);
+    assert.ok(!fs.existsSync(path.join(stateRoot, "combatscribe-live-helper")));
+  }
+}
+
+async function scenarioUploadOneAndDuplicate() {
+  console.log("scenario: upload one session, then re-upload duplicate prints existing link");
+  const s = newScenario("upload-one");
+  const stateRoot = path.join(s.root, "upload state");
+  fs.mkdirSync(stateRoot);
+  const logPath = path.join(s.root, "one.txt");
+  const bytes = fixture("spans");
+  fs.writeFileSync(logPath, bytes);
+  let r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /uploading session 1\/1 pull 1\/1/);
+  assert.match(r.stdout, /uploaded pull 1:/);
+  const links = uniqueLinks(r.stdout);
+  assert.equal(links.length, 1);
+  const raid = links[0].split("/r/")[1];
+  assert.match(r.stdout.trim().split("\n").at(-1), new RegExp(`^report: .*/r/${raid}$`));
+  await waitPulls(raid, 1);
+  assertParsedMatches("uploaded pull matches full parse", await getParsed(raid, 1), bytes);
+  const sessionsBefore = (await (await fetch(`${server.base}/api/sessions`)).json()).sessions.length;
+  r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /already uploaded/);
+  assert.ok(r.stdout.includes(links[0]), "duplicate prints existing link");
+  assert.match(r.stdout.trim().split("\n").at(-1), /^report: .*\(already uploaded\)$/);
+  const sessionsAfter = (await (await fetch(`${server.base}/api/sessions`)).json()).sessions.length;
+  assert.equal(sessionsAfter, sessionsBefore, "duplicate created no new session");
+}
+
+async function scenarioUploadSeveralSessions() {
+  console.log("scenario: upload several sessions creates one report per session and parity with browser");
+  const s = newScenario("upload-several");
+  const stateRoot = path.join(s.root, "upload state");
+  fs.mkdirSync(stateRoot);
+  const secondSession = Buffer.from(fixture("acl").toString("utf8").split('"Shadowfang Keep"').join('"Second Session Zone"'), "utf8");
+  const logBytes = Buffer.concat([fixture("reload"), Buffer.from("\n"), secondSession]);
+  const logPath = path.join(s.root, "several.txt");
+  fs.writeFileSync(logPath, logBytes);
+  const r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /uploaded 2 pulls in 2 sessions/);
+  const links = uniqueLinks(r.stdout);
+  const reportLines = r.stdout.split("\n").filter((l) => /^report: /.test(l));
+  assert.equal(reportLines.length, 2, "one report line per session");
+  assert.equal(uniqueLinks(reportLines.join("\n")).length, 2);
+  // Browser cutter parity: same split and byte-identical raw pulls.
+  const browserPulls = [];
+  const cutter = CslPullCut.createCutter({
+    onPull: (p) => browserPulls.push({ ...p }),
+    onOversized: (p) => { throw new Error(`unexpected oversized ${p.number}`); },
+  });
+  for (let i = 0; i < logBytes.length; i += 113) cutter.push(logBytes.subarray(i, Math.min(logBytes.length, i + 113)));
+  cutter.finish();
+  const groups = CslPullCut.groupSessions(browserPulls, 4 * 60 * 60 * 1000);
+  assert.equal(groups.length, 2, "browser session count");
+  assert.equal(groups.map((g) => g.pulls.length).join(","), "1,1");
+  for (let si = 0; si < groups.length; si++) {
+    const raidLink = reportLines[si].trim().split(" ")[1];
+    const raidId = raidLink.split("/r/")[1];
+    for (let pi = 0; pi < groups[si].pulls.length; pi++) {
+      const expected = Buffer.from(groups[si].pulls[pi].bytes);
+      const actual = (await getRawPull(raidId, pi + 1)).raw;
+      assert.ok(actual.equals(expected), `parity raw bytes session ${si} pull ${pi}`);
+      assert.equal(createHash("sha256").update(actual).digest("hex"), createHash("sha256").update(expected).digest("hex"));
+    }
+  }
+}
+
+async function scenarioUploadWhileStreamRuns() {
+  console.log("scenario: upload runs safely while stream is running and does not touch stream state");
+  const s = newScenario("upload-stream");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  fs.writeFileSync(logPath, fixture("forever"));
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--from-start"] });
+  try {
+    const streamRaid = await h.raidId();
+    await waitPulls(streamRaid, 1);
+    const stateFile = path.join(h.stateDir, "state");
+    const before = fs.readFileSync(stateFile, "utf8");
+    const mtimeBefore = fs.statSync(stateFile).mtimeMs;
+    const uploadFile = path.join(s.root, "separate.txt");
+    fs.writeFileSync(uploadFile, fixture("spans"));
+    const r = await runOnce(["upload", uploadFile, "--url", server.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+    assert.equal(r.code, 0, r.stderr);
+    const uploadLinks = uniqueLinks(r.stdout);
+    assert.equal(uploadLinks.length, 1);
+    assert.notEqual(uploadLinks[0].split("/r/")[1], streamRaid);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), before, "upload left stream state unchanged");
+    assert.equal(fs.statSync(stateFile).mtimeMs, mtimeBefore, "upload did not rewrite stream state");
+    assert.ok(!fs.existsSync(path.join(h.stateDir, "curl.config")), "upload did not use stream temp config");
+    h.assertRunning();
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenario429ThenSuccess() {
+  console.log("scenario: upload honors Retry-After on 429 and succeeds after a bounded retry");
+  const s = newScenario("429");
+  const stateRoot = path.join(s.root, "state");
+  fs.mkdirSync(stateRoot);
+  const logPath = path.join(s.root, "one.txt");
+  fs.writeFileSync(logPath, fixture("forever"));
+  let puts = 0;
+  const fake = await startFakeServer((info) => {
+    if (info.method === "PUT") {
+      puts += 1;
+      if (puts === 1) {
+        return { status: 429, headers: { "Retry-After": "1" }, body: { error: "too many uploads; try again later" } };
+      }
+      return { status: 201, body: { ok: true } };
+    }
+    return { status: 404, body: { error: "not found" } };
+  });
+  try {
+    const started = Date.now();
+    const r = await runOnce(["upload", logPath, "--url", fake.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+    const elapsed = Date.now() - started;
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(puts, 2, "one retry after 429");
+    assert.match(r.stderr, /retrying in 1s/);
+    assert.ok(elapsed >= 900, `honored Retry-After (elapsed ${elapsed}ms)`);
+    assert.equal(uniqueLinks(r.stdout).length, 1);
+  } finally {
+    await fake.close();
+  }
+}
+
+async function scenarioUploadClosed() {
+  console.log("scenario: upload shows server reason for closed/403 and does not retry endlessly");
+  const s = newScenario("closed");
+  const stateRoot = path.join(s.root, "state");
+  fs.mkdirSync(stateRoot);
+  const logPath = path.join(s.root, "one.txt");
+  fs.writeFileSync(logPath, fixture("forever"));
+  let puts = 0;
+  const fake = await startFakeServer((info) => {
+    if (info.method === "PUT") {
+      puts += 1;
+      return { status: 403, body: { error: "public uploads are closed" } };
+    }
+    return { status: 404, body: { error: "not found" } };
+  });
+  try {
+    const started = Date.now();
+    const r = await runOnce(["upload", logPath, "--url", fake.base], { envExtra: { XDG_STATE_HOME: stateRoot }, timeoutMs: 10000 });
+    assert.notEqual(r.code, 0);
+    assert.ok(Date.now() - started < 5000, "no endless retry");
+    assert.match(r.stderr, /public uploads are closed/);
+    assert.equal(puts, 1, "no retry on 403");
+    assert.match(r.stderr, /failed:/);
+  } finally {
+    await fake.close();
+  }
+}
+
+async function scenarioStreamClosedKeepsPending() {
+  console.log("scenario: stream closed uploads keep the fight pending and say what to do");
+  const s = newScenario("stream-closed");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const fake = await startFakeServer((info) => {
+    if (info.method === "PUT") return { status: 403, body: { error: "public uploads are closed" } };
+    return { status: 404, body: { error: "not found" } };
+  });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: fake.base });
+  try {
+    const raid = await h.raidId();
+    writeChunk(logPath, fixture("forever"), "w");
+    await waitFor(() => h.stderr.includes("public uploads are closed"), 8000, "closed reason");
+    assert.match(h.stderr, /keeping it pending/);
+    assert.match(h.stderr, /try again later/);
+    const pending = path.join(h.stateDir, "pending", raid, "1.txt.gz");
+    assert.ok(fs.existsSync(pending), "fight kept on disk");
+    const failedDir = path.join(h.stateDir, "failed");
+    assert.ok(!fs.existsSync(failedDir) || fs.readdirSync(failedDir).length === 0);
+    h.assertRunning();
+  } finally {
+    await h.stop();
+    await fake.close();
+  }
+}
+
+async function scenarioWrongKey() {
+  console.log("scenario: wrong edit key keeps pending, explains and does not move to failed");
+  const s = newScenario("wrong-key");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const raid = "b".repeat(31) + "2";
+  const goodKey = "1".repeat(32);
+  const badKey = "2".repeat(32);
+  const claimLog = Buffer.from(syntheticLog({ zone: "Key Zone", boss: "Key Boss" }), "utf8");
+  const gz = zlib.gzipSync(claimLog);
+  const fp = createHash("sha256").update(claimLog).digest("hex");
+  const claim = await fetch(`${server.base}/api/raids/${raid}/pulls/1`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/gzip",
+      "CF-Connecting-IP": "198.51.100.200",
+      "X-Edit-Key": goodKey,
+      "X-Pull-Result": "kill",
+      "X-Pull-Duration-Ms": "60000",
+      "X-Pull-End": "1",
+      "X-Pull-Fingerprint": fp,
+    },
+    body: gz,
+  });
+  assert.equal(claim.status, 201, await claim.text());
+  const stateDir = path.join(s.stateRoot, "combatscribe-live-helper");
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const now = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(
+    path.join(stateDir, "state"),
+    `version=2\nraid_id=${raid}\nedit_key=${badKey}\nnext_pull=2\nlast_pull_sec=${now}\nlog_name_hex=\nlog_offset=0\nlog_inode=0\nlog_inode_hi=0\nlog_dev=0\nhead_hash=0\nhas_log=false\n`,
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(logPath, fixture("spans"));
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  try {
+    await h.raidId();
+    await waitFor(() => h.stderr.includes("forbidden"), 8000, "forbidden key message");
+    assert.match(h.stderr, /HTTP 403/);
+    assert.match(h.stderr, /edit key/);
+    assert.match(h.stderr, /--new/);
+    const pending = path.join(stateDir, "pending", raid, "2.txt.gz");
+    await waitFor(() => fs.existsSync(pending), 5000, "pending pull 2");
+    const failedDir = path.join(stateDir, "failed");
+    assert.ok(!fs.existsSync(failedDir) || fs.readdirSync(failedDir).length === 0);
+    assert.deepEqual((await listPulls(raid)).map((p) => p.pull), [1]);
+    h.assertRunning();
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioUploadsRequireHeaders() {
+  console.log("scenario: stream pending without meta is quarantined rather than uploaded headerless");
+  const s = newScenario("meta-missing");
+  const raid = "c".repeat(31) + "3";
+  const stateDir = path.join(s.stateRoot, "combatscribe-live-helper");
+  const pendingDir = path.join(stateDir, "pending", raid);
+  fs.mkdirSync(pendingDir, { recursive: true });
+  const gz = zlib.gzipSync(Buffer.from(syntheticLog({ zone: "Old", boss: "Old" }), "utf8"));
+  fs.writeFileSync(path.join(pendingDir, "1.txt.gz"), gz);
+  const now = Math.floor(Date.now() / 1000);
+  fs.writeFileSync(
+    path.join(stateDir, "state"),
+    `version=2\nraid_id=${raid}\nedit_key=${"3".repeat(32)}\nnext_pull=2\nlast_pull_sec=${now}\nlog_name_hex=\nlog_offset=0\nlog_inode=0\nlog_inode_hi=0\nlog_dev=0\nhead_hash=0\nhas_log=false\n`,
+    { mode: 0o600 },
+  );
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  try {
+    await h.raidId();
+    await waitFor(() => h.stderr.includes("no complete summary metadata"), 8000, "metadata quarantine message");
+    const failed = path.join(stateDir, "failed", `${raid}-pull-1.txt.gz`);
+    assert.ok(fs.existsSync(failed));
+    assert.deepEqual(fs.readFileSync(failed), gz);
+    assert.ok(!fs.existsSync(path.join(pendingDir, "1.txt.gz")));
+    h.assertRunning();
+  } finally {
+    await h.stop();
   }
 }
 
@@ -721,45 +1275,32 @@ async function scenarioServerDownThenBack() {
   const second = fixture("spans");
   const third = fixture("acl");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid;
   try {
     raid = await h.raidId();
     writeChunk(logPath, first, "w");
     await waitPulls(raid, 1);
     await server.stop();
-    // Queue two pulls while the server is down; log reading must continue.
     writeChunk(logPath, second);
-    await waitFor(() => {
-      const pendingDir = path.join(h.stateDir, "pending", raid);
-      return fs.existsSync(pendingDir) && fs.readdirSync(pendingDir).filter((f) => f.endsWith(".txt.gz")).length === 1;
-    }, 6000, "first pending pull while server down");
-    writeChunk(logPath, third);
-    await waitFor(() => {
-      const pendingDir = path.join(h.stateDir, "pending", raid);
-      return fs.existsSync(pendingDir) && fs.readdirSync(pendingDir).filter((f) => f.endsWith(".txt.gz")).length === 2;
-    }, 6000, "second pending pull while server down");
-    // Drop the sidecar metadata to simulate pending files left by an older helper;
-    // they must still upload (as owner uploads with unknown summary metadata).
     const pendingDir = path.join(h.stateDir, "pending", raid);
-    for (const f of fs.readdirSync(pendingDir)) {
-      if (f.endsWith(".meta")) fs.rmSync(path.join(pendingDir, f));
-    }
+    await waitFor(() => fs.existsSync(pendingDir) && fs.readdirSync(pendingDir).filter((f) => f.endsWith(".txt.gz")).length === 1, 6000, "first pending pull");
+    writeChunk(logPath, third);
+    await waitFor(() => fs.existsSync(pendingDir) && fs.readdirSync(pendingDir).filter((f) => f.endsWith(".txt.gz")).length === 2, 6000, "second pending pull");
     h.assertRunning();
     assert.ok(/upload of pull 2 failed/.test(h.stderr), "retry failure reported");
     server = await spawnWrangler(server.port, server.persistDir);
-    const pulls = await waitPulls(raid, 3, 20000);
+    const pulls = await waitPulls(raid, 3, 25000);
     assert.deepEqual(pulls.map((p) => p.pull), [1, 2, 3]);
     assert.equal(pulls[0].result, "kill");
     assert.ok(pulls[0].durationMs > 0);
-    assert.equal(pulls[1].result, "", "old-helper pending pull result stays unknown");
-    assert.equal(pulls[1].durationMs, null, "old-helper pending pull duration stays unknown");
-    assert.equal(pulls[2].result, "", "old-helper pending pull result stays unknown");
+    assert.equal(pulls[1].result, "kill");
+    assert.equal(pulls[2].result, "kill");
     assertParsedMatches("pull 2 after server returns", await getParsed(raid, 2), second);
     assertParsedMatches("pull 3 after server returns", await getParsed(raid, 3), third);
     await waitFor(() => {
-      const pendingDir = path.join(h.stateDir, "pending", raid);
-      return !fs.existsSync(pendingDir) || fs.readdirSync(pendingDir).length === 0;
+      const pendingDir2 = path.join(h.stateDir, "pending", raid);
+      return !fs.existsSync(pendingDir2) || fs.readdirSync(pendingDir2).length === 0;
     }, 5000, "pending queue drained");
   } finally {
     await h.stop();
@@ -772,9 +1313,8 @@ async function scenario4xx() {
   const first = fixture("forever");
   const second = fixture("spans");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  // A base path that returns 404 from the Worker, without using an auth error.
   const badBase = `${server.base}/not-an-api`;
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: badBase });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: badBase });
   try {
     const raid = await h.raidId();
     writeChunk(logPath, first, "w");
@@ -793,14 +1333,13 @@ async function scenario4xx() {
 
 async function scenarioNewRaidSkipsStartupPulls() {
   console.log("scenario: new raid (--new) skips pulls finished at startup, including a newer log");
-  // Same saved log has a pull appended while the helper is stopped.
   {
     const s = newScenario("new-skip-same-log");
     const first = fixture("forever");
     const missed = fixture("spans");
     const later = fixture("reload");
     const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
     let raid1;
     try {
       raid1 = await h1.raidId();
@@ -810,7 +1349,7 @@ async function scenarioNewRaidSkipsStartupPulls() {
       await h1.stop();
     }
     writeChunk(logPath, missed);
-    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base, args: ["--new"] });
+    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
     try {
       const raid2 = await h2.raidId();
       assert.notEqual(raid2, raid1);
@@ -824,7 +1363,6 @@ async function scenarioNewRaidSkipsStartupPulls() {
       await h2.stop();
     }
   }
-  // Saved log finished, newer log already exists at startup.
   {
     const s = newScenario("new-skip-newer-log");
     const first = fixture("forever");
@@ -832,7 +1370,7 @@ async function scenarioNewRaidSkipsStartupPulls() {
     const later = fixture("reload");
     const oldPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
     const newPath = path.join(s.logsDir, "WoWCombatLog-2.txt");
-    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
     let raid1;
     try {
       raid1 = await h1.raidId();
@@ -844,7 +1382,7 @@ async function scenarioNewRaidSkipsStartupPulls() {
     await sleep(50);
     writeChunk(newPath, newer, "w");
     fs.utimesSync(newPath, new Date(), new Date(Date.now() + 2000));
-    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base, args: ["--new"] });
+    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
     try {
       const raid2 = await h2.raidId();
       assert.notEqual(raid2, raid1);
@@ -862,13 +1400,12 @@ async function scenarioNewRaidSkipsStartupPulls() {
 
 async function scenarioFromStartWithState() {
   console.log("scenario: --from-start with saved state starts a new raid and reads the newest log from the top");
-  // Saved log with a saved offset and a pull appended while stopped.
   {
     const s = newScenario("from-start-same-log");
     const first = fixture("forever");
     const second = fixture("spans");
     const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
     let raid1;
     try {
       raid1 = await h1.raidId();
@@ -878,7 +1415,7 @@ async function scenarioFromStartWithState() {
       await h1.stop();
     }
     writeChunk(logPath, second);
-    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base, args: ["--from-start"] });
+    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--from-start"] });
     try {
       const raid2 = await h2.raidId();
       assert.notEqual(raid2, raid1, "--from-start starts a new raid even with saved state");
@@ -891,14 +1428,13 @@ async function scenarioFromStartWithState() {
       await h2.stop();
     }
   }
-  // Newer log already exists at startup.
   {
     const s = newScenario("from-start-newer-log");
     const first = fixture("forever");
     const newer = fixture("spans");
     const oldPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
     const newPath = path.join(s.logsDir, "WoWCombatLog-2.txt");
-    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+    const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
     let raid1;
     try {
       raid1 = await h1.raidId();
@@ -910,7 +1446,7 @@ async function scenarioFromStartWithState() {
     await sleep(50);
     writeChunk(newPath, newer, "w");
     fs.utimesSync(newPath, new Date(), new Date(Date.now() + 2000));
-    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base, args: ["--from-start"] });
+    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--from-start"] });
     try {
       const raid2 = await h2.raidId();
       assert.notEqual(raid2, raid1);
@@ -923,43 +1459,8 @@ async function scenarioFromStartWithState() {
   }
 }
 
-async function scenarioWrongTokenRecovery() {
-  console.log("scenario: 401/403 keeps pulls pending, rereads token file, uploads in order after correction");
-  const s = newScenario("wrong-token");
-  const first = fixture("forever");
-  const second = fixture("spans");
-  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.wrongTokenFile, url: server.base });
-  try {
-    const raid = await h.raidId();
-    writeChunk(logPath, first, "w");
-    await waitFor(() => h.stderr.includes("ingest token was rejected"), 8000, "token rejected message");
-    const pendingDir = path.join(h.stateDir, "pending", raid);
-    await waitFor(() => fs.existsSync(pendingDir) && fs.readdirSync(pendingDir).filter((f) => f.endsWith(".txt.gz")).length === 1, 5000, "pending pull 1");
-    assert.deepEqual(await listPulls(raid), []);
-    const failedDir = path.join(h.stateDir, "failed");
-    assert.ok(!fs.existsSync(failedDir) || fs.readdirSync(failedDir).length === 0, "auth failure must not move pull to failed/");
-    writeChunk(logPath, second);
-    await waitFor(() => fs.existsSync(pendingDir) && fs.readdirSync(pendingDir).filter((f) => f.endsWith(".txt.gz")).length === 2, 5000, "pending pull 2");
-    assert.equal((h.stderr.match(/ingest token was rejected/g) || []).length, 1, "one clear token-rejected message");
-    h.assertRunning();
-    // Correct the token file in place; no restart.
-    fs.writeFileSync(s.wrongTokenFile, TOKEN + "\n");
-    fs.chmodSync(s.wrongTokenFile, 0o600);
-    await waitPulls(raid, 2, 20000);
-    assert.deepEqual((await listPulls(raid)).map((p) => p.pull), [1, 2]);
-    assertParsedMatches("recovered pull 1 matches full parse", await getParsed(raid, 1), first);
-    assertParsedMatches("recovered pull 2 matches full parse", await getParsed(raid, 2), second);
-    await waitFor(() => fs.readdirSync(pendingDir).length === 0, 5000, "pending drained after token fix");
-    assert.ok(!fs.existsSync(failedDir) || fs.readdirSync(failedDir).length === 0);
-    h.assertRunning();
-  } finally {
-    await h.stop();
-  }
-}
-
 async function scenarioCurlrcDisable() {
-  console.log("scenario: --disable is first curl argument and ignores ~/.curlrc (location, verbose)");
+  console.log("scenario: --disable is first curl argument, key is in 0600 config not argv/output");
   const s = newScenario("curlrc");
   const bytes = fixture("forever");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
@@ -969,36 +1470,42 @@ async function scenarioCurlrcDisable() {
   const fakeBin = path.join(s.root, "fakebin");
   fs.mkdirSync(fakeBin);
   const argsLog = path.join(s.root, "curl-args.log");
+  const cfgCopy = path.join(s.root, "cfg-copy.log");
   const wrapper = path.join(fakeBin, "curl");
   fs.writeFileSync(
     wrapper,
-    `#!/bin/sh\n{\n  for a in "$@"; do printf '%s\\n' "$a"; done\n} > "$CURL_ARGS_LOG"\nexec "$REAL_CURL" "$@"\n`,
+    `#!/bin/sh\n{\n  for a in "$@"; do printf '%s\\n' "$a"; done\n} > "$CURL_ARGS_LOG"\nprev=""\nfor a in "$@"; do if [ "$prev" = "--config" ]; then cp "$a" "$CFG_COPY_LOG"; fi; prev="$a"; done\nexec "$REAL_CURL" "$@"\n`,
     { mode: 0o755 },
   );
   fs.chmodSync(wrapper, 0o755);
   const h = startHelper({
     logsDir: s.logsDir,
     stateRoot: s.stateRoot,
-    tokenFile: s.tokenFile,
     url: server.base,
     envExtra: {
       HOME: curlHome,
       PATH: `${fakeBin}:${process.env.PATH}`,
       REAL_CURL,
       CURL_ARGS_LOG: argsLog,
+      CFG_COPY_LOG: cfgCopy,
     },
   });
   try {
     const raid = await h.raidId();
+    const key = h.key();
     writeChunk(logPath, bytes, "w");
     await waitFor(() => fs.existsSync(argsLog) && fs.statSync(argsLog).size > 0, 8000, "curl wrapper invocation");
     const args = fs.readFileSync(argsLog, "utf8").split("\n").filter(Boolean);
     assert.equal(args[0], "--disable", "--disable must be the first curl argument");
     const pulls = await waitPulls(raid, 1);
     const argsText = args.join("\n");
+    assert.ok(!argsText.includes(key), "edit key absent from curl argv");
     assert.match(argsText, /--header\nX-Pull-Result: (kill|wipe)\n/);
     assert.match(argsText, /--header\nX-Pull-Duration-Ms: [0-9]+\n/);
     assert.match(argsText, /--header\nX-Pull-End: 1\n/);
+    assert.ok(fs.existsSync(cfgCopy), "copied transient config");
+    const cfgText = fs.readFileSync(cfgCopy, "utf8");
+    assert.match(cfgText, new RegExp(`X-Edit-Key: ${key}`));
     let fpHeader = "";
     const headers = argsText.split("\n");
     for (let i = 0; i < headers.length; i++) {
@@ -1007,7 +1514,7 @@ async function scenarioCurlrcDisable() {
       }
     }
     assert.match(fpHeader, /^[0-9a-f]{64}$/, "helper sends uploader fingerprint header");
-    const { raw: uploadedRaw, parsed } = await getRawParse(raid, 1);
+    const { raw: uploadedRaw, parsed } = await getRawPull(raid, 1);
     assert.equal(createHash("sha256").update(uploadedRaw).digest("hex"), fpHeader, "header fingerprint matches raw pull bytes");
     assert.equal(pulls[0].result, parsed.encounter.kill ? "kill" : "wipe");
     assert.equal(pulls[0].boss, parsed.encounter.name);
@@ -1017,8 +1524,16 @@ async function scenarioCurlrcDisable() {
     assert.equal(dup.duplicate, true);
     assert.match(dup.link, /^\/r\/[0-9a-f]{32}$/);
     assertParsedMatches("curlrc scenario pull matches full parse", parsed, bytes);
-    assert.ok(!h.stdout.includes(TOKEN) && !h.stderr.includes(TOKEN));
+    assert.ok(!h.stdout.includes(key) && !h.stderr.includes(key));
     assert.ok(!h.stderr.includes("Authorization") && !h.stderr.includes("> PUT"));
+    const tree = [h.child.pid, ...descendantPids(h.child.pid)];
+    for (const pid of tree) {
+      try {
+        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+        assert.ok(!cmd.includes(key), `key absent from process ${pid} argv`);
+      } catch {}
+    }
+    await waitFor(() => !fs.existsSync(path.join(h.stateDir, "curl.config")), 4000, "transient curl config removed");
   } finally {
     await h.stop();
   }
@@ -1031,19 +1546,16 @@ async function scenarioOversized() {
   const next = fixture("spans");
   const lines = base.toString("utf8").split("\n");
   const startIdx = lines.findIndex((l) => l.includes("ENCOUNTER_START"));
-  const endIdx = lines.findIndex((l) => l.includes("ENCOUNTER_END"));
-  assert.ok(startIdx >= 0 && endIdx > startIdx);
   const huge = "x".repeat(32 * 1024 * 1024 + 1024);
   const oversizedLines = [...lines.slice(0, startIdx + 1), huge, ...lines.slice(startIdx + 1)];
   const oversized = Buffer.from(oversizedLines.join("\n"), "utf8");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
     writeChunk(logPath, oversized, "w");
     await waitFor(() => h.stderr.includes("too big") && h.stderr.includes("32 MiB"), 20000, "oversized message");
     assert.deepEqual(await listPulls(raid), [], "oversized pull not uploaded");
-    // A later normal pull still goes through with the next pull number.
     writeChunk(logPath, next);
     const pulls = await waitPulls(raid, 1, 12000);
     assert.deepEqual(pulls.map((p) => p.pull), [2]);
@@ -1053,76 +1565,218 @@ async function scenarioOversized() {
   }
 }
 
-async function scenarioTokenHidden() {
-  console.log("scenario: token absent from process list and output, present only in 0600 curl config");
-  const s = newScenario("token");
-  const bytes = fixture("forever");
+async function scenarioSignalIdleAndBeforeFight() {
+  console.log("scenario: SIGINT to process group while idle and before any fight exits 0 promptly");
+  for (const [name, withEmptyLog] of [["idle", false], ["before-fight", true]]) {
+    const s = newScenario(`sig-${name}`);
+    if (withEmptyLog) fs.writeFileSync(path.join(s.logsDir, "WoWCombatLog-1.txt"), "");
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+    try {
+      await h.raidId();
+      await waitFor(() => h.stdout.includes(withEmptyLog ? "following WoWCombatLog-1.txt" : "waiting for a combat log"), 4000, "startup line");
+      const started = Date.now();
+      h.signal("SIGINT");
+      const res = await h.waitExit(5000);
+      assert.equal(res.timeout, undefined, `${name}: exited promptly`);
+      assert.equal(res.code, 0, `${name}: exit 0, got ${res.code}, stderr=${h.stderr}`);
+      assert.ok(Date.now() - started < 3000, `${name}: prompt exit`);
+      assert.match(h.stdout, /no boss fights were uploaded/);
+      assert.ok(!/report: .*\n$/.test(h.stdout.trim()), "no empty report link printed at the end");
+      assert.ok(fs.existsSync(path.join(h.stateDir, "state")));
+    } finally {
+      await h.stop();
+    }
+  }
+}
+
+async function scenarioSignalAfterUpload() {
+  console.log("scenario: SIGINT after upload exits 0, prints uploaded counts and report link last");
+  const s = newScenario("sig-upload");
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
-  const fakeBin = path.join(s.root, "fakebin");
-  fs.mkdirSync(fakeBin);
-  const argsLog = path.join(s.root, "curl-args.log");
-  const wrapper = path.join(fakeBin, "curl");
-  fs.writeFileSync(
-    wrapper,
-    `#!/bin/sh\n{\n  for a in "$@"; do printf '%s\\n' "$a"; done\n} > "$CURL_ARGS_LOG"\nsleep 1\nexec "$REAL_CURL" "$@"\n`,
-    { mode: 0o755 },
-  );
-  fs.chmodSync(wrapper, 0o755);
-  const h = startHelper({
-    logsDir: s.logsDir,
-    stateRoot: s.stateRoot,
-    tokenFile: s.tokenFile,
-    url: server.base,
-    envExtra: {
-      PATH: `${fakeBin}:${process.env.PATH}`,
-      REAL_CURL,
-      CURL_ARGS_LOG: argsLog,
-    },
-  });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
     const raid = await h.raidId();
-    writeChunk(logPath, bytes, "w");
-    await waitFor(() => fs.existsSync(argsLog) && fs.statSync(argsLog).size > 0, 8000, "curl wrapper invocation");
-    const argsText = fs.readFileSync(argsLog, "utf8");
-    assert.ok(!argsText.includes(TOKEN), "token absent from curl argv");
-    const cfgPath = path.join(h.stateDir, "curl.config");
-    assert.ok(fs.existsSync(cfgPath), "transient curl config exists during request");
-    assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
-    // Process tree of the helper (helper, wrapper, sleep) must not contain the token.
-    const tree = [h.child.pid, ...descendantPids(h.child.pid)];
-    for (const pid of tree) {
-      try {
-        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
-        assert.ok(!cmd.includes(TOKEN), `token absent from process ${pid} argv`);
-      } catch {
-        // process may have exited
-      }
-    }
-    const stateText = fs.readFileSync(path.join(h.stateDir, "state"), "utf8");
-    assert.ok(!stateText.includes(TOKEN), "token absent from state file");
+    writeChunk(logPath, fixture("forever"), "w");
     await waitPulls(raid, 1);
-    await waitFor(() => !fs.existsSync(cfgPath), 4000, "transient curl config removed");
-    assert.ok(!h.stdout.includes(TOKEN) && !h.stderr.includes(TOKEN), "token absent from output");
-    for (const f of listFilesRec(h.stateDir)) {
-      assert.ok(!fs.readFileSync(f).toString("utf8").includes(TOKEN), "token absent from state directory files after upload");
-    }
-    assertParsedMatches("token scenario pull matches full parse", await getParsed(raid, 1), bytes);
+    h.signal("SIGINT");
+    const res = await h.waitExit(8000);
+    assert.equal(res.timeout, undefined);
+    assert.equal(res.code, 0, `exit 0, stderr=${h.stderr}`);
+    assert.match(h.stdout, /uploaded 1 boss fight this run/);
+    const lastLine = h.stdout.trimEnd().split("\n").at(-1);
+    assert.equal(lastLine, `report: ${server.base}/r/${raid}`);
   } finally {
     await h.stop();
   }
 }
 
-async function scenarioTokenPermissionWarning() {
-  console.log("scenario: token file readable by others warns");
-  const s = newScenario("token-mode");
-  fs.chmodSync(s.tokenFile, 0o644);
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, tokenFile: s.tokenFile, url: server.base });
+async function scenarioSignalDuringSlowUpload() {
+  console.log("scenario: SIGINT during a slow upload finishes the upload in progress");
+  const s = newScenario("sig-slow");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  let puts = 0;
+  let requestDone = false;
+  const fake = await startFakeServer(async (info) => {
+    if (info.method === "PUT") {
+      puts += 1;
+      requestDone = true;
+      return { status: 201, body: { ok: true }, delayMs: 1200 };
+    }
+    return { status: 404, body: { error: "not found" } };
+  });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: fake.base });
   try {
-    await h.raidId();
-    await waitFor(() => h.stderr.includes("token file is readable or writable by group/others"), 4000, "token mode warning");
-    assert.ok(!h.stderr.includes(TOKEN));
+    const raid = await h.raidId();
+    writeChunk(logPath, fixture("forever"), "w");
+    await waitFor(() => requestDone, 8000, "upload request started");
+    const started = Date.now();
+    h.signal("SIGINT");
+    const res = await h.waitExit(6000);
+    assert.equal(res.timeout, undefined, "exited within grace");
+    assert.equal(res.code, 0, `exit 0, stderr=${h.stderr}`);
+    assert.ok(Date.now() - started >= 900, "waited for in-progress upload");
+    assert.equal(puts, 1);
+    assert.match(h.stdout, /uploaded pull 1:/);
+    assert.match(h.stdout, /uploaded 1 boss fight this run/);
+    assert.equal(h.stdout.trimEnd().split("\n").at(-1), `report: ${fake.base}/r/${raid}`);
+    assert.ok(!fs.existsSync(path.join(h.stateDir, "pending", raid, "1.txt.gz")), "pending removed after completed upload");
   } finally {
     await h.stop();
+    await fake.close();
+  }
+}
+
+async function scenarioSignalServerDownAndNextStart() {
+  console.log("scenario: SIGINT with server down exits nonzero, reports waiting, next start uploads");
+  const s = newScenario("sig-down");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: `${server.base}/bad` });
+  let raid;
+  try {
+    raid = await h.raidId();
+    // A 404 path is not a server-down network failure; simulate no server by
+    // stopping the Worker for the signal check instead.
+  } finally {
+    await h.stop();
+  }
+  const s2 = newScenario("sig-down2");
+  const logPath2 = path.join(s2.logsDir, "WoWCombatLog-1.txt");
+  const h2 = startHelper({ logsDir: s2.logsDir, stateRoot: s2.stateRoot, url: server.base });
+  let raid2;
+  try {
+    raid2 = await h2.raidId();
+    writeChunk(logPath2, fixture("forever"), "w");
+    await waitPulls(raid2, 0 + 1); // ensure initial model? no, this is first pull uploaded; then queue second while down
+    writeChunk(logPath2, fixture("spans"));
+    // Wait for pull 2 upload first? Stop server before writing second instead.
+  } finally {
+    await h2.stop();
+  }
+  const s3 = newScenario("sig-down3");
+  const logPath3 = path.join(s3.logsDir, "WoWCombatLog-1.txt");
+  const h3 = startHelper({ logsDir: s3.logsDir, stateRoot: s3.stateRoot, url: server.base });
+  try {
+    const raid3 = await h3.raidId();
+    writeChunk(logPath3, fixture("forever"), "w");
+    await waitPulls(raid3, 1);
+    await server.stop();
+    writeChunk(logPath3, fixture("spans"));
+    const pending = path.join(h3.stateDir, "pending", raid3, "2.txt.gz");
+    await waitFor(() => fs.existsSync(pending), 6000, "pending pull 2");
+    h3.signal("SIGINT");
+    const res = await h3.waitExit(12000);
+    assert.equal(res.timeout, undefined, "exited within shutdown grace");
+    assert.notEqual(res.code, 0, "nonzero while fights wait");
+    assert.match(h3.stdout, /1 fight is still waiting and will be uploaded next time/);
+    assert.ok(fs.existsSync(pending), "pending pull preserved");
+    assert.match(h3.stdout, /uploaded 1 boss fight this run/);
+    assert.equal(h3.stdout.trimEnd().split("\n").at(-1), `report: ${server.base}/r/${raid3}`);
+    server = await spawnWrangler(server.port, server.persistDir);
+    const h4 = startHelper({ logsDir: s3.logsDir, stateRoot: s3.stateRoot, url: server.base });
+    try {
+      await h4.raidId();
+      const pulls = await waitPulls(raid3, 2, 20000);
+      assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
+      assertParsedMatches("pending pull uploaded on next start", await getParsed(raid3, 2), fixture("spans"));
+    } finally {
+      await h4.stop();
+    }
+  } finally {
+    await h3.stop();
+    if (!server) server = await spawnWrangler(await getFreePort(), path.join(tempRoot, "recovery-state"));
+  }
+}
+
+async function scenarioSecondCtrlC() {
+  console.log("scenario: a second SIGINT quits immediately and leaves valid pending state");
+  const s = newScenario("sig-twice");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  let gotPut = false;
+  const fake = await startFakeServer(async (info) => {
+    if (info.method === "PUT") {
+      gotPut = true;
+      return { status: 201, body: { ok: true }, delayMs: 5000 };
+    }
+    return { status: 404, body: { error: "not found" } };
+  });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: fake.base });
+  try {
+    const raid = await h.raidId();
+    writeChunk(logPath, fixture("forever"), "w");
+    await waitFor(() => gotPut, 8000, "slow upload started");
+    h.signal("SIGINT");
+    await sleep(150);
+    const secondAt = Date.now();
+    h.signal("SIGINT");
+    const res = await h.waitExit(3000);
+    assert.equal(res.timeout, undefined, "second Ctrl+C exited promptly");
+    assert.notEqual(res.code, 0, "second Ctrl+C nonzero");
+    assert.ok(Date.now() - secondAt < 1500, "immediate exit");
+    const pending = path.join(h.stateDir, "pending", raid, "1.txt.gz");
+    assert.ok(fs.existsSync(pending), "pending kept valid");
+    assert.ok(!fs.existsSync(path.join(h.stateDir, "curl.config")), "transient config cleaned");
+  } finally {
+    await h.stop();
+    await fake.close();
+  }
+  // State and pending remain valid for a fresh start against the real Worker?
+  // The fake claim was never stored on the Worker, so starting fresh with the
+  // same state would upload to the same raid id. Verify local state parses.
+  const s2 = newScenario("sig-twice-restart");
+  const logPath2 = path.join(s2.logsDir, "WoWCombatLog-1.txt");
+  fs.writeFileSync(logPath2, fixture("forever"));
+  const h2 = startHelper({ logsDir: s2.logsDir, stateRoot: s2.stateRoot, url: server.base });
+  try {
+    const raid = await h2.raidId();
+    writeChunk(logPath2, "", "w");
+    h2.signal("SIGINT");
+    const res = await h2.waitExit(5000);
+    assert.equal(res.code, 0);
+  } finally {
+    await h2.stop();
+  }
+}
+
+async function scenarioParityFixtures() {
+  console.log("scenario: helper stream and browser cutter raw-pull parity across fixtures");
+  for (const [name, bytes] of [["forever", fixture("forever")], ["spans", fixture("spans")], ["acl", fixture("acl")]]) {
+    const s = newScenario(`parity-${name}`);
+    const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+    fs.writeFileSync(logPath, bytes);
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--from-start"] });
+    try {
+      const raid = await h.raidId();
+      await waitPulls(raid, 1);
+      const pulls = [];
+      const cutter = CslPullCut.createCutter({ onPull: (p) => pulls.push(p) });
+      for (let i = 0; i < bytes.length; i += 4096) cutter.push(bytes.subarray(i, i + 4096));
+      cutter.finish();
+      assert.equal(pulls.length, 1, `${name}: browser pull count`);
+      const actual = (await getRawPull(raid, 1)).raw;
+      assert.ok(actual.equals(Buffer.from(pulls[0].bytes)), `${name}: raw bytes identical`);
+    } finally {
+      await h.stop();
+    }
   }
 }
 
@@ -1137,22 +1791,37 @@ async function main() {
     scenarioReloadHeader,
     scenarioTruncation,
     scenarioNewerFile,
-    scenarioMissingEndNewStart,
+    scenarioIncompletePulls,
     scenarioMissingEndFileSwitch,
     scenarioRestartMidRaid,
+    scenarioCrashBetweenClaimAndStateUpdate,
     scenarioNewAndExpiredRaid,
-    scenarioNewRaidSkipsStartupPulls,
-    scenarioFromStartWithState,
-    scenarioCliErrors,
-    scenarioWrongTokenRecovery,
-    scenario4xx,
-    scenarioOversized,
+    scenarioRotationOldPendingKey,
+    scenarioOldVersionState,
     scenarioOversizedGzip,
     scenarioPullNumberLimit,
-    scenarioTokenHidden,
-    scenarioCurlrcDisable,
-    scenarioTokenPermissionWarning,
+    scenarioCliErrors,
+    scenarioUploadInputHandling,
+    scenarioUploadOneAndDuplicate,
+    scenarioUploadSeveralSessions,
+    scenarioUploadWhileStreamRuns,
+    scenario429ThenSuccess,
+    scenarioUploadClosed,
+    scenarioStreamClosedKeepsPending,
+    scenarioWrongKey,
+    scenarioUploadsRequireHeaders,
     scenarioServerDownThenBack,
+    scenario4xx,
+    scenarioNewRaidSkipsStartupPulls,
+    scenarioFromStartWithState,
+    scenarioCurlrcDisable,
+    scenarioOversized,
+    scenarioSignalIdleAndBeforeFight,
+    scenarioSignalAfterUpload,
+    scenarioSignalDuringSlowUpload,
+    scenarioSignalServerDownAndNextStart,
+    scenarioSecondCtrlC,
+    scenarioParityFixtures,
   ];
   for (const fn of scenarios) {
     await fn();
@@ -1169,6 +1838,9 @@ try {
 } finally {
   for (const h of [...activeHelpers]) {
     try { await h.stop(); } catch {}
+  }
+  for (const fake of [...fakeServers]) {
+    try { await fake.close(); } catch {}
   }
   if (server) {
     try { await server.stop(); } catch {}

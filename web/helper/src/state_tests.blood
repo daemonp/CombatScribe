@@ -1,8 +1,12 @@
 namespace helper
 
-test "state serialize parse round trip keeps no token field" {
+test "state serialize parse round trip keeps edit key and known raid keys" {
+    let keys: Vec<RaidKey> = Vec.new()
+    keys.push(RaidKey { raid_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", edit_key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })
     let s = State {
+        version: 2,
         raid_id: "0123456789abcdef0123456789abcdef",
+        edit_key: "fedcba9876543210fedcba9876543210",
         next_pull: 7,
         last_pull_sec: 1798480000,
         log_name: "WoWCombatLog-1234 56.txt",
@@ -12,10 +16,13 @@ test "state serialize parse round trip keeps no token field" {
         log_dev: 33,
         head_hash: 44,
         has_log: true,
+        raid_keys: keys,
     }
     let text = state_serialize(s)
     let back = state_parse(text)?
+    assert back.version == 2
     assert back.raid_id == s.raid_id
+    assert back.edit_key == s.edit_key
     assert back.next_pull == 7
     assert back.last_pull_sec == 1798480000
     assert back.log_name == "WoWCombatLog-1234 56.txt"
@@ -25,8 +32,18 @@ test "state serialize parse round trip keeps no token field" {
     assert back.log_dev == 33
     assert back.head_hash == 44
     assert back.has_log
+    assert back.raid_keys.len() == 1
+    assert back.raid_keys[0].raid_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert !text.contains("token")
     assert !text.contains("Token")
+}
+
+test "legacy version 1 state parses as legacy without edit key" {
+    let old = "version=1\nraid_id=0123456789abcdef0123456789abcdef\nnext_pull=3\nlast_pull_sec=5\nlog_name_hex=\nlog_offset=0\nlog_inode=0\nlog_inode_hi=0\nlog_dev=0\nhead_hash=0\nhas_log=false\n"
+    let st = state_parse(old)?
+    assert state_is_legacy(st)
+    assert st.raid_id == "0123456789abcdef0123456789abcdef"
+    assert st.next_pull == 3
 }
 
 test "state parse rejects missing or malformed raid id" {

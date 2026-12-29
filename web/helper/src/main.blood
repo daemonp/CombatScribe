@@ -5,28 +5,39 @@ const MAX_READ_CHUNK: u64 = 1024 * 1024
 const PULL_NUMBER_LIMIT: u64 = 999
 const RAID_REUSE_SECONDS: u64 = 4 * 60 * 60
 const MAX_UPLOADS_PER_TICK: u64 = 8
+const SHUTDOWN_GRACE_MS: u64 = 10000
 
-pub struct Args {
+struct StreamArgs {
     logs_dir: str,
     url: str,
-    token_file: str,
     from_start: bool,
     new_raid: bool,
 }
 
-pub struct Session {
+struct ReportCount {
+    raid_id: str,
+    count: u64,
+}
+
+struct RunState {
+    stopping: bool,
+    signals: u32,
+    deadline_ms: u64,
+    uploads: Vec<ReportCount>,
+}
+
+struct Session {
     logs_dir: str,
     state_dir: str,
     base_url: str,
-    token_file: str,
-    token: str,
     from_start: bool,
     continuing_raid: bool,
     pre_start_suppress: bool,
     waiting_announced: bool,
-    auth_rejected_announced: bool,
     last_saved_state: str,
     raid_id: str,
+    edit_key: str,
+    raid_keys: Vec<RaidKey>,
     next_pull: u64,
     last_pull_sec: u64,
     log_name: str,
@@ -37,21 +48,19 @@ pub struct Session {
     read_offset: u64,
     committed_offset: u64,
     head_hash: u64,
-    ctx: Context,
-    pull_active: bool,
-    pull_oversized: bool,
-    pull_raw: std.bytes.Bytes,
-    pull_start_offset: u64,
-    pull_has_end: bool,
-    pull_result: str,
-    pull_duration_ms: u64,
-    pull_start_id: str,
-    pull_start_name: str,
-    pull_start_ms: u64,
+    cutter: Cutter,
     pending_buf: std.bytes.Bytes,
     retry_key: str,
     retry_attempts: u32,
     retry_next_sec: u64,
+    blocked_announced: str,
+}
+
+enum CliAction {
+    Help { text: str },
+    Usage { msg: str },
+    Stream { args: StreamArgs },
+    Upload { file: str, url: str },
 }
 
 pub struct LogChoice {
@@ -83,21 +92,55 @@ priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
     say("report: ${report_url(base_url, raid_id)}")
 }
 
-priv fn usage() -> str {
-    "usage: helper <Logs directory> --url <worker base url> --token-file <file> [--from-start] [--new]"
+fn top_help() -> str {
+    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--new]\n      follow the newest WoW: Forever combat log and upload fights as they end\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
 }
 
-priv fn parse_args(raw: Vec<str>) -> Args fails { AppError } {
+fn stream_help() -> str {
+    "usage: helper stream <Logs directory> --url <site> [--from-start] [--new]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --new             force a new raid id even if the last pull was under 4 hours ago\n  -h, --help        show this help"
+}
+
+fn upload_help() -> str {
+    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each session gets\nits own report link; pulls already uploaded are skipped.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+}
+
+fn usage_line() -> str {
+    "use \"helper stream <Logs directory> --url <site> [--from-start] [--new]\" or \"helper upload <log file> --url <site>\""
+}
+
+priv fn wants_help(raw: Vec<str>) -> bool {
+    let i: u64 = 1
+    while i < raw.len() {
+        if raw[i] == "--help" || raw[i] == "-h" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_removed_option(raw: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i]
+        if a == "--token-file" || a.starts_with("--token-file=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_stream_args(raw: Vec<str>) -> CliAction {
     let logs_dir = ""
     let url = ""
-    let token_file = ""
     let from_start = false
     let new_raid = false
     let positional: Vec<str> = Vec.new()
     let only_positional = false
-    let arg_index: u64 = 0
-    while arg_index < raw.len() {
-        let a = raw[arg_index]
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
         if only_positional {
             positional.push(a.clone())
         } else if a == "--" {
@@ -107,82 +150,108 @@ priv fn parse_args(raw: Vec<str>) -> Args fails { AppError } {
         } else if a == "--new" {
             new_raid = true
         } else if a == "--url" {
-            arg_index += 1
-            if arg_index >= raw.len() {
-                fail AppError { msg: "--url needs a value" }
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${stream_help()}" }
             }
-            url = raw[arg_index].clone()
+            url = raw[i].clone()
         } else if a.starts_with("--url=") {
             url = a[6..a.len()].clone()
-        } else if a == "--token-file" {
-            arg_index += 1
-            if arg_index >= raw.len() {
-                fail AppError { msg: "--token-file needs a value" }
-            }
-            token_file = raw[arg_index].clone()
-        } else if a.starts_with("--token-file=") {
-            token_file = a[13..a.len()].clone()
-        } else if a == "--help" || a == "-h" {
-            fail AppError { msg: usage() }
         } else if a.len() > 0 && a.byte(0) == '-' {
-            fail AppError { msg: "unknown option: $a" }
+            return .Usage { msg: "unknown option: $a\n${stream_help()}" }
         } else {
             positional.push(a.clone())
         }
-        arg_index += 1
+        i += 1
     }
     if positional.len() == 0 {
-        fail AppError { msg: "missing Logs directory\n${usage()}" }
+        return .Usage { msg: "missing Logs directory\n${stream_help()}" }
     }
     if positional.len() > 1 {
-        fail AppError { msg: "expected one Logs directory, got ${positional.len()}" }
+        return .Usage { msg: "expected one Logs directory, got ${positional.len()}\n${stream_help()}" }
     }
     logs_dir = positional[0].clone()
     if url.len() == 0 {
-        fail AppError { msg: "missing --url\n${usage()}" }
-    }
-    if token_file.len() == 0 {
-        fail AppError { msg: "missing --token-file\n${usage()}" }
+        return .Usage { msg: "missing --url\n${stream_help()}" }
     }
     if validate_url(url) is .Some(err) {
-        fail AppError { msg: err }
+        return .Usage { msg: err }
     }
-    Args {
+    .Stream { args: StreamArgs {
         logs_dir,
         url: trim_trailing_slashes(url),
-        token_file,
         from_start,
         new_raid,
-    }
+    } }
 }
 
-priv fn read_token_file(token_file: str, warn_mode: bool) -> str needs { std.sys.Host } fails { AppError } {
-    let st = try {
-        std.sys.Fs.stat(token_file)?
-    } catch {
-        std.sys.IoError { kind, path } => fail AppError { msg: "cannot read token file $path: ${std.sys.IoKind.message(kind)}" },
+priv fn parse_upload_args(raw: Vec<str>) -> CliAction {
+    let file_path = ""
+    let url = ""
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--url" {
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${upload_help()}" }
+            }
+            url = raw[i].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            return .Usage { msg: "unknown option: $a\n${upload_help()}" }
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
     }
-    if !(st.kind is .File) {
-        fail AppError { msg: "token file is not a regular file: $token_file" }
+    if positional.len() == 0 {
+        return .Usage { msg: "missing log file\n${upload_help()}" }
     }
-    if warn_mode && (st.mode & 63) != 0 {
-        warn("token file is readable or writable by group/others")
+    if positional.len() > 1 {
+        return .Usage { msg: "expected one log file, got ${positional.len()}\n${upload_help()}" }
     }
-    let raw = try {
-        std.sys.Fs.read_text(token_file)?
-    } catch {
-        std.sys.IoError { kind, path } => fail AppError { msg: "cannot read token file $path: ${std.sys.IoKind.message(kind)}" },
-        std.Malformed { .. } => fail AppError { msg: "token file is not valid UTF-8" },
+    file_path = positional[0].clone()
+    if url.len() == 0 {
+        return .Usage { msg: "missing --url\n${upload_help()}" }
     }
-    let token = strip_line_endings(raw)
-    if validate_token(token) is .Some(err) {
-        fail AppError { msg: err }
+    if validate_url(url) is .Some(err) {
+        return .Usage { msg: err }
     }
-    token
+    .Upload { file: file_path, url: trim_trailing_slashes(url) }
 }
 
-priv fn load_token(token_file: str) -> str needs { std.sys.Host } fails { AppError } {
-    read_token_file(token_file, true)?
+priv fn parse_cli(raw: Vec<str>) -> CliAction {
+    if has_removed_option(raw) {
+        return .Usage { msg: "--token-file is not supported; uploads use X-Edit-Key automatically. ${usage_line()}" }
+    }
+    if raw.len() == 0 {
+        return .Usage { msg: "missing subcommand; ${usage_line()}" }
+    }
+    let first = raw[0]
+    if first == "stream" {
+        if wants_help(raw) {
+            return .Help { text: stream_help() }
+        }
+        return parse_stream_args(raw)
+    }
+    if first == "upload" {
+        if wants_help(raw) {
+            return .Help { text: upload_help() }
+        }
+        return parse_upload_args(raw)
+    }
+    if first == "--help" || first == "-h" {
+        return .Help { text: top_help() }
+    }
+    .Usage { msg: "missing subcommand; ${usage_line()}" }
 }
 
 priv fn head_hash_of(path: str) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
@@ -190,8 +259,6 @@ priv fn head_hash_of(path: str) -> u64 needs { std.sys.Host } fails { std.sys.Io
     defer std.sys.Fs.close_quiet(move fd)
     let buf = std.bytes.Bytes.with_capacity(256)
     let got = std.sys.Fs.read_at(fd, 0, 256, mut buf)?
-    // Only fingerprint once a full fixed-size sample exists, so growing a
-    // new log never looks like a rewrite.
     if got < 256 {
         return 0
     }
@@ -238,29 +305,46 @@ priv fn select_newest_log(logs_dir: str) -> Option<LogChoice> needs { std.sys.Ho
     best
 }
 
-priv fn session_init(a: Args, token: str) -> Session needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+priv fn clone_keys(keys: Vec<RaidKey>) -> Vec<RaidKey> {
+    let out: Vec<RaidKey> = Vec.new()
+    let i: u64 = 0
+    while i < keys.len() {
+        out.push(RaidKey { raid_id: keys[i].raid_id.clone(), edit_key: keys[i].edit_key.clone() })
+        i += 1
+    }
+    out
+}
+
+priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     let state_dir = resolve_state_dir()?
     let now = now_secs()
     let saved = state_load(state_dir)?
     let saved_serial = ""
     let continuing = false
-    if saved is .Some(st) {
-        saved_serial = state_serialize(st)
-        continuing = !a.from_start && !a.new_raid && now >= st.last_pull_sec && now - st.last_pull_sec < RAID_REUSE_SECONDS
+    let legacy = false
+    match saved {
+        .Some(st) => {
+            saved_serial = state_serialize(st)
+            if state_is_legacy(st) {
+                legacy = true
+            } else {
+                continuing = !a.from_start && !a.new_raid && now >= st.last_pull_sec && now - st.last_pull_sec < RAID_REUSE_SECONDS
+            }
+        },
+        .None => {},
     }
     let s = Session {
         logs_dir: a.logs_dir.clone(),
         state_dir: state_dir.clone(),
         base_url: a.url.clone(),
-        token_file: a.token_file.clone(),
-        token: token.clone(),
         from_start: a.from_start,
         continuing_raid: continuing,
         pre_start_suppress: false,
         waiting_announced: false,
-        auth_rejected_announced: false,
         last_saved_state: saved_serial.clone(),
         raid_id: "",
+        edit_key: "",
+        raid_keys: Vec.new(),
         next_pull: 1,
         last_pull_sec: now,
         log_name: "",
@@ -271,50 +355,71 @@ priv fn session_init(a: Args, token: str) -> Session needs { std.sys.Host } fail
         read_offset: 0,
         committed_offset: 0,
         head_hash: 0,
-        ctx: context_new(),
-        pull_active: false,
-        pull_oversized: false,
-        pull_raw: std.bytes.Bytes.new(),
-        pull_start_offset: 0,
-        pull_has_end: false,
-        pull_result: "",
-        pull_duration_ms: 0,
-        pull_start_id: "",
-        pull_start_name: "",
-        pull_start_ms: 0,
+        cutter: cutter_new(true, 1),
         pending_buf: std.bytes.Bytes.new(),
         retry_key: "",
         retry_attempts: 0,
         retry_next_sec: 0,
+        blocked_announced: "",
     }
-    if saved is .Some(st) {
-        if continuing {
-            s.raid_id = st.raid_id.clone()
-            s.next_pull = st.next_pull
-            s.last_pull_sec = st.last_pull_sec
-            reconcile_pending(state_dir, st.raid_id, st.next_pull)?
-        } else {
+    match saved {
+        .Some(st) => {
+            if legacy {
+                let moved = move_pending_to_failed(state_dir)?
+                say("state file has no edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
+                s.raid_id = new_raid_id()?
+                s.edit_key = new_edit_key()?
+                s.next_pull = 1
+                s.last_pull_sec = now
+                s.cutter = cutter_new(true, 1)
+            } else if continuing {
+                s.raid_id = st.raid_id.clone()
+                s.edit_key = st.edit_key.clone()
+                s.raid_keys = clone_keys(st.raid_keys)
+                s.next_pull = st.next_pull
+                s.last_pull_sec = st.last_pull_sec
+                reconcile_pending(state_dir, st.raid_id, st.next_pull)?
+                s.log_name = st.log_name.clone()
+                s.has_log = st.has_log && st.log_name.len() > 0
+                s.inode = st.log_inode
+                s.inode_hi = st.log_inode_hi
+                s.dev = st.log_dev
+                s.read_offset = st.log_offset
+                s.committed_offset = st.log_offset
+                s.head_hash = st.head_hash
+                s.cutter = cutter_new(true, s.next_pull)
+            } else {
+                let keys = clone_keys(st.raid_keys)
+                remember_key(mut keys, st.raid_id, st.edit_key)
+                s.raid_keys = retain_pending_keys(state_dir, keys)
+                s.raid_id = new_raid_id()?
+                s.edit_key = new_edit_key()?
+                s.next_pull = 1
+                s.last_pull_sec = now
+                s.cutter = cutter_new(true, 1)
+            }
+        },
+        .None => {
+            let moved = move_pending_to_failed(state_dir)?
+            if moved > 0 {
+                say("no saved edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
+            }
             s.raid_id = new_raid_id()?
+            s.edit_key = new_edit_key()?
             s.next_pull = 1
             s.last_pull_sec = now
-        }
-        s.log_name = st.log_name.clone()
-        s.has_log = st.has_log && st.log_name.len() > 0
-        s.inode = st.log_inode
-        s.inode_hi = st.log_inode_hi
-        s.dev = st.log_dev
-        s.read_offset = st.log_offset
-        s.committed_offset = st.log_offset
-        s.head_hash = st.head_hash
-    } else {
-        s.raid_id = new_raid_id()?
+            s.cutter = cutter_new(true, 1)
+        },
     }
+    save_session_state(mut s)?
     s
 }
 
-priv fn session_state(s: Session) -> State {
+priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
     State {
+        version: 2,
         raid_id: s.raid_id.clone(),
+        edit_key: s.edit_key.clone(),
         next_pull: s.next_pull,
         last_pull_sec: s.last_pull_sec,
         log_name: s.log_name.clone(),
@@ -324,6 +429,7 @@ priv fn session_state(s: Session) -> State {
         log_dev: s.dev,
         head_hash: s.head_hash,
         has_log: s.has_log,
+        raid_keys: retain_pending_keys(s.state_dir, clone_keys(s.raid_keys)),
     }
 }
 
@@ -337,37 +443,54 @@ priv fn save_session_state(mut s: Session) needs { std.sys.Host } fails { std.sy
     s.last_saved_state = text
 }
 
-priv fn finish_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
-    if !s.pull_active {
-        return
+priv fn session_key_for(s: Session, raid_id: str) -> Option<str> {
+    if s.raid_id == raid_id && s.edit_key.len() > 0 {
+        return .Some(s.edit_key.clone())
     }
-    let was_oversized = s.pull_oversized || s.pull_raw.len() > MAX_RAW_BYTES
-    s.pull_active = false
-    s.pull_oversized = false
+    let i: u64 = 0
+    while i < s.raid_keys.len() {
+        if s.raid_keys[i].raid_id == raid_id {
+            return .Some(s.raid_keys[i].edit_key.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn note_upload(mut run: RunState, raid_id: str) {
+    let i: u64 = 0
+    while i < run.uploads.len() {
+        if run.uploads[i].raid_id == raid_id {
+            run.uploads[i].count += 1
+            return
+        }
+        i += 1
+    }
+    run.uploads.push(ReportCount { raid_id: raid_id.clone(), count: 1 })
+}
+
+priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if s.pre_start_suppress {
-        s.pull_raw.clear()
         return
     }
-    let n = s.next_pull
-    if was_oversized {
+    let n = cut.number
+    if !cut.complete {
+        std.sys.Stdio.eprintln("skipped incomplete pull $n: no matching ENCOUNTER_END")
+        s.next_pull = n + 1
+        s.last_pull_sec = now_secs()
+        return
+    }
+    if cut.oversized {
         std.sys.Stdio.eprintln("pull $n is too big: exceeds the 32 MiB raw limit; not uploaded")
         s.next_pull = n + 1
         s.last_pull_sec = now_secs()
-        s.pull_raw.clear()
         return
     }
-    let pull_complete = s.pull_has_end
-    let pull_result = s.pull_result.clone()
-    let pull_duration_ms = s.pull_duration_ms
-    let fingerprint = if pull_complete { sha256_hex(s.pull_raw.view_of()) } else { "" }
-    let gz = std.compress.gzip.compress(s.pull_raw.view_of())
-    s.pull_raw.clear()
-    s.pull_has_end = false
-    s.pull_result = ""
-    s.pull_duration_ms = 0
-    s.pull_start_id = ""
-    s.pull_start_name = ""
-    s.pull_start_ms = 0
+    let result = cut.result.clone()
+    let duration_ms = cut.duration_ms
+    let raw = cut.raw
+    let fingerprint = sha256_hex(raw.view_of())
+    let gz = std.compress.gzip.compress(raw.view_of())
     if n > PULL_NUMBER_LIMIT {
         std.sys.Stdio.eprintln("pull $n cannot be uploaded: pull number limit is 999; kept locally")
         let p = save_failed(s.state_dir, s.raid_id, n, gz)?
@@ -387,107 +510,36 @@ priv fn finish_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std
     ensure_pending_raid_dir(s.state_dir, s.raid_id)?
     let dest = pending_path(s.state_dir, s.raid_id, n)
     write_private_file(dest, gz)?
-    if pull_complete {
-        let meta_path = pending_meta_path(s.state_dir, s.raid_id, n)
-        let meta = "result=${pull_result}\nduration_ms=${pull_duration_ms}\nend=1\nfingerprint=${fingerprint}\n"
-        write_private_file(meta_path, meta)?
-    }
+    let meta_path = pending_meta_path(s.state_dir, s.raid_id, n)
+    let meta = "result=${result}\nduration_ms=${duration_ms}\nend=1\nfingerprint=${fingerprint}\n"
+    write_private_file(meta_path, meta)?
     s.next_pull = n + 1
     s.last_pull_sec = now_secs()
 }
 
+priv fn close_active_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    match cutter_finish(mut s.cutter, s.read_offset) {
+        .Some(cut) => handle_cut(mut s, cut)?,
+        .None => {},
+    }
+}
+
 priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     let ev = event_name(line) ?? ""
+    let active_before = cutter_is_active(s.cutter)
+    match cutter_line(mut s.cutter, line, start_abs, end_abs) {
+        .Some(cut) => handle_cut(mut s, cut)?,
+        .None => {},
+    }
     if ev == "ENCOUNTER_START" {
-        if s.pull_active {
-            finish_pull(mut s)?
-        }
-        s.pull_active = true
-        s.pull_oversized = false
-        s.pull_start_offset = start_abs
-        s.pull_raw.clear()
-        s.pull_has_end = false
-        s.pull_result = ""
-        s.pull_duration_ms = 0
-        s.pull_start_id = trim_text(nth_field(line, 1) ?? "")
-        s.pull_start_name = unquote_csv(nth_field(line, 2) ?? "")
-        s.pull_start_ms = timestamp_ms(line)
-        let prefix = build_prefix(s.ctx, line)
-        if prefix.len() + line.len() + 1 > MAX_RAW_BYTES {
-            s.pull_oversized = true
-        } else {
-            s.pull_raw.push_str(prefix)
-            s.pull_raw.push_str(line)
-            s.pull_raw.push_byte('\n')
-        }
         s.committed_offset = start_abs
-        return
-    }
-    if s.pull_active {
+    } else if active_before {
         if ev == "ENCOUNTER_END" {
-            if !s.pull_oversized {
-                if s.pull_raw.len() + line.len() + 1 > MAX_RAW_BYTES {
-                    s.pull_oversized = true
-                    s.pull_raw.clear()
-                } else {
-                    s.pull_raw.push_str(line)
-                    s.pull_raw.push_byte('\n')
-                }
-            }
-            if s.pull_active && !s.pull_has_end {
-                let end_id = trim_text(nth_field(line, 1) ?? "")
-                let end_name = unquote_csv(nth_field(line, 2) ?? "")
-                let success_opt: Option<f64> = .None
-                match nth_field(line, 5) {
-                    .Some(v) => { success_opt = parse_f64_text(v) },
-                    .None => {},
-                }
-                match success_opt {
-                    .Some(success) => {
-                        let match_id = end_id.len() > 0 && end_id == s.pull_start_id
-                        let match_name = end_id.len() == 0 && end_name.len() > 0 && end_name == s.pull_start_name
-                        if (match_id || match_name) && (end_name.len() > 0 || s.pull_start_name.len() > 0) {
-                            let dur_opt: Option<f64> = .None
-                            match nth_field(line, 6) {
-                                .Some(v) => { dur_opt = parse_f64_text(v) },
-                                .None => {},
-                            }
-                            let dur: f64 = match dur_opt {
-                                .Some(d) => if d >= 0.0 { d } else { 0.0 },
-                                .None => 0.0,
-                            }
-                            let end_ms = timestamp_ms(line)
-                            let final_dur = if dur == 0.0 && end_ms > 0 && end_ms >= s.pull_start_ms {
-                                (end_ms - s.pull_start_ms).to_f64()
-                            } else {
-                                dur
-                            }
-                            s.pull_has_end = true
-                            s.pull_result = if success != 0.0 { "kill" } else { "wipe" }
-                            s.pull_duration_ms = std.f64.floor(final_dur).to_u64()
-                        }
-                    },
-                    .None => {},
-                }
-            }
-            finish_pull(mut s)?
             s.committed_offset = end_abs
-            return
         }
-        if !s.pull_oversized {
-            if s.pull_raw.len() + line.len() + 1 > MAX_RAW_BYTES {
-                s.pull_oversized = true
-                s.pull_raw.clear()
-            } else {
-                s.pull_raw.push_str(line)
-                s.pull_raw.push_byte('\n')
-            }
-        }
-        context_observe(mut s.ctx, line, ev)
-        return
+    } else {
+        s.committed_offset = end_abs
     }
-    context_observe(mut s.ctx, line, ev)
-    s.committed_offset = end_abs
 }
 
 priv fn process_complete_lines(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
@@ -560,7 +612,7 @@ priv fn flush_trailing_partial(mut s: Session) needs { std.sys.Host } fails { st
     handle_line(mut s, line, line_start, line_end)?
 }
 
-priv fn rebuild_context_prefix(path: str, upto: u64, mut out_ctx: Context) needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn rebuild_context_prefix(path: str, upto: u64, mut cutter: Cutter) needs { std.sys.Host } fails { std.sys.IoError } {
     if upto == 0 {
         return
     }
@@ -590,16 +642,15 @@ priv fn rebuild_context_prefix(path: str, upto: u64, mut out_ctx: Context) needs
                 lend -= 1
             }
             let line = std.text.from_utf8_lossy(buf.view_range(0, lend))
-            let ev = event_name(line) ?? ""
-            context_observe(mut out_ctx, line, ev)
+            cutter_observe_only(mut cutter, line)
             buf.consume(nl + 1)
         }
     }
 }
 
 priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
-    if s.pull_active {
-        finish_pull(mut s)?
+    if cutter_is_active(s.cutter) {
+        close_active_pull(mut s)?
     }
     s.log_name = c.name.clone()
     s.has_log = true
@@ -609,12 +660,8 @@ priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) ne
     s.read_offset = 0
     s.committed_offset = 0
     s.head_hash = 0
-    s.ctx = context_new()
+    s.cutter = cutter_new(true, s.next_pull)
     s.pending_buf.clear()
-    s.pull_active = false
-    s.pull_oversized = false
-    s.pull_raw.clear()
-    s.pull_start_offset = 0
     s.pre_start_suppress = suppress
     s.waiting_announced = false
     if message.len() > 0 {
@@ -623,13 +670,11 @@ priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) ne
     let path = std.path.join(s.logs_dir, s.log_name)
     s.head_hash = head_hash_of(path)?
     read_to_eof(mut s)?
+    cutter_renumber_active(mut s.cutter, s.next_pull)
     s.pre_start_suppress = false
 }
 
 priv fn clear_log_state(mut s: Session) {
-    if s.pull_active {
-        s.pull_active = false
-    }
     s.has_log = false
     s.log_name = ""
     s.inode = 0
@@ -638,19 +683,13 @@ priv fn clear_log_state(mut s: Session) {
     s.read_offset = 0
     s.committed_offset = 0
     s.head_hash = 0
-    s.ctx = context_new()
+    s.cutter = cutter_new(true, s.next_pull)
     s.pending_buf.clear()
-    s.pull_active = false
-    s.pull_oversized = false
-    s.pull_raw.clear()
-    s.pull_start_offset = 0
     s.pre_start_suppress = false
 }
 
 priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if s.from_start {
-        // --from-start always starts a new raid and reads the newest log from
-        // the top, even when state exists.
         match select_newest_log(s.logs_dir)? {
             .Some(c) => adopt_log(mut s, c, false, "following ${c.name}")?,
             .None => clear_log_state(mut s),
@@ -659,8 +698,6 @@ priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std
         return
     }
     if s.continuing_raid {
-        // Continuing the saved raid catches up on pulls that finished while
-        // the helper was not running.
         if s.has_log && s.log_name.len() > 0 {
             let path = std.path.join(s.logs_dir, s.log_name)
             let exists = std.sys.Fs.exists(path) ?? false
@@ -671,14 +708,11 @@ priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std
                 let hash_ok = if s.read_offset == 0 || s.head_hash == 0 { true } else { head == s.head_hash }
                 if identity_ok && hash_ok {
                     let resume_at = s.read_offset
-                    let ctx = context_new()
-                    rebuild_context_prefix(path, resume_at, mut ctx)?
-                    s.ctx = ctx
+                    let cutter = cutter_new(true, s.next_pull)
+                    rebuild_context_prefix(path, resume_at, mut cutter)?
+                    s.cutter = cutter
                     s.committed_offset = resume_at
                     s.pending_buf.clear()
-                    s.pull_active = false
-                    s.pull_oversized = false
-                    s.pull_raw.clear()
                     s.pre_start_suppress = false
                     s.waiting_announced = false
                     if resume_at > 0 {
@@ -707,8 +741,6 @@ priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std
         save_session_state(mut s)?
         return
     }
-    // A new raid (no saved state, --new, or an expired saved raid) skips
-    // every pull already finished at startup unless --from-start was given.
     match select_newest_log(s.logs_dir)? {
         .Some(c) => {
             let msg = "following ${c.name}"
@@ -719,300 +751,296 @@ priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std
     save_session_state(mut s)?
 }
 
-enum UploadOutcome {
-    Success,
-    Retryable { detail: str },
-    AuthRejected { detail: str },
-    Permanent { detail: str },
+priv fn move_one_failed(state_dir: str, raid_id: str, n: u64) -> str needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let root = failed_root(state_dir)
+    ensure_private_dir(root)?
+    let dest = failed_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(dest)? {
+        std.sys.Fs.remove(dest)?
+    }
+    let src = pending_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(src)? {
+        std.sys.Fs.rename(src, dest)?
+    }
+    let meta = pending_meta_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(meta)? {
+        std.sys.Fs.remove(meta)?
+    }
+    dest
 }
 
-priv fn clean_snippet(s: str, limit: u64) -> str {
-    let n = s.len()
-    let start: u64 = 0
-    while start < n && is_space_byte(s.byte(start)) {
-        start += 1
-    }
-    let end = n
-    while end > start && is_space_byte(s.byte(end - 1)) {
-        end -= 1
-    }
-    if end - start > limit {
-        end = start + limit
-    }
-    let out = std.bytes.Bytes.with_capacity(limit + 1)
-    let i = start
-    while i < end {
-        let b = s.byte(i)
-        if b == '\n' || b == '\r' || b == '\t' {
-            out.push_byte(' ')
-        } else if b >= 0x20 && b != 0x7f {
-            out.push_byte(b)
+enum UploadCall {
+    Outcome { out: CurlOutcome },
+    Aborted { detail: str, second_signal: bool },
+}
+
+priv fn run_upload_curl(
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    base_url: str,
+    cfg_path: str,
+    s: Session,
+    item: PendingItem,
+    meta: UploadMeta,
+    edit_key: str,
+    deadline_ms: u64,
+) -> UploadCall needs { std.sys.Host, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let max_time: u64 = 60
+    if run.stopping {
+        let now = now_ms()
+        if now >= deadline_ms {
+            remove_quiet(cfg_path)
+            return .Aborted { detail: "shutdown grace expired", second_signal: false }
         }
-        i += 1
+        let remaining = deadline_ms - now
+        let secs = (remaining + 999) / 1000
+        max_time = if secs < 1 { 1 } else if secs > 60 { 60 } else { secs }
     }
-    out.to_str() ?? ""
-}
-
-priv fn parse_http_code(stdout: str) -> (str, u64) {
-    let n = stdout.len()
-    let end = n
-    while end > 0 && (stdout.byte(end - 1) == '\n' || stdout.byte(end - 1) == '\r') {
-        end -= 1
-    }
-    let start = end
-    while start > 0 && stdout.byte(start - 1) != '\n' {
-        start -= 1
-    }
-    let code_text: str = stdout[start..end]
-    let code = parse_u64_text(code_text) ?? 0
-    let body_end = if start > 0 { start - 1 } else { 0 }
-    let body: str = stdout[0..body_end]
-    (body.clone(), code)
-}
-
-priv fn write_curl_config(path: str, token: str) needs { std.sys.Host } fails { std.sys.IoError } {
-    let cfg = "header = \"Authorization: Bearer $token\"\n"
-    let os_path = std.path.OsPath.from_str(path)
-    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 384)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.set_file_mode(fd, 384)?
-    std.sys.Fs.write_all(fd, cfg)?
-}
-
-priv fn remove_quiet(path: str) needs { std.sys.Host } {
-    let res: Result<(), std.sys.IoError> = try {
-        if (std.sys.Fs.exists(path) ?? false) {
-            std.sys.Fs.remove(path)?
-        }
-        .Ok(())
+    let spawned = try {
+        spawn_put(base_url, cfg_path, item.path, item.raid, item.n, meta, max_time)?
     } catch {
-        std.sys.IoError { kind, path: p } => .Err(std.sys.IoError { kind, path: p }),
-    }
-    if res is .Err(_) {
-        std.sys.Stdio.eprintln("warning: could not remove temporary file")
-    }
-}
-
-priv fn upload_one(s: Session, item: PendingItem) -> UploadOutcome needs { std.sys.Host } fails { std.sys.IoError } {
-    let cfg_path = std.path.join(s.state_dir, "curl.config")
-    write_curl_config(cfg_path, s.token)?
-    let url = "${s.base_url}/api/raids/${item.raid}/pulls/${item.n}"
-    let meta_path = pending_meta_path(s.state_dir, item.raid, item.n)
-    let meta_text: Option<str> = try {
-        .Some(std.sys.Fs.read_text(meta_path)?)
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => .None,
-        std.Malformed { .. } => .None,
-    }
-    let mut_meta_result = ""
-    let mut_meta_duration = ""
-    let mut_meta_end = ""
-    let mut_meta_fp = ""
-    let mut_meta_ok = false
-    match meta_text {
-        .Some(text) => {
-            for mline in text.split("\n") {
-                if mline.len() == 0 {
-                    continue
-                }
-                let eq = find_byte_from(mline, 0, '=') ?? continue
-                let mkey: str = mline[0..eq]
-                let mval: str = mline[eq + 1..mline.len()]
-                if mkey == "result" {
-                    mut_meta_result = mval.clone()
-                } else if mkey == "duration_ms" {
-                    mut_meta_duration = mval.clone()
-                } else if mkey == "end" {
-                    mut_meta_end = mval.clone()
-                } else if mkey == "fingerprint" {
-                    mut_meta_fp = mval.clone()
-                }
-            }
-            let result_ok = mut_meta_result == "kill" || mut_meta_result == "wipe"
-            let duration_ok = match parse_u64_text(mut_meta_duration) {
-                .Some(v) => v <= 86400000,
-                .None => false,
-            }
-            if result_ok && duration_ok && mut_meta_end == "1" && validate_hex64(mut_meta_fp) {
-                mut_meta_ok = true
-            }
+        std.sys.IoError { kind, path: _ } => {
+            remove_quiet(cfg_path)
+            return .Outcome { out: .Retryable { status: 0, detail: "could not run curl: ${std.sys.IoKind.message(kind)}", retry_after: .None } }
         },
-        .None => {},
     }
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "--disable")
-    std.sys.arg(mut cmd, "--silent")
-    std.sys.arg(mut cmd, "--show-error")
-    std.sys.arg(mut cmd, "--config")
-    std.sys.arg(mut cmd, cfg_path)
-    std.sys.arg(mut cmd, "--request")
-    std.sys.arg(mut cmd, "PUT")
-    std.sys.arg(mut cmd, "--header")
-    std.sys.arg(mut cmd, "Content-Type: application/gzip")
-    std.sys.arg(mut cmd, "--header")
-    std.sys.arg(mut cmd, "Expect:")
-    if mut_meta_ok {
-        std.sys.arg(mut cmd, "--header")
-        std.sys.arg(mut cmd, "X-Pull-Result: ${mut_meta_result}")
-        std.sys.arg(mut cmd, "--header")
-        std.sys.arg(mut cmd, "X-Pull-Duration-Ms: ${mut_meta_duration}")
-        std.sys.arg(mut cmd, "--header")
-        std.sys.arg(mut cmd, "X-Pull-End: 1")
-        std.sys.arg(mut cmd, "--header")
-        std.sys.arg(mut cmd, "X-Pull-Fingerprint: ${mut_meta_fp}")
+    let child = spawned
+    let aborted = false
+    let second = false
+    let abort_detail = ""
+    while true {
+        let sig_rc = poll_watcher(mut run, w)
+        if sig_rc == 2 {
+            second = true
+            break
+        }
+        let waited: Option<std.sys.Exit> = try {
+            std.sys.IoChild.try_wait(mut child)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if waited is .Some(_) {
+            break
+        }
+        if run.stopping && now_ms() >= run.deadline_ms {
+            aborted = true
+            abort_detail = "shutdown grace expired"
+            break
+        }
+        std.time.sleep(std.time.millis(25))
     }
-    let data_arg = "@${item.path}"
-    std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, data_arg)
-    std.sys.arg(mut cmd, "--connect-timeout")
-    std.sys.arg(mut cmd, "3")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "60")
-    std.sys.arg(mut cmd, "--proto")
-    std.sys.arg(mut cmd, "=http,https")
-    std.sys.arg(mut cmd, "--write-out")
-    std.sys.arg(mut cmd, "\n%{http_code}")
-    std.sys.arg(mut cmd, "--url")
-    std.sys.arg(mut cmd, url)
-    let run: Result<std.sys.Output, std.sys.IoError> = try {
-        .Ok(std.sys.Process.run_status(cmd)?)
+    if second || aborted {
+        std.sys.IoChild.abort(move child)
+        remove_quiet(cfg_path)
+        return .Aborted { detail: abort_detail, second_signal: second }
+    }
+    let out = try {
+        std.sys.IoChild.close(move child)?
     } catch {
-        std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        std.sys.IoError { kind, path: _ } => {
+            remove_quiet(cfg_path)
+            return .Outcome { out: .Retryable { status: 0, detail: "could not read curl output: ${std.sys.IoKind.message(kind)}", retry_after: .None } }
+        },
     }
     remove_quiet(cfg_path)
-    let out = match move run {
-        .Ok(o) => o,
-        .Err(e) => {
-            return .Retryable { detail: "could not run curl: ${std.sys.IoKind.message(e.kind)}" }
-        },
-    }
-    let exit_zero = match out.status {
-        .Code { code } => code == 0,
-        .Signal { number: _ } => false,
-        .Unknown => false,
-    }
-    if !exit_zero {
-        let st = ""
-        match out.status {
-            .Code { code } => {
-                st = "exit code ${code}"
-            },
-            .Signal { number } => {
-                st = "signal ${number}"
-            },
-            .Unknown => {
-                st = "unknown exit"
-            },
-        }
-        return .Retryable { detail: "curl failed ($st)" }
-    }
-    let parts = parse_http_code(out.stdout)
-    let body = clean_snippet(parts.0, 200)
-    let code = parts.1
-    if code >= 200 && code < 300 {
-        return .Success
-    }
-    let detail = if body.len() > 0 { "HTTP ${code}: $body" } else { "HTTP ${code}" }
-    if code == 401 || code == 403 {
-        return .AuthRejected { detail }
-    }
-    if code == 429 || code >= 500 {
-        return .Retryable { detail }
-    }
-    return .Permanent { detail }
+    .Outcome { out: outcome_from_output(out) }
 }
 
-priv fn schedule_retry(mut s: Session, key: str, was_same: bool, now: u64) -> u64 {
+priv fn schedule_retry(mut s: Session, key: str, was_same: bool, now: u64, retry_after: Option<u64>) -> u64 {
     let attempts: u32 = if was_same { s.retry_attempts + 1 } else { 1 }
     let shift: u64 = if attempts > 5 { 5 } else { attempts.to_u64() - 1 }
     let one: u64 = 1
     let delay: u64 = one << shift
     let capped: u64 = if delay > 30 { 30 } else { delay }
+    let delay_sec = schedule_delay_sec(capped, retry_after)
     s.retry_key = key.clone()
     s.retry_attempts = attempts
-    s.retry_next_sec = now + capped
-    capped
+    s.retry_next_sec = now + delay_sec
+    delay_sec
 }
 
-priv fn upload_pending(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+priv fn upload_pending(
+    mut s: Session,
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    shutdown: bool,
+) -> u8 needs { std.sys.Host, std.sys.Clock } fails { AppError, std.sys.IoError } {
     let items = pending_list(s.state_dir)?
     if items.len() == 0 {
         s.retry_key = ""
         s.retry_attempts = 0
         s.retry_next_sec = 0
-        s.auth_rejected_announced = false
-        return
+        s.blocked_announced = ""
+        return 0
     }
     let done: u64 = 0
     let idx: u64 = 0
-    while idx < items.len() && done < MAX_UPLOADS_PER_TICK {
+    let cfg_path = std.path.join(s.state_dir, "curl.config")
+    while idx < items.len() {
+        if !shutdown && done >= MAX_UPLOADS_PER_TICK {
+            break
+        }
+        if run.stopping && now_ms() >= run.deadline_ms {
+            break
+        }
         let item = items[idx]
         let key = "${item.raid}/${item.n}"
         let now = now_secs()
-        if key == s.retry_key && now < s.retry_next_sec {
-            return
+        if !shutdown && key == s.retry_key && now < s.retry_next_sec {
+            return 0
         }
         let was_same = key == s.retry_key
-        // Re-read the token file before each attempt so a corrected token is
-        // picked up without restarting the helper.
-        let token_result: Result<str, AppError> = try {
-            .Ok(read_token_file(s.token_file, false)?)
+        let edit_key = match session_key_for(s, item.raid) {
+            .Some(k) => k,
+            .None => {
+                let dest = move_one_failed(s.state_dir, item.raid, item.n)?
+                std.sys.Stdio.eprintln("pull ${item.n} has no edit key; kept locally at $dest")
+                s.retry_key = ""
+                s.retry_attempts = 0
+                s.retry_next_sec = 0
+                done += 1
+                idx += 1
+                continue
+            },
+        }
+        let meta_path = pending_meta_path(s.state_dir, item.raid, item.n)
+        let meta_text: Option<str> = try {
+            .Some(std.sys.Fs.read_text(meta_path)?)
         } catch {
-            AppError { msg } => .Err(AppError { msg }),
+            std.sys.IoError { kind: _, path: _ } => .None,
+            std.Malformed { .. } => .None,
         }
-        match move token_result {
-            .Ok(new_token) => {
-                s.token = new_token
-            },
-            .Err(err) => {
-                let delay = schedule_retry(mut s, key, was_same, now)
-                std.sys.Stdio.eprintln("could not reload token file (${err.msg}); retrying pull ${item.n} in ${delay}s")
-                return
-            },
+        let meta_opt: Option<UploadMeta> = match meta_text {
+            .Some(text) => parse_pending_meta(text),
+            .None => .None,
         }
-        let outcome = upload_one(s, item)?
-        match outcome {
-            .Success => {
-                remove_quiet(item.path)
-                remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
-                say("uploaded pull ${item.n}: ${report_url(s.base_url, item.raid)}")
+        let meta = match meta_opt {
+            .Some(m) => m,
+            .None => {
+                let dest = move_one_failed(s.state_dir, item.raid, item.n)?
+                std.sys.Stdio.eprintln("pull ${item.n} has no complete summary metadata; kept locally at $dest")
                 s.retry_key = ""
                 s.retry_attempts = 0
                 s.retry_next_sec = 0
-                s.auth_rejected_announced = false
                 done += 1
                 idx += 1
+                continue
             },
-            .Permanent { detail } => {
-                let root = failed_root(s.state_dir)
-                ensure_private_dir(root)?
-                let dest = failed_path(s.state_dir, item.raid, item.n)
-                remove_quiet(dest)
-                std.sys.Fs.rename(item.path, dest)?
-                remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
-                std.sys.Stdio.eprintln("pull ${item.n} rejected by server ($detail); kept locally at $dest")
-                s.retry_key = ""
-                s.retry_attempts = 0
-                s.retry_next_sec = 0
-                s.auth_rejected_announced = false
-                done += 1
-                idx += 1
-            },
-            .AuthRejected { detail } => {
-                let delay = schedule_retry(mut s, key, was_same, now)
-                if !s.auth_rejected_announced {
-                    s.auth_rejected_announced = true
-                    std.sys.Stdio.eprintln("error: ingest token was rejected ($detail); update ${s.token_file}; retrying pull ${item.n} in ${delay}s")
+        }
+        let call = run_upload_curl(mut run, w, s.base_url, cfg_path, s, item, meta, edit_key, run.deadline_ms)?
+        match call {
+            .Aborted { detail, second_signal } => {
+                if second_signal {
+                    return 2
                 }
-                return
+                if shutdown {
+                    std.sys.Stdio.eprintln("upload of pull ${item.n} stopped ($detail); keeping it pending")
+                    return 0
+                }
+                // Deadline only applies while stopping.
+                std.sys.Stdio.eprintln("upload of pull ${item.n} stopped ($detail); keeping it pending")
+                return 0
             },
-            .Retryable { detail } => {
-                let delay = schedule_retry(mut s, key, was_same, now)
-                std.sys.Stdio.eprintln("upload of pull ${item.n} failed ($detail); retrying in ${delay}s")
-                return
+            .Outcome { out } => {
+                match out {
+                    .Success => {
+                        remove_quiet(item.path)
+                        remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
+                        say("uploaded pull ${item.n}: ${report_url(s.base_url, item.raid)}")
+                        note_upload(mut run, item.raid)
+                        s.retry_key = ""
+                        s.retry_attempts = 0
+                        s.retry_next_sec = 0
+                        s.blocked_announced = ""
+                        done += 1
+                        idx += 1
+                        if !shutdown && run.stopping {
+                            return 0
+                        }
+                    },
+                    .Permanent { detail } => {
+                        let dest = move_one_failed(s.state_dir, item.raid, item.n)?
+                        std.sys.Stdio.eprintln("pull ${item.n} rejected by server ($detail); kept locally at $dest")
+                        s.retry_key = ""
+                        s.retry_attempts = 0
+                        s.retry_next_sec = 0
+                        s.blocked_announced = ""
+                        done += 1
+                        idx += 1
+                    },
+                    .Blocked { detail, retry_after, .. } => {
+                        if s.blocked_announced != detail {
+                            s.blocked_announced = detail.clone()
+                            let advice = advice_for(detail)
+                            std.sys.Stdio.eprintln("error: pull ${item.n} cannot be uploaded ($detail); keeping it pending at ${item.path}; $advice")
+                        }
+                        if run.stopping {
+                            idx += 1
+                            continue
+                        }
+                        let delay = schedule_retry(mut s, key, was_same, now, retry_after)
+                        std.sys.Stdio.eprintln("retrying pull ${item.n} in ${delay}s")
+                        return 0
+                    },
+                    .Retryable { detail, retry_after, .. } => {
+                        if run.stopping {
+                            std.sys.Stdio.eprintln("upload of pull ${item.n} failed ($detail); keeping it pending")
+                            idx += 1
+                            continue
+                        }
+                        let delay = schedule_retry(mut s, key, was_same, now, retry_after)
+                        std.sys.Stdio.eprintln("upload of pull ${item.n} failed ($detail); retrying in ${delay}s")
+                        return 0
+                    },
+                }
             },
         }
     }
+    0
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        return 0
+    }
+    (ns / 1000000).to_u64()
+}
+
+priv fn poll_watcher(mut run: RunState, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Clock, std.sys.Signals } {
+    let got: Option<std.sys.Signal> = try {
+        std.sys.Signals.try_recv(w)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match got {
+        .Some(_) => {
+            run.signals += 1
+            if run.signals == 1 {
+                run.stopping = true
+                run.deadline_ms = now_ms() + SHUTDOWN_GRACE_MS
+                return 1
+            }
+            if run.signals >= 2 {
+                return 2
+            }
+            1
+        },
+        .None => 0,
+    }
+}
+
+priv fn sleep_interruptible(mut run: RunState, w: std.sys.SignalWatcher, total_ms: u64) -> u8 needs { std.sys.Clock, std.sys.Signals } {
+    let start = now_ms()
+    while now_ms() - start < total_ms {
+        let rc = poll_watcher(mut run, w)
+        if rc != 0 {
+            return rc
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    0
 }
 
 priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
@@ -1040,8 +1068,8 @@ priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.s
         std.sys.IoError { kind: _, path: _ } => .None,
     }
     if st_opt is .None {
-        if s.pull_active {
-            finish_pull(mut s)?
+        if cutter_is_active(s.cutter) {
+            close_active_pull(mut s)?
         }
         warn("${s.log_name} disappeared")
         match select_newest_log(s.logs_dir)? {
@@ -1049,16 +1077,7 @@ priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.s
                 adopt_log(mut s, c, false, "following ${c.name}")?
             },
             .None => {
-                s.has_log = false
-                s.log_name = ""
-                s.ctx = context_new()
-                s.read_offset = 0
-                s.committed_offset = 0
-                s.head_hash = 0
-                s.pending_buf.clear()
-                s.pull_active = false
-                s.pull_oversized = false
-                s.pull_raw.clear()
+                clear_log_state(mut s)
             },
         }
         save_session_state(mut s)?
@@ -1095,8 +1114,8 @@ priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.s
                 say("newer log ${newest.name} found; finishing ${s.log_name}")
                 read_to_eof(mut s)?
                 flush_trailing_partial(mut s)?
-                if s.pull_active {
-                    finish_pull(mut s)?
+                if cutter_is_active(s.cutter) {
+                    close_active_pull(mut s)?
                 }
                 adopt_log(mut s, newest, false, "switching to ${newest.name}")?
                 save_session_state(mut s)?
@@ -1109,38 +1128,161 @@ priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.s
     save_session_state(mut s)?
 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
-    let exit_code: u8 = 0
-    try {
-        let raw_args = std.os.args()
-        let args = parse_args(raw_args)?
-        let lst = try {
-            std.sys.Fs.stat(args.logs_dir)?
-        } catch {
-            std.sys.IoError { kind, path } => fail AppError { msg: "cannot access Logs directory $path: ${std.sys.IoKind.message(kind)}" },
+priv fn print_shutdown_summary(s: Session, run: RunState, pending_count: u64) needs { std.sys.Host } {
+    let total: u64 = 0
+    let active_count: u64 = 0
+    let i: u64 = 0
+    while i < run.uploads.len() {
+        total += run.uploads[i].count
+        if run.uploads[i].raid_id == s.raid_id {
+            active_count = run.uploads[i].count
         }
-        if !(lst.kind is .Dir) {
-            fail AppError { msg: "Logs path is not a directory: ${args.logs_dir}" }
+        i += 1
+    }
+    if total == 0 {
+        say("no boss fights were uploaded")
+    } else {
+        let noun = if total == 1 { "fight" } else { "fights" }
+        say("uploaded ${total} boss ${noun} this run")
+    }
+    if pending_count > 0 {
+        if pending_count == 1 {
+            say("1 fight is still waiting and will be uploaded next time")
+        } else {
+            say("${pending_count} fights are still waiting and will be uploaded next time")
         }
-        let token = load_token(args.token_file)?
-        let s = session_init(args, token)?
-        say_report(s.base_url, s.raid_id)
-        prepare_log(mut s)?
-        say_report(s.base_url, s.raid_id)
-        while true {
-            poll_file(mut s)?
-            upload_pending(mut s)?
-            std.time.sleep(std.time.seconds(1))
+    }
+    if total > 0 {
+        if active_count == 0 {
+            say("no boss fights were uploaded to this report")
         }
+        let j: u64 = 0
+        while j < run.uploads.len() {
+            let r = run.uploads[j]
+            if r.raid_id != s.raid_id && r.count > 0 {
+                say("report: ${report_url(s.base_url, r.raid_id)}")
+            }
+            j += 1
+        }
+        if active_count > 0 {
+            say("report: ${report_url(s.base_url, s.raid_id)}")
+        }
+    }
+}
+
+priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let lst = try {
+        std.sys.Fs.stat(args.logs_dir)?
     } catch {
-        AppError { msg } => {
-            std.sys.Stdio.eprintln("error: $msg")
-            exit_code = 2
+        std.sys.IoError { kind, path } => fail AppError { msg: "cannot access Logs directory $path: ${std.sys.IoKind.message(kind)}" },
+    }
+    if !(lst.kind is .Dir) {
+        fail AppError { msg: "Logs path is not a directory: ${args.logs_dir}" }
+    }
+    let w_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        .Ok(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Err(std.sys.IoError { kind, path: "" }),
+    }
+    let w = match w_res {
+        .Ok(watcher) => watcher,
+        .Err(e) => fail AppError { msg: "could not watch signals: ${std.sys.IoKind.message(e.kind)}" },
+    }
+    defer std.sys.Signals.close(move w)?
+    let s = session_init(args)?
+    let run = RunState {
+        stopping: false,
+        signals: 0,
+        deadline_ms: 0,
+        uploads: Vec.new(),
+    }
+    say_report(s.base_url, s.raid_id)
+    prepare_log(mut s)?
+    say_report(s.base_url, s.raid_id)
+    while true {
+        let rc = poll_watcher(mut run, w)
+        if rc == 2 {
+            return 130
+        }
+        if rc == 1 {
+            break
+        }
+        poll_file(mut s)?
+        let rc2 = poll_watcher(mut run, w)
+        if rc2 == 2 {
+            return 130
+        }
+        if rc2 == 1 {
+            break
+        }
+        let up = upload_pending(mut s, mut run, w, false)?
+        if up == 2 {
+            return 130
+        }
+        if run.stopping {
+            break
+        }
+        let sl = sleep_interruptible(mut run, w, 1000)
+        if sl == 2 {
+            return 130
+        }
+        if sl == 1 {
+            break
+        }
+    }
+    save_session_state(mut s)?
+    let sc = upload_pending(mut s, mut run, w, true)?
+    if sc == 2 {
+        return 130
+    }
+    save_session_state(mut s)?
+    let pending_count = pending_list(s.state_dir)?.len()
+    print_shutdown_summary(s, run, pending_count)
+    if pending_count > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let raw_args = std.os.args()
+    let action = parse_cli(raw_args)
+    match action {
+        .Help { text } => {
+            let out = "${text}\n"
+            let _ = std.sys.Stdio.write_out(out) ?? ()
+            0
         },
-        std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
-            exit_code = 1
+        .Usage { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            2
+        },
+        .Stream { args } => {
+            let code = try {
+                run_stream(args)?
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
+        },
+        .Upload { file, url } => {
+            let code = try {
+                run_upload(file, url)?
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
         },
     }
-    exit_code
 }

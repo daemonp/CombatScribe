@@ -76,16 +76,6 @@ pub fn nth_field(line: str, target: u64) -> Option<str> {
     .None
 }
 
-/// Removes trailing CR/LF bytes from a token read out of a file.
-pub fn strip_line_endings(s: str) -> str {
-    let end = s.len()
-    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') {
-        end -= 1
-    }
-    let out: str = s[0..end]
-    out.clone()
-}
-
 pub fn eq_ascii_ci(a: str, b: str) -> bool {
     if a.len() != b.len() {
         return false
@@ -189,24 +179,13 @@ pub fn trim_trailing_slashes(url: str) -> str {
     out.clone()
 }
 
-/// Validates the ingest token as it will be written into a curl config file.
-pub fn validate_token(token: str) -> Option<str> {
-    if token.len() == 0 {
-        return .Some("token file is empty")
+pub fn random_hex32() -> str needs { std.sys.Random } fails { AppError } {
+    let fresh = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { code } => fail AppError { msg: "secure random failed (errno $code)" },
     }
-    let n = token.len()
-    let i: u64 = 0
-    while i < n {
-        let c = token.byte(i)
-        if c <= 0x20 || c == 0x7f {
-            return .Some("token contains whitespace or control characters")
-        }
-        if c == '"' || c == '\\' {
-            return .Some("token contains a quote or backslash")
-        }
-        i += 1
-    }
-    .None
+    hex_encode_bytes(fresh)
 }
 
 pub fn validate_raid_id(s: str) -> bool {

@@ -1,0 +1,409 @@
+namespace helper
+
+const UPLOAD_MAX_RETRIES: u32 = 5
+
+struct UploadReport {
+    raid_id: str,
+    uploaded_pulls: u64,
+    duplicate: bool,
+}
+
+enum AttemptResult {
+    Success,
+    Failed { fatal: bool, detail: str },
+}
+
+priv fn read_raw_slice(mut out: std.bytes.Bytes, file_path: str, info: PullInfo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if info.end_offset <= info.start_offset {
+        return
+    }
+    let fd = std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let pending = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK + 4096)
+    let cur = info.start_offset
+    while cur < info.end_offset {
+        let remaining = info.end_offset - cur
+        let want = if remaining < MAX_READ_CHUNK { remaining } else { MAX_READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, cur, want, mut pending)?
+        if got == 0 {
+            break
+        }
+        cur += got
+        loop {
+            let n = pending.len()
+            if n == 0 {
+                break
+            }
+            let nl = std.bytes.find_byte(pending.view_of(), 0, n, '\n')
+            if nl >= n {
+                break
+            }
+            let lend = nl
+            if lend > 0 && pending.byte(lend - 1) == '\r' {
+                lend -= 1
+            }
+            let line = std.text.from_utf8_lossy(pending.view_range(0, lend))
+            out.push_str(line)
+            out.push_byte('\n')
+            pending.consume(nl + 1)
+        }
+    }
+    let n = pending.len()
+    if n > 0 {
+        let lend = n
+        if lend > 0 && pending.byte(lend - 1) == '\r' {
+            lend -= 1
+        }
+        let line = std.text.from_utf8_lossy(pending.view_range(0, lend))
+        out.push_str(line)
+        out.push_byte('\n')
+        pending.consume(n)
+    }
+}
+
+priv fn build_raw_pull(file_path: str, info: PullInfo) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(info.size + 64)
+    out.push_str(info.prefix)
+    read_raw_slice(mut out, file_path, info)?
+    out
+}
+
+priv fn record_scanned_cut(cut: CutPull, mut pulls: Vec<PullInfo>) needs { std.sys.Host } {
+    if cut.oversized {
+        std.sys.Stdio.eprintln("skipped pull ${cut.number}: larger than the 32 MiB raw limit, skipped")
+        return
+    }
+    if !cut.complete {
+        std.sys.Stdio.eprintln("skipped incomplete pull ${cut.number}: no matching ENCOUNTER_END")
+        return
+    }
+    pulls.push(pull_info(cut))
+}
+
+priv fn scan_upload_file(path: str) -> Vec<PullInfo> needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let pulls: Vec<PullInfo> = Vec.new()
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let cutter = cutter_new(false, 1)
+    let pending = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK + 4096)
+    let read_off: u64 = 0
+    let first_checked = false
+    while true {
+        let got = std.sys.Fs.read_at(fd, read_off, MAX_READ_CHUNK, mut pending)?
+        if got == 0 {
+            break
+        }
+        read_off += got
+        loop {
+            let n = pending.len()
+            if n == 0 {
+                break
+            }
+            let nl = std.bytes.find_byte(pending.view_of(), 0, n, '\n')
+            if nl >= n {
+                break
+            }
+            let lend = nl
+            if lend > 0 && pending.byte(lend - 1) == '\r' {
+                lend -= 1
+            }
+            let line = std.text.from_utf8_lossy(pending.view_range(0, lend))
+            let line_start = read_off - n
+            let line_end = line_start + nl + 1
+            pending.consume(nl + 1)
+            match cutter_line(mut cutter, line, line_start, line_end) {
+                .Some(cut) => record_scanned_cut(cut, mut pulls),
+                .None => {},
+            }
+            if !first_checked && cutter_has_non_empty(cutter) {
+                first_checked = true
+                let first = cutter_first_non_empty(cutter)
+                if !is_forever_first_line(first) {
+                    if looks_like_vanilla(first) {
+                        fail AppError { msg: "This looks like a Turtle WoW / vanilla combat log. Only WoW: Forever logs are supported." }
+                    }
+                    fail AppError { msg: "This is not a WoW: Forever combat log." }
+                }
+            }
+        }
+    }
+    let n = pending.len()
+    if n > 0 {
+        let lend = n
+        if lend > 0 && pending.byte(lend - 1) == '\r' {
+            lend -= 1
+        }
+        let line = std.text.from_utf8_lossy(pending.view_range(0, lend))
+        let line_start = read_off - n
+        pending.consume(n)
+        match cutter_line(mut cutter, line, line_start, read_off) {
+            .Some(cut) => record_scanned_cut(cut, mut pulls),
+            .None => {},
+        }
+        if !first_checked && cutter_has_non_empty(cutter) {
+            first_checked = true
+            let first = cutter_first_non_empty(cutter)
+            if !is_forever_first_line(first) {
+                if looks_like_vanilla(first) {
+                    fail AppError { msg: "This looks like a Turtle WoW / vanilla combat log. Only WoW: Forever logs are supported." }
+                }
+                fail AppError { msg: "This is not a WoW: Forever combat log." }
+            }
+        }
+    }
+    match cutter_finish(mut cutter, read_off) {
+        .Some(cut) => record_scanned_cut(cut, mut pulls),
+        .None => {},
+    }
+    if !first_checked {
+        fail AppError { msg: "This is not a WoW: Forever combat log." }
+    }
+    pulls
+}
+
+priv fn wait_child_close(move child: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.IoChild.close(move child)?
+}
+
+priv fn check_duplicate(base_url: str, fingerprint: str) -> Option<str> needs { std.sys.Host } {
+    let spawned = try {
+        spawn_check(base_url, fingerprint)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let out = try {
+        wait_child_close(move spawned)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    parse_duplicate_raid(out.stdout)
+}
+
+priv fn retry_delay_ms(attempt: u32, retry_after: Option<u64>) -> u64 {
+    let delay: u64 = 500
+    let i: u32 = 0
+    while i < attempt {
+        delay = delay * 2
+        if delay > 5000 {
+            delay = 5000
+        }
+        i += 1
+    }
+    match retry_after {
+        .Some(sec) => {
+            let ra = sec * 1000
+            if ra > delay {
+                delay = if ra > 60000 { 60000 } else { ra }
+            }
+        },
+        .None => {},
+    }
+    delay
+}
+
+priv fn upload_pull(
+    base_url: str,
+    cfg_path: str,
+    data_path: str,
+    raid_id: str,
+    n: u64,
+    edit_key: str,
+    meta: UploadMeta,
+) -> AttemptResult needs { std.sys.Host } fails { std.sys.IoError } {
+    let attempt: u32 = 0
+    while true {
+        write_curl_config(cfg_path, edit_key)?
+        let spawned = try {
+            spawn_put(base_url, cfg_path, data_path, raid_id, n, meta, 60)?
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                remove_quiet(cfg_path)
+                return .Failed { fatal: false, detail: "could not run curl: ${std.sys.IoKind.message(kind)}" }
+            },
+        }
+        let out = try {
+            wait_child_close(move spawned)?
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                remove_quiet(cfg_path)
+                return .Failed { fatal: false, detail: "could not run curl: ${std.sys.IoKind.message(kind)}" }
+            },
+        }
+        remove_quiet(cfg_path)
+        match outcome_from_output(out) {
+            .Success => return .Success,
+            .Blocked { detail, .. } => return .Failed { fatal: true, detail },
+            .Permanent { detail } => return .Failed { fatal: false, detail },
+            .Retryable { detail, retry_after, .. } => {
+                if attempt >= UPLOAD_MAX_RETRIES {
+                    return .Failed { fatal: false, detail }
+                }
+                let delay = retry_delay_ms(attempt, retry_after)
+                let secs = (delay + 999) / 1000
+                std.sys.Stdio.eprintln("upload of pull ${n} failed ($detail); retrying in ${secs}s")
+                std.time.sleep(std.time.millis(delay.to_i64()))
+                attempt += 1
+            },
+        }
+    }
+    .Failed { fatal: false, detail: "upload loop ended" }
+}
+
+pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let st = try {
+        std.sys.Fs.stat(file_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail AppError { msg: "cannot access log file $path: ${std.sys.IoKind.message(kind)}" },
+    }
+    if !(st.kind is .File) {
+        fail AppError { msg: "log path is not a regular file: $file_path" }
+    }
+    // Check readability early so a missing permission gives a clear error.
+    let probe = try {
+        std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, path } => fail AppError { msg: "cannot read log file $path: ${std.sys.IoKind.message(kind)}" },
+    }
+    std.sys.Fs.close_quiet(move probe)
+
+    let pulls = scan_upload_file(file_path)?
+    let sessions = group_sessions(pulls, MAX_SESSION_GAP_MS)
+    if sessions.len() == 0 {
+        fail AppError { msg: "No boss pulls found. Only pulls with ENCOUNTER_START and ENCOUNTER_END are uploaded." }
+    }
+
+    let cfg_path = temp_config_path()?
+    defer remove_quiet(cfg_path)
+    let data_path = "${cfg_path}.gz"
+    defer remove_quiet(data_path)
+
+    let reports: Vec<UploadReport> = Vec.new()
+    let failed_sessions: u64 = 0
+    let failed_pulls: u64 = 0
+    let skipped_pulls: u64 = 0
+    let abort_all = false
+    let failure_detail = ""
+
+    let si: u64 = 0
+    while si < sessions.len() && !abort_all {
+        let sess = sessions[si]
+        let first_info = pulls[sess.pull_indices[0]]
+        let first_raw = build_raw_pull(file_path, first_info)?
+        let first_fp = sha256_hex(first_raw.view_of())
+        if check_duplicate(base_url, first_fp) is .Some(existing) {
+            std.sys.Stdio.write_out("session ${si + 1}/${sessions.len()} already uploaded: ${base_url}/r/${existing}\n") ?? ()
+            reports.push(UploadReport {
+                raid_id: existing.clone(),
+                uploaded_pulls: 0,
+                duplicate: true,
+            })
+            si += 1
+            continue
+        }
+
+        let raid_id = new_raid_id()?
+        let edit_key = new_edit_key()?
+        let uploaded_count: u64 = 0
+        let session_failed = false
+        let pi: u64 = 0
+        while pi < sess.pull_indices.len() && !session_failed && !abort_all {
+            let info = pulls[sess.pull_indices[pi]]
+            let n = pi + 1
+            let raw = if pi == 0 { first_raw } else { build_raw_pull(file_path, info)? }
+            let fingerprint = sha256_hex(raw.view_of())
+            let gz = std.compress.gzip.compress(raw.view_of())
+            if gz.len() > MAX_GZIP_BYTES {
+                std.sys.Stdio.eprintln("skipped pull ${n}: compressed size ${gz.len()} exceeds the 8 MiB limit")
+                skipped_pulls += 1
+                failed_pulls += 1
+                pi += 1
+                continue
+            }
+            std.sys.Stdio.write_out("uploading session ${si + 1}/${sessions.len()} pull ${pi + 1}/${sess.pull_indices.len()} (${info.boss})\n") ?? ()
+            write_private_file(data_path, gz)?
+            let meta = UploadMeta {
+                result: info.result.clone(),
+                duration_ms: info.duration_ms,
+                fingerprint,
+            }
+            let outcome = upload_pull(base_url, cfg_path, data_path, raid_id, n, edit_key, meta)?
+            remove_quiet(data_path)
+            match outcome {
+                .Success => {
+                    uploaded_count += 1
+                    std.sys.Stdio.write_out("uploaded pull ${n}: ${base_url}/r/${raid_id}\n") ?? ()
+                    pi += 1
+                },
+                .Failed { fatal, detail } => {
+                    std.sys.Stdio.eprintln("error: session ${si + 1} pull ${pi + 1} failed: $detail")
+                    if fatal {
+                        std.sys.Stdio.eprintln("error: cannot continue: $detail")
+                        abort_all = true
+                    }
+                    failure_detail = detail
+                    session_failed = true
+                    failed_pulls += 1
+                },
+            }
+        }
+        if uploaded_count > 0 {
+            reports.push(UploadReport {
+                raid_id: raid_id.clone(),
+                uploaded_pulls: uploaded_count,
+                duplicate: false,
+            })
+        }
+        if session_failed {
+            failed_sessions += 1
+        }
+        si += 1
+    }
+
+    let uploaded_sessions: u64 = 0
+    let duplicate_sessions: u64 = 0
+    let uploaded_pulls: u64 = 0
+    let ri: u64 = 0
+    while ri < reports.len() {
+        if reports[ri].duplicate {
+            duplicate_sessions += 1
+        } else if reports[ri].uploaded_pulls > 0 {
+            uploaded_sessions += 1
+            uploaded_pulls += reports[ri].uploaded_pulls
+        }
+        ri += 1
+    }
+
+    let summary = if uploaded_sessions > 0 {
+        let s = if uploaded_sessions == 1 { "session" } else { "sessions" }
+        let p = if uploaded_pulls == 1 { "pull" } else { "pulls" }
+        let base = "uploaded ${uploaded_pulls} ${p} in ${uploaded_sessions} ${s}"
+        if duplicate_sessions > 0 {
+            let ds = if duplicate_sessions == 1 { "session" } else { "sessions" }
+            "${base}; ${duplicate_sessions} ${ds} already uploaded"
+        } else {
+            base
+        }
+    } else if duplicate_sessions > 0 {
+        let ds = if duplicate_sessions == 1 { "session" } else { "sessions" }
+        "${duplicate_sessions} ${ds} already uploaded"
+    } else {
+        "nothing uploaded"
+    }
+    std.sys.Stdio.write_out("${summary}\n") ?? ()
+    let ol: u64 = 0
+    while ol < reports.len() {
+        let r = reports[ol]
+        if r.duplicate {
+            std.sys.Stdio.write_out("report: ${base_url}/r/${r.raid_id} (already uploaded)\n") ?? ()
+        } else {
+            std.sys.Stdio.write_out("report: ${base_url}/r/${r.raid_id}\n") ?? ()
+        }
+        ol += 1
+    }
+    if failed_sessions > 0 || failed_pulls > 0 || skipped_pulls > 0 {
+        let detail = if failure_detail.len() > 0 { failure_detail } else { "some pulls could not be uploaded" }
+        std.sys.Stdio.eprintln("failed: ${failed_sessions} session(s), ${failed_pulls} pull(s) not uploaded ($detail)")
+        return 1
+    }
+    0
+}
