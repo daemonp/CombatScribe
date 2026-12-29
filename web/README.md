@@ -248,6 +248,16 @@ git.
   filtering, ordering and window/type validation, and the
   viewer's parsed result always wins over the stored upload summary when they
   disagree.
+- The Timeline Dispel Activity chart draws one class-coloured lane per
+  dispeller, sorted by count then name, with every parser dispel mark (no
+  event cap), time/spell/target tooltips on hover and keyboard focus, a label
+  column outside the plotted time axis, clickable names opening the Dispel
+  Breakdown, and combined fight selections kept separated by boundary lines.
+  Auras and alive lanes use the same aligned label column. The Utility
+  Dispels/Decurses rows open the same breakdown (total, By Spell, Top Targets
+  and the timed dispel list), the player detail Utility section shows spell,
+  target and count summaries, and the Timeline and Events log filters spend
+  Dispel like the other event types.
 - `GET /api/raids/:raidId` returns per-fight list metadata (`pull`, `size`,
   `etag`, `uploaded`, `boss`, `zone`, `result`, `startMs`, `durationMs`),
   each pull's `roster`, plus `now`, `heartbeatAt`, `heartbeatEnded` and

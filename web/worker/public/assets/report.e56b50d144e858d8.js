@@ -656,6 +656,8 @@
     damageType: "damage",
     healingType: "healing",
     detailScope: "pull",
+    detailMode: "all",
+    lastDetailMode: "all",
     lazy: new Map(),
     curveData: null,
     timelineUi: {
@@ -2436,7 +2438,7 @@
     if (!(w > 220)) w = 720;
     var h = timelineChartEl.clientHeight;
     if (!(h > 120)) h = 230;
-    var left = w < 420 ? 44 : 56;
+    var left = w < 520 ? 78 : 112;
     var right = 14;
     var top = 16;
     var bottom = 24;
@@ -2773,6 +2775,146 @@
     btn.setAttribute("aria-pressed", (count > 0 || (auraPickerEl && !auraPickerEl.hidden)) ? "true" : "false");
   }
 
+  function setLaneAxisClass(container, left) {
+    if (!container) return;
+    if (left > 0 && left <= 78) container.classList.add("lane-narrow");
+    else container.classList.remove("lane-narrow");
+  }
+
+  function createLaneGroup(parent, opts) {
+    var group = el("div", "", "lane-group aura-lane-group" + (opts.className ? " " + opts.className : ""));
+    group.setAttribute("data-lane-group", opts.key || "");
+    var head = el("div", "", "aura-lane-head lane-head");
+    head.appendChild(el("span", opts.title, "curve-label"));
+    if (opts.summary) head.appendChild(el("span", opts.summary, "panel-sub"));
+    group.appendChild(head);
+    var rows = el("div", "", "lane-rows");
+    group.appendChild(rows);
+    var readout = null;
+    if (opts.readout !== false) {
+      readout = el("div", "", "lane-readout");
+      readout.setAttribute("role", "status");
+      readout.setAttribute("aria-live", "polite");
+      readout.hidden = true;
+      group.appendChild(readout);
+    }
+    parent.appendChild(group);
+    return { group: group, head: head, readout: readout, rows: rows };
+  }
+
+  function setLaneReadout(groupObj, text) {
+    if (!groupObj || !groupObj.readout) return;
+    if (text) {
+      groupObj.readout.textContent = text;
+      groupObj.readout.hidden = false;
+    } else {
+      groupObj.readout.textContent = "";
+      groupObj.readout.hidden = true;
+    }
+  }
+
+  function addLaneRow(lanes, opts) {
+    var row = el("div", "", "aura-lane lane-row" + (opts.className ? " " + opts.className : ""));
+    var labelNode;
+    if (opts.onLabelClick) {
+      labelNode = document.createElement("button");
+      labelNode.type = "button";
+      labelNode.className = "lane-label aura-lane-label " + (opts.cls || "");
+      labelNode.title = "Open " + opts.label + " details";
+      labelNode.setAttribute("aria-label", "Open " + opts.label + " details" + (opts.count !== undefined ? ", " + opts.count + (opts.count === 1 ? " dispel" : " dispels") : ""));
+      labelNode.addEventListener("click", opts.onLabelClick);
+    } else {
+      labelNode = document.createElement("span");
+      labelNode.className = "lane-label aura-lane-label " + (opts.cls || "");
+    }
+    labelNode.appendChild(el("span", opts.label, "lane-name"));
+    if (opts.count !== undefined && opts.count !== null) labelNode.appendChild(el("span", String(opts.count), "lane-count"));
+    row.appendChild(labelNode);
+    var plot = el("div", "", "lane-plot" + (opts.plotClass ? " " + opts.plotClass : ""));
+    row.appendChild(plot);
+    row.appendChild(el("span", "", "lane-right"));
+    lanes.rows.appendChild(row);
+    var svg = svgEl("svg");
+    svg.setAttribute("class", "lane-plot-svg aura-lane-svg" + (opts.svgClass ? " " + opts.svgClass : ""));
+    svg.setAttribute("viewBox", "0 0 1000 20");
+    svg.setAttribute("preserveAspectRatio", "none");
+    if (!opts.interactive) svg.setAttribute("aria-hidden", "true");
+    plot.appendChild(svg);
+    return { row: row, label: labelNode, plot: plot, svg: svg };
+  }
+
+  function laneXPercent(seconds, lo, span) {
+    if (!(span > 0)) return 0;
+    var frac = (seconds - lo) / span;
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+    return frac * 1000;
+  }
+
+  function buildDispelData(parsed, fallbackEvents) {
+    var events = [];
+    var boundaries = [];
+    var fights = [];
+    var offset = 0;
+    for (var pi = 0; pi < parsed.length; pi++) {
+      var p = parsed[pi];
+      var dur = durationOf(p.data);
+      var fight = { pull: p.n, start: offset, end: offset + dur, duration: dur, name: cleanStr(p.data && p.data.encounter ? p.data.encounter.name : "") };
+      fights.push(fight);
+      if (offset > 0) boundaries.push(offset);
+      var evs = safeTimedEvents(p.data, "dispels");
+      for (var ei = 0; ei < evs.length; ei++) {
+        var ev = evs[ei];
+        events.push({
+          t: offset + nonNeg(ev[0]),
+          localT: nonNeg(ev[0]),
+          caster: cleanStr(ev[1]),
+          target: cleanStr(ev[2]),
+          spell: cleanStr(ev[3]),
+          pull: p.n
+        });
+      }
+      offset += dur;
+    }
+    // Fallback for older mocks that only provide labelled timeline events.
+    if (events.length === 0 && parsed.length === 1 && Array.isArray(fallbackEvents)) {
+      for (var fi = 0; fi < fallbackEvents.length; fi++) {
+        var fe = fallbackEvents[fi];
+        if (!Array.isArray(fe) || fe[1] !== "dispel") continue;
+        var txt = cleanStr(fe[2]);
+        var match = /^(.*?) dispels (.*) on (.*)$/.exec(txt);
+        if (!match) continue;
+        events.push({
+          t: nonNeg(fe[0]), localT: nonNeg(fe[0]),
+          caster: match[1], spell: match[2], target: match[3], pull: parsed[0].n
+        });
+      }
+    }
+    events.sort(function (a, b) { return a.t - b.t || (a.caster < b.caster ? -1 : a.caster > b.caster ? 1 : 0); });
+    var byCaster = new Map();
+    for (var e2 = 0; e2 < events.length; e2++) {
+      var ce = events[e2];
+      if (!ce.caster) continue;
+      if (!byCaster.has(ce.caster)) byCaster.set(ce.caster, []);
+      byCaster.get(ce.caster).push(ce);
+    }
+    var lanes = [];
+    byCaster.forEach(function (list, caster) {
+      lanes.push({ caster: caster, count: list.length, events: list });
+    });
+    lanes.sort(function (a, b) {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.caster < b.caster ? -1 : a.caster > b.caster ? 1 : 0;
+    });
+    return { events: events, lanes: lanes, total: events.length, duration: offset, boundaries: boundaries, fights: fights, combined: parsed.length > 1 };
+  }
+
+  function dispelEventText(ev, combined) {
+    var text = fmtClock(ev.t) + " · " + ev.caster + " dispels " + (ev.spell || "an effect") + " on " + ev.target;
+    if (combined && ev.pull !== null && ev.pull !== undefined) text = "Pull " + ev.pull + " · " + text;
+    return text;
+  }
+
   function renderAuraTrackers() {
     if (!timelineTrackersEl) return;
     timelineTrackersEl.textContent = "";
@@ -2783,6 +2925,7 @@
     var zoom = state.timelineUi.zoom;
     var lo = zoom ? zoom[0] : 0;
     var span = zoom ? zoom[1] - zoom[0] : Math.max(duration, 1);
+    setLaneAxisClass(timelineTrackersEl, model ? model.left : 112);
     if (tracked.length > 0) {
       var colors = ["#b58cff", "#ff8c8c", "#8ce6ff", "#ffd159", "#8cffa6", "#ff8cd1"];
       var intervalsByName = new Map();
@@ -2792,11 +2935,7 @@
           if (Array.isArray(it) && typeof it[0] === "string" && Array.isArray(it[1])) intervalsByName.set(it[0], it[1]);
         }
       }
-      var group = el("div", "", "aura-lane-group");
-      var head = el("div", "", "aura-lane-head");
-      head.appendChild(el("span", "AURAS", "curve-label"));
-      head.appendChild(el("span", tracked.length + " tracked", "panel-sub"));
-      group.appendChild(head);
+      var auraGroup = createLaneGroup(timelineTrackersEl, { key: "auras", title: "AURAS", summary: tracked.length + " tracked", readout: false });
       for (var t = 0; t < tracked.length; t++) {
         var name = tracked[t];
         var color = colors[t % colors.length];
@@ -2812,27 +2951,19 @@
           }
           lanes = Array.from(byPlayer.entries()).slice(0, 12);
         }
-        var nameHead = el("div", "", "aura-lane-head");
+        var nameHead = el("div", "", "aura-lane-head aura-name-head");
         nameHead.appendChild(el("span", name));
         nameHead.appendChild(el("span", intervals ? "aura" : "partial", "panel-sub"));
-        group.appendChild(nameHead);
+        auraGroup.rows.appendChild(nameHead);
         if (lanes.length === 0) {
-          var lane = el("div", "", "aura-lane");
-          lane.appendChild(el("span", "No intervals recorded for this aura in the available log window", "aura-lane-label"));
-          if (model) {
-            var m = el("div", "", "aura-lane");
-            m.appendChild(el("span", "0", "aura-lane-label"));
-            group.appendChild(m);
-          }
+          var emptyRow = el("div", "", "lane-row aura-lane");
+          emptyRow.appendChild(el("span", "No intervals recorded for this aura in the available log window", "aura-lane-label lane-label lane-empty"));
+          emptyRow.appendChild(el("span", "", "lane-plot"));
+          emptyRow.appendChild(el("span", "", "lane-right"));
+          auraGroup.rows.appendChild(emptyRow);
         } else {
           for (var l = 0; l < lanes.length; l++) {
-            var laneDiv = el("div", "", "aura-lane");
-            laneDiv.appendChild(el("span", lanes[l][0], "aura-lane-label"));
-            var laneSvg = svgEl("svg");
-            laneSvg.setAttribute("class", "aura-lane-svg");
-            laneSvg.setAttribute("viewBox", "0 0 100 20");
-            laneSvg.setAttribute("preserveAspectRatio", "none");
-            laneSvg.setAttribute("aria-hidden", "true");
+            var laneRow = addLaneRow(auraGroup, { label: lanes[l][0], cls: classCss(state.classes.get(lanes[l][0]) || ""), count: null, plotClass: "aura-plot" });
             for (var iv2 = 0; iv2 < lanes[l][1].length; iv2++) {
               var pair = lanes[l][1][iv2];
               var start = Math.max(lo, pair[0]);
@@ -2840,8 +2971,8 @@
               if (end <= start) continue;
               var arect = svgEl("rect");
               arect.setAttribute("class", "aura-lane-bar");
-              arect.setAttribute("x", (((start - lo) / span) * 100).toFixed(2));
-              arect.setAttribute("width", Math.max(0.4, ((end - start) / span) * 100).toFixed(2));
+              arect.setAttribute("x", laneXPercent(start, lo, span).toFixed(2));
+              arect.setAttribute("width", Math.max(0.4, ((end - start) / span) * 1000).toFixed(2));
               arect.setAttribute("y", "3");
               arect.setAttribute("height", "14");
               arect.setAttribute("fill", color);
@@ -2849,69 +2980,107 @@
               var atitle = svgEl("title");
               atitle.textContent = lanes[l][0] + ": " + fmtClock(pair[0]) + "–" + fmtClock(pair[1]);
               arect.appendChild(atitle);
-              laneSvg.appendChild(arect);
+              laneRow.svg.appendChild(arect);
             }
-            laneDiv.appendChild(laneSvg);
-            group.appendChild(laneDiv);
           }
         }
       }
-      timelineTrackersEl.appendChild(group);
     }
     if (state.visibility.alive && model && model.points.length > 0) {
-      var aliveGroup = el("div", "", "aura-lane-group");
-      var ahead = el("div", "", "aura-lane-head");
-      ahead.appendChild(el("span", "ALIVE", "curve-label"));
+      var aliveGroup = createLaneGroup(timelineTrackersEl, { key: "alive", title: "ALIVE", summary: "max", readout: false });
       var maxAlive = 1;
       for (var ai = 0; ai < model.points.length; ai++) if (model.points[ai].alive > maxAlive) maxAlive = model.points[ai].alive;
-      ahead.appendChild(el("span", maxAlive + " max", "panel-sub"));
-      aliveGroup.appendChild(ahead);
-      var achart = el("div", "", "alive-chart s-alive");
-      aliveGroup.appendChild(achart);
-      timelineTrackersEl.appendChild(aliveGroup);
+      aliveGroup.head.lastChild.textContent = maxAlive + " max";
+      var aliveRow = el("div", "", "lane-row alive-row");
+      aliveRow.appendChild(el("span", "", "lane-label aura-lane-label"));
+      var achart = el("div", "", "alive-chart s-alive lane-plot");
+      achart.removeAttribute("style");
+      aliveRow.appendChild(achart);
+      aliveRow.appendChild(el("span", "", "lane-right"));
+      aliveGroup.rows.appendChild(aliveRow);
       drawAliveChart(achart, model);
     }
     if (state.visibility.dispels && model) {
-      var dispelEvents = [];
-      var evs = model.events || [];
-      for (var de = 0; de < evs.length; de++) {
-        if (Array.isArray(evs[de]) && evs[de][1] === "dispel") dispelEvents.push([nonNeg(evs[de][0]), String(evs[de][2] || "Dispel")]);
-      }
-      if (dispelEvents.length === 0 && state.chartData) {
-        var legacyD = safeTimedEvents(state.chartData, "dispels");
-        for (var ld = 0; ld < legacyD.length; ld++) dispelEvents.push([nonNeg(legacyD[ld][0]), String(legacyD[ld][1] || "") + " dispels on " + String(legacyD[ld][2] || "")]);
-      }
-      if (dispelEvents.length > 0) {
-        var dg = el("div", "", "aura-lane-group");
-        var dh = el("div", "", "aura-lane-head");
-        dh.appendChild(el("span", "DISPELS", "curve-label"));
-        dh.appendChild(el("span", dispelEvents.length + " total", "panel-sub"));
-        dg.appendChild(dh);
-        var dlane = el("div", "", "aura-lane");
-        dlane.appendChild(el("span", "Dispel events", "aura-lane-label"));
-        var dsvg = svgEl("svg");
-        dsvg.setAttribute("class", "aura-lane-svg");
-        dsvg.setAttribute("viewBox", "0 0 100 20");
-        dsvg.setAttribute("preserveAspectRatio", "none");
-        dsvg.setAttribute("aria-hidden", "true");
-        for (var dm = 0; dm < dispelEvents.length && dm < 80; dm++) {
-          var ds = dispelEvents[dm][0];
-          if (ds < lo || ds > lo + span) continue;
-          var drect = svgEl("rect");
-          drect.setAttribute("class", "aura-lane-bar");
-          drect.setAttribute("x", (((ds - lo) / span) * 100).toFixed(2));
-          drect.setAttribute("width", "1.2");
-          drect.setAttribute("y", "3");
-          drect.setAttribute("height", "14");
-          drect.setAttribute("fill", "#40e0d0");
-          var dtitle = svgEl("title");
-          dtitle.textContent = dispelEvents[dm][1];
-          drect.appendChild(dtitle);
-          dsvg.appendChild(drect);
+      var timelinePull = selectedPullNumber();
+      var parsedForTimeline = timelinePull !== null
+        ? (state.chartData ? [{ n: timelinePull, data: state.chartData }] : [])
+        : selectedParsedForMeters();
+      var dispelData = buildDispelData(parsedForTimeline, timelinePull !== null ? model.events : null);
+      if (dispelData.total > 0) {
+        var dispelSummary = dispelData.total + " total" + (dispelData.combined ? " · " + dispelData.fights.length + " fights" : "");
+        var dispelGroup = createLaneGroup(timelineTrackersEl, {
+          key: "dispels",
+          title: "DISPEL ACTIVITY",
+          summary: dispelSummary,
+          className: "dispel-lane-group",
+          readout: true
+        });
+        dispelGroup.group.setAttribute("data-dispel-total", String(dispelData.total));
+        dispelGroup.group.setAttribute("data-dispel-lanes", String(dispelData.lanes.length));
+        var dispelScope = (timelinePull !== null) ? "pull" : "combined";
+        for (var dl = 0; dl < dispelData.lanes.length; dl++) {
+          var lane = dispelData.lanes[dl];
+          var laneCls = classCss(state.classes.get(lane.caster) || "");
+          var laneRow = (function (laneItem, cls, scope) {
+            return addLaneRow(dispelGroup, {
+              label: laneItem.caster,
+              count: laneItem.count,
+              cls: cls,
+              plotClass: "dispel-plot",
+              svgClass: "dispel-lane-svg",
+              interactive: true,
+              className: "dispel-lane-row",
+              onLabelClick: function () { openDetail(laneItem.caster, false, scope, "dispels"); }
+            });
+          })(lane, laneCls, dispelScope);
+          laneRow.row.setAttribute("data-caster", lane.caster);
+          laneRow.row.setAttribute("data-count", String(lane.count));
+          var markClass = "lane-mark dispel-mark " + laneCls;
+          for (var b = 0; b < dispelData.boundaries.length; b++) {
+            var bsec = dispelData.boundaries[b];
+            if (bsec < lo || bsec > lo + span) continue;
+            var bline = svgEl("line");
+            bline.setAttribute("class", "lane-boundary");
+            bline.setAttribute("x1", laneXPercent(bsec, lo, span).toFixed(2));
+            bline.setAttribute("x2", laneXPercent(bsec, lo, span).toFixed(2));
+            bline.setAttribute("y1", "0");
+            bline.setAttribute("y2", "20");
+            laneRow.svg.appendChild(bline);
+          }
+          for (var me = 0; me < lane.events.length; me++) {
+            var dev = lane.events[me];
+            if (dev.t < lo || dev.t > lo + span) continue;
+            var dx = laneXPercent(dev.t, lo, span);
+            var mark = svgEl("rect");
+            mark.setAttribute("class", markClass);
+            mark.setAttribute("x", (dx - 4).toFixed(2));
+            mark.setAttribute("y", "4");
+            mark.setAttribute("width", "8");
+            mark.setAttribute("height", "12");
+            mark.setAttribute("rx", "1");
+            mark.setAttribute("tabindex", "0");
+            mark.setAttribute("role", "img");
+            mark.setAttribute("data-time", dev.t.toFixed(3));
+            mark.setAttribute("data-caster", dev.caster);
+            mark.setAttribute("data-spell", dev.spell);
+            mark.setAttribute("data-target", dev.target);
+            if (dev.pull !== null && dev.pull !== undefined) mark.setAttribute("data-pull", String(dev.pull));
+            var markText = dispelEventText(dev, dispelData.combined);
+            mark.setAttribute("aria-label", markText);
+            var mtitle = svgEl("title");
+            mtitle.textContent = markText;
+            mark.appendChild(mtitle);
+            (function (text) {
+              var hovered = false, focused = false;
+              function sync() { setLaneReadout(dispelGroup, hovered || focused ? text : ""); }
+              mark.addEventListener("pointerenter", function () { hovered = true; sync(); });
+              mark.addEventListener("pointerleave", function () { hovered = false; sync(); });
+              mark.addEventListener("focus", function () { focused = true; sync(); });
+              mark.addEventListener("blur", function () { focused = false; sync(); });
+            })(markText);
+            laneRow.svg.appendChild(mark);
+          }
         }
-        dlane.appendChild(dsvg);
-        dg.appendChild(dlane);
-        timelineTrackersEl.appendChild(dg);
       }
     }
   }
@@ -3064,7 +3233,7 @@
     for (var i = 0; i < rows.length; i++) {
       var r = rows[i];
       var tk = typeKeyMap[r.type];
-      if (mode !== "key" && tk && ui.logTypes[tk] === false) continue;
+      if (tk && ui.logTypes[tk] === false) continue;
       if (mode === "key" && !(r.type === "death" || r.type === "dispel" || r.type === "interrupt" || r.type === "resurrect")) continue;
       if (ui.logPlayer !== "all") {
         var ev = r.raw || {};
@@ -4573,7 +4742,108 @@
     return detailSection("Healing taken", "Healing received from teammates", body);
   }
 
-  function buildUtilityDetailSection(p, data, lazyDetail) {
+  function collectPlayerSpellEvents(pulls, key, playerName) {
+    var out = [];
+    var list = Array.isArray(pulls) ? pulls : [];
+    for (var pi = 0; pi < list.length; pi++) {
+      var pull = list[pi];
+      var evs = safeTimedEvents(pull && pull.data, key);
+      for (var ei = 0; ei < evs.length; ei++) {
+        var e = evs[ei];
+        if (cleanStr(e[1]) !== playerName) continue;
+        out.push({
+          t: nonNeg(e[0]),
+          spell: cleanStr(e[3]) || "Unknown",
+          target: cleanStr(e[2]) || "Unknown",
+          pull: pull.n
+        });
+      }
+    }
+    return out;
+  }
+
+  function sortedCountRows(map) {
+    var rows = [];
+    map.forEach(function (count, name) { rows.push([name, count]); });
+    rows.sort(function (a, b) {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+    });
+    return rows;
+  }
+
+  function buildSpellTargetBreakdown(playerName, pulls, key, label) {
+    var events = collectPlayerSpellEvents(pulls, key, playerName);
+    var root = el("div", "", "detail-breakdown detail-" + key);
+    root.appendChild(el("div", "Total " + label + ": " + fmt(events.length), "section-sub breakdown-total"));
+    if (events.length === 0) {
+      root.appendChild(el("div", "No " + label.toLowerCase() + " recorded.", "detail-empty"));
+      return detailSection(label + " breakdown", "", root);
+    }
+    var spellOrder = [];
+    var bySpell = new Map();
+    var byTarget = new Map();
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!bySpell.has(ev.spell)) { bySpell.set(ev.spell, 0); spellOrder.push(ev.spell); }
+      bySpell.set(ev.spell, bySpell.get(ev.spell) + 1);
+      byTarget.set(ev.target, (byTarget.get(ev.target) || 0) + 1);
+    }
+    var cols = el("div", "", "breakdown-cols");
+    var spellCol = el("div", "", "breakdown-col");
+    spellCol.appendChild(el("h4", "By Spell"));
+    for (var si = 0; si < spellOrder.length; si++) {
+      var sr = el("div", "", "breakdown-row");
+      sr.appendChild(el("span", spellOrder[si], "breakdown-name"));
+      sr.appendChild(el("span", String(bySpell.get(spellOrder[si])), "breakdown-count"));
+      spellCol.appendChild(sr);
+    }
+    var targetCol = el("div", "", "breakdown-col");
+    targetCol.appendChild(el("h4", "Top Targets"));
+    var targets = sortedCountRows(byTarget);
+    var take = Math.min(5, targets.length);
+    for (var ti = 0; ti < take; ti++) {
+      var tr = el("div", "", "breakdown-row");
+      tr.appendChild(el("span", targets[ti][0], "breakdown-name"));
+      tr.appendChild(el("span", String(targets[ti][1]), "breakdown-count"));
+      targetCol.appendChild(tr);
+    }
+    cols.appendChild(spellCol);
+    cols.appendChild(targetCol);
+    root.appendChild(cols);
+    var pullCol = pulls && pulls.length > 1;
+    var columns = [];
+    if (pullCol) columns.push({ label: "Pull", cls: "num" });
+    columns.push({ label: "Time", cls: "num" }, { label: "Spell", cls: "ability" }, { label: "Target", cls: "ability" });
+    var rows = [];
+    for (var ei = 0; ei < events.length; ei++) {
+      var row = [];
+      if (pullCol) row.push(String(events[ei].pull));
+      row.push(fmtClock(events[ei].t), events[ei].spell, events[ei].target);
+      rows.push(row);
+    }
+    root.appendChild(buildTable(columns, rows));
+    return detailSection(label + " breakdown", "", root);
+  }
+
+  function spellTargetSummary(events) {
+    var spellOrder = [];
+    var bySpell = new Map();
+    var byTarget = new Map();
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!bySpell.has(ev.spell)) { bySpell.set(ev.spell, 0); spellOrder.push(ev.spell); }
+      bySpell.set(ev.spell, bySpell.get(ev.spell) + 1);
+      byTarget.set(ev.target, (byTarget.get(ev.target) || 0) + 1);
+    }
+    var spells = spellOrder.slice(0, 6).map(function (s) { return s + " x" + bySpell.get(s); });
+    if (spellOrder.length > 6) spells.push("+" + (spellOrder.length - 6) + " more");
+    var targets = sortedCountRows(byTarget).slice(0, 6).map(function (r) { return r[0] + " x" + r[1]; });
+    if (byTarget.size > 6) targets.push("+" + (byTarget.size - 6) + " more");
+    return "Spells: " + spells.join("; ") + " · Targets: " + targets.join("; ");
+  }
+
+  function buildUtilityDetailSection(p, data, lazyDetail, pulls) {
     var body = el("div", "");
     var has = false;
     var dispels = lazyDetail && lazyDetail.dispels ? lazyDetail.dispels : null;
@@ -4609,7 +4879,13 @@
       if (spells.length === 0) rows.push([label, fmt(total), ""]);
       for (var s = 0; s < spells.length; s++) rows.push([s === 0 ? label : "", fmt(s === 0 ? total : ""), spells[s][0] + " ×" + spells[s][1]]);
     }
-    addType("Dispels", dispels, "dispels", 1);
+    var structuredDispels = collectPlayerSpellEvents(pulls, "dispels", p.name);
+    if (structuredDispels.length > 0) {
+      has = true;
+      rows.push(["Dispels", fmt(structuredDispels.length), spellTargetSummary(structuredDispels)]);
+    } else {
+      addType("Dispels", dispels, "dispels", 1);
+    }
     addType("Interrupts", interrupts, "interrupts", 1);
     if (res && nonNeg(res.total) > 0) {
       has = true;
@@ -4693,12 +4969,21 @@
     var cls = classFor(p);
     var duration = src.duration;
     detailDialog.className = "detail-dialog " + classCss(cls);
-    detailTitle.textContent = p.name;
+    var modeTitle = state.detailMode === "dispels" ? " - Dispel Breakdown" : state.detailMode === "interrupts" ? " - Interrupt Breakdown" : "";
+    detailTitle.textContent = p.name + modeTitle;
     detailClass.textContent = (cls ? cls.toUpperCase() : "Unknown class") + (src.scope === "combined" ? " · COMBINED ACROSS " + src.pulls.length + (src.pulls.length === 1 ? " FIGHT" : " FIGHTS") : "");
     detailIcon.src = iconUrl(cls);
     detailIcon.hidden = false;
     detailBody.textContent = "";
     var lazyDetail = detailLazyData();
+    if (state.detailMode === "dispels" || state.detailMode === "interrupts") {
+      var breakdownInfo = lazyDetail && lazyDetail.info ? buildInfoSection(lazyDetail.info) : null;
+      if (breakdownInfo) detailBody.appendChild(breakdownInfo);
+      var breakdownKey = state.detailMode === "dispels" ? "dispels" : "interrupts";
+      var breakdownLabel = state.detailMode === "dispels" ? "Dispels" : "Interrupts";
+      detailBody.appendChild(buildSpellTargetBreakdown(p.name, src.pulls, breakdownKey, breakdownLabel));
+      return;
+    }
     if (src.scope === "pull" && src.n !== null) {
       var dEntry = state.lazy.get(src.n);
       var dStateText = "";
@@ -4754,7 +5039,7 @@
     if (mitigation) detailBody.appendChild(mitigation);
     var healingTaken = buildHealingTakenSection(p, lazyDetail);
     if (healingTaken) detailBody.appendChild(healingTaken);
-    var util = buildUtilityDetailSection(p, src.data, lazyDetail);
+    var util = buildUtilityDetailSection(p, src.data, lazyDetail, src.pulls);
     if (util) detailBody.appendChild(util);
     var buffs = buildBuffsDetailSection(p, src.data, lazyDetail);
     if (buffs) detailBody.appendChild(buffs);
@@ -4762,17 +5047,20 @@
     if (cons) detailBody.appendChild(cons);
   }
 
-  function openDetail(name, fromHistory, scope) {
+  function openDetail(name, fromHistory, scope, mode) {
     if (scope !== "combined" && scope !== "pull") {
       scope = (isOverviewView() || isGroupView()) ? "combined" : "pull";
     }
+    if (mode !== "dispels" && mode !== "interrupts") mode = "all";
     state.detailScope = scope;
+    state.detailMode = mode;
     var src = detailSource();
     if (!src) return;
     if (!findPlayer(src.players, name)) return;
     state.detailName = name;
     state.lastDetailName = name;
     state.lastDetailScope = scope;
+    state.lastDetailMode = mode;
     renderDetail();
     if (!detailDialog.open) {
       if (!fromHistory) state.detailReturnFocus = document.activeElement;
@@ -4835,7 +5123,7 @@
     if (ev.state && ev.state.csDetail) {
       state.pendingDetailBack = false;
       if (!state.detailName && state.lastDetailName) {
-        openDetail(state.lastDetailName, true, state.lastDetailScope || "pull");
+        openDetail(state.lastDetailName, true, state.lastDetailScope || "pull", state.lastDetailMode || "all");
       }
       return;
     }
@@ -5338,7 +5626,7 @@
     function rowsFromMap(map, fmtVal) {
       return sortedMapRows(map).map(function (r, i) { return { rank: i + 1, name: r[0], val: r[1] }; });
     }
-    function panelFromMap(title, map, fmtVal, details) {
+    function panelFromMap(title, map, fmtVal, details, detailMode) {
       var rows = rowsFromMap(map);
       var max = rows.length > 0 ? rows[0].val : 1;
       var panel = el("section", "", "utility-panel panel");
@@ -5369,7 +5657,7 @@
         btn.appendChild(el("span", row.name, "u-name"));
         btn.appendChild(utilityBarSvg(row.val, max));
         btn.appendChild(el("span", fmtVal(row.val), "u-val"));
-        (function (nm) { btn.addEventListener("click", function () { openDetail(nm, false, scope); }); })(row.name);
+        (function (nm, mode) { btn.addEventListener("click", function () { openDetail(nm, false, scope, mode); }); })(row.name, detailMode);
         panel.appendChild(btn);
       }
       if (details && details.length > 0) {
@@ -5385,8 +5673,8 @@
       }
       return panel;
     }
-    grid.appendChild(panelFromMap("Dispels/Decurses", u.dispels, fmt, u.legacyDetails.dispels));
-    grid.appendChild(panelFromMap("Interrupts", u.interrupts, fmt, u.legacyDetails.interrupts));
+    grid.appendChild(panelFromMap("Dispels/Decurses", u.dispels, fmt, u.legacyDetails.dispels, "dispels"));
+    grid.appendChild(panelFromMap("Interrupts", u.interrupts, fmt, u.legacyDetails.interrupts, "interrupts"));
     grid.appendChild(panelFromMap("Deaths", u.deaths, fmt, null));
     grid.appendChild(panelFromMap("Resurrections", u.resurrections, fmt, u.legacyDetails.resurrects));
     grid.appendChild(panelFromMap("Damage Absorbed", u.absorbs, fmt, null));
