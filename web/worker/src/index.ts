@@ -621,14 +621,20 @@ async function route(
     const cursor = url.searchParams.get("cursor") ?? undefined;
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit === null ? undefined : Number(rawLimit);
-    return withSharedCache(request, defaultSharedCache(), async () => {
+    const computePage = async () => {
       const page = await listSessions(
         env.LOGS,
         cursor && cursor.length > 0 ? cursor : undefined,
         Number.isFinite(limit) ? limit : undefined,
       );
       return json(200, page);
-    });
+    };
+    // Only the canonical first page shares an entry: paged/cursor responses
+    // have their own URLs and cannot be invalidated by the bare list key.
+    if (cursor === undefined && rawLimit === null) {
+      return withSharedCache(request, defaultSharedCache(), computePage);
+    }
+    return computePage();
   }
 
   if (path === "/api/sessions/check") {

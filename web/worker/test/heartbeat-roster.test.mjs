@@ -320,6 +320,14 @@ test("HTTP list cache: hit within window, fresh bypass, upload and heartbeat inv
   assert.equal(r.headers.get("cache-control"), "no-store");
   await r.text();
 
+  // Paged/cursor queries bypass the shared entry so uploads never leave a
+  // stale query-specific response behind.
+  r = await fetch(`${server.base}/api/sessions?limit=20`);
+  assert.equal(r.headers.get("x-cache"), null);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  body = await r.json();
+  assert.equal(body.sessions.find((s) => s.raidId === raidId).kills, 1);
+
   // Raid list has its own cache entry and includes roster/live state.
   r = await fetch(`${server.base}/api/raids/${raidId}`);
   assert.equal(r.headers.get("x-cache"), "MISS");
