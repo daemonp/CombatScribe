@@ -11,6 +11,10 @@ Worker validates a small prefix and trusts the summary headers.
 
 Tool paths come from the environment; nothing is hard-coded:
 
+`build.sh` stages `helper/src` together with the 21 parser modules from the
+sibling `blood/src` (the same staged modules the parser build uses) in a
+temporary directory, so duplicate parser sources are not committed.
+
 ```sh
 cd web/helper
 BLOOD=/path/to/blood \
@@ -19,6 +23,8 @@ HOME=/writable/home \
 ./build.sh
 # -> helper/out/helper
 ```
+
+`./blood.sh test|check|lint` runs Blood against the same staged sources.
 
 ## Commands
 
@@ -44,6 +50,11 @@ passes it to curl through a transient 0600 `--config` file. The key never
 appears in argv, stdout or stderr. Upload mode keeps its key in memory and
 does not read or write stream state, so it is safe alongside a running stream.
 
+Both modes run the staged CombatScribe parser on each finished pull (the same
+wasm parser the browser uses) and send the deduced roster as
+`X-Pull-Roster`: player names and classes only, no pets or NPCs. The Worker
+validates it again; a roster failure never stops a pull upload.
+
 ### stream
 
 `stream` follows the newest `WoWCombatLog*.txt` in `<Logs directory>`, chosen
@@ -59,7 +70,18 @@ by modification time, and polls about once a second.
 The report link is printed at start and after every successful upload
 (stdout). Errors and retry notices go to stderr. Uploads use the system `curl`
 with `--disable` as its first argument, so `~/.curlrc` cannot enable redirects
-or verbose output. Two signals are watched:
+or verbose output.
+
+After a raid is claimed by its first successful upload, stream mode sends a
+heartbeat about every 60 seconds while the combat log has grown in the last
+ten minutes: `POST /api/raids/<raid>/heartbeat` with the raid's edit key and
+`{"state":"live"}`. A heartbeat is spawned asynchronously with its own
+transient 0600 config, never blocks or delays fight uploads, never touches
+the pending queue and fails silently. On shutdown it tries one
+`{"state":"ended"}` within the grace period. Upload mode and browser uploads
+never heartbeat.
+
+Two signals are watched:
 
 - First `SIGINT` or `SIGTERM`: stop following the log, finish an upload in
   progress, try completed waiting fights once within a total ten second grace,
@@ -93,21 +115,22 @@ logs with no boss pulls are reported clearly with nonzero exit.
 The directory is created mode 0700.
 
 - `state` (0600): schema version 2, current raid id, current edit key, any
-  edit keys still needed for older pending raids, next pull number, last pull
-  wall time, current log name (hex-encoded, name only), committed byte offset,
-  inode/device identity and a 256-byte head fingerprint. The edit key is
-  written before the first upload to a new raid.
+  edit keys still needed for older pending raids, `claimed`, next pull number,
+  last pull wall time, current log name (hex-encoded, name only), committed
+  byte offset, inode/device identity and a 256-byte head fingerprint. The edit
+  key is written before the first upload to a new raid.
 - `pending/<raid>/<n>.txt.gz` (0600): gzipped prefixed pulls waiting to upload.
   Pulls for an older raid upload with that raid's own key.
 - `pending/<raid>/<n>.meta` (0600): summary sidecar written with completed
   pulls: `result=kill|wipe`, `duration_ms=<digits>`, `end=1`,
-  `fingerprint=<64 hex>` (SHA-256 of the raw pull bytes). Pulls missing valid
-  metadata are moved to `failed/` with a message and are not uploaded.
+  `fingerprint=<64 hex>` (SHA-256 of the raw pull bytes) and optional
+  `roster=<percent-encoded X-Pull-Roster value>`. Pulls missing valid metadata
+  are moved to `failed/` with a message and are not uploaded.
 - `failed/<raid>-pull-<n>.txt.gz` (0600): pulls kept locally after a 4xx
   response, a skipped oversized/overflow pull, or an old pending file from a
   state without edit keys. The helper reports the path and keeps reading.
-- `curl.config` (0600): transient config holding `X-Edit-Key`, removed after
-  each request.
+- `curl.config` and `heartbeat.config` (0600): transient configs holding
+  `X-Edit-Key` for fight uploads and heartbeats, removed after each request.
 
 A state file from version 1 has no edit key. On startup the helper starts a
 new raid cleanly, prints one line and moves all old pending files to
@@ -181,15 +204,15 @@ context prefix order/dedupe/caps and state/edit-key (de)serialization.
 
 ```sh
 cd web/helper
-BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home \
-  /path/to/blood test
-BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home \
-  /path/to/blood check
-BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home \
-  /path/to/blood lint
+BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home ./blood.sh test
+BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home ./blood.sh check
+BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home ./blood.sh lint
 ```
 
-The end-to-end test reads public, anonymised fixtures from `FIXTURES_DIR`
+`blood.sh` stages the sibling `blood/src` parser modules before running Blood;
+the tests cover roster extraction parity with the browser parser, heartbeat
+growth/ended behaviour and silent failures. The end-to-end test reads public,
+anonymised fixtures from `FIXTURES_DIR`
 (sylvanai MIT and wowdps MIT/Apache-2.0; licences are in those fixture trees;
 treat fixture data as untrusted input, never run code from it), writes them
 into temporary directories and drives a local `wrangler dev` with temporary

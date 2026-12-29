@@ -16,15 +16,17 @@ Forever combat logs. Three pieces:
 ## Privacy and access
 
 - **Everything is public by default.** `GET /` lists all sessions (zone, time,
-  bosses, kills/wipes, fight time) and links to reports. Anyone with a report
-  URL (`/r/<raidId>`) can view that raid, including all player and pet
-  **character names**, abilities, damage, healing, deaths and event logs.
+  bosses with per-boss kills/wipes, fight time, player roster and live
+  heartbeat state) and links to reports. Anyone with a report URL
+  (`/r/<raidId>`) can view that raid, including all player and pet **character
+  names**, abilities, damage, healing, deaths and event logs. The session list
+  refreshes quietly about every 30 seconds while the tab is visible.
 - **Uploads are open by default** (`PUBLIC_UPLOADS: "true"` in
   `worker/wrangler.example.jsonc`). Set `"PUBLIC_UPLOADS": "false"` in your
   `wrangler.jsonc` and redeploy to make the service read-only: all uploads
-  from the browser and helper are refused and the home page shows
-  "Public uploads are currently closed". Existing sessions stay listed and
-  viewable.
+  and heartbeats from the browser and helper are refused and the home page
+  shows "Public uploads are currently closed". Existing sessions stay listed
+  and viewable.
 - **Uploads are public data.** Browser and helper uploads only include boss
   fights, not trash, but uploaded pulls contain combat log text including
   character names. Anyone with the report link or the session list can read
@@ -32,7 +34,13 @@ Forever combat logs. Three pieces:
 - Only logs from the selected boss pulls are kept in R2; the full log file is
   never uploaded. Uploads are rate-limited per Cloudflare location and capped
   per day/total. Each raid is claimed by the first upload's `X-Edit-Key`; the
-  Worker stores only its SHA-256 hash.
+  Worker stores only its SHA-256 hash. Rosters are validated untrusted input
+  (max 40 players, name and class whitelist) and only ever rendered as text.
+- **Live status is a heartbeat, not a guess.** `helper stream` posts a
+  heartbeat about every 60 seconds only after the raid is claimed and only
+  while the combat log has grown in the last ten minutes. A session is live
+  when its heartbeat is under three minutes old and not ended. Browser uploads
+  and `helper upload` are never live.
 - Non-local `http://` requests are redirected to `https://`.
 
 ## Layout
@@ -60,6 +68,7 @@ worker/            TypeScript Worker (API, home page, report page, no framework)
   src/browser/     browser parser Web Worker and main-thread parser/cache runtime
   test/            Worker HTTP, browser and unit tests
 helper/            Blood live-log tailer and uploader
+  stage-src.sh     stages helper/src plus blood/src parser modules for build
 ```
 
 ## Build the parser and hashed assets
@@ -134,16 +143,14 @@ compares every browser-parsed view against parser output. `node
 test/screenshots.mjs` captures UI states into a temp dir when Chromium is
 available.
 
-Helper unit tests need Blood 0.0.20 and clang (see `helper/README.md`):
+Helper builds and unit tests need Blood 0.0.20, clang and the sibling
+`blood/src` parser modules (see `helper/README.md`):
 
 ```sh
 cd web/helper
-BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home \
-  /path/to/blood test
-BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home \
-  /path/to/blood check
-BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home \
-  /path/to/blood lint
+BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./blood.sh test
+BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./blood.sh check
+BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./blood.sh lint
 ```
 
 The helper end-to-end test additionally needs a built helper binary, the
@@ -244,6 +251,43 @@ git.
   `Content-Disposition: attachment`, `X-Robots-Tag: noindex, nofollow` and
   `Referrer-Policy: no-referrer`.
 
+## R2 storage layout and operation budget
+
+Objects are stored in the `LOGS` bucket:
+
+- `raids/<raidId>/record.json`: claim record (`v`, `created`, `editKeyHash`,
+  optional anchor pointer).
+- `raids/<raidId>/pulls/<nnn>.txt.gz`: gzipped raw pull bytes plus summary
+  metadata (`v`, `boss`, `zone`, `res`, `start`, `dur`, `end`, `fp`).
+- `sessions/<invertedStart>-<raidId>.json`: immutable session anchor with
+  metadata used for the public list.
+- `fingerprints/<64hex>.json`: duplicate-upload index pointing at a raid.
+- `usage/shard/<nn>.json`: 64 fixed anonymous usage shard counters.
+- `heartbeats/<raidId>.json`: tiny heartbeat object; metadata has `v="1"`,
+  `at=<server ms>`, `ended="0"|"1"`. Written only for an existing raid
+  record with the matching edit key; never creates a record.
+- `rosters/<raidId>/<nnn>.json`: one roster per stored pull; metadata has
+  `v="1"`, `r=<compact JSON [[name,class],...]>` (at most 3000 bytes). The
+  session roster is the union across its fight rosters.
+
+Cost shape, against R2's free tier (1M Class A writes/lists and 10M Class B
+reads per month):
+
+- A four-hour raid with a heartbeat every 60 seconds is 240 heartbeats =
+  240 Class A writes plus 240 Class B reads (`GET record` to check the key
+  hash); about 0.024% of the monthly Class A allowance and 0.0024% of Class B.
+- A session list request covering 50 sessions costs 53 R2 list operations
+  (1 anchor list, 50 per-session pull-metadata lists, 1 heartbeat list and
+  1 roster list); heartbeat and roster state add two list operations in total,
+  not one read per session. The heartbeat endpoint is a small body
+  parse plus two SHA-256 operations and one record read plus one small write;
+  it stays well under 10 ms CPU. Roster parsing at list time is bounded by
+  the 3000-byte metadata cap.
+
+The report page does not show a live badge: it polls pull metadata every
+five seconds, so adding heartbeat state there would add a per-report R2 read
+on every poll.
+
 ## Upload contract and what the server verifies
 
 `PUT /api/raids/:raidId/pulls/:n`
@@ -287,16 +331,36 @@ git.
 - Re-uploading a pull replaces the raw object; the etag changes and browser
   caches keyed on the old etag are bypassed.
 
+- Optional `X-Pull-Roster`: percent-encoded JSON array of `[name, class]`
+  pairs from the real parser. Names allow Unicode letters/marks/numbers plus
+  apostrophe, hyphen and inner spaces, up to 32 code points and 64 UTF-8
+  bytes; classes are the nine report classes (`warrior`, `paladin`, `hunter`,
+  `rogue`, `priest`, `shaman`, `mage`, `warlock`, `druid`). Invalid entries
+  are dropped, the count is capped at 40, the stored value at 3000 bytes and
+  a malformed header is ignored without failing the pull upload.
+
 Success: `201` with `{"ok":true,"pull":n,"size":<stored bytes>,"etag":"\"<md5>\""}`.
 
 Other routes:
 
 - `GET /api/raids/:raidId` -> `{"pulls":[{pull,size,etag,uploaded,boss,zone,result,startMs,durationMs}]}`
   sorted by pull number. Unknown raids return an empty list.
-- `GET /api/sessions`, `GET /api/sessions/check?fp=...`, `GET /api/config`,
-  `GET /r/:raidId`, `GET /`, `GET /favicon.svg`,
-  `GET /assets/class-icons/:class.png`, `GET /assets/fonts/*` keep their
-  public behavior; sessions list aggregate stored pull metadata.
+- `POST /api/raids/:raidId/heartbeat`: `X-Edit-Key` required, body is exactly
+  `{"state":"live"}` or `{"state":"ended"}` (at most 64 bytes, no other
+  fields, server clock only), rate limited via the upload rate binding. It
+  returns 403 for an unclaimed raid, an old owner-only record, a wrong key or
+  when `PUBLIC_UPLOADS=false`; it never creates or claims a raid. Success is
+  `200 {"ok":true,"state":"live|ended","serverNow":<ms>}`.
+- `GET /api/sessions` returns `{sessions, nextCursor, now}`. Each session
+  includes `live`, `heartbeatAt`, `heartbeatEnded`, `lastBossEndMs`,
+  `bossResults` (per-boss kills/wipes) and the union `roster`
+  (`[{name,class}]`). The page computes live status and the "last boss N min
+  ago" text from the server `now` value, not the viewer's clock.
+- `GET /api/sessions/check?fp=...`, `GET /api/config`, `GET /r/:raidId`,
+  `GET /`, `GET /favicon.svg`, `GET /assets/class-icons/:class.png`,
+  `GET /assets/fonts/*` keep their public behavior; sessions list aggregate
+  stored pull metadata. `GET /api/raids/:raidId` also includes each pull's
+  `roster` (`[{name,class}]`) and `uploaded` remains the R2 upload time.
 - There are no server-side parsed routes. `GET /api/raids/:raidId/pulls/:n`
   returns 405 with `Allow: PUT`, and no parser wasm is bundled or run in the
   Worker.
