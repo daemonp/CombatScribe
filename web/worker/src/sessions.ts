@@ -6,10 +6,12 @@ import {
   MAX_ANON_SESSIONS_PER_DAY,
   MAX_ANON_TOTAL_BYTES,
   MAX_METADATA_FIELD_BYTES,
+  MAX_METADATA_TOTAL_BYTES,
   SESSION_PAGE_SIZE,
 } from "./limits.ts";
-import { cleanMetaText, fitMetadata } from "./logmeta.ts";
+import { cleanMetaText, fitMetadata, metadataSize } from "./logmeta.ts";
 import {
+  normalizeRosterEntries,
   parseRosterMetadata,
   sortRoster,
   type RosterEntry,
@@ -141,6 +143,222 @@ export function anchorMetadata(anchor: AnchorMeta): Record<string, string> {
   });
 }
 
+export const SUMMARY_META_KEY = "sum";
+export const SUMMARY_VERSION = 1;
+export const SUMMARY_REVALIDATE_MS = 5 * 60 * 1000;
+export const SUMMARY_OBJECT_MAX_BYTES = 64 * 1024;
+export const SUMMARY_OMITTED_MARKER = "x";
+export const MAX_READ_BACKFILLS = 20;
+const SUMMARY_OBJECT_MARKER_RE = /^o:([0-9a-f]{16})$/;
+
+function anchorSuffix(anchorKey: string): string | null {
+  const m = /^sessions\/(\d{14}-[0-9a-f]{32})\.json$/.exec(anchorKey);
+  return m ? m[1] : null;
+}
+
+function summaryObjectKey(raidId: string, token: string): string {
+  return `summaries/${raidId}/${token}.json`;
+}
+
+function previousSummaryObjectKey(raidId: string, meta: Record<string, string> | undefined): string | null {
+  const raw = meta?.[SUMMARY_META_KEY];
+  if (typeof raw !== "string") return null;
+  const m = SUMMARY_OBJECT_MARKER_RE.exec(raw);
+  return m ? summaryObjectKey(raidId, m[1]) : null;
+}
+
+export function liveKeyForAnchor(anchorKey: string): string | null {
+  const suffix = anchorSuffix(anchorKey);
+  return suffix ? `live/${suffix}.json` : null;
+}
+
+export async function putLiveHeartbeat(
+  bucket: R2Bucket,
+  anchorKey: string,
+  raidId: string,
+  ended: boolean,
+  now = Date.now(),
+): Promise<boolean> {
+  const key = liveKeyForAnchor(anchorKey);
+  if (!key) return false;
+  await bucket.put(key, JSON.stringify({ at: now, ended }), {
+    httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+    customMetadata: { v: "1", raid: raidId, at: String(now), ended: ended ? "1" : "0" },
+  });
+  return true;
+}
+
+async function putLiveHeartbeatIfAbsent(
+  bucket: R2Bucket,
+  anchorKey: string,
+  raidId: string,
+  ended: boolean,
+  now: number,
+): Promise<void> {
+  const key = liveKeyForAnchor(anchorKey);
+  if (!key) return;
+  await bucket.put(key, JSON.stringify({ at: now, ended }), {
+    httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+    customMetadata: { v: "1", raid: raidId, at: String(now), ended: ended ? "1" : "0" },
+    onlyIf: new Headers({ "If-None-Match": "*" }),
+  }).catch(() => null);
+}
+
+interface StoredRaidSummary {
+  startMs: number;
+  zone: string;
+  fingerprint: string;
+  bosses: string[];
+  bossResults: BossResult[];
+  kills: number;
+  wipes: number;
+  totalFightMs: number;
+  lastBossEndMs: number;
+  roster: RosterEntry[];
+  updatedAt: number;
+}
+
+function encodeRaidSummary(s: StoredRaidSummary, updatedAt: number): string {
+  return JSON.stringify({
+    v: SUMMARY_VERSION,
+    s: s.startMs,
+    z: s.zone,
+    k: s.kills,
+    w: s.wipes,
+    f: s.totalFightMs,
+    e: s.lastBossEndMs,
+    p: s.fingerprint,
+    b: s.bossResults.map((r) => [r.name, r.kills, r.wipes]),
+    r: s.roster.map((e) => [e.name, e.class]),
+    u: updatedAt,
+  });
+}
+
+function parseStoredRaidSummary(raw: unknown, maxBytes = MAX_METADATA_TOTAL_BYTES): StoredRaidSummary | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > maxBytes) return null;
+  let o: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    o = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (o.v !== SUMMARY_VERSION) return null;
+  const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const startMs = num(o.s);
+  const kills = num(o.k);
+  const wipes = num(o.w);
+  const totalFightMs = num(o.f);
+  const lastBossEndMs = num(o.e);
+  const updatedAt = num(o.u);
+  if (startMs === null || kills === null || wipes === null || totalFightMs === null || lastBossEndMs === null || updatedAt === null) return null;
+  if (typeof o.z !== "string" || typeof o.p !== "string") return null;
+  if (!(o.p === "" || /^[0-9a-f]{64}$/.test(o.p))) return null;
+  const bossRows = Array.isArray(o.b) ? o.b : null;
+  if (!bossRows) return null;
+  const bossResults: BossResult[] = [];
+  for (const row of bossRows) {
+    if (!Array.isArray(row) || row.length !== 3) return null;
+    if (typeof row[0] !== "string") return null;
+    const bk = num(row[1]);
+    const bw = num(row[2]);
+    if (bk === null || bw === null) return null;
+    bossResults.push({ name: cleanMetaText(row[0], MAX_METADATA_FIELD_BYTES), kills: bk, wipes: bw });
+  }
+  const rosterRaw = Array.isArray(o.r) ? o.r : null;
+  if (!rosterRaw) return null;
+  const roster = normalizeRosterEntries(rosterRaw);
+  if (rosterRaw.length > 0 && roster.length === 0) return null;
+  return {
+    startMs,
+    zone: o.z ? String(o.z) : "Unknown zone",
+    fingerprint: o.p,
+    bosses: bossResults.map((r) => r.name),
+    bossResults,
+    kills,
+    wipes,
+    totalFightMs,
+    lastBossEndMs,
+    roster,
+    updatedAt,
+  };
+}
+
+async function writeAnchorSummaryConditional(
+  bucket: R2Bucket,
+  key: string,
+  anchor: AnchorMeta,
+  summary: StoredRaidSummary | null,
+  etag: string,
+  previousMeta?: Record<string, string>,
+): Promise<boolean> {
+  const baseMeta = anchorMetadata(anchor);
+  const meta: Record<string, string> = { ...baseMeta };
+  let newObjectKey: string | null = null;
+  if (summary !== null) {
+    const value = encodeRaidSummary(summary, summary.updatedAt);
+    const valueBytes = new TextEncoder().encode(value).length;
+    if (metadataSize(baseMeta) + SUMMARY_META_KEY.length + valueBytes <= MAX_METADATA_TOTAL_BYTES) {
+      meta[SUMMARY_META_KEY] = value;
+    } else if (valueBytes <= SUMMARY_OBJECT_MAX_BYTES) {
+      const token = randomHex(8);
+      const candidate = summaryObjectKey(anchor.raidId, token);
+      await bucket.put(candidate, value, {
+        httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+      });
+      const summaryMarker = `o:${token}`;
+      if (metadataSize(baseMeta) + SUMMARY_META_KEY.length + summaryMarker.length <= MAX_METADATA_TOTAL_BYTES) {
+        meta[SUMMARY_META_KEY] = summaryMarker;
+        newObjectKey = candidate;
+      } else {
+        await bucket.delete(candidate).catch(() => undefined);
+      }
+    } else {
+      meta[SUMMARY_META_KEY] = SUMMARY_OMITTED_MARKER;
+    }
+  }
+  let stored: R2Object | null = null;
+  try {
+    stored = await bucket.put(key, JSON.stringify(anchor), {
+      httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
+      customMetadata: meta,
+      onlyIf: { etagMatches: etag },
+    });
+  } catch (err) {
+    if (newObjectKey) await bucket.delete(newObjectKey).catch(() => undefined);
+    throw err;
+  }
+  if (!stored) {
+    if (newObjectKey) await bucket.delete(newObjectKey).catch(() => undefined);
+    return false;
+  }
+  const oldKey = previousSummaryObjectKey(anchor.raidId, previousMeta);
+  if (oldKey && oldKey !== newObjectKey) {
+    await bucket.delete(oldKey).catch(() => undefined);
+  }
+  return true;
+}
+
+async function readSummaryFromMeta(
+  bucket: R2Bucket,
+  raidId: string,
+  meta: Record<string, string> | undefined,
+): Promise<StoredRaidSummary | null> {
+  const raw = meta?.[SUMMARY_META_KEY];
+  if (typeof raw !== "string" || raw.length === 0 || raw === SUMMARY_OMITTED_MARKER) return null;
+  const marker = SUMMARY_OBJECT_MARKER_RE.exec(raw);
+  if (marker) {
+    const obj = await bucket.get(summaryObjectKey(raidId, marker[1]));
+    if (!obj) return null;
+    if (typeof obj.size === "number" && obj.size > SUMMARY_OBJECT_MAX_BYTES) return null;
+    const text = await obj.text();
+    if (text.length > SUMMARY_OBJECT_MAX_BYTES) return null;
+    return parseStoredRaidSummary(text, SUMMARY_OBJECT_MAX_BYTES);
+  }
+  return parseStoredRaidSummary(raw);
+}
+
 function parseAnchorMetadata(obj: R2Object): AnchorMeta | null {
   const m = /^sessions\/\d{14}-([0-9a-f]{32})\.json$/.exec(obj.key);
   if (!m) return null;
@@ -176,7 +394,18 @@ export async function putAnchorIfAbsent(
   return { created: stored !== null, key };
 }
 
-export async function deleteAnchor(bucket: R2Bucket, key: string): Promise<void> {
+export async function deleteAnchor(
+  bucket: R2Bucket,
+  key: string,
+  previousMeta?: Record<string, string>,
+): Promise<void> {
+  const suffix = anchorSuffix(key);
+  if (suffix) await bucket.delete(`live/${suffix}.json`).catch(() => undefined);
+  const m = /^sessions\/\d{14}-([0-9a-f]{32})\.json$/.exec(key);
+  if (m && previousMeta) {
+    const oldSummary = previousSummaryObjectKey(m[1], previousMeta);
+    if (oldSummary) await bucket.delete(oldSummary).catch(() => undefined);
+  }
   await bucket.delete(key);
 }
 
@@ -577,12 +806,26 @@ interface SessionView {
   live: boolean;
 }
 
-async function aggregateSession(
-  bucket: R2Bucket,
+interface AggregatedRaid {
+  startMs: number;
+  zone: string;
+  fingerprint: string;
+  bosses: string[];
+  bossResults: BossResult[];
+  kills: number;
+  wipes: number;
+  totalFightMs: number;
+  lastBossEndMs: number;
+  roster: RosterEntry[];
+  heartbeatAt: number | null;
+  heartbeatEnded: boolean;
+}
+
+function aggregateRaidObjects(
+  objects: R2Object[],
   anchor: AnchorMeta,
   rosterCache: Map<string, RosterEntry[]>,
-): Promise<SessionView | null> {
-  const objects = await listRaidObjects(bucket, anchor.raidId);
+): AggregatedRaid | null {
   const pullRe = new RegExp(`^raids/${anchor.raidId}/pulls/(\\d{3})\\.txt\\.gz$`);
   const rosterRe = new RegExp(`^raids/${anchor.raidId}/rosters/(\\d{3})\\.json$`);
   const heartbeatRe = new RegExp(`^raids/${anchor.raidId}/status\\.json$`);
@@ -591,8 +834,8 @@ async function aggregateSession(
   let fingerprint = anchor.fingerprint;
   const bosses: string[] = [];
   const bossResults: BossResult[] = [];
-  const roster: RosterEntry[] = [];
-  const rosterSeen = new Set<string>();
+  const pullNumbers = new Set<number>();
+  const rosterRawByPull = new Map<number, string>();
   let kills = 0;
   let wipes = 0;
   let totalFightMs = 0;
@@ -602,15 +845,10 @@ async function aggregateSession(
   let heartbeatEnded = false;
   for (const obj of objects) {
     if (rosterRe.test(obj.key)) {
+      const m = rosterRe.exec(obj.key)!;
       const meta = obj.customMetadata;
-      if (meta && meta.v === "1" && typeof meta.r === "string" && roster.length < 40) {
-        const entries = parseRosterCached(meta.r, rosterCache);
-        for (const e of entries) {
-          if (roster.length >= 40) break;
-          if (rosterSeen.has(e.name)) continue;
-          rosterSeen.add(e.name);
-          roster.push(e);
-        }
+      if (meta && meta.v === "1" && typeof meta.r === "string" && meta.r.length > 0) {
+        rosterRawByPull.set(Number(m[1]), meta.r);
       }
       continue;
     }
@@ -623,6 +861,8 @@ async function aggregateSession(
       continue;
     }
     if (!pullRe.test(obj.key)) continue;
+    const m = pullRe.exec(obj.key)!;
+    const pull = Number(m[1]);
     const meta = obj.customMetadata;
     if (!meta || meta.v !== "1") continue;
     const pStart = Number(meta.start);
@@ -631,6 +871,7 @@ async function aggregateSession(
     const pZone = cleanMetaText(meta.zone ?? "");
     const pFp = typeof meta.fp === "string" ? meta.fp : "";
     if (!Number.isFinite(pStart) || pStart <= 0 || boss.length === 0) continue;
+    pullNumbers.add(pull);
     labeled++;
     const pEnd = pStart + (Number.isFinite(pDur) && pDur > 0 ? pDur : 0);
     if (pEnd > lastBossEndMs) lastBossEndMs = pEnd;
@@ -656,75 +897,375 @@ async function aggregateSession(
   if (labeled === 0) return null;
   if (startMs === 0) startMs = anchor.startMs;
   if (lastBossEndMs === 0) lastBossEndMs = startMs;
-  const sortedRoster = sortRoster(roster);
+  const roster: RosterEntry[] = [];
+  const rosterSeen = new Set<string>();
+  const orderedPulls = Array.from(pullNumbers).sort((a, b) => a - b);
+  for (const pullNo of orderedPulls) {
+    const raw = rosterRawByPull.get(pullNo);
+    if (!raw) continue;
+    const entries = parseRosterCached(raw, rosterCache);
+    if (entries.length === 0) continue;
+    for (const e of entries) {
+      if (roster.length >= 40) break;
+      if (rosterSeen.has(e.name)) continue;
+      rosterSeen.add(e.name);
+      roster.push(e);
+    }
+    if (roster.length >= 40) break;
+  }
   return {
-    raidId: anchor.raidId,
-    link: `/r/${anchor.raidId}`,
-    zone: zone || "Unknown zone",
     startMs,
-    lastBossEndMs,
+    zone: zone || "Unknown zone",
+    fingerprint,
     bosses,
     bossResults,
     kills,
     wipes,
     totalFightMs,
-    fingerprint,
-    roster: sortedRoster,
+    lastBossEndMs,
+    roster: sortRoster(roster),
+    heartbeatAt,
+    heartbeatEnded,
+  };
+}
+
+async function aggregateSession(
+  bucket: R2Bucket,
+  anchor: AnchorMeta,
+  rosterCache: Map<string, RosterEntry[]>,
+): Promise<AggregatedRaid | null> {
+  const objects = await listRaidObjects(bucket, anchor.raidId);
+  return aggregateRaidObjects(objects, anchor, rosterCache);
+}
+
+function viewFromSummary(
+  raidId: string,
+  s: StoredRaidSummary,
+  heartbeatAt: number | null,
+  heartbeatEnded: boolean,
+): SessionView {
+  return {
+    raidId,
+    link: `/r/${raidId}`,
+    zone: s.zone || "Unknown zone",
+    startMs: s.startMs,
+    lastBossEndMs: s.lastBossEndMs,
+    bosses: s.bosses.slice(),
+    bossResults: s.bossResults.map((r) => ({ name: r.name, kills: r.kills, wipes: r.wipes })),
+    kills: s.kills,
+    wipes: s.wipes,
+    totalFightMs: s.totalFightMs,
+    fingerprint: s.fingerprint,
+    roster: s.roster.map((e) => ({ name: e.name, class: e.class })),
     heartbeatAt,
     heartbeatEnded,
     live: false,
   };
 }
 
+function applySummaryToView(view: SessionView, s: StoredRaidSummary): void {
+  view.zone = s.zone || "Unknown zone";
+  view.startMs = s.startMs;
+  view.lastBossEndMs = s.lastBossEndMs;
+  view.bosses = s.bosses.slice();
+  view.bossResults = s.bossResults.map((r) => ({ name: r.name, kills: r.kills, wipes: r.wipes }));
+  view.kills = s.kills;
+  view.wipes = s.wipes;
+  view.totalFightMs = s.totalFightMs;
+  view.fingerprint = s.fingerprint;
+  view.roster = s.roster.map((e) => ({ name: e.name, class: e.class }));
+}
+
+function viewFromAggregate(raidId: string, agg: AggregatedRaid): SessionView {
+  return {
+    raidId,
+    link: `/r/${raidId}`,
+    zone: agg.zone || "Unknown zone",
+    startMs: agg.startMs,
+    lastBossEndMs: agg.lastBossEndMs,
+    bosses: agg.bosses.slice(),
+    bossResults: agg.bossResults.map((r) => ({ name: r.name, kills: r.kills, wipes: r.wipes })),
+    kills: agg.kills,
+    wipes: agg.wipes,
+    totalFightMs: agg.totalFightMs,
+    fingerprint: agg.fingerprint,
+    roster: agg.roster.map((e) => ({ name: e.name, class: e.class })),
+    heartbeatAt: agg.heartbeatAt,
+    heartbeatEnded: agg.heartbeatEnded,
+    live: false,
+  };
+}
+
+function summaryFromAggregate(agg: AggregatedRaid, updatedAt: number): StoredRaidSummary {
+  return {
+    startMs: agg.startMs,
+    zone: agg.zone,
+    fingerprint: agg.fingerprint,
+    bosses: agg.bosses,
+    bossResults: agg.bossResults,
+    kills: agg.kills,
+    wipes: agg.wipes,
+    totalFightMs: agg.totalFightMs,
+    lastBossEndMs: agg.lastBossEndMs,
+    roster: agg.roster,
+    updatedAt,
+  };
+}
+
+async function listLiveStatuses(
+  bucket: R2Bucket,
+  anchorKeys: string[],
+): Promise<Map<string, HeartbeatMeta>> {
+  const out = new Map<string, HeartbeatMeta>();
+  const sorted = anchorKeys.slice().sort();
+  if (sorted.length === 0) return out;
+  const first = anchorSuffix(sorted[0]);
+  const last = anchorSuffix(sorted[sorted.length - 1]);
+  if (!first || !last) return out;
+  const pageRaidIds = new Set<string>();
+  for (const k of sorted) {
+    const m = /^sessions\/\d{14}-([0-9a-f]{32})\.json$/.exec(k);
+    if (m) pageRaidIds.add(m[1]);
+  }
+  if (pageRaidIds.size === 0) return out;
+  const startAfter = `live/${first}`;
+  const lastKey = `live/${last}.json`;
+  let cursor: string | undefined;
+  for (let loops = 0; loops < 10; loops++) {
+    const listed = await bucket.list({
+      prefix: "live/",
+      cursor,
+      startAfter: cursor === undefined ? startAfter : undefined,
+      limit: Math.min(1000, Math.max(20, sorted.length * 2)),
+      include: ["customMetadata"],
+    });
+    let pastRange = false;
+    for (const obj of listed.objects) {
+      if (obj.key > lastKey) { pastRange = true; break; }
+      const m = /^live\/\d{14}-([0-9a-f]{32})\.json$/.exec(obj.key);
+      if (!m || !pageRaidIds.has(m[1])) continue;
+      const hb = parseHeartbeatMetadata(obj.customMetadata);
+      if (hb) out.set(m[1], hb);
+    }
+    if (pastRange || !listed.truncated || !listed.cursor || listed.cursor === cursor) break;
+    cursor = listed.cursor;
+  }
+  return out;
+}
+
+export async function refreshRaidSummary(
+  bucket: R2Bucket,
+  raidId: string,
+  preferredAnchorKey?: string | null,
+  now = Date.now(),
+): Promise<boolean> {
+  let key = preferredAnchorKey ?? null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const objects = await listRaidObjects(bucket, raidId);
+    if (!key) {
+      const record = await getRaidRecord(bucket, raidId);
+      key = record?.anchorKey ?? null;
+      if (!key) return false;
+    }
+    const head = await bucket.head(key);
+    if (!head) {
+      const record = await getRaidRecord(bucket, raidId);
+      if (record?.anchorKey && record.anchorKey !== key) { key = record.anchorKey; continue; }
+      return false;
+    }
+    const anchor = parseAnchorMetadata(head);
+    if (!anchor) return false;
+    const agg = aggregateRaidObjects(objects, anchor, new Map());
+    const summary = agg ? summaryFromAggregate(agg, now) : null;
+    let wrote = false;
+    try {
+      wrote = await writeAnchorSummaryConditional(bucket, key, anchor, summary, head.etag, head.customMetadata);
+    } catch {
+      wrote = false;
+    }
+    if (wrote) {
+      if (agg && agg.heartbeatAt !== null) {
+        await putLiveHeartbeatIfAbsent(bucket, key, raidId, agg.heartbeatEnded, agg.heartbeatAt).catch(() => undefined);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+interface PageEntry {
+  obj: R2Object;
+  anchor: AnchorMeta;
+  summary: StoredRaidSummary | null;
+  summaryOmitted: boolean;
+  agg: AggregatedRaid | null;
+  view: SessionView | null;
+}
+
 export async function listSessions(
   bucket: R2Bucket,
   cursor: string | undefined,
   limit = SESSION_PAGE_SIZE,
+  now = Date.now(),
 ): Promise<{ sessions: SessionView[]; nextCursor: string | null; now: number }> {
   const pageLimit = Math.max(1, Math.min(50, Math.floor(limit) || SESSION_PAGE_SIZE));
-  const now = Date.now();
   const rosterCache = new Map<string, RosterEntry[]>();
   const result: SessionView[] = [];
+  const pageEntries: PageEntry[] = [];
   let nextCursor: string | null = null;
   let inCursor = cursor;
+  let backfills = 0;
+  let revalidated = false;
+
   for (;;) {
+    const remaining = pageLimit - result.length;
+    if (remaining <= 0) break;
     const listed = await bucket.list({
       prefix: "sessions/",
       cursor: inCursor,
-      limit: pageLimit,
+      limit: remaining,
       include: ["customMetadata"],
     });
-    const anchors: AnchorMeta[] = [];
+    const entries: PageEntry[] = [];
     for (const obj of listed.objects) {
-      const meta = parseAnchorMetadata(obj);
-      if (meta) anchors.push(meta);
+      const anchor = parseAnchorMetadata(obj);
+      if (!anchor) continue;
+      const summary = await readSummaryFromMeta(bucket, anchor.raidId, obj.customMetadata).catch(() => null);
+      const summaryOmitted = obj.customMetadata?.[SUMMARY_META_KEY] === SUMMARY_OMITTED_MARKER;
+      entries.push({ obj, anchor, summary, summaryOmitted, agg: null, view: null });
     }
-    const views = await Promise.all(anchors.map((a) => aggregateSession(bucket, a, rosterCache)));
-    for (const view of views) {
-      if (!view) continue;
-      if (result.some((r) => r.raidId === view.raidId)) continue;
-      if (view.heartbeatAt !== null) {
-        view.live = heartbeatIsLive(view.heartbeatAt, view.heartbeatEnded, now);
+
+    // Legacy anchors without summaries fall back to the bounded per-raid
+    // aggregate and gain a conditional summary (plus a separate live mirror)
+    // so later reads are served from list metadata alone. The number of
+    // backfilled sessions per request is capped.
+    for (const entry of entries) {
+      if (entry.summary) continue;
+      entry.agg = await aggregateSession(bucket, entry.anchor, rosterCache).catch(() => null);
+      if (!entry.agg) continue;
+      if (!entry.summaryOmitted && backfills < MAX_READ_BACKFILLS) {
+        backfills++;
+        const summary = summaryFromAggregate(entry.agg, now);
+        const wrote = await writeAnchorSummaryConditional(
+          bucket,
+          entry.obj.key,
+          entry.anchor,
+          summary,
+          entry.obj.etag,
+          entry.obj.customMetadata,
+        ).catch(() => false);
+        if (wrote && entry.agg.heartbeatAt !== null) {
+          await putLiveHeartbeatIfAbsent(
+            bucket,
+            entry.obj.key,
+            entry.anchor.raidId,
+            entry.agg.heartbeatEnded,
+            entry.agg.heartbeatAt,
+          ).catch(() => undefined);
+        }
       }
-      result.push(view);
-      if (result.length >= pageLimit) break;
     }
+
+    // Slow bounded self-heal: at most one stale summary per request is
+    // revalidated from the raid's own list (oldest updatedAt first). Direct
+    // R2 edits/deletes therefore self-heal without an admin step or an
+    // unbounded read.
+    if (!revalidated) {
+      let candidate: PageEntry | null = null;
+      for (const entry of entries) {
+        if (!entry.summary) continue;
+        if (now - entry.summary.updatedAt < SUMMARY_REVALIDATE_MS) continue;
+        if (!candidate || !candidate.summary || entry.summary.updatedAt < candidate.summary.updatedAt) {
+          candidate = entry;
+        }
+      }
+      if (candidate && candidate.summary) {
+        revalidated = true;
+        const objects = await listRaidObjects(bucket, candidate.anchor.raidId).catch(() => null);
+        if (objects) {
+          const agg = aggregateRaidObjects(objects, candidate.anchor, rosterCache);
+          const fresh = agg ? summaryFromAggregate(agg, now) : null;
+          const wrote = await writeAnchorSummaryConditional(
+            bucket,
+            candidate.obj.key,
+            candidate.anchor,
+            fresh,
+            candidate.obj.etag,
+            candidate.obj.customMetadata,
+          ).catch(() => false);
+          if (wrote) {
+            candidate.summary = fresh;
+            candidate.agg = agg;
+            if (agg && agg.heartbeatAt !== null) {
+              await putLiveHeartbeatIfAbsent(
+                bucket,
+                candidate.obj.key,
+                candidate.anchor.raidId,
+                agg.heartbeatEnded,
+                agg.heartbeatAt,
+              ).catch(() => undefined);
+            }
+          }
+        }
+      }
+    }
+
+    for (const entry of entries) {
+      if (result.length >= pageLimit) break;
+      let view: SessionView | null = null;
+      if (entry.summary) {
+        view = viewFromSummary(entry.anchor.raidId, entry.summary, null, false);
+      } else if (entry.agg) {
+        view = viewFromAggregate(entry.anchor.raidId, entry.agg);
+      }
+      if (!view) continue;
+      if (result.some((r) => r.raidId === view!.raidId)) continue;
+      entry.view = view;
+      result.push(view);
+      pageEntries.push(entry);
+    }
+
     if (result.length >= pageLimit) {
-      // If we stopped mid-page, keep the R2 cursor only when the whole listed
-      // page fit; otherwise resume from the next full list call. Practically
-      // all anchors are valid, so the simple cursor is correct for owned data.
-      nextCursor = listed.truncated ? listed.cursor : null;
-      if (listed.objects.length <= pageLimit && listed.truncated) nextCursor = listed.cursor;
+      nextCursor = listed.truncated && listed.cursor ? listed.cursor : null;
       break;
     }
     if (!listed.truncated) {
       nextCursor = null;
       break;
     }
-    inCursor = listed.cursor;
-    if (inCursor === undefined) {
+    if (!listed.cursor || listed.cursor === inCursor) {
       nextCursor = null;
       break;
+    }
+    inCursor = listed.cursor;
+  }
+
+  // Heartbeat state lives in a separate live/ object per raid so heartbeats
+  // never rewrite summaries. Read the live/ range matching this anchor page
+  // in one list call.
+  const summaryEntries = pageEntries.filter((e) => e.summary !== null);
+  if (summaryEntries.length > 0) {
+    const liveMap = await listLiveStatuses(bucket, summaryEntries.map((e) => e.obj.key));
+    for (const entry of summaryEntries) {
+      const hb = liveMap.get(entry.anchor.raidId);
+      const view = entry.view;
+      if (!view) continue;
+      if (hb) {
+        view.heartbeatAt = hb.at;
+        view.heartbeatEnded = hb.ended;
+      } else if (entry.agg && entry.agg.heartbeatAt !== null) {
+        view.heartbeatAt = entry.agg.heartbeatAt;
+        view.heartbeatEnded = entry.agg.heartbeatEnded;
+      } else {
+        view.heartbeatAt = null;
+        view.heartbeatEnded = false;
+      }
+    }
+  }
+
+  for (const view of result) {
+    if (view.heartbeatAt !== null) {
+      view.live = heartbeatIsLive(view.heartbeatAt, view.heartbeatEnded, now);
     }
   }
   return { sessions: result, nextCursor, now };

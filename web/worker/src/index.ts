@@ -31,19 +31,23 @@ import {
   listSessions,
   publicUploadsEnabled,
   putHeartbeat,
+  putLiveHeartbeat,
   putRoster,
+  refreshRaidSummary,
 } from "./sessions";
 import {
   parseRosterHeader,
   rosterMetadataValue,
 } from "./roster";
 import {
+  SHARED_CACHE_TTL_SECONDS,
   defaultSharedCache,
   invalidateSharedCache,
   withSharedCache,
   type SharedCachePurger,
 } from "./cache";
 import {
+  allowFreshBypass,
   authorizeHeartbeat,
   authorizeUpload,
   checkPublicCaps,
@@ -211,8 +215,9 @@ async function storeBufferedUpload(
     if (claim.created) await deleteRaidRecord(env.LOGS, raidId).catch(() => undefined);
     throw err;
   }
-  await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, compressed.length);
+  const records = await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, compressed.length);
   await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
+  await refreshRaidSummary(env.LOGS, raidId, records.anchorKey).catch(() => false);
   await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(201, {
     ok: true,
@@ -300,8 +305,9 @@ async function handlePutKnownLength(
     throw new HttpError(400, "request body could not be stored");
   }
   const storedSize = stored.size ?? totalLen;
-  await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, storedSize);
+  const records = await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, storedSize);
   await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
+  await refreshRaidSummary(env.LOGS, raidId, records.anchorKey).catch(() => false);
   await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(201, {
     ok: true,
@@ -541,7 +547,7 @@ async function handleHeartbeat(
   raidId: string,
   purger?: SharedCachePurger | null,
 ): Promise<Response> {
-  await authorizeHeartbeat(request, env, raidId);
+  const record = await authorizeHeartbeat(request, env, raidId);
   const bytes = await readTinyBody(request, 64);
   let text: string;
   try {
@@ -566,9 +572,38 @@ async function handleHeartbeat(
   if (state !== "live" && state !== "ended") {
     throw new HttpError(400, "invalid heartbeat body");
   }
-  const at = await putHeartbeat(env.LOGS, raidId, state === "ended");
+  const ended = state === "ended";
+  const at = await putHeartbeat(env.LOGS, raidId, ended);
+  if (record.anchorKey) {
+    await putLiveHeartbeat(env.LOGS, record.anchorKey, raidId, ended, at);
+  }
   await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(200, { ok: true, state, serverNow: at });
+}
+
+async function serveSharedList(
+  request: Request,
+  env: Env,
+  purger: SharedCachePurger | null | undefined,
+  compute: () => Promise<Response>,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const wantsFresh = url.searchParams.has("fresh");
+  const freshAllowed = wantsFresh ? await allowFreshBypass(env, request) : false;
+  const response = await withSharedCache(
+    request,
+    defaultSharedCache(),
+    compute,
+    SHARED_CACHE_TTL_SECONDS,
+    wantsFresh ? freshAllowed : true,
+  );
+  if (wantsFresh && !freshAllowed) {
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "no-store");
+    headers.set("X-Fresh-Bypass", "limited");
+    return new Response(response.body, { status: response.status, headers });
+  }
+  return response;
 }
 
 async function route(
@@ -608,7 +643,7 @@ async function route(
   if ((m = /^\/api\/raids\/([^/]+)$/.exec(path))) {
     const raidId = parseRaidId(m[1]);
     if (request.method !== "GET") return methodNotAllowed("GET");
-    return withSharedCache(request, defaultSharedCache(), () => handleList(env, raidId));
+    return serveSharedList(request, env, purger, () => handleList(env, raidId));
   }
 
   if (path === "/api/config") {
@@ -632,7 +667,7 @@ async function route(
     // Only the canonical first page shares an entry: paged/cursor responses
     // have their own URLs and cannot be invalidated by the bare list key.
     if (cursor === undefined && rawLimit === null) {
-      return withSharedCache(request, defaultSharedCache(), computePage);
+      return serveSharedList(request, env, purger, computePage);
     }
     return computePage();
   }

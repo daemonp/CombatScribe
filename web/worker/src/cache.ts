@@ -47,16 +47,24 @@ export function bypassSharedCache(request: Request): boolean {
   return new URL(request.url).searchParams.has("fresh");
 }
 
+export function canonicalCacheKey(pathname: string, search: string): Request {
+  const params = new URLSearchParams(search);
+  params.delete("fresh");
+  const qs = params.toString();
+  return sharedCacheKey(pathname + (qs ? "?" + qs : ""));
+}
+
 export async function withSharedCache(
   request: Request,
   cache: SharedCache | null | undefined,
   compute: () => Promise<Response>,
   ttlSeconds = SHARED_CACHE_TTL_SECONDS,
+  allowBypass = true,
 ): Promise<Response> {
-  if (!cache || bypassSharedCache(request)) return compute();
+  if (!cache) return compute();
+  if (allowBypass && bypassSharedCache(request)) return compute();
   const url = new URL(request.url);
-  const pathWithSearch = url.pathname + url.search;
-  const key = sharedCacheKey(pathWithSearch);
+  const key = canonicalCacheKey(url.pathname, url.search);
   const cacheControl = `public, max-age=0, s-maxage=${ttlSeconds}`;
   const tags = cacheTagsForPath(url.pathname);
   let hit: Response | undefined;

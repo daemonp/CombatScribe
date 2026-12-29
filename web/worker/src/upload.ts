@@ -84,6 +84,23 @@ async function enforceRate(
   }
 }
 
+// ?fresh= skips the shared list cache. It is rate limited on the create
+// limiter (10/min per hashed client address) so it cannot be used to turn
+// every request into an origin rebuild; denied bypasses just serve the normal
+// cache path. Uploads still invalidate the cache, so the uploader sees their
+// own run immediately even when a fresh request is denied.
+export async function allowFreshBypass(env: UploadEnv, request: Request): Promise<boolean> {
+  const limiter = env.RATE_CREATE ?? env.RATE_UPLOAD;
+  if (!limiter) return true;
+  try {
+    const key = await rateKey(env, request, "fresh");
+    const outcome = await limiter.limit({ key });
+    return outcome.success;
+  } catch {
+    return false;
+  }
+}
+
 function editKeyFromRequest(request: Request): string {
   const key = request.headers.get("X-Edit-Key") ?? "";
   if (!/^[0-9a-f]{32}$/.test(key)) {
@@ -132,7 +149,7 @@ export async function authorizeHeartbeat(
   request: Request,
   env: UploadEnv,
   raidId: string,
-): Promise<void> {
+): Promise<RaidRecord> {
   checkOrigin(request);
   if (!publicUploadsEnabled(env)) {
     throw new UploadError(403, "public uploads are closed");
@@ -144,6 +161,7 @@ export async function authorizeHeartbeat(
   if (!record.editKeyHash || !(await editKeyMatches(key, record.editKeyHash))) {
     throw new UploadError(403, "forbidden");
   }
+  return record;
 }
 
 export async function checkPublicCaps(
@@ -230,8 +248,8 @@ async function ensureAnchor(
   record: RaidRecord,
   summary: PullSummary,
   fingerprint: string,
-): Promise<void> {
-  if (!summary.validEncounter) return;
+): Promise<RaidRecord | null> {
+  if (!summary.validEncounter) return record;
   const desired: AnchorMeta = {
     raidId,
     startMs: summary.startMs,
@@ -276,20 +294,27 @@ async function ensureAnchor(
           throw err;
         });
         if (updated && updated.anchorKey === moved.key) {
-          await deleteAnchor(env.LOGS, record.anchorKey);
+          await deleteAnchor(env.LOGS, record.anchorKey, head?.customMetadata);
           await putFingerprintIfAbsent(env.LOGS, fingerprint, raidId);
+          return updated;
         } else {
           // A refused conditional update must not leave the new anchor behind.
           await deleteAnchor(env.LOGS, moved.key);
         }
       }
     }
-    return;
+    return record;
   }
 
   const anchor = await putAnchorIfAbsent(env.LOGS, desired);
   await ensureFingerprintIndex(env.LOGS, fingerprint, raidId);
-  await setRecordAnchor(env, raidId, record, anchor.key, summary.startMs);
+  const updated = await setRecordAnchor(env, raidId, record, anchor.key, summary.startMs);
+  return updated ?? { ...record, anchorKey: anchor.key, anchorStart: summary.startMs };
+}
+
+export interface UploadRecordsResult {
+  anchorKey: string | null;
+  anchorStart: number | null;
 }
 
 export async function finishUploadRecords(
@@ -300,9 +325,13 @@ export async function finishUploadRecords(
   summary: PullSummary,
   fingerprint: string,
   compressedBytes: number,
-): Promise<void> {
+): Promise<UploadRecordsResult> {
   await recordAnonUsage(env.LOGS, compressedBytes, claim.created);
-  await ensureAnchor(env, raidId, claim.record, summary, fingerprint);
+  const record = await ensureAnchor(env, raidId, claim.record, summary, fingerprint);
+  return {
+    anchorKey: record?.anchorKey ?? null,
+    anchorStart: record?.anchorStart ?? null,
+  };
 }
 
 export async function rawFingerprint(bytes: Uint8Array): Promise<string> {

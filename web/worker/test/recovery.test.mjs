@@ -281,7 +281,7 @@ test("50-session list costs one bounded R2 list per session", async () => {
   assert.ok(page.sessions.every((s) => s.live === true && s.roster.length === 1));
   const listOps = bucket.ops.filter((o) => o.op === "list").length;
   const otherOps = bucket.ops.filter((o) => o.op !== "list").length;
-  assert.equal(otherOps, 0, "no extra per-session gets/reads");
+  assert.equal(otherOps, 40, "2 bounded backfill puts for each of the 20 capped legacy sessions");
   assert.equal(listOps, 51, "1 anchor list + 50 per-raid lists carrying pulls, rosters and status");
   assert.ok(elapsed < 1000, `in-memory list took ${elapsed.toFixed(1)} ms`);
 });
@@ -347,7 +347,10 @@ test("old raids do not add R2 work or roster parsing to a bounded session page",
   // 2000 roster objects were listed or parsed.
   const listOps = bucket.ops.filter((o) => o.op === "list");
   assert.equal(listOps.length, 2, JSON.stringify(listOps));
-  assert.ok(bucket.ops.every((o) => o.op === "list"), "no gets/reads");
+  const writes = bucket.ops.filter((o) => o.op !== "list");
+  assert.equal(writes.length, 2, "summary and live backfill writes only for the new raid");
+  assert.ok(writes.every((o) => String(o.key).startsWith(`sessions/`) || String(o.key).startsWith("live/")));
+  assert.ok(bucket.ops.every((o) => !String(o.prefix ?? o.key).includes("00000000000000000000000000000001")), "old raids untouched");
 });
 
 test("retry after record write failure is consistent and listed", async () => {

@@ -294,8 +294,19 @@ Objects are stored in the `LOGS` bucket:
   optional anchor pointer).
 - `raids/<raidId>/pulls/<nnn>.txt.gz`: gzipped raw pull bytes plus summary
   metadata (`v`, `boss`, `zone`, `res`, `start`, `dur`, `end`, `fp`).
-- `sessions/<invertedStart>-<raidId>.json`: immutable session anchor with
-  metadata used for the public list.
+- `sessions/<invertedStart>-<raidId>.json`: session anchor with metadata used
+  for the public list. Anchor metadata also carries the precomputed raid
+  summary in `sum`: either compact summary JSON when it fits the 8000-byte
+  metadata budget, or `o:<16hex>` pointing at
+  `summaries/<raidId>/<token>.json` for the rare oversized summary. A summary
+  over the 64 KiB object cap stores `sum="x"` and falls back to bounded
+  aggregation.
+- `summaries/<raidId>/<token>.json`: oversized summary object (JSON) referenced
+  by the anchor marker. Writes use a fresh token and only become visible after
+  the conditional anchor update; the previous object is deleted after success.
+- `live/<invertedStart>-<raidId>.json`: heartbeat mirror read by the session
+  list; metadata has `v="1"`, `raid`, `at=<server ms>`, `ended="0"|"1"`.
+  Heartbeats write this and `status.json` without touching the summary anchor.
 - `fingerprints/<64hex>.json`: duplicate-upload index pointing at a raid.
 - `usage/shard/<nn>.json`: 64 fixed anonymous usage shard counters.
 - `raids/<raidId>/status.json`: tiny heartbeat object; metadata has `v="1"`,
@@ -310,6 +321,25 @@ returns pull metadata, `record.json`, rosters and `status.json` in a single
 Class A operation (following R2 cursors with `include: ["customMetadata"]` for
 raids past 1000 keys). `GET /api/raids/:raidId` uses the same single list.
 
+### Raid summaries and list reads
+
+Uploading a pull recomputes the raid summary from its bounded raid list and
+writes it with an etag-conditional anchor put; refused writes retry from a
+fresh list, so two racing uploads cannot lose a fight or an updated roster.
+Re-uploading a pull therefore refreshes the summary immediately.
+
+`GET /api/sessions` normally spends one Class A list on `sessions/` anchor
+metadata and one Class A list on the matching `live/` range, and no per-raid
+lists or reads. Legacy anchors without `sum` fall back to the previous bounded
+per-raid aggregation, then gain a conditional summary and live mirror (at most
+20 backfilled entries per request). A stale summary (older than 5 minutes) is
+revalidated from its raid list, at most one oldest-stale entry per uncached
+origin request; re-uploads and summary-object/marker corruption repair
+immediately, while direct R2 edits or deletions can remain reflected in list
+metadata for at most the 5-minute trust window plus page rotation. Summaries
+of deleted pulls are repaired by the same rotation and summary objects of
+removed raids are left for normal R2 cleanup.
+
 ### Shared list cache
 
 `GET /api/sessions` and `GET /api/raids/:raidId` sit behind a 15 second shared
@@ -320,19 +350,27 @@ any hostname including `*.workers.dev`, while the Cache API (`caches.default`)
 also works on custom domains and routes. Cache hits still count as Worker
 requests, but Workers Cache hits skip Worker execution and consume no CPU;
 Cache API hits run the Worker briefly but do no R2 work. Uploads and
-heartbeats purge/delete both layers, `?fresh=<ms>` bypasses them for focus and
-upload refreshes, only status 200 responses are stored, and every cache
-failure falls through to the origin. Error responses are never cached.
+heartbeats purge/delete both layers, only status 200 responses are stored, and
+every cache failure falls through to the origin. Error responses are never
+cached. `?fresh=<ms>` bypasses the cache for focus and upload refreshes, but
+the bypass is rate limited on the create limiter (10 per minute per hashed
+client address, keyed separately from creates); denied bypass requests serve
+the canonical shared-cache path with `Cache-Control: no-store`. Uploads
+invalidate the shared cache, so the uploader still sees their own new run
+immediately even when a bypass is denied.
 
 ### Cost shape for the target workload
 
 Assumptions: one 4 hour raid night with 20 pulls, 40 people with a report
 open and 10 with the session list open for all 4 hours, heartbeats every 60
-seconds while live (240), 50 sessions in the bounded session-list page, and
-3 nights per week (13 nights per month). Static page assets and one-time
-page loads are excluded; they are negligible next to polling. A report poll
-costs 1 Class A list (single raid list), and a session-list page costs 51
-Class A lists (1 anchor list + 50 bounded per-raid lists). Shared cache
+seconds while live (240), 20 sessions in the bounded session-list page
+(`SESSION_PAGE_SIZE`), and 3 nights per week (13 nights per month). Static
+page assets and one-time page loads are excluded; they are negligible next
+to polling. A report poll costs 1 Class A list (single raid list), and a
+session-list origin computation costs 2 Class A lists (anchor metadata plus
+the matching `live/` range) when summaries are present, with an extra Class B
+get only for an oversized summary object. Legacy upgrades and the 5-minute
+stale-summary revalidation are bounded one-time/background work. Shared cache
 origins are bounded by one computation per 15 seconds per endpoint plus at
 most one after each heartbeat invalidation, and 40 report viewers share one
 `/api/raids/:raidId` cache entry.
@@ -340,28 +378,37 @@ most one after each heartbeat invalidation, and 40 report viewers share one
 | Metric | Before / raid night | After / raid night | Before / month | After / month | Free limit |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Worker requests | 121,060 | 44,260 | 1,573,780 | 575,380 | 100,000 per day |
-| R2 Class A (writes + lists) | 485,125 | 62,725 | 6,306,625 | 815,425 | 1,000,000 per month |
-| R2 Class B (reads) | 1,119 | 1,119 | 14,547 | 14,547 | 10,000,000 per month |
-| CPU per invocation | report list 0.1 ms; session-list refresh 53 lists, 3.3 ms local synthetic for a 50-session page x 20 pulls x 40-player rosters | cache hits ~0 ms (Workers Cache); origin miss report list 0.1 ms, session-list origin 3.3 ms | same | cache hits ~0 ms | 10 ms per invocation |
+| R2 Class A (writes + lists) | 485,125 | 4,205 | 6,306,625 | 54,665 | 1,000,000 per month |
+| R2 Class B (reads) | 1,119 | 1,139 | 14,547 | 14,807 | 10,000,000 per month |
+| CPU per invocation | Local workerd synthetic only (not production): 20-session page x 20 pulls x 40-player rosters, 50-request mean 35.8 ms baseline vs 8.3 ms summary path (p50 31.4 vs 7.5 ms, p90 41.5 vs 10.0 ms, p99 54.4 vs 14.8 ms); see note | Cache hits ~0 ms (Workers Cache); local upload mean 13.3 ms baseline vs 17.3 ms with summary refresh (same local overhead) | Local synthetic only (not production) | Local synthetic only (not production) | 10 ms per invocation |
 
 Details behind the totals: before, report polling is 115,200 requests at 5
 seconds each with 2 Class A lists (pulls + rosters) = 230,400, and the
 session list is 4,800 requests at 30 seconds with 53 lists = 254,400.
 After, report polling is 38,400 requests at 15 seconds with at most 1,200
 origin computations (960 at one per 15 seconds + 240 heartbeat invalidations)
-= 1,200 Class A lists, and the session list is 4,800 requests at 30 seconds
-with at most 1,200 origin computations x 51 lists = 61,200. Raw pull loads
-(40 viewers x 20 pulls = 800 Class B), 20 uploads (85 Class A + 79 Class B)
-and 240 heartbeats (240 Class A + 240 Class B) are the same in both columns.
-Before exceeds the 100,000 request/day free cap on a raid night and uses
-about 6.3M of the 1M monthly Class A allowance (overage is billed); after is
-under both, at about 82% of the monthly Class A allowance, with Class B far
-under its free allowance. R2 overage is billed if usage grows past the free
-tier. CPU figures are local synthetic measurements (Node worker tests) of
-the list compute with in-memory R2 list results; R2 network latency is not
-CPU, and cache hits perform no R2 work. A full 50-session page at 20 pulls
-with 40-player rosters is the worst case and measures 3.3 ms, well under the
-free 10 ms CPU limit; Workers Cache hits skip Worker execution entirely.
+= 1,200 Class A lists; the session list is 4,800 requests at 30 seconds with
+at most 1,200 origin computations x 2 lists = 2,400; 240 heartbeats write
+`status.json` + `live/` (480 Class A); and 20 uploads add a bounded raid list
++ conditional anchor summary put (125 Class A total vs 85 before). Raw pull
+loads (40 viewers x 20 pulls = 800 Class B), 20 uploads (85 Class A + 99
+Class B, the extra 20 Class B being summary-refresh anchor heads), and 240
+heartbeats (240 Class B) complete the totals. Before exceeds the 100,000
+request/day free cap on a raid night and uses about 6.3M of the 1M monthly
+Class A allowance (overage is billed); after is under both, at about 5.5% of
+the monthly Class A allowance, with Class B far under its free allowance.
+R2 overage is billed if usage grows past the free tier.
+
+CPU figures are **local workerd/wrangler synthetic measurements, not
+production measurements**: the harness replayed the same 20-raid x 20-pull x
+40-player state in the same workerd with real local R2 emulation and includes
+local dev/emulation overhead (a trivial route costs ~2.9 ms locally). The
+production 10 ms CPU limit applies per Cloudflare invocation; actual
+production CPU must be checked in Cloudflare metrics, and the local values
+above are useful only for relative comparisons (baseline vs summary path).
+The summary refresh adds ~0.2 ms of JS work per upload in the in-workerd
+harness; the rest of the upload delta is local R2 emulation ops. Workers Cache
+hits skip Worker execution entirely.
 
 ## Upload contract and what the server verifies
 
