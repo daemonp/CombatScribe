@@ -27,6 +27,7 @@ export interface LootItem {
   quality: number;
   rollAt: number;
   rollId: number | null;
+  source: string | null;
   pull: number | null;
   winner: string | null;
   players: LootPlayer[];
@@ -72,7 +73,7 @@ function validName(v: unknown, where: string): string {
 
 function parseItem(raw: unknown, where: string): LootItem {
   if (!isPlainObject(raw)) throw new LootValidationError(`${where}: item must be an object`);
-  exactKeys(raw, ["id", "name", "quality", "rollAt", "rollId", "pull", "winner", "players"], where);
+  exactKeys(raw, ["id", "name", "quality", "rollAt", "rollId", "source", "pull", "winner", "players"], where);
   const id = raw.id;
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || id > 1_000_000_000) {
     throw new LootValidationError(`${where}: invalid item id`);
@@ -93,6 +94,8 @@ function parseItem(raw: unknown, where: string): LootItem {
     }
     rollId = raw.rollId;
   }
+  let source: string | null = null;
+  if (raw.source !== null) source = validName(raw.source, `${where}.source`);
   let pull: number | null = null;
   if (raw.pull !== null) {
     if (typeof raw.pull !== "number" || !Number.isSafeInteger(raw.pull) || raw.pull < 1 || raw.pull > 999) {
@@ -137,7 +140,7 @@ function parseItem(raw: unknown, where: string): LootItem {
     }
     players.push({ name: pn, class: cls, choice, roll });
   }
-  return { id, name, quality, rollAt, rollId, pull, winner, players };
+  return { id, name, quality, rollAt, rollId, source, pull, winner, players };
 }
 
 /** Strictly validates one loot JSON document. */
@@ -202,6 +205,12 @@ function combinePull(a: number | null, b: number | null): number | null {
   return Math.min(a, b);
 }
 
+function combineSource(a: string | null, b: string | null): string | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return a <= b ? a : b;
+}
+
 function mergePlayer(a: LootPlayer, b: LootPlayer): LootPlayer {
   return {
     name: a.name,
@@ -221,13 +230,15 @@ function mergeItem(a: LootItem, b: LootItem): LootItem {
   const players = Array.from(byName.values()).sort((x, y) => x.name < y.name ? -1 : x.name > y.name ? 1 : 0);
   const winner = a.winner !== null ? (b.winner !== null && b.winner < a.winner ? b.winner : a.winner)
     : b.winner;
+  const pull = combinePull(a.pull, b.pull);
   return {
     id: a.id,
     name: a.name,
     quality: Math.max(a.quality, b.quality),
     rollAt: a.rollAt,
     rollId: a.rollId,
-    pull: combinePull(a.pull, b.pull),
+    source: pull !== null ? null : combineSource(a.source, b.source),
+    pull,
     winner,
     players,
   };
@@ -260,7 +271,10 @@ function canonicalFromKeyed(entries: KeyedItem[]): LootDocument {
   for (const entry of entries) {
     const prev = map.get(entry.key);
     if (!prev) {
-      map.set(entry.key, entry);
+      const normalized = entry.item.pull !== null && entry.item.source !== null
+        ? { ...entry.item, source: null }
+        : entry.item;
+      map.set(entry.key, { item: normalized, key: entry.key, ordinal: entry.ordinal });
       continue;
     }
     const merged = mergeItem(prev.item, entry.item);

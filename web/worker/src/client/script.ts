@@ -1212,6 +1212,13 @@ export const REPORT_SCRIPT = String.raw`
     return !!(data && data.encounter && data.encounter.kill);
   }
 
+  function lootPullEndTime(pull) {
+    var meta = state.meta.get(pull);
+    if (!meta || typeof meta.startMs !== "number" || !isFinite(meta.startMs)) return null;
+    var dur = typeof meta.durationMs === "number" && isFinite(meta.durationMs) && meta.durationMs > 0 ? meta.durationMs : 0;
+    return meta.startMs + dur;
+  }
+
   function lootGroups() {
     var items = lootItems();
     var groups = [];
@@ -1220,30 +1227,54 @@ export const REPORT_SCRIPT = String.raw`
     for (var i = 0; i < pulls.length; i++) {
       var pn = pulls[i];
       if (!lootIsKillPull(pn)) continue;
-      var g = { pull: pn, boss: lootBossLabel(pn), items: [] };
+      var g = { kind: "boss", pull: pn, boss: lootBossLabel(pn), items: [], sortTime: lootPullEndTime(pn) };
       groups.push(g);
       byPull[String(pn)] = g;
     }
-    var trash = { pull: null, boss: "Trash and other", items: [] };
+    var trash = { kind: "trash", pull: null, boss: "Trash and other", items: [] };
+    var sourceGroups = [];
+    var lastSource = {};
     for (var j = 0; j < items.length; j++) {
       var it = items[j];
       if (!it || typeof it !== "object") continue;
       if (it.pull === null || it.pull === undefined) {
-        trash.items.push(it);
+        var source = cleanStr(it.source);
+        if (source) {
+          var sg = lastSource[source] || null;
+          var rollAt = Number(it.rollAt || 0);
+          if (!sg || (rollAt > 0 && sg.lastRollAt > 0 && rollAt - sg.lastRollAt > 60000)) {
+            sg = { kind: "source", pull: null, source: source, boss: source, items: [], sortTime: rollAt > 0 ? rollAt : null, lastRollAt: rollAt };
+            sourceGroups.push(sg);
+            lastSource[source] = sg;
+          }
+          sg.items.push(it);
+          if (rollAt > sg.lastRollAt) sg.lastRollAt = rollAt;
+        } else {
+          trash.items.push(it);
+        }
         continue;
       }
       var key = String(it.pull);
       if (byPull[key]) {
         byPull[key].items.push(it);
       } else if (state.pulls.indexOf(Number(it.pull)) !== -1) {
-        var extra = { pull: Number(it.pull), boss: lootBossLabel(Number(it.pull)), items: [it] };
+        var extra = { kind: "boss", pull: Number(it.pull), boss: lootBossLabel(Number(it.pull)), items: [it], sortTime: lootPullEndTime(Number(it.pull)) };
         byPull[key] = extra;
         groups.push(extra);
       } else {
         trash.items.push(it);
       }
     }
-    groups.sort(function (a, b) { return a.pull - b.pull; });
+    groups = groups.concat(sourceGroups);
+    groups.sort(function (a, b) {
+      var at = typeof a.sortTime === "number" && isFinite(a.sortTime) ? a.sortTime : null;
+      var bt = typeof b.sortTime === "number" && isFinite(b.sortTime) ? b.sortTime : null;
+      if (at !== null && bt !== null && at !== bt) return at - bt;
+      if (a.kind === "boss" && b.kind === "boss" && a.pull !== b.pull) return a.pull - b.pull;
+      if (at !== null && bt === null) return -1;
+      if (at === null && bt !== null) return 1;
+      return 0;
+    });
     if (trash.items.length > 0) groups.push(trash);
     return groups;
   }
@@ -1253,6 +1284,7 @@ export const REPORT_SCRIPT = String.raw`
     section.className = "loot-group";
     var head = el("div", "", "loot-group-head");
     head.appendChild(el("h2", group.boss, "loot-boss"));
+    if (group.kind === "source") head.appendChild(el("span", "not in combat log", "loot-source-note"));
     head.appendChild(el("span", group.items.length + (group.items.length === 1 ? " item" : " items"), "panel-sub"));
     section.appendChild(head);
     var list = el("div", "", "loot-list");

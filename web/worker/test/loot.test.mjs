@@ -32,6 +32,7 @@ function item(over = {}) {
     quality: 3,
     rollAt: 1700000000000,
     rollId: null,
+    source: null,
     pull: 1,
     winner: "Alice",
     players: [
@@ -131,6 +132,11 @@ test("loot: strict validation rejects extra fields, bad values and wrong shapes"
     { v: 1, items: [item({ rollId: -1 })] },
     { v: 1, items: [item({ rollId: 1.5 })] },
     { v: 1, items: [(() => { const x = item(); delete x.rollId; return x; })()] },
+    { v: 1, items: [(() => { const x = item(); delete x.source; return x; })()] },
+    { v: 1, items: [item({ source: 5 })] },
+    { v: 1, items: [item({ source: "" })] },
+    { v: 1, items: [item({ source: " bad " })] },
+    { v: 1, items: [item({ source: "bad\u0001name" })] },
     { v: 1, items: [item({ pull: 0 })] },
     { v: 1, items: [item({ pull: "1" })] },
     { v: 1, items: [item({ name: "" })] },
@@ -317,4 +323,45 @@ test("loot: two identical items at once stay apart with roll IDs and null-ID ord
   assert.equal(olds.length, 2);
   assert.ok(olds.some((x) => x.winner === "Alice"));
   assert.ok(olds.some((x) => x.winner === "Bob"));
+});
+
+test("loot: source is not identity, merges deterministically and clears on a real pull", async () => {
+  const raidId = await seedPull();
+  const t = 1700000007777;
+  const base = item({ id: 81, name: "Source Item", rollAt: t, rollId: 12, winner: "Alice" });
+  const unlogged = { ...base, pull: null, source: "Unlogged Boss" };
+  const first = await putLoot(raidId, { v: 1, items: [unlogged] });
+  assert.equal(first.status, 200, first.body);
+  let stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].source, "Unlogged Boss");
+  assert.equal(stored.items[0].pull, null);
+
+  // Same identity from another writer with no source does not erase it.
+  const noSource = { ...base, pull: null, source: null };
+  assert.equal((await putLoot(raidId, { v: 1, items: [noSource] })).status, 200);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].source, "Unlogged Boss");
+
+  // Two source names merge deterministically (lexicographically smaller wins).
+  const alpha = { ...base, pull: null, source: "Alpha Boss" };
+  assert.equal((await putLoot(raidId, { v: 1, items: [alpha] })).status, 200);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].source, "Alpha Boss");
+
+  // A real pull wins and clears the source; re-sending the old copy keeps it cleared.
+  const known = { ...base, pull: 4, source: "Alpha Boss" };
+  assert.equal((await putLoot(raidId, { v: 1, items: [known] })).status, 200);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].pull, 4);
+  assert.equal(stored.items[0].source, null);
+  const oldAgain = await putLoot(raidId, { v: 1, items: [alpha] });
+  assert.equal(oldAgain.status, 200);
+  assert.equal(JSON.parse(oldAgain.body).changed, false);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items[0].pull, 4);
+  assert.equal(stored.items[0].source, null);
 });

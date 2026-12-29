@@ -70,6 +70,7 @@ function item(over) {
     quality: 3,
     rollAt: 1700000000000,
     rollId: null,
+    source: null,
     pull: 1,
     winner: "Alice",
     players: [
@@ -326,4 +327,90 @@ test("no-loot report hides the tab; live loot arrives on version change without 
   } finally {
     if (trap && trap.identifier) await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: trap.identifier }).catch(() => {});
   }
+});
+
+test("loot tab groups unlogged-kill sources by name and roll time with a note, keeping trash last", { timeout: 90000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not available");
+  const raidId = await seedRaid([
+    { boss: "First Test Boss", start: "11/16/2026 20:00:00.000" },
+    { boss: "Second Test Boss", start: "11/16/2026 20:10:00.000" },
+    { boss: "Third Test Boss", start: "11/16/2026 20:20:00.000" },
+  ]);
+  const ts = (h, m, s) => Date.UTC(2026, 10, 16, h, m, s);
+  const items = [
+    item({ id: 201, name: "First Drop", quality: 3, rollAt: ts(20, 1, 2), pull: 1 }),
+    item({
+      id: 202, name: "Unlogged Drop", quality: 4, rollAt: ts(20, 5, 0), pull: null, source: "Unlogged <b>Boss</b>",
+      winner: "Alice", players: [{ name: "Alice", class: "mage", choice: "need", roll: 88 }],
+    }),
+    item({
+      id: 203, name: "Twin Source Drop One", quality: 3, rollAt: ts(20, 6, 0), pull: null, source: "Twin Source",
+      winner: "Alice", players: [{ name: "Alice", class: "mage", choice: "need", roll: 77 }],
+    }),
+    item({
+      id: 204, name: "Twin Source Drop Two", quality: 3, rollAt: ts(20, 8, 30), pull: null, source: "Twin Source",
+      winner: "Bob", players: [{ name: "Bob", class: "warrior", choice: "greed", roll: 66 }],
+    }),
+    item({ id: 205, name: "Second Drop", quality: 3, rollAt: ts(20, 11, 2), pull: 2 }),
+    item({ id: 206, name: "Third Drop", quality: 3, rollAt: ts(20, 21, 2), pull: 3 }),
+    item({ id: 207, name: "Plain Trash", quality: 2, rollAt: ts(20, 30, 0), pull: null, source: null }),
+  ];
+  await putLoot(raidId, items);
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await openReport(raidId, "#pull=1");
+  await waitFor(() => cdp.evaluate("document.getElementById('tab-btn-loot').hidden === false"), "loot tab visible");
+  // Pull drop section does not include unlogged source items, and no boss rail
+  // entry is created for them.
+  const pull = await cdp.evaluate(`({
+    drops: document.getElementById('pull-loot').innerText,
+    rail: Array.from(document.querySelectorAll('.rail-pull')).map(function (e) { return e.innerText; }).join(' | '),
+    railCount: document.querySelectorAll('.rail-pull').length
+  })`);
+  assert.ok(pull.drops.includes("First Drop"));
+  assert.ok(!pull.drops.includes("Unlogged Drop"));
+  assert.equal(pull.railCount, 3);
+  assert.ok(!pull.rail.includes("Unlogged"));
+  assert.ok(!pull.rail.includes("Twin Source"));
+
+  // Selecting the Loot tab on a pull filters to that boss, excluding sources.
+  await cdp.evaluate("document.getElementById('tab-btn-loot').click()");
+  await waitFor(() => cdp.evaluate("document.getElementById('loot-body').innerText.includes('First Drop')"), "filtered loot tab");
+  const filtered = await cdp.evaluate("document.getElementById('loot-body').innerText");
+  assert.ok(!filtered.includes("Unlogged Drop"));
+  assert.ok(!filtered.includes("Twin Source Drop"));
+
+  // Session-wide view places source groups by roll time among bosses and Trash last.
+  await cdp.evaluate("document.querySelector('.rail-group[data-view=\"all\"]').click()");
+  await waitFor(() => cdp.evaluate("document.getElementById('tab-loot').hidden === false && document.getElementById('loot-body').innerText.includes('Plain Trash')"), "session loot");
+  const info = await cdp.evaluate(`(function () {
+    var groups = Array.from(document.querySelectorAll('#loot-body .loot-group')).map(function (g) {
+      return {
+        boss: g.querySelector('.loot-boss') ? g.querySelector('.loot-boss').textContent : '',
+        note: g.querySelector('.loot-source-note') ? g.querySelector('.loot-source-note').textContent : '',
+        text: g.innerText,
+        imgs: g.querySelectorAll('img, b').length
+      };
+    });
+    return { groups: groups, body: document.getElementById('loot-body').innerText };
+  })()`);
+  const names = info.groups.map((g) => g.boss);
+  assert.deepEqual(names, [
+    "First Test Boss",
+    "Unlogged <b>Boss</b>",
+    "Twin Source",
+    "Twin Source",
+    "Second Test Boss",
+    "Third Test Boss",
+    "Trash and other",
+  ]);
+  assert.equal(info.groups[1].note, "not in combat log");
+  assert.equal(info.groups[2].note, "not in combat log");
+  assert.ok(info.groups[2].text.includes("Twin Source Drop One"));
+  assert.ok(info.groups[3].text.includes("Twin Source Drop Two"));
+  assert.equal(info.groups[4].note, "");
+  assert.equal(info.groups[6].note, "");
+  assert.equal(info.groups[1].imgs, 0, "source name escaped as text");
+  assert.ok(info.body.indexOf("First Test Boss") < info.body.indexOf("Unlogged <b>Boss</b>"));
+  assert.ok(info.body.indexOf("Unlogged <b>Boss</b>") < info.body.indexOf("Twin Source Drop One"));
+  assert.ok(info.body.indexOf("Second Test Boss") < info.body.indexOf("Trash and other"));
 });

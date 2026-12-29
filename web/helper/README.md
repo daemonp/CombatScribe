@@ -186,13 +186,16 @@ kill's `ENCOUNTER_END`; on the full real data 54 boss drops fell inside 15 s
 (53 at 0.0-3.6 s, one late drop at 10.9 s) and the nearest other roll was at
 27.0 s (next at 30.0 s), so 15 s cleanly separates them. Other rolls in a
 matched addon run are Trash and other. Rolls from runs with no uploaded report
-are dropped. A roll that follows a kill still pending in the queue or not yet
-recorded in a report is deferred until the next check after the pull uploads,
-so it is stored once on its real pull rather than first as Trash. If one
-addon run merged two reports we split, boss drops attach to the matching kill
-and other rolls split at the midpoint between the reports' matched kills.
-Duplicate rolls across characters merge with player and class union. Only
-item id/name/quality/roll time/roll ID, pull, winner and each player's
+are dropped. A roll that follows a kill still pending in the helper queue is
+deferred until the next check after the pull uploads, so it is stored once on
+its real pull; any other roll in a matched run is sent. If a roll falls in the
+same -1 to +15 s window after an addon kill with no uploaded combat-log pull,
+it gets that addon boss name in `source` with `pull: null`; a later real pull
+replaces the null pull and clears the source. If one addon run merged two
+reports we split, boss drops attach to the matching kill and other rolls split
+at the midpoint between the reports' matched kills. Duplicate rolls across
+characters merge with player and class union. Only item
+id/name/quality/roll time/roll ID/source, pull, winner and each player's
 name/class/choice/roll are uploaded. Roll IDs from the game's
 `START_LOOT_ROLL` are unique within a run, strictly increasing within a play
 session but reset and repeat between sessions (real data: 129 distinct IDs,

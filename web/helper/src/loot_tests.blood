@@ -279,14 +279,14 @@ test "loot matching keeps twin rolls apart and puts rollId in the document" {
     assert matched2[0].json == j
 }
 
-test "loot matching defers a roll after an unrecorded or pending kill" {
+test "loot matching names an unrecorded addon kill as source, defers only pending kills, and clears source on a real pull" {
     let t = 1700000000000
     let reports: Vec<ReportRecord> = Vec.new()
     let f: Vec<ReportFight> = Vec.new()
     f.push(test_fight(1, "Boss One", t + 60000, "kill"))
     reports.push(test_report("66666666666666666666666666666666", move f))
     // The addon run knows Boss Two died at t + 120000 but no report has that
-    // kill yet. Its drop must wait instead of landing as trash.
+    // kill yet. Its drop is sent with source Boss Two and no pull.
     let ps: Vec<LootPlayer> = Vec.new()
     ps.push(test_lp("Ann", "mage", "need", 91))
     let rolls: Vec<LootRoll> = Vec.new()
@@ -299,10 +299,25 @@ test "loot matching defers a roll after an unrecorded or pending kill" {
     let matched = match_loot(reports.clone(), runs.clone())
     let j = matched[0].json
     assert j.contains("Drop One")
-    assert !j.contains("Pending Drop")
-    assert count_report_items(j) == 1
+    assert j.contains("Pending Drop")
+    assert j.contains("\"source\":\"Boss Two\"")
+    assert count_report_items(j) == 2
 
-    // A pending kill in the helper queue defers its trash-window roll too.
+    // Once Boss Two's pull is recorded, the same roll moves to pull 2 and its
+    // source is cleared.
+    let reports2: Vec<ReportRecord> = Vec.new()
+    let f2: Vec<ReportFight> = Vec.new()
+    f2.push(test_fight(1, "Boss One", t + 60000, "kill"))
+    f2.push(test_fight(2, "Boss Two", t + 120000, "kill"))
+    reports2.push(test_report("66666666666666666666666666666666", move f2))
+    let matched2 = match_loot(reports2.clone(), runs.clone())
+    let j2 = matched2[0].json
+    assert j2.contains("Pending Drop")
+    assert j2.contains("\"source\":null")
+    assert j2.contains("\"pull\":2")
+    assert count_report_items(j2) == 2
+
+    // A pending kill in the helper queue defers its trash-window roll.
     let rolls2: Vec<LootRoll> = Vec.new()
     rolls2.push(test_roll(62, "Queued Drop", t + 182000, 3, "Ann", clone_players(ps)))
     let runs2: Vec<LootRun> = Vec.new()
@@ -314,5 +329,32 @@ test "loot matching defers a roll after an unrecorded or pending kill" {
     let without_pending: Vec<PendingKill> = Vec.new()
     let as_trash = match_loot_with_pending(reports, runs2, without_pending)
     assert as_trash[0].json.contains("Queued Drop")
+    assert as_trash[0].json.contains("\"source\":null")
     assert count_report_items(as_trash[0].json) == 1
+}
+
+test "loot matching names only the kill in whose window the unrecorded roll falls" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let f: Vec<ReportFight> = Vec.new()
+    f.push(test_fight(1, "Boss One", t + 60000, "kill"))
+    reports.push(test_report("77777777777777777777777777777777", move f))
+    let ps: Vec<LootPlayer> = Vec.new()
+    ps.push(test_lp("Ann", "mage", "need", 91))
+    let rolls: Vec<LootRoll> = Vec.new()
+    rolls.push(test_roll(70, "Unlogged A", t + 182000, 1, "Ann", clone_players(ps)))
+    rolls.push(test_roll(71, "Unlogged A", t + 362000, 2, "Ann", clone_players(ps)))
+    rolls.push(test_roll(72, "Trash Later", t + 500000, 3, "Ann", clone_players(ps)))
+    let run = test_run("dungeon", t, t + 10000, 50000, "Boss One", rolls)
+    run.kills.push(RunKill { name: "Unlogged A", duration_ms: 170000 })
+    run.kills.push(RunKill { name: "Trash Later", duration_ms: 480000 })
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(run)
+    let matched = match_loot(reports.clone(), runs)
+    let j = matched[0].json
+    assert count_report_items(j) == 3
+    assert j.contains("\"name\":\"Unlogged A\"")
+    assert j.contains("\"source\":\"Unlogged A\"")
+    assert j.contains("\"name\":\"Trash Later\"")
+    assert j.contains("\"source\":null")
 }

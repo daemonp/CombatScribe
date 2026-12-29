@@ -3023,6 +3023,47 @@ async function scenarioLootWaitsForPendingKill() {
   }
 }
 
+async function scenarioLootPullMovesFromNullToBoss() {
+  console.log("scenario: a roll first sent without a pull moves to the boss once, source cleared, when its kill uploads");
+  const g = makeGame("loot-null-to-boss");
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  const logPath = path.join(g.logsDir, "WoWCombatLog-nullboss.txt");
+  const t0 = Date.UTC(2026, 11, 14, 20, 0, 0);
+  try {
+    const raid = await h.raidId();
+    writeChunk(logPath, inventedLog({ zone: "Null Boss Zone", mapId: 101, server: 7001, uid: 5001, boss: "Null Boss A", startMs: t0, durationMs: 60000, success: 1, id: 1 }), "w");
+    await waitPulls(raid, 1);
+    const killA = Math.floor((t0 + 60000) / 1000);
+    const secondStart = t0 + 10 * 60000;
+    const killB = Math.floor((secondStart + 60000) / 1000);
+    const run = {
+      t0: killA - 60, ts: killA, last: killB + 180,
+      kills: [{ name: "Null Boss A", duration: 0 }, { name: "Null Boss B", duration: killB - killA }],
+      rolls: [{ t: killB + 3, id: 6001, name: "Moved Boss Drop", quality: 3, winner: "Alice", rollID: 8, players: [{ name: "Alice", cls: "MAGE", choice: "need", roll: 83 }] }],
+    };
+    writeOFA(g, [run]);
+    const before = await waitLoot(raid, (d) => d.items.some((x) => x.name === "Moved Boss Drop"), "null-pull loot sent", 12000);
+    assert.equal(before.items.length, 1);
+    assert.equal(before.items[0].pull, null);
+    assert.equal(before.items[0].source, "Null Boss B");
+    assert.equal(before.items[0].rollId, 8);
+
+    // The kill's log arrives later and uploads to the same report; the roll
+    // moves to that pull and its source is cleared without duplicating.
+    writeChunk(logPath, inventedLog({ zone: "Null Boss Zone", mapId: 101, server: 7001, uid: 5001, boss: "Null Boss B", startMs: secondStart, durationMs: 60000, success: 1, id: 2 }));
+    await waitPulls(raid, 2, 15000);
+    const after = await waitLoot(raid, (d) => d.items.length === 1 && d.items[0].pull === 2 && d.items[0].source === null, "loot moved onto pull 2", 15000);
+    assert.equal(after.items[0].name, "Moved Boss Drop");
+    await sleep(1500);
+    const again = await getLoot(raid);
+    assert.equal(again.items.length, 1);
+    assert.equal(again.items[0].pull, 2);
+    assert.equal(again.items[0].source, null);
+  } finally {
+    await h.stop();
+  }
+}
+
 async function scenarioLootTimezoneDst() {
   console.log("scenario: loot matches local combat-log times across timezones and DST");
   const g = makeGame("loot-tz");
@@ -3153,6 +3194,7 @@ async function main() {
     scenarioLootUploadCommandsAndShrink,
     scenarioLootStreamLateAndSplit,
     scenarioLootWaitsForPendingKill,
+    scenarioLootPullMovesFromNullToBoss,
     scenarioLootTimezoneDst,
     scenarioLootMergedAddonRunSplit,
     scenarioCurlrcDisable,

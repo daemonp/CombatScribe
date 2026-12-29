@@ -2,7 +2,7 @@
 export const PARSER_VERSION = "scribe-42ffe4876eac-1fc10fa4";
 export const PARSER_WASM_PATH = "/assets/scribe_parser.42ffe4876eaced76.wasm";
 export const PARSER_WORKER_PATH = "/assets/parse_worker.1fc10fa448339ad7.js";
-export const REPORT_JS_PATH = "/assets/report.3250016f4d983d36.js";
-export const REPORT_CSS_PATH = "/assets/report.a0cb94920be7be67.css";
+export const REPORT_JS_PATH = "/assets/report.3aa0c81d86c10e0c.js";
+export const REPORT_CSS_PATH = "/assets/report.f6074e5d7c2607f8.css";
 export const HOME_JS_PATH = "/assets/home.e389eb9b4e250cc4.js";
-export const HOME_CSS_PATH = "/assets/home.802539d7a728ce7b.css";
+export const HOME_CSS_PATH = "/assets/home.068f4241c388447e.css";

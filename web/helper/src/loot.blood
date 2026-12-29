@@ -88,6 +88,8 @@ pub struct LootItem {
     pub has_winner: bool,
     pub roll_id: u64,
     pub roll_ord: u64,
+    pub source: str,
+    pub has_source: bool,
     pub players: Vec<LootPlayer>,
 }
 
@@ -1469,6 +1471,8 @@ fn clone_item(it: LootItem) -> LootItem {
         has_winner: it.has_winner,
         roll_id: it.roll_id,
         roll_ord: it.roll_ord,
+        source: it.source.clone(),
+        has_source: it.has_source,
         players: ps,
     }
 }
@@ -1519,9 +1523,17 @@ fn merge_item(move target: LootItem, incoming: LootItem) -> LootItem {
     if incoming.quality > target.quality {
         target.quality = incoming.quality
     }
+    if incoming.has_source && (!target.has_source || incoming.source < target.source) {
+        target.source = incoming.source.clone()
+        target.has_source = true
+    }
     if incoming.has_pull && (!target.has_pull || incoming.pull < target.pull) {
         target.pull = incoming.pull
         target.has_pull = true
+    }
+    if target.has_pull {
+        target.has_source = false
+        target.source = ""
     }
     let i: u64 = 0
     while i < incoming.players.len() {
@@ -1577,6 +1589,8 @@ priv fn sanitize_roll(roll: LootRoll) -> Option<LootItem> {
         has_winner: mut_has_winner,
         roll_id: roll.roll_id,
         roll_ord: 0,
+        source: "",
+        has_source: false,
         players: ps,
     })
 }
@@ -1706,36 +1720,44 @@ pub fn match_loot_with_pending(
                             has_winner: base_item.has_winner,
                             roll_id: base_item.roll_id,
                             roll_ord: 0,
+                            source: "",
+                            has_source: false,
                             players: base_item.players,
                         }
                         add_item(mut all_items[mut_boss_report], item)
                     } else {
-                        // Defer rolls that follow a kill which is still pending
-                        // or has not been recorded in a report yet.
+                        // Only a kill still waiting in the pending queue is
+                        // deferred. Any other roll in a matched run is sent: an
+                        // addon kill without a combat-log pull is named as source.
                         let mut_deferred = false
+                        let pd: u64 = 0
+                        while pd < pending.len() {
+                            let pk = pending[pd]
+                            if pk.end_ms > 0 && base_item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= pk.end_ms && base_item.roll_at_ms <= pk.end_ms + LOOT_MATCH_WINDOW_MS {
+                                mut_deferred = true
+                                break
+                            }
+                            pd += 1
+                        }
+                        if mut_deferred {
+                            // wait for the pending kill's pull to be uploaded
+                        } else {
+                        let mut_source = ""
+                        let mut_has_source = false
+                        let mut_source_dist: u64 = 0
                         let ud: u64 = 0
                         while ud < unrecorded.len() {
                             let ak = unrecorded[ud]
                             if base_item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= ak.time_ms && base_item.roll_at_ms <= ak.time_ms + LOOT_MATCH_WINDOW_MS {
-                                mut_deferred = true
-                                break
+                                let dist = abs_diff(base_item.roll_at_ms, ak.time_ms)
+                                if !mut_has_source || dist < mut_source_dist || (dist == mut_source_dist && ak.name < mut_source) {
+                                    mut_source = ak.name.clone()
+                                    mut_has_source = true
+                                    mut_source_dist = dist
+                                }
                             }
                             ud += 1
                         }
-                        if !mut_deferred {
-                            let pd: u64 = 0
-                            while pd < pending.len() {
-                                let pk = pending[pd]
-                                if pk.end_ms > 0 && base_item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= pk.end_ms && base_item.roll_at_ms <= pk.end_ms + LOOT_MATCH_WINDOW_MS {
-                                    mut_deferred = true
-                                    break
-                                }
-                                pd += 1
-                            }
-                        }
-                        if mut_deferred {
-                            // wait for the kill's pull to be uploaded and recorded
-                        } else {
                         // Trash and other: split merged addon runs by the midpoint
                         // between consecutive reports' matched kills.
                         let mut_target: u64 = 0
@@ -1767,6 +1789,8 @@ pub fn match_loot_with_pending(
                             has_winner: base_item.has_winner,
                             roll_id: base_item.roll_id,
                             roll_ord: 0,
+                            source: mut_source.clone(),
+                            has_source: mut_has_source,
                             players: base_item.players,
                         }
                         add_item(mut all_items[mut_target], item)
@@ -1880,6 +1904,12 @@ pub fn loot_json(items: Vec<LootItem>) -> str {
         out.push(",\"rollId\":")
         if it.roll_id > 0 {
             out.push_u64(it.roll_id)
+        } else {
+            out.push("null")
+        }
+        out.push(",\"source\":")
+        if it.has_source && it.source.len() > 0 {
+            push_json_str(mut out, it.source)
         } else {
             out.push("null")
         }

@@ -1470,6 +1470,7 @@ code { font-family: var(--font-reg); font-size: 0.92em; color: var(--text); }
 .loot-group { border: 1px solid var(--border-soft); background: var(--surface); }
 .loot-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 10px 14px 8px; border-bottom: 1px solid var(--border-soft); flex-wrap: wrap; }
 .loot-boss { font-size: 15px; color: var(--text-strong); overflow-wrap: anywhere; }
+.loot-source-note { flex: none; font-size: 10.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-dim); border: 1px solid var(--border-soft); padding: 1px 4px; }
 .loot-list { display: flex; flex-direction: column; }
 .loot-item-wrap { border-bottom: 1px solid var(--border-soft); }
 .loot-item-wrap:last-child { border-bottom: 0; }
