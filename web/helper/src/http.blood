@@ -293,7 +293,7 @@ pub fn advice_for(detail: str) -> str {
     if contains_ci(detail, "limit") || contains_ci(detail, "quota") || contains_ci(detail, "too many") {
         return "server limit reached; try again later"
     }
-    "the server rejected this raid's edit key; start a new raid with --new for future pulls"
+    "the server rejected this raid's edit key; start a new report (helper stream without --resume) for future pulls"
 }
 
 fn extract_json_error(body: str) -> str {

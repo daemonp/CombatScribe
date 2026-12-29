@@ -7,6 +7,7 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
         version: 2,
         raid_id: "0123456789abcdef0123456789abcdef",
         edit_key: "fedcba9876543210fedcba9876543210",
+        site_url: "https://worker.example",
         next_pull: 7,
         last_pull_sec: 1798480000,
         log_name: "WoWCombatLog-1234 56.txt",
@@ -24,6 +25,7 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
     assert back.version == 2
     assert back.raid_id == s.raid_id
     assert back.edit_key == s.edit_key
+    assert back.site_url == "https://worker.example"
     assert back.next_pull == 7
     assert back.last_pull_sec == 1798480000
     assert back.log_name == "WoWCombatLog-1234 56.txt"
@@ -38,6 +40,14 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
     assert back.raid_keys[0].raid_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert !text.contains("token")
     assert !text.contains("Token")
+}
+
+test "older version 2 state without site_url parses as resumable" {
+    let old = "version=2\nraid_id=0123456789abcdef0123456789abcdef\nedit_key=fedcba9876543210fedcba9876543210\nnext_pull=2\nlast_pull_sec=5\nlog_name_hex=\nlog_offset=0\nlog_inode=0\nlog_inode_hi=0\nlog_dev=0\nhead_hash=0\nhas_log=false\nclaimed=true\n"
+    let st = state_parse(old)?
+    assert !state_is_legacy(st)
+    assert st.site_url == ""
+    assert st.claimed
 }
 
 test "legacy version 1 state parses as legacy without edit key" {

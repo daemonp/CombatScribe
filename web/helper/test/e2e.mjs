@@ -695,7 +695,7 @@ async function scenarioRestartMidRaid() {
     await h1.stop();
   }
   writeChunk(logPath, second);
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
   try {
     const raid2 = await h2.raidId();
     assert.equal(raid2, raid, "same raid id after restart");
@@ -736,7 +736,7 @@ async function scenarioCrashBetweenClaimAndStateUpdate() {
   text = text.replace(/^log_offset=\d+$/m, "log_offset=0");
   fs.writeFileSync(stateFile, text);
   fs.chmodSync(stateFile, 0o600);
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
   try {
     const raid2 = await h2.raidId();
     assert.equal(raid2, raid, "same raid after crash");
@@ -752,7 +752,7 @@ async function scenarioCrashBetweenClaimAndStateUpdate() {
 }
 
 async function scenarioNewAndExpiredRaid() {
-  console.log("scenario: --new forces a new raid and key; expired last pull starts a new raid");
+  console.log("scenario: default after a recent run starts a new raid with hint; expired default also starts a new raid");
   const s = newScenario("new-expired");
   const first = fixture("forever");
   const second = fixture("spans");
@@ -769,14 +769,19 @@ async function scenarioNewAndExpiredRaid() {
   } finally {
     await h1.stop();
   }
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid2;
   let key2;
   try {
     raid2 = await h2.raidId();
     key2 = h2.key();
-    assert.notEqual(raid2, raid1, "--new forces a new raid id");
-    assert.notEqual(key2, key1, "--new forces a new edit key");
+    assert.notEqual(raid2, raid1, "default start creates a new raid id");
+    assert.notEqual(key2, key1, "default start creates a new edit key");
+    const hintLines = h2.stderr.split("\n").filter((l) => l.includes("new report started"));
+    assert.equal(hintLines.length, 1, `one hint line, got: ${h2.stderr}`);
+    assert.match(hintLines[0], /new report started/);
+    assert.match(hintLines[0], /--resume continues the previous report/);
+    assert.ok(hintLines[0].includes(`${server.base}/r/${raid1}`), `hint has previous link: ${hintLines[0]}`);
     await waitFor(() => {
       const st = fs.readFileSync(path.join(s.stateRoot, "combatscribe-live-helper", "state"), "utf8");
       return st.includes(`raid_id=${raid2}\n`) && new RegExp(`^log_offset=${first.length}$`, "m").test(st);
@@ -796,6 +801,7 @@ async function scenarioNewAndExpiredRaid() {
   try {
     const raid3 = await h3.raidId();
     assert.notEqual(raid3, raid2, "expired last pull starts a new raid id");
+    assert.ok(!h3.stderr.includes("new report started"), "no recent-fight hint after the 4 hour window");
     await sleep(2300);
     assert.deepEqual(await listPulls(raid3), [], "expired new raid skips pulls already finished at startup");
     writeChunk(logPath, third);
@@ -828,8 +834,8 @@ async function scenarioRotationOldPendingKey() {
   } finally {
     await h1.stop();
   }
-  // Restart with --new while the server is still down.
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
+  // Restart with the default new report while the server is still down.
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid2;
   let key2;
   try {
@@ -837,6 +843,7 @@ async function scenarioRotationOldPendingKey() {
     key2 = h2.key();
     assert.notEqual(raid2, raid1);
     assert.notEqual(key2, key1);
+    assert.ok(h2.stderr.includes(`--resume continues the previous report: ${server.base}/r/${raid1}`));
     const state = h2.stateText();
     assert.match(state, new RegExp(`raid_key=${raid1}:${key1}`), "old raid key retained for pending pull");
     server = await spawnWrangler(server.port, server.persistDir);
@@ -932,7 +939,7 @@ async function scenarioPullNumberLimit() {
   const stateFile = path.join(s.stateRoot, "combatscribe-live-helper", "state");
   const text = fs.readFileSync(stateFile, "utf8").replace(/next_pull=\d+/, "next_pull=1000");
   fs.writeFileSync(stateFile, text);
-  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
   try {
     await h2.raidId();
     writeChunk(logPath, second);
@@ -956,7 +963,22 @@ async function scenarioCliErrors() {
     assert.match(r.stdout, /^usage: helper /);
     assert.equal(r.stderr, "");
   }
-  let r = await runOnce(["stream", path.join(s.logsDir, "missing"), "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  let helpText = (await runOnce(["--help"], { envExtra: { XDG_STATE_HOME: stateRoot } })).stdout;
+  assert.match(helpText, /--resume/);
+  assert.ok(!helpText.includes("--new"), "top help omits removed --new");
+  let streamHelp = (await runOnce(["stream", "--help"], { envExtra: { XDG_STATE_HOME: stateRoot } })).stdout;
+  assert.match(streamHelp, /--resume/);
+  assert.ok(!streamHelp.includes("--new"), "stream help omits removed --new");
+  let r = await runOnce(["stream", s.logsDir, "--url", server.base, "--new"], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /--new was removed/);
+  assert.match(r.stderr, /default/);
+  assert.match(r.stderr, /--resume/);
+  r = await runOnce(["stream", s.logsDir, "--url", server.base, "--resume", "--from-start"], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /--resume cannot be combined with --from-start/);
+  assert.ok(!fs.existsSync(path.join(stateRoot, "combatscribe-live-helper", "state")), "usage errors write no state");
+  r = await runOnce(["stream", path.join(s.logsDir, "missing"), "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
   assert.equal(r.code, 2);
   assert.match(r.stderr, /cannot access Logs directory/);
   r = await runOnce(["stream", s.logsDir, "--url", "http://example.test"], { envExtra: { XDG_STATE_HOME: stateRoot } });
@@ -1243,13 +1265,14 @@ async function scenarioWrongKey() {
     { mode: 0o600 },
   );
   fs.writeFileSync(logPath, fixture("spans"));
-  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
   try {
     await h.raidId();
     await waitFor(() => h.stderr.includes("forbidden"), 8000, "forbidden key message");
     assert.match(h.stderr, /HTTP 403/);
     assert.match(h.stderr, /edit key/);
-    assert.match(h.stderr, /--new/);
+    assert.match(h.stderr, /start a new report/);
+    assert.match(h.stateText(), new RegExp(`^site_url=${server.base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"), "older state without site_url resumes and records it");
     const pending = path.join(stateDir, "pending", raid, "2.txt.gz");
     await waitFor(() => fs.existsSync(pending), 5000, "pending pull 2");
     const failedDir = path.join(stateDir, "failed");
@@ -1354,7 +1377,7 @@ async function scenario4xx() {
 }
 
 async function scenarioNewRaidSkipsStartupPulls() {
-  console.log("scenario: new raid (--new) skips pulls finished at startup, including a newer log");
+  console.log("scenario: default new report skips pulls finished at startup, including a newer log");
   {
     const s = newScenario("new-skip-same-log");
     const first = fixture("forever");
@@ -1371,10 +1394,11 @@ async function scenarioNewRaidSkipsStartupPulls() {
       await h1.stop();
     }
     writeChunk(logPath, missed);
-    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
+    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
     try {
       const raid2 = await h2.raidId();
       assert.notEqual(raid2, raid1);
+      assert.ok(h2.stderr.includes(`new report started; --resume continues the previous report: ${server.base}/r/${raid1}`));
       await sleep(2300);
       assert.deepEqual(await listPulls(raid2), [], "new raid skips same-log pulls finished while stopped");
       writeChunk(logPath, later);
@@ -1404,10 +1428,11 @@ async function scenarioNewRaidSkipsStartupPulls() {
     await sleep(50);
     writeChunk(newPath, newer, "w");
     fs.utimesSync(newPath, new Date(), new Date(Date.now() + 2000));
-    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--new"] });
+    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
     try {
       const raid2 = await h2.raidId();
       assert.notEqual(raid2, raid1);
+      assert.ok(h2.stderr.includes(`new report started; --resume continues the previous report: ${server.base}/r/${raid1}`));
       await sleep(2300);
       assert.deepEqual(await listPulls(raid2), [], "new raid skips pulls in a newer log already present at startup");
       writeChunk(newPath, later);
@@ -1478,6 +1503,279 @@ async function scenarioFromStartWithState() {
     } finally {
       await h2.stop();
     }
+  }
+}
+
+async function scenarioDefaultHintAndResumeAfterUnusedNewStart() {
+  console.log("scenario: default after recent run hints new report; resume after an unused new start reaches previous report");
+  const s = newScenario("resume-unused");
+  const first = fixture("forever");
+  const second = fixture("spans");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid1;
+  let key1;
+  try {
+    raid1 = await h1.raidId();
+    key1 = h1.key();
+    writeChunk(logPath, first, "w");
+    await waitPulls(raid1, 1);
+  } finally {
+    await h1.stop();
+  }
+  writeChunk(logPath, second);
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid2;
+  try {
+    raid2 = await h2.raidId();
+    assert.notEqual(raid2, raid1, "default start creates a new report");
+    const hint = h2.stderr.split("\n").filter((l) => l.includes("new report started"));
+    assert.equal(hint.length, 1, `one hint line, got: ${h2.stderr}`);
+    assert.match(hint[0], /--resume continues the previous report/);
+    assert.ok(hint[0].includes(`${server.base}/r/${raid1}`), `hint link: ${hint[0]}`);
+    await waitFor(() => {
+      const st = h2.stateText();
+      return st.includes(`raid_id=${raid2}\n`) && /^log_offset=\d+$/m.test(st);
+    }, 4000, "unused new report state saved");
+    await sleep(300);
+    assert.deepEqual(await listPulls(raid2), [], "new report skipped fights already finished at startup");
+    assert.ok(fs.existsSync(path.join(h2.stateDir, "previous")), "previous report snapshot kept");
+  } finally {
+    await h2.stop();
+  }
+  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    const raid3 = await h3.raidId();
+    assert.equal(raid3, raid1, "--resume reaches the previous report after unused new start");
+    assert.equal(h3.key(), key1, "same edit key as previous report");
+    const pulls = await waitPulls(raid1, 2);
+    assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
+    assertParsedMatches("resume catches up fight finished while stopped", await getParsed(raid1, 2), second);
+    assert.deepEqual(await listPulls(raid2), [], "unused new report stayed empty");
+    assert.ok(!fs.existsSync(path.join(h3.stateDir, "previous")), "previous snapshot cleared after resume");
+  } finally {
+    await h3.stop();
+  }
+}
+
+async function scenarioResumeAfter4HoursAndTwice() {
+  console.log("scenario: resume ignores the 4 hour limit, records site_url for old state, and resumes twice");
+  const s = newScenario("resume-4h-twice");
+  const first = fixture("forever");
+  const second = fixture("spans");
+  const third = fixture("acl");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid;
+  let key;
+  try {
+    raid = await h1.raidId();
+    key = h1.key();
+    writeChunk(logPath, first, "w");
+    await waitPulls(raid, 1);
+  } finally {
+    await h1.stop();
+  }
+  const stateFile = path.join(s.stateRoot, "combatscribe-live-helper", "state");
+  let oldState = fs.readFileSync(stateFile, "utf8").replace(/^site_url=.*\n/m, "");
+  oldState = oldState.replace(/^last_pull_sec=\d+$/m, "last_pull_sec=1");
+  assert.ok(!oldState.includes("site_url="), "simulated older state without site_url");
+  fs.writeFileSync(stateFile, oldState);
+  writeChunk(logPath, second);
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    const raid2 = await h2.raidId();
+    assert.equal(raid2, raid, "--resume ignores the 4 hour startup limit");
+    assert.equal(h2.key(), key);
+    const pulls = await waitPulls(raid, 2);
+    assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
+    assertParsedMatches("resume catch-up after more than 4 hours", await getParsed(raid, 2), second);
+    assert.match(h2.stateText(), new RegExp(`^site_url=${server.base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"), "resume records site_url for old state");
+  } finally {
+    await h2.stop();
+  }
+  writeChunk(logPath, third);
+  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h3.raidId(), raid, "second resume keeps the same report");
+    assert.equal(h3.key(), key);
+    const pulls = await waitPulls(raid, 3);
+    assert.deepEqual(pulls.map((p) => p.pull), [1, 2, 3]);
+    assertParsedMatches("second resume catch-up", await getParsed(raid, 3), third);
+  } finally {
+    await h3.stop();
+  }
+  const h4 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h4.raidId(), raid, "resume twice with no new fight keeps the same report");
+    assert.equal(h4.key(), key);
+    await sleep(1300);
+    assert.equal((await listPulls(raid)).length, 3, "no duplicate pulls on repeated resume");
+  } finally {
+    await h4.stop();
+  }
+}
+
+async function scenarioResumeErrors() {
+  console.log("scenario: resume with nothing saved, corrupt state, legacy state, or a different URL exits 2");
+  const s = newScenario("resume-errors");
+  const stateRoot = path.join(s.root, "empty-state");
+  fs.mkdirSync(stateRoot);
+  const stateDir = path.join(stateRoot, "combatscribe-live-helper");
+  const stateFile = path.join(stateDir, "state");
+  const envExtra = { XDG_STATE_HOME: stateRoot };
+  let r = await runOnce(["stream", s.logsDir, "--url", server.base, "--resume"], { envExtra });
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.stderr, /nothing to resume/);
+  assert.match(r.stderr, /start a new report/);
+  assert.match(r.stderr, /helper stream/);
+  assert.equal(reportLinks(r.stdout).length, 0, "resume failure prints no report link");
+  assert.ok(!fs.existsSync(stateFile), "resume failure creates no state file");
+
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const corrupt = "this is not a state file\n";
+  fs.writeFileSync(stateFile, corrupt, { mode: 0o600 });
+  r = await runOnce(["stream", s.logsDir, "--url", server.base, "--resume"], { envExtra });
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.stderr, /cannot resume/);
+  assert.match(r.stderr, /start a new report/);
+  assert.match(r.stderr, /helper stream/);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), corrupt, "corrupt state left untouched");
+  assert.equal(reportLinks(r.stdout).length, 0);
+
+  const legacyRaid = "a".repeat(31) + "2";
+  const legacyState = `version=1\nraid_id=${legacyRaid}\nnext_pull=2\nlast_pull_sec=${Math.floor(Date.now() / 1000)}\nlog_name_hex=\nlog_offset=0\nlog_inode=0\nlog_inode_hi=0\nlog_dev=0\nhead_hash=0\nhas_log=false\n`;
+  fs.writeFileSync(stateFile, legacyState, { mode: 0o600 });
+  const pendingDir = path.join(stateDir, "pending", legacyRaid);
+  fs.mkdirSync(pendingDir, { recursive: true });
+  const pendingPath = path.join(pendingDir, "1.txt.gz");
+  fs.writeFileSync(pendingPath, Buffer.from("pending bytes"));
+  r = await runOnce(["stream", s.logsDir, "--url", server.base, "--resume"], { envExtra });
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.stderr, /no edit key/);
+  assert.match(r.stderr, /start a new report/);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), legacyState, "legacy state untouched by failed resume");
+  assert.ok(fs.existsSync(pendingPath), "pending pull not quarantined by failed resume");
+  assert.equal(reportLinks(r.stdout).length, 0);
+
+  const s2 = newScenario("resume-different-url");
+  const logPath = path.join(s2.logsDir, "WoWCombatLog-1.txt");
+  const h = startHelper({ logsDir: s2.logsDir, stateRoot: s2.stateRoot, url: server.base });
+  let raid;
+  try {
+    raid = await h.raidId();
+    writeChunk(logPath, fixture("forever"), "w");
+    await waitPulls(raid, 1);
+  } finally {
+    await h.stop();
+  }
+  const beforeUrl = fs.readFileSync(path.join(h.stateDir, "state"), "utf8");
+  r = await runOnce(["stream", s2.logsDir, "--url", "https://other.example", "--resume"], {
+    envExtra: { XDG_STATE_HOME: s2.stateRoot },
+  });
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.stderr, /cannot resume/);
+  assert.match(r.stderr, /belongs to/);
+  assert.match(r.stderr, /other\.example/);
+  assert.match(r.stderr, /start a new report/);
+  assert.equal(fs.readFileSync(path.join(h.stateDir, "state"), "utf8"), beforeUrl, "different URL resume leaves state untouched");
+  assert.equal(reportLinks(r.stdout).length, 0);
+}
+
+async function scenarioCrashMidFightThenResume() {
+  console.log("scenario: crash mid-fight then --resume continues the report and uploads the finished fight");
+  const s = newScenario("crash-mid-fight");
+  const first = fixture("forever");
+  const second = fixture("spans");
+  const tokenPos = second.indexOf(Buffer.from("ENCOUNTER_START"));
+  assert.ok(tokenPos > 0);
+  const lineStartPos = second.lastIndexOf(0x0a, tokenPos) + 1;
+  const lineEndPos = second.indexOf(0x0a, tokenPos);
+  assert.ok(lineEndPos > lineStartPos);
+  const partialEnd = lineEndPos + 1;
+  const expectedOffset = first.length + lineStartPos;
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid;
+  let key;
+  try {
+    raid = await h1.raidId();
+    key = h1.key();
+    writeChunk(logPath, first, "w");
+    await waitPulls(raid, 1);
+    writeChunk(logPath, second.subarray(0, partialEnd));
+    await waitFor(() => {
+      const m = /^log_offset=(\d+)$/m.exec(h1.stateText());
+      return m && Number(m[1]) === expectedOffset;
+    }, 6000, "open fight committed at encounter start");
+    h1.signal("SIGKILL");
+    const killed = await h1.waitExit(4000);
+    assert.equal(killed.timeout, undefined, "helper killed promptly");
+  } finally {
+    await h1.stop();
+  }
+  writeChunk(logPath, second.subarray(partialEnd));
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h2.raidId(), raid, "same report after crash");
+    assert.equal(h2.key(), key, "same edit key after crash");
+    const pulls = await waitPulls(raid, 2);
+    assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
+    assertParsedMatches("resumed fight matches full parse", await getParsed(raid, 2), second);
+    await sleep(1300);
+    assert.equal((await listPulls(raid)).length, 2, "no duplicate pull after mid-fight resume");
+  } finally {
+    await h2.stop();
+  }
+}
+
+async function scenarioPendingOlderReportResume() {
+  console.log("scenario: resume uploads a pending fight from an older report with that report's key");
+  const s = newScenario("pending-older-resume");
+  const first = fixture("forever");
+  const second = fixture("spans");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid1;
+  let key1;
+  try {
+    raid1 = await h1.raidId();
+    key1 = h1.key();
+    writeChunk(logPath, first, "w");
+    await waitPulls(raid1, 1);
+  } finally {
+    await h1.stop();
+  }
+  await server.stop();
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  const pendingPath = path.join(h2.stateDir, "pending", raid1, "2.txt.gz");
+  try {
+    assert.equal(await h2.raidId(), raid1);
+    writeChunk(logPath, second);
+    await waitFor(() => fs.existsSync(pendingPath), 6000, "pending pull 2 while server down");
+  } finally {
+    await h2.stop();
+  }
+  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid2;
+  try {
+    raid2 = await h3.raidId();
+    assert.notEqual(raid2, raid1, "default start made a new report while old pending exists");
+    assert.ok(h3.stderr.includes(`--resume continues the previous report: ${server.base}/r/${raid1}`));
+    await sleep(1300);
+  } finally {
+    await h3.stop();
+  }
+  server = await spawnWrangler(server.port, server.persistDir);
+  const h4 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h4.raidId(), raid1, "resume reached older report holding the pending fight");
+    assert.equal(h4.key(), key1, "older report's own key");
+    const pulls = await waitPulls(raid1, 2, 20000);
+    assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
+    assertParsedMatches("older pending pull uploaded with its key", await getParsed(raid1, 2), second);
+  } finally {
+    await h4.stop();
   }
 }
 
@@ -1950,6 +2248,11 @@ async function main() {
     scenario4xx,
     scenarioNewRaidSkipsStartupPulls,
     scenarioFromStartWithState,
+    scenarioDefaultHintAndResumeAfterUnusedNewStart,
+    scenarioResumeAfter4HoursAndTwice,
+    scenarioResumeErrors,
+    scenarioCrashMidFightThenResume,
+    scenarioPendingOlderReportResume,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,

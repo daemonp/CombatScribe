@@ -11,7 +11,7 @@ struct StreamArgs {
     logs_dir: str,
     url: str,
     from_start: bool,
-    new_raid: bool,
+    resume: bool,
 }
 
 struct ReportCount {
@@ -30,6 +30,7 @@ struct Session {
     logs_dir: str,
     state_dir: str,
     base_url: str,
+    site_url: str,
     from_start: bool,
     continuing_raid: bool,
     pre_start_suppress: bool,
@@ -98,11 +99,11 @@ priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
 }
 
 fn top_help() -> str {
-    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--new]\n      follow the newest WoW: Forever combat log and upload fights as they end\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
+    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (a new report by default; --resume continues the last saved report)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
 }
 
 fn stream_help() -> str {
-    "usage: helper stream <Logs directory> --url <site> [--from-start] [--new]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --new             force a new raid id even if the last pull was under 4 hours ago\n  -h, --help        show this help"
+    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
 }
 
 fn upload_help() -> str {
@@ -110,7 +111,7 @@ fn upload_help() -> str {
 }
 
 fn usage_line() -> str {
-    "use \"helper stream <Logs directory> --url <site> [--from-start] [--new]\" or \"helper upload <log file> --url <site>\""
+    "use \"helper stream <Logs directory> --url <site> [--from-start] [--resume]\" or \"helper upload <log file> --url <site>\""
 }
 
 priv fn wants_help(raw: Vec<str>) -> bool {
@@ -140,7 +141,7 @@ priv fn parse_stream_args(raw: Vec<str>) -> CliAction {
     let logs_dir = ""
     let url = ""
     let from_start = false
-    let new_raid = false
+    let resume = false
     let positional: Vec<str> = Vec.new()
     let only_positional = false
     let i: u64 = 1
@@ -152,8 +153,10 @@ priv fn parse_stream_args(raw: Vec<str>) -> CliAction {
             only_positional = true
         } else if a == "--from-start" {
             from_start = true
-        } else if a == "--new" {
-            new_raid = true
+        } else if a == "--resume" {
+            resume = true
+        } else if a == "--new" || a.starts_with("--new=") {
+            return .Usage { msg: "--new was removed: starting a new report is now the default; use --resume to continue the previous report\n${stream_help()}" }
         } else if a == "--url" {
             i += 1
             if i >= raw.len() {
@@ -182,11 +185,14 @@ priv fn parse_stream_args(raw: Vec<str>) -> CliAction {
     if validate_url(url) is .Some(err) {
         return .Usage { msg: err }
     }
+    if resume && from_start {
+        return .Usage { msg: "--resume cannot be combined with --from-start\n${stream_help()}" }
+    }
     .Stream { args: StreamArgs {
         logs_dir,
         url: trim_trailing_slashes(url),
         from_start,
-        new_raid,
+        resume,
     } }
 }
 
@@ -320,33 +326,39 @@ priv fn clone_keys(keys: Vec<RaidKey>) -> Vec<RaidKey> {
     out
 }
 
+priv fn start_new_hint(a: StreamArgs) -> str {
+    "start a new report with: helper stream \"${a.logs_dir}\" --url ${a.url}"
+}
+
 priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     let state_dir = resolve_state_dir()?
     let now = now_secs()
-    let saved = state_load(state_dir)?
-    let saved_serial = ""
-    let continuing = false
-    let legacy = false
-    match saved {
-        .Some(st) => {
-            saved_serial = state_serialize(st)
-            if state_is_legacy(st) {
-                legacy = true
-            } else {
-                continuing = !a.from_start && !a.new_raid && now >= st.last_pull_sec && now - st.last_pull_sec < RAID_REUSE_SECONDS
-            }
-        },
-        .None => {},
+    let saved: Option<State> = .None
+    if a.resume {
+        let loaded: Result<Option<State>, AppError> = try {
+            .Ok(state_load(state_dir)?)
+        } catch {
+            AppError { msg } => .Err(AppError { msg }),
+            std.sys.IoError { kind: _, path: _ } => .Err(AppError { msg: "state file could not be read" }),
+        }
+        match loaded {
+            .Ok(v) => { saved = v },
+            .Err(e) => fail AppError { msg: "cannot resume: ${e.msg}; ${start_new_hint(a)}" },
+        }
+    } else {
+        saved = state_load(state_dir)?
     }
+    let saved_serial = ""
     let s = Session {
         logs_dir: a.logs_dir.clone(),
         state_dir: state_dir.clone(),
         base_url: a.url.clone(),
+        site_url: a.url.clone(),
         from_start: a.from_start,
-        continuing_raid: continuing,
+        continuing_raid: false,
         pre_start_suppress: false,
         waiting_announced: false,
-        last_saved_state: saved_serial.clone(),
+        last_saved_state: "",
         raid_id: "",
         edit_key: "",
         raid_keys: Vec.new(),
@@ -372,57 +384,147 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         retry_next_sec: 0,
         blocked_announced: "",
     }
-    match saved {
-        .Some(st) => {
-            if legacy {
+    if a.resume {
+        let st = match saved {
+            .Some(v) => v,
+            .None => fail AppError { msg: "nothing to resume: no saved report state; ${start_new_hint(a)}" },
+        }
+        if state_is_legacy(st) {
+            fail AppError { msg: "nothing to resume: saved state has no edit key; ${start_new_hint(a)}" }
+        }
+        saved_serial = state_serialize(st)
+        let use_prev = !st.claimed
+        let prev_opt: Option<State> = .None
+        if use_prev {
+            let prev_loaded: Result<Option<State>, AppError> = try {
+                .Ok(previous_state_load(state_dir)?)
+            } catch {
+                AppError { msg } => .Err(AppError { msg }),
+                std.sys.IoError { kind: _, path: _ } => .Err(AppError { msg: "previous state file could not be read" }),
+            }
+            match prev_loaded {
+                .Ok(v) => { prev_opt = v },
+                .Err(e) => fail AppError { msg: "cannot resume: ${e.msg}; ${start_new_hint(a)}" },
+            }
+        }
+        let target_raid = st.raid_id.clone()
+        let target_key = st.edit_key.clone()
+        let target_site = st.site_url.clone()
+        let target_next = st.next_pull
+        let target_last = st.last_pull_sec
+        let target_log_name = st.log_name.clone()
+        let target_has_log = st.has_log
+        let target_inode = st.log_inode
+        let target_inode_hi = st.log_inode_hi
+        let target_dev = st.log_dev
+        let target_offset = st.log_offset
+        let target_hash = st.head_hash
+        let target_claimed = st.claimed
+        let target_keys = clone_keys(st.raid_keys)
+        match prev_opt {
+            .Some(prev) => {
+                if state_is_legacy(prev) {
+                    fail AppError { msg: "nothing to resume: previous saved state has no edit key; ${start_new_hint(a)}" }
+                }
+                target_raid = prev.raid_id.clone()
+                target_key = prev.edit_key.clone()
+                target_site = prev.site_url.clone()
+                target_next = prev.next_pull
+                target_last = prev.last_pull_sec
+                target_log_name = prev.log_name.clone()
+                target_has_log = prev.has_log
+                target_inode = prev.log_inode
+                target_inode_hi = prev.log_inode_hi
+                target_dev = prev.log_dev
+                target_offset = prev.log_offset
+                target_hash = prev.head_hash
+                target_claimed = prev.claimed
+                let pkeys = clone_keys(prev.raid_keys)
+                let pi: u64 = 0
+                while pi < pkeys.len() {
+                    remember_key(mut target_keys, pkeys[pi].raid_id.clone(), pkeys[pi].edit_key.clone())
+                    pi += 1
+                }
+            },
+            .None => {},
+        }
+        if target_site.len() > 0 && target_site != a.url {
+            fail AppError { msg: "cannot resume: saved report belongs to ${target_site}, not --url ${a.url}; ${start_new_hint(a)}" }
+        }
+        if use_prev {
+            // Keep keys needed for pending pulls from the unused active report.
+            let ai: u64 = 0
+            while ai < st.raid_keys.len() {
+                remember_key(mut target_keys, st.raid_keys[ai].raid_id.clone(), st.raid_keys[ai].edit_key.clone())
+                ai += 1
+            }
+            remember_key(mut target_keys, st.raid_id.clone(), st.edit_key.clone())
+        }
+        s.raid_id = target_raid
+        s.edit_key = target_key
+        s.raid_keys = retain_pending_keys(state_dir, target_keys)
+        s.next_pull = target_next
+        s.last_pull_sec = target_last
+        reconcile_pending(state_dir, s.raid_id.clone(), s.next_pull)?
+        s.log_name = target_log_name
+        s.has_log = target_has_log && s.log_name.len() > 0
+        s.inode = target_inode
+        s.inode_hi = target_inode_hi
+        s.dev = target_dev
+        s.read_offset = target_offset
+        s.committed_offset = target_offset
+        s.head_hash = target_hash
+        s.claimed = target_claimed
+        s.continuing_raid = true
+        s.cutter = cutter_new(true, s.next_pull)
+    } else {
+        match saved {
+            .Some(st) => {
+                saved_serial = state_serialize(st)
+                if state_is_legacy(st) {
+                    let moved = move_pending_to_failed(state_dir)?
+                    say("state file has no edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
+                    s.raid_id = new_raid_id()?
+                    s.edit_key = new_edit_key()?
+                    s.next_pull = 1
+                    s.last_pull_sec = now
+                    s.cutter = cutter_new(true, 1)
+                } else {
+                    if st.claimed {
+                        previous_state_save(state_dir, st)?
+                        if now >= st.last_pull_sec && now - st.last_pull_sec < RAID_REUSE_SECONDS {
+                            let prev_base = if st.site_url.len() > 0 { st.site_url.clone() } else { a.url.clone() }
+                            std.sys.Stdio.eprintln("new report started; --resume continues the previous report: ${report_url(prev_base, st.raid_id)}")
+                        }
+                    }
+                    let keys = clone_keys(st.raid_keys)
+                    remember_key(mut keys, st.raid_id.clone(), st.edit_key.clone())
+                    s.raid_keys = retain_pending_keys(state_dir, keys)
+                    s.raid_id = new_raid_id()?
+                    s.edit_key = new_edit_key()?
+                    s.next_pull = 1
+                    s.last_pull_sec = now
+                    s.cutter = cutter_new(true, 1)
+                }
+            },
+            .None => {
                 let moved = move_pending_to_failed(state_dir)?
-                say("state file has no edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
+                if moved > 0 {
+                    say("no saved edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
+                }
                 s.raid_id = new_raid_id()?
                 s.edit_key = new_edit_key()?
                 s.next_pull = 1
                 s.last_pull_sec = now
                 s.cutter = cutter_new(true, 1)
-            } else if continuing {
-                s.raid_id = st.raid_id.clone()
-                s.edit_key = st.edit_key.clone()
-                s.raid_keys = clone_keys(st.raid_keys)
-                s.next_pull = st.next_pull
-                s.last_pull_sec = st.last_pull_sec
-                reconcile_pending(state_dir, st.raid_id, st.next_pull)?
-                s.log_name = st.log_name.clone()
-                s.has_log = st.has_log && st.log_name.len() > 0
-                s.inode = st.log_inode
-                s.inode_hi = st.log_inode_hi
-                s.dev = st.log_dev
-                s.read_offset = st.log_offset
-                s.committed_offset = st.log_offset
-                s.head_hash = st.head_hash
-                s.claimed = st.claimed
-                s.cutter = cutter_new(true, s.next_pull)
-            } else {
-                let keys = clone_keys(st.raid_keys)
-                remember_key(mut keys, st.raid_id, st.edit_key)
-                s.raid_keys = retain_pending_keys(state_dir, keys)
-                s.raid_id = new_raid_id()?
-                s.edit_key = new_edit_key()?
-                s.next_pull = 1
-                s.last_pull_sec = now
-                s.cutter = cutter_new(true, 1)
-            }
-        },
-        .None => {
-            let moved = move_pending_to_failed(state_dir)?
-            if moved > 0 {
-                say("no saved edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
-            }
-            s.raid_id = new_raid_id()?
-            s.edit_key = new_edit_key()?
-            s.next_pull = 1
-            s.last_pull_sec = now
-            s.cutter = cutter_new(true, 1)
-        },
+            },
+        }
     }
+    s.last_saved_state = saved_serial.clone()
     save_session_state(mut s)?
+    if a.resume {
+        let _ = previous_state_clear(state_dir) ?? ()
+    }
     s
 }
 
@@ -431,6 +533,7 @@ priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
         version: 2,
         raid_id: s.raid_id.clone(),
         edit_key: s.edit_key.clone(),
+        site_url: s.site_url.clone(),
         next_pull: s.next_pull,
         last_pull_sec: s.last_pull_sec,
         log_name: s.log_name.clone(),
@@ -1005,6 +1108,7 @@ priv fn upload_pending(
                         note_upload(mut run, item.raid)
                         if item.raid == s.raid_id && !s.claimed {
                             s.claimed = true
+                            let _ = previous_state_clear(s.state_dir) ?? ()
                             save_session_state(mut s)?
                         }
                         s.retry_key = ""

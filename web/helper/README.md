@@ -29,7 +29,7 @@ HOME=/writable/home \
 ## Commands
 
 ```sh
-helper/out/helper stream <Logs directory> --url <site> [--from-start] [--new]
+helper/out/helper stream <Logs directory> --url <site> [--from-start] [--resume]
 helper/out/helper upload <log file> --url <site>
 helper/out/helper --help
 helper/out/helper stream --help
@@ -61,12 +61,26 @@ never blocks a pull upload.
 `stream` follows the newest `WoWCombatLog*.txt` in `<Logs directory>`, chosen
 by modification time, and polls about once a second.
 
-- `--from-start` starts a new raid id and reads the newest log from the top,
-  uploading pulls already present in that log and future pulls to the new raid.
-- `--new` forces a new raid id even if the last pull was under four hours ago.
-  Like an expired raid or missing state, a new raid skips pulls already
-  finished at startup unless `--from-start` is given. An in-progress pull is
-  kept and uploaded when it ends.
+- Every start creates a new report and edit key by default. It skips pulls
+  already finished at startup and keeps an in-progress pull to upload when it
+  ends (the old `--new` behaviour; `--new` is now a usage error).
+- `--resume` continues the last saved report with the same edit key and
+  catches up on pulls that finished while the helper was stopped. It is
+  explicit, so the four hour startup limit does not apply. If there is nothing
+  to resume (no state, no key, corrupt state) or the saved report belongs to a
+  different `--url`, the helper exits 2 with a plain message and the command
+  to start a new report instead; it never silently starts one. State saved
+  before the site URL was recorded is still resumable and gains the URL on
+  resume.
+- `--from-start` starts a new report and reads the newest log from the top,
+  uploading pulls already present in that log and future pulls to the new
+  report. `--resume` and `--from-start` together are a usage error.
+- When the previous report had a fight under four hours ago, a default start
+  prints one line to stderr saying a new report was started, that `--resume`
+  continues the previous one and its report link. The previous report's
+  state snapshot is kept in `previous` while the new report has no successful
+  upload, so a later `--resume` reaches the previous report, not an unused
+  new one.
 
 The report link is printed at start and after every successful upload
 (stdout). Errors and retry notices go to stderr. Uploads use the system `curl`
@@ -115,11 +129,16 @@ logs with no boss pulls are reported clearly with nonzero exit.
 `$HOME/.local/state/combatscribe-live-helper` when `XDG_STATE_HOME` is unset.
 The directory is created mode 0700.
 
-- `state` (0600): schema version 2, current raid id, current edit key, any
-  edit keys still needed for older pending raids, `claimed`, next pull number,
-  last pull wall time, current log name (hex-encoded, name only), committed
-  byte offset, inode/device identity and a 256-byte head fingerprint. The edit
-  key is written before the first upload to a new raid.
+- `state` (0600): schema version 2, current raid id, current edit key, saved
+  `site_url`, any edit keys still needed for older pending raids, `claimed`,
+  next pull number, last pull wall time, current log name (hex-encoded, name
+  only), committed byte offset, inode/device identity and a 256-byte head
+  fingerprint. The edit key is written before the first upload to a new raid.
+- `previous` (0600): snapshot of the last claimed report (same format as
+  `state`) kept when a default start creates a new report. It is used by
+  `--resume` only while the active report has no successful upload, and is
+  cleared once a resume succeeds. Older state files without `site_url` are
+  accepted as resumable.
 - `pending/<raid>/<n>.txt.gz` (0600): gzipped prefixed pulls waiting to upload.
   Pulls for an older raid upload with that raid's own key.
 - `pending/<raid>/<n>.meta` (0600): summary sidecar written with completed
@@ -133,18 +152,20 @@ The directory is created mode 0700.
 - `curl.config` and `heartbeat.config` (0600): transient configs holding
   `X-Edit-Key` for fight uploads and heartbeats, removed after each request.
 
-A state file from version 1 has no edit key. On startup the helper starts a
-new raid cleanly, prints one line and moves all old pending files to
-`failed/`, so nothing loops or is lost.
+A state file from version 1 has no edit key. A default start migrates it
+cleanly by starting a new report, printing one line and moving all old pending
+files to `failed/`, so nothing loops or is lost. `--resume` refuses a state
+with no edit key and leaves its files untouched.
 
-The raid id and edit key are reused when the last pull was under four hours
-ago; `--new` or an older timestamp creates fresh 128-bit random values from
-the OS. When continuing the saved raid, restart rescans the log prefix up to
-the saved byte offset to rebuild context, then reads from that offset and
-catches up on pulls that finished while the helper was stopped, without
-renumbering or skipping. A pull still open at shutdown was not committed past
-its start, so it is re-read. The state file is written only when its contents
-change.
+A default start always creates fresh 128-bit raid id and edit key values from
+the OS. `--resume` reuses the saved report and key. On resume the helper
+rescans the log prefix up to the saved byte offset to rebuild context, then
+reads from that offset and catches up on pulls that finished while the helper
+was stopped, without renumbering or skipping. A pull still open at shutdown
+was not committed past its start, so it is re-read. Pending pulls for any
+older report still upload to that report with its own retained edit key,
+whichever way the helper is started. The state file is written only when its
+contents change.
 
 ## Limits and parsing rules
 

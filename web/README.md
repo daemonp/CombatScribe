@@ -203,15 +203,20 @@ cd web/helper
 BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./build.sh
 ./out/helper stream "/path/to/WoW/Logs" \
   --url https://your-worker.example
+# stream starts a new report by default; add --resume to continue the last one
 # or upload one saved log:
 ./out/helper upload "/path/to/WoWCombatLog.txt" \
   --url https://your-worker.example
 ```
 
 The helper generates a random 128-bit edit key per raid and stores it only in
-the private state file (stream mode). It prints the report link after each
-upload and sends the pull summary headers. Keep the built helper binary out of
-git.
+the private state file (stream mode). `helper stream` starts a new report by
+default, skips fights already finished at startup and prints a one-line
+stderr hint with the previous link when the last report had a recent fight;
+`--resume` continues the last saved report with its key and catches up fights
+finished while stopped, refusing with exit 2 when there is nothing to resume
+or the saved site URL differs. It prints the report link after each upload,
+sends the pull summary headers, and keeps the built helper binary out of git.
 
 ## Browser parsing, static assets and caching
 
