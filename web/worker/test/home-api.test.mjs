@@ -465,6 +465,16 @@ test("helper and browser cut the same fixture into byte-identical raw pulls", { 
       const chunks = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
+        if (req.method === "POST" && /\/heartbeat$/.test(req.url)) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, state: "live", serverNow: Date.now() }));
+          return;
+        }
+        if (req.method !== "PUT") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not found" }));
+          return;
+        }
         received.push({ url: req.url, raw: zlib.gunzipSync(Buffer.concat(chunks)) });
         res.writeHead(201, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, pull: received.length, size: 0, etag: '"x"' }));
@@ -578,8 +588,10 @@ test("old owner record stays listed and viewable but rejects writes and re-uploa
     const found = list.json.sessions.find((s) => s.raidId === raidId);
     assert.ok(found, "old owner record session stays listed");
     assert.equal(found.bosses[0], "Old Boss");
+    assert.deepEqual(found.roster, [], "old records have no roster");
     const pulls = await get(legacy.base, `/api/raids/${raidId}`);
     assert.deepEqual(pulls.json.pulls.map((p) => p.pull), [1]);
+    assert.deepEqual(pulls.json.pulls[0].roster, []);
     const rawRes = await fetch(`${legacy.base}/api/raids/${raidId}/pulls/1/raw`);
     assert.equal(rawRes.status, 200);
     assert.deepEqual(zlib.gunzipSync(Buffer.from(await rawRes.arrayBuffer())), log1);

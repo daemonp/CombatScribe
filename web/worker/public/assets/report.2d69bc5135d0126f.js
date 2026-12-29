@@ -3,8 +3,8 @@
   "use strict";
   var CONFIG = {
     wasmUrl: "/assets/scribe_parser.42ffe4876eaced76.wasm",
-    workerUrl: "/assets/parse_worker.58e02566dbe922be.js",
-    version: "scribe-42ffe4876eac-58e02566",
+    workerUrl: "/assets/parse_worker.1fc10fa448339ad7.js",
+    version: "scribe-42ffe4876eac-1fc10fa4",
     maxRawBytes: 33554432,
     maxGzipBytes: 8388608,
     cacheLimitBytes: 67108864

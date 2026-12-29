@@ -56,8 +56,141 @@ export const HOME_SCRIPT = String.raw`
     cursor: null,
     loadingSessions: false,
     firstPageLoaded: false,
-    totalShown: 0
+    totalShown: 0,
+    serverNowBase: 0,
+    serverNowPerf: 0,
+    sessionById: {},
+    sessionEls: {},
+    rosterExpanded: {},
+    quietInFlight: false
   };
+
+  // ---------------------------------------------------------------------
+  // Roster helpers (same validation as the Worker and helper)
+  // ---------------------------------------------------------------------
+
+  var ROSTER_CLASSES = {
+    warrior: 1, paladin: 1, hunter: 1, rogue: 1, priest: 1,
+    shaman: 1, mage: 1, warlock: 1, druid: 1
+  };
+  var ROSTER_NAME_RE = /^[\p{L}][\p{L}\p{M}\p{N}' -]*$/u;
+
+  function validRosterName(name) {
+    if (typeof name !== "string" || name.length === 0) return false;
+    if (name !== name.trim()) return false;
+    var count = 0;
+    for (var ch of name) {
+      count++;
+      if (count > 32) return false;
+    }
+    try {
+      if (new TextEncoder().encode(name).length > 64) return false;
+    } catch (e) {
+      return false;
+    }
+    return ROSTER_NAME_RE.test(name);
+  }
+
+  function normalizeRosterPairs(raw) {
+    if (!Array.isArray(raw)) return [];
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < raw.length && out.length < 40; i++) {
+      var e = raw[i];
+      if (!Array.isArray(e) || e.length !== 2) continue;
+      var name = e[0];
+      var cls = typeof e[1] === "string" ? e[1].toLowerCase() : "";
+      if (!validRosterName(name) || !ROSTER_CLASSES[cls] || seen[name]) continue;
+      seen[name] = true;
+      out.push([name, cls]);
+    }
+    return out;
+  }
+
+  function encodeRosterHeader(pairs) {
+    if (!pairs || pairs.length === 0) return "";
+    var text;
+    try {
+      text = encodeURIComponent(JSON.stringify(pairs));
+    } catch (e) {
+      return "";
+    }
+    return text.length > 8192 ? "" : text;
+  }
+
+  var rosterWorker = null;
+  var rosterSeq = 0;
+  var rosterJobs = {};
+
+  function resetRosterWorker() {
+    if (rosterWorker) {
+      try { rosterWorker.terminate(); } catch (e) { /* ignore */ }
+      rosterWorker = null;
+    }
+    for (var id in rosterJobs) {
+      if (Object.prototype.hasOwnProperty.call(rosterJobs, id)) {
+        var job = rosterJobs[id];
+        delete rosterJobs[id];
+        clearTimeout(job.timer);
+        job.resolve([]);
+      }
+    }
+  }
+
+  function getRosterWorker() {
+    if (rosterWorker) return rosterWorker;
+    if (typeof Worker !== "function" || !LIMITS.parserWorkerUrl) return null;
+    try {
+      rosterWorker = new Worker(LIMITS.parserWorkerUrl);
+    } catch (e) {
+      rosterWorker = null;
+      return null;
+    }
+    rosterWorker.onmessage = function (ev) {
+      var msg = ev.data || {};
+      if (msg.type !== "roster-result") return;
+      var job = rosterJobs[msg.id];
+      if (!job) return;
+      delete rosterJobs[msg.id];
+      clearTimeout(job.timer);
+      if (msg.ok && Array.isArray(msg.data)) job.resolve(normalizeRosterPairs(msg.data));
+      else job.resolve([]);
+    };
+    rosterWorker.onerror = function () {
+      resetRosterWorker();
+    };
+    return rosterWorker;
+  }
+
+  function rosterFromRaw(raw) {
+    return new Promise(function (resolve) {
+      var w = getRosterWorker();
+      if (!w) { resolve([]); return; }
+      var id = ++rosterSeq;
+      var timer = setTimeout(function () {
+        if (rosterJobs[id]) {
+          delete rosterJobs[id];
+          resolve([]);
+        }
+      }, 15000);
+      rosterJobs[id] = { resolve: resolve, timer: timer };
+      var copy;
+      try { copy = raw.slice(); } catch (e) { copy = raw; }
+      try {
+        w.postMessage({
+          type: "roster",
+          id: id,
+          wasmUrl: LIMITS.parserWasmUrl,
+          maxRawBytes: LIMITS.maxRawMib * 1024 * 1024,
+          raw: copy
+        });
+      } catch (e) {
+        delete rosterJobs[id];
+        clearTimeout(timer);
+        resolve([]);
+      }
+    });
+  }
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -170,28 +303,208 @@ export const HOME_SCRIPT = String.raw`
   // Session list
   // ---------------------------------------------------------------------
 
-  function renderSessionCard(s) {
-    var item = el("li", "session-item");
+  function applyServerNow(value) {
+    var n = Number(value);
+    if (isFinite(n) && n > 0) {
+      state.serverNowBase = n;
+      state.serverNowPerf = performance.now();
+    }
+  }
+
+  function serverNow() {
+    if (state.serverNowBase > 0) return state.serverNowBase + (performance.now() - state.serverNowPerf);
+    return Date.now();
+  }
+
+  function sessionIsLive(s) {
+    if (!s || typeof s.heartbeatAt !== "number" || !isFinite(s.heartbeatAt) || s.heartbeatAt <= 0) return false;
+    if (s.heartbeatEnded) return false;
+    var diff = serverNow() - s.heartbeatAt;
+    return diff >= -5000 && diff <= 180000;
+  }
+
+  function fmtAgo(ms) {
+    var sec = Math.floor(Math.max(0, Number(ms) || 0) / 1000);
+    if (sec < 60) return "just now";
+    var min = Math.floor(sec / 60);
+    if (min < 60) return min + " min ago";
+    var hours = Math.floor(min / 60);
+    var rem = min % 60;
+    if (hours < 24) return hours + "h" + (rem > 0 ? " " + rem + "m" : "") + " ago";
+    return Math.floor(hours / 24) + "d ago";
+  }
+
+  function cardStableKey(s) {
+    var rosterKey = [];
+    if (Array.isArray(s.roster)) {
+      for (var i = 0; i < s.roster.length; i++) {
+        var p = s.roster[i];
+        rosterKey.push([p && p.name, p && p.class]);
+      }
+    }
+    return JSON.stringify([
+      s.raidId, s.zone, s.startMs, s.lastBossEndMs, s.bosses, s.bossResults,
+      s.kills, s.wipes, s.totalFightMs, s.fingerprint, rosterKey
+    ]);
+  }
+
+  function bossLine(s) {
+    var wrap = el("div", "session-bosses");
+    var items = Array.isArray(s.bossResults) && s.bossResults.length > 0 ? s.bossResults : null;
+    if (!items) {
+      wrap.textContent = s.bosses && s.bosses.length > 0 ? s.bosses.join(", ") : "Unknown boss";
+      return wrap;
+    }
+    for (var i = 0; i < items.length; i++) {
+      var b = items[i] || {};
+      if (i > 0) wrap.appendChild(document.createTextNode(" "));
+      var chip = el("span", "boss-chip");
+      chip.appendChild(el("span", "boss-name", b.name || "Unknown boss"));
+      var kills = Number(b.kills) || 0;
+      var wipes = Number(b.wipes) || 0;
+      if (kills > 0 || wipes > 0) {
+        var res = el("span", "boss-result");
+        var parts = [];
+        if (kills > 0) parts.push(kills + (kills === 1 ? " kill" : " kills"));
+        if (wipes > 0) parts.push(wipes + (wipes === 1 ? " wipe" : " wipes"));
+        res.textContent = parts.join(", ");
+        if (wipes > 0 && kills === 0) res.className += " wipe";
+        else if (kills > 0 && wipes === 0) res.className += " kill";
+        chip.appendChild(document.createTextNode(" "));
+        chip.appendChild(res);
+      }
+      wrap.appendChild(chip);
+    }
+    return wrap;
+  }
+
+  function addRosterChip(parent, p) {
+    if (!p || typeof p.name !== "string" || !ROSTER_CLASSES[p.class] || !validRosterName(p.name)) return;
+    var chip = el("span", "roster-player cls-" + p.class);
+    var img = document.createElement("img");
+    img.className = "class-icon roster-icon";
+    img.alt = "";
+    img.src = "/assets/class-icons/" + p.class + ".png";
+    img.width = 14;
+    img.height = 14;
+    chip.appendChild(img);
+    chip.appendChild(el("span", "roster-name", p.name));
+    parent.appendChild(chip);
+  }
+
+  function buildRoster(s) {
+    if (!Array.isArray(s.roster) || s.roster.length === 0) return null;
+    var valid = [];
+    for (var i = 0; i < s.roster.length; i++) {
+      var p = s.roster[i];
+      if (p && typeof p.name === "string" && ROSTER_CLASSES[p.class] && validRosterName(p.name)) valid.push(p);
+    }
+    if (valid.length === 0) return null;
+    var box = el("div", "session-roster");
+    box.appendChild(el("div", "session-roster-head", valid.length + (valid.length === 1 ? " player" : " players")));
+    var list = el("div", "roster-list");
+    var firstCount = Math.min(10, valid.length);
+    for (var fi = 0; fi < firstCount; fi++) addRosterChip(list, valid[fi]);
+    if (valid.length > firstCount) {
+      var extra = valid.slice(firstCount);
+      var expanded = !!state.rosterExpanded[s.raidId];
+      var extraWrap = el("span", "roster-extra");
+      extraWrap.id = "roster-extra-" + s.raidId;
+      extraWrap.hidden = !expanded;
+      for (var ei = 0; ei < extra.length; ei++) addRosterChip(extraWrap, extra[ei]);
+      list.appendChild(extraWrap);
+      var moreCount = extra.length;
+      var btn = el("button", "roster-toggle", expanded ? "Show fewer" : "+" + moreCount + " more");
+      btn.type = "button";
+      btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+      btn.setAttribute("aria-controls", extraWrap.id);
+      btn.setAttribute("aria-label", expanded ? "Show fewer players" : "Show " + moreCount + " more players");
+      btn.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var now = !state.rosterExpanded[s.raidId];
+        state.rosterExpanded[s.raidId] = now;
+        extraWrap.hidden = !now;
+        btn.setAttribute("aria-expanded", now ? "true" : "false");
+        btn.textContent = now ? "Show fewer" : "+" + moreCount + " more";
+        btn.setAttribute("aria-label", now ? "Show fewer players" : "Show " + moreCount + " more players");
+      });
+      list.appendChild(btn);
+    }
+    box.appendChild(list);
+    return box;
+  }
+
+  function updateLiveUi(li, s, live) {
+    var refs = li._refs;
+    if (!refs) return;
+    refs.liveBadge.hidden = !live;
+    refs.liveLast.hidden = !live;
+    if (live) {
+      refs.wrap.className = "session-card-wrap is-live";
+      refs.liveLast.textContent = "last boss " + fmtAgo(serverNow() - Number(s.lastBossEndMs || s.startMs));
+    } else {
+      refs.wrap.className = "session-card-wrap";
+    }
+  }
+
+  function buildSessionCard(s, li) {
+    clear(li);
+    var live = sessionIsLive(s);
+    var wrap = el("div", "session-card-wrap" + (live ? " is-live" : ""));
     var card = el("a", "session-card");
     card.href = "/r/" + s.raidId;
     var top = el("div", "session-top");
-    var zone = el("span", "session-zone", s.zone || "Unknown zone");
+    var titleWrap = el("div", "session-title-wrap");
+    var liveBadge = el("span", "live-badge");
+    liveBadge.hidden = !live;
+    liveBadge.appendChild(el("span", "live-dot"));
+    liveBadge.appendChild(document.createTextNode("LIVE"));
+    titleWrap.appendChild(liveBadge);
+    titleWrap.appendChild(el("span", "session-zone", s.zone || "Unknown zone"));
     var date = el("span", "session-date", fmtDate(s.startMs));
-    top.appendChild(zone);
+    top.appendChild(titleWrap);
     top.appendChild(date);
     card.appendChild(top);
-
-    var bosses = el("div", "session-bosses", (s.bosses && s.bosses.length > 0 ? s.bosses.join(", ") : "Unknown boss"));
-    card.appendChild(bosses);
+    card.appendChild(bossLine(s));
 
     var meta = el("div", "session-meta");
     meta.appendChild(el("span", s.kills > 0 ? "kill" : "kill zero", (s.kills || 0) + (s.kills === 1 ? " kill" : " kills")));
     meta.appendChild(el("span", s.wipes > 0 ? "wipe" : "wipe zero", (s.wipes || 0) + (s.wipes === 1 ? " wipe" : " wipes")));
     meta.appendChild(el("span", "", "Fight time " + fmtDuration(s.totalFightMs)));
+    var liveLast = el("span", "live-last");
+    liveLast.hidden = !live;
+    meta.appendChild(liveLast);
     meta.appendChild(el("span", "session-open", "Open report"));
     card.appendChild(meta);
-    item.appendChild(card);
-    return item;
+    wrap.appendChild(card);
+    var rosterEl = buildRoster(s);
+    if (rosterEl) wrap.appendChild(rosterEl);
+    li.appendChild(wrap);
+    li._refs = { wrap: wrap, liveBadge: liveBadge, liveLast: liveLast };
+    li._stableKey = cardStableKey(s);
+    updateLiveUi(li, s, live);
+  }
+
+  function renderSessionIntoLi(s, li) {
+    var key = cardStableKey(s);
+    if (li._stableKey === key && li._refs) {
+      updateLiveUi(li, s, sessionIsLive(s));
+      return;
+    }
+    var active = document.activeElement;
+    var focusKind = "";
+    if (active && li.contains(active)) {
+      if (active.classList && active.classList.contains("roster-toggle")) focusKind = "toggle";
+      else if (active.classList && active.classList.contains("session-card")) focusKind = "link";
+    }
+    buildSessionCard(s, li);
+    if (focusKind) {
+      var target = focusKind === "toggle" ? li.querySelector(".roster-toggle") : li.querySelector("a.session-card");
+      if (target) {
+        try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+      }
+    }
   }
 
   function setSessionsError(on) {
@@ -202,13 +515,120 @@ export const HOME_SCRIPT = String.raw`
     }
   }
 
+  function sortSessionList() {
+    state.sessions.sort(function (a, b) {
+      var la = sessionIsLive(a) ? 0 : 1;
+      var lb = sessionIsLive(b) ? 0 : 1;
+      if (la !== lb) return la - lb;
+      var sa = Number(a.startMs) || 0;
+      var sb = Number(b.startMs) || 0;
+      if (sa !== sb) return sb - sa;
+      return String(a.raidId).localeCompare(String(b.raidId));
+    });
+  }
+
+  function captureSessionFocus() {
+    var active = document.activeElement;
+    if (!active || !active.closest) return null;
+    var li = active.closest("#sessions-list .session-item");
+    if (!li || !li.dataset.raidId) return null;
+    var kind = "";
+    if (active.classList && active.classList.contains("roster-toggle")) kind = "toggle";
+    else if (active.classList && active.classList.contains("session-card")) kind = "link";
+    if (!kind) return null;
+    return { raidId: li.dataset.raidId, kind: kind };
+  }
+
+  function restoreSessionFocus(info) {
+    if (!info) return;
+    var li = state.sessionEls[info.raidId];
+    if (!li) return;
+    var target = info.kind === "toggle" ? li.querySelector(".roster-toggle") : li.querySelector("a.session-card");
+    if (target) {
+      try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+    }
+  }
+
+  function mergeSessions(sessions, reset) {
+    var focusInfo = reset ? null : captureSessionFocus();
+    if (reset) {
+      clear(sessionsList);
+      state.sessions = [];
+      state.sessionById = {};
+      state.sessionEls = {};
+      state.totalShown = 0;
+    }
+    for (var i = 0; i < sessions.length; i++) {
+      var incoming = sessions[i];
+      if (!incoming || typeof incoming.raidId !== "string") continue;
+      var existing = state.sessionById[incoming.raidId];
+      if (existing) {
+        for (var k in incoming) {
+          if (Object.prototype.hasOwnProperty.call(incoming, k)) existing[k] = incoming[k];
+        }
+      } else {
+        state.sessions.push(incoming);
+        state.sessionById[incoming.raidId] = incoming;
+        state.totalShown++;
+      }
+    }
+    sortSessionList();
+    for (var si = 0; si < state.sessions.length; si++) {
+      var s = state.sessions[si];
+      var li = state.sessionEls[s.raidId];
+      if (!li) {
+        li = el("li", "session-item");
+        li.dataset.raidId = s.raidId;
+        state.sessionEls[s.raidId] = li;
+      }
+      renderSessionIntoLi(s, li);
+    }
+    for (var oi = 0; oi < state.sessions.length; oi++) {
+      var desired = state.sessionEls[state.sessions[oi].raidId];
+      var current = sessionsList.children[oi] || null;
+      if (current !== desired) sessionsList.insertBefore(desired, current);
+    }
+    restoreSessionFocus(focusInfo);
+    var liveCount = 0;
+    for (var li2 = 0; li2 < state.sessions.length; li2++) {
+      if (sessionIsLive(state.sessions[li2])) liveCount++;
+    }
+    var sub = liveCount > 0 ? "Live first" : "Newest first";
+    if (state.totalShown > 0) sub += " · " + state.totalShown + " shown";
+    sessionsSub.textContent = sub;
+    show(sessionsEmpty, state.totalShown === 0);
+  }
+
+  async function quietRefresh() {
+    if (document.hidden || state.quietInFlight || !state.firstPageLoaded) return;
+    if (state.loadingSessions) return;
+    state.quietInFlight = true;
+    try {
+      var res = await fetch("/api/sessions?limit=50", { cache: "no-store" });
+      if (!res.ok) return;
+      var body = await res.json();
+      applyServerNow(body.now);
+      var sessions = Array.isArray(body.sessions) ? body.sessions : [];
+      mergeSessions(sessions, false);
+      show(sessionsLoading, false);
+      show(sessionsError, false);
+    } catch (e) {
+      // quiet background refresh failures leave the current list alone
+    } finally {
+      state.quietInFlight = false;
+    }
+  }
+
   async function loadSessions(reset) {
     if (state.loadingSessions) return;
     state.loadingSessions = true;
     if (reset) {
       state.cursor = null;
-      state.totalShown = 0;
       clear(sessionsList);
+      state.sessions = [];
+      state.sessionById = {};
+      state.sessionEls = {};
+      state.totalShown = 0;
       show(sessionsEmpty, false);
       show(sessionsMoreWrap, false);
       show(sessionsLoading, true);
@@ -221,18 +641,15 @@ export const HOME_SCRIPT = String.raw`
       var res = await fetch(url, { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       var body = await res.json();
+      applyServerNow(body.now);
       var sessions = Array.isArray(body.sessions) ? body.sessions : [];
-      for (var i = 0; i < sessions.length; i++) {
-        sessionsList.appendChild(renderSessionCard(sessions[i]));
-      }
-      state.totalShown += sessions.length;
+      mergeSessions(sessions, reset);
       state.cursor = typeof body.nextCursor === "string" && body.nextCursor.length > 0 ? body.nextCursor : null;
       show(sessionsLoading, false);
       show(sessionsEmpty, reset && state.totalShown === 0);
       show(sessionsMoreWrap, !!state.cursor);
       sessionsMoreBtn.disabled = false;
       sessionsMoreBtn.textContent = "Load more sessions";
-      sessionsSub.textContent = state.totalShown === 0 ? "Newest first" : "Newest first · " + state.totalShown + " shown";
       state.firstPageLoaded = true;
     } catch (err) {
       show(sessionsLoading, false);
@@ -489,7 +906,7 @@ export const HOME_SCRIPT = String.raw`
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
-  async function uploadOne(u, n, gz, pull, fingerprint) {
+  async function uploadOne(u, n, gz, pull, fingerprint, rosterHeader) {
     var attempt = 0;
     var durationMs = Math.max(0, Math.floor(Number(pull && pull.durationMs) || 0));
     var headers = {
@@ -500,6 +917,7 @@ export const HOME_SCRIPT = String.raw`
       "X-Pull-End": "1",
       "X-Pull-Fingerprint": fingerprint
     };
+    if (rosterHeader) headers["X-Pull-Roster"] = rosterHeader;
     for (;;) {
       if (state.cancelled) throw { cancelled: true };
       var controller = new AbortController();
@@ -638,7 +1056,15 @@ export const HOME_SCRIPT = String.raw`
             continue;
           }
           var fingerprint = await sha256HexBytes(raw);
-          await uploadOne(u, n, gz, pull, fingerprint);
+          if (state.cancelled) throw { cancelled: true };
+          var rosterPairs = [];
+          try {
+            rosterPairs = await rosterFromRaw(raw);
+          } catch (e) {
+            rosterPairs = [];
+          }
+          if (state.cancelled) throw { cancelled: true };
+          await uploadOne(u, n, gz, pull, fingerprint, encodeRosterHeader(rosterPairs));
           u.uploaded++;
           u.nextPull = pi + 1;
           uState.completed++;
@@ -812,6 +1238,12 @@ export const HOME_SCRIPT = String.raw`
     openUploadBtn.disabled = !state.uploadsOpen;
     if (!state.uploadsOpen) setUploadStatus("Public uploads are currently closed.", false);
     loadSessions(true);
+    setInterval(function () {
+      if (!document.hidden) quietRefresh();
+    }, 30000);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) quietRefresh();
+    });
   }
 
   init();

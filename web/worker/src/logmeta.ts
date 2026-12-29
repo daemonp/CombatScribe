@@ -350,7 +350,7 @@ export function fitMetadata(meta: Record<string, string>): Record<string, string
 
 export function pullMetadata(summary: PullSummary, fingerprint: string): Record<string, string> {
   const complete = summary.summaryComplete !== false;
-  return fitMetadata({
+  const meta: Record<string, string> = {
     v: "1",
     zone: cleanMetaText(summary.zone),
     boss: cleanMetaText(summary.boss),
@@ -359,7 +359,8 @@ export function pullMetadata(summary: PullSummary, fingerprint: string): Record<
     dur: complete ? String(summary.durationMs) : "",
     end: complete && summary.hasEnd ? "1" : "",
     fp: fingerprint,
-  });
+  };
+  return fitMetadata(meta);
 }
 
 export interface UploadSummaryHeaders {

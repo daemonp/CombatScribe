@@ -128,6 +128,24 @@ export async function authorizeUpload(
   };
 }
 
+export async function authorizeHeartbeat(
+  request: Request,
+  env: UploadEnv,
+  raidId: string,
+): Promise<void> {
+  checkOrigin(request);
+  if (!publicUploadsEnabled(env)) {
+    throw new UploadError(403, "public uploads are closed");
+  }
+  await enforceRate(env, env.RATE_UPLOAD, request, "heartbeat", "too many heartbeats; try again later");
+  const key = editKeyFromRequest(request);
+  const record = await getRaidRecord(env.LOGS, raidId);
+  if (!record) throw new UploadError(403, "forbidden");
+  if (!record.editKeyHash || !(await editKeyMatches(key, record.editKeyHash))) {
+    throw new UploadError(403, "forbidden");
+  }
+}
+
 export async function checkPublicCaps(
   env: UploadEnv,
   auth: UploadAuth,

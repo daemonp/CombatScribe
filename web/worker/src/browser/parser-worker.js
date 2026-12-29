@@ -509,11 +509,50 @@ async function runJob(job) {
   throw parserError("unknown parser view", 400);
 }
 
+async function runRosterJob(job) {
+  const wasm = await loadWasm(job.wasmUrl);
+  const bytes = job.raw instanceof Uint8Array ? job.raw : new Uint8Array(job.raw || []);
+  if (bytes.byteLength === 0) throw parserError("pull is empty", 422);
+  if (bytes.byteLength > job.maxRawBytes) throw parserError("decompressed pull exceeds 32 MiB limit", 413);
+  const inPtr = alloc(wasm, bytes.byteLength);
+  try {
+    new Uint8Array(wasm.memory.buffer, inPtr, bytes.byteLength).set(bytes);
+    const text = callJson(wasm, function (ptr, cap) {
+      return wasm.scribe_parse_json(inPtr, bytes.byteLength, ptr, cap);
+    });
+    const parsed = JSON.parse(text);
+    const players = [];
+    if (parsed && Array.isArray(parsed.players)) {
+      for (let i = 0; i < parsed.players.length; i++) {
+        const p = parsed.players[i] || {};
+        players.push([
+          typeof p.name === "string" ? p.name : "",
+          typeof p.class === "string" ? p.class : ""
+        ]);
+      }
+    }
+    return { data: players, rawBytes: bytes.byteLength };
+  } finally {
+    try { wasm.blood_free(inPtr, bytes.byteLength); } catch (e) { /* ignore */ }
+  }
+}
+
 self.onmessage = async function (ev) {
   const msg = ev.data || {};
   if (msg.type === "cancel") {
     cancelled = true;
     if (currentAbort) currentAbort.abort();
+    return;
+  }
+  if (msg.type === "roster") {
+    cancelled = false;
+    try {
+      const out = await runRosterJob(msg);
+      self.postMessage({ type: "roster-result", id: msg.id, ok: true, data: out.data });
+    } catch (err) {
+      const message = err && err.message ? err.message : "pull could not be parsed";
+      self.postMessage({ type: "roster-result", id: msg.id, ok: false, error: { message: message } });
+    }
     return;
   }
   if (msg.type !== "parse") return;

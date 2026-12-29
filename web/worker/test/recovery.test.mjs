@@ -10,16 +10,21 @@ import {
   MAX_ANON_TOTAL_BYTES,
 } from "../src/limits.ts";
 import { summarizeLog, pullMetadata } from "../src/logmeta.ts";
+import { rosterMetadataValue } from "../src/roster.ts";
 import {
   anonCapError,
   anonUsageSummary,
   checkFingerprint,
   listSessions,
+  putAnchorIfAbsent,
+  putHeartbeat,
+  putRoster,
   recordAnonUsage,
   sha256Hex,
   utcDate,
 } from "../src/sessions.ts";
 import {
+  authorizeHeartbeat,
   authorizeUpload,
   checkPublicCaps,
   claimUpload,
@@ -249,6 +254,35 @@ test("concurrent shard update refusal retries instead of losing an increment", a
   assert.equal(summary.totalBytes, 777);
 });
 
+test("50-session list costs 53 R2 list operations and heartbeat CPU stays small", async () => {
+  const bucket = new FakeR2();
+  const baseStart = Date.UTC(2026, 11, 28, 20, 0, 0);
+  const roster = rosterMetadataValue([{ name: "Thraxx", class: "warrior" }]);
+  for (let i = 0; i < 50; i++) {
+    const raidId = (i + 1).toString(16).padStart(32, "0");
+    const startMs = baseStart + i * 60_000;
+    await putAnchorIfAbsent(bucket, { raidId, startMs, zone: "Ops Zone", fingerprint: "" });
+    const log = syntheticLog("Ops Zone", `Boss ${i}`, "11/16/2026 20:00:00.000", 1000, 1);
+    const summary = summarizeLog(log);
+    await bucket.put(`raids/${raidId}/pulls/001.txt.gz`, new Uint8Array([1, 2, 3]), {
+      customMetadata: pullMetadata({ ...summary, boss: `Boss ${i}`, zone: "Ops Zone" }, "a".repeat(64)),
+    });
+    await putRoster(bucket, raidId, 1, roster);
+    await putHeartbeat(bucket, raidId, false, Date.now());
+  }
+  bucket.resetOps();
+  const started = performance.now();
+  const page = await listSessions(bucket, undefined, 50);
+  const elapsed = performance.now() - started;
+  assert.equal(page.sessions.length, 50);
+  assert.ok(page.sessions.every((s) => s.live === true && s.roster.length === 1));
+  const listOps = bucket.ops.filter((o) => o.op === "list").length;
+  const otherOps = bucket.ops.filter((o) => o.op !== "list").length;
+  assert.equal(otherOps, 0, "no extra per-session gets/reads");
+  assert.equal(listOps, 53, "1 anchors + 50 pull lists + 1 heartbeat list + 1 roster list");
+  assert.ok(elapsed < 1000, `in-memory list took ${elapsed.toFixed(1)} ms`);
+});
+
 test("retry after record write failure is consistent and listed", async () => {
   const bucket = new FakeR2();
   const raidId = "2".repeat(32);
@@ -277,6 +311,38 @@ test("retry after record write failure is consistent and listed", async () => {
   assert.equal(check.duplicate, true);
   const afterRetry = await anonUsageSummary(bucket);
   assert.equal(afterRetry.daySessions, beforeRetry.daySessions, "session counted once");
+});
+
+test("heartbeat refuses old records, unclaimed raids and rate-limited requests without writing", async () => {
+  const request = (raidId, key) => new Request(`http://127.0.0.1/api/raids/${raidId}/heartbeat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Edit-Key": key },
+  });
+  const envFor = (bucket) => ({ LOGS: bucket });
+  const ownerBucket = new FakeR2();
+  const ownerRaid = "8".repeat(32);
+  await ownerBucket.put(`raids/${ownerRaid}/record.json`, JSON.stringify({ v: 1, created: "2026-01-01T00:00:00.000Z", owner: true }));
+  await assert.rejects(() => authorizeHeartbeat(request(ownerRaid, "a".repeat(32)), envFor(ownerBucket), ownerRaid), (err) => {
+    assert.equal(err.status, 403);
+    return true;
+  });
+  const emptyBucket = new FakeR2();
+  await assert.rejects(() => authorizeHeartbeat(request("9".repeat(32), "b".repeat(32)), envFor(emptyBucket), "9".repeat(32)), (err) => {
+    assert.equal(err.status, 403);
+    return true;
+  });
+  assert.equal(emptyBucket.ops.filter((o) => o.op === "put").length, 0, "unclaimed heartbeat writes nothing");
+  const validBucket = new FakeR2();
+  const validRaid = "a".repeat(32);
+  await validBucket.put(`raids/${validRaid}/record.json`, JSON.stringify({ v: 1, created: "2026-01-01T00:00:00.000Z", editKeyHash: "b".repeat(64) }));
+  const limitedEnv = {
+    LOGS: validBucket,
+    RATE_UPLOAD: { limit: async () => ({ success: false }) },
+  };
+  await assert.rejects(() => authorizeHeartbeat(request(validRaid, "a".repeat(32)), limitedEnv, validRaid), (err) => {
+    assert.equal(err.status, 429);
+    return true;
+  });
 });
 
 test("old owner records and legacy pulls reject writes and claims in authorization", async () => {

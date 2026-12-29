@@ -24,8 +24,22 @@ import {
   UploadHeaderError,
 } from "./logmeta";
 import type { PullSummary, UploadSummaryHeaders } from "./logmeta";
-import { checkFingerprint, deleteRaidRecord, listSessions, publicUploadsEnabled } from "./sessions";
 import {
+  checkFingerprint,
+  deleteRaidRecord,
+  listRostersForRaid,
+  listSessions,
+  publicUploadsEnabled,
+  putHeartbeat,
+  putRoster,
+} from "./sessions";
+import {
+  parseRosterHeader,
+  rosterMetadataValue,
+  type RosterEntry,
+} from "./roster";
+import {
+  authorizeHeartbeat,
   authorizeUpload,
   checkPublicCaps,
   claimUpload,
@@ -175,6 +189,7 @@ async function storeBufferedUpload(
   auth: Awaited<ReturnType<typeof authorizeUpload>>,
   prefix: PullSummary,
   uploader: UploadSummaryHeaders,
+  rosterMeta: string,
   compressed: Uint8Array,
 ): Promise<Response> {
   const { summary, fingerprint } = uploadSummaryFromPrefix(prefix, uploader);
@@ -191,6 +206,7 @@ async function storeBufferedUpload(
     throw err;
   }
   await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, compressed.length);
+  await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
   return json(201, {
     ok: true,
     pull: n,
@@ -206,6 +222,7 @@ async function handlePutKnownLength(
   n: number,
   auth: Awaited<ReturnType<typeof authorizeUpload>>,
   uploader: UploadSummaryHeaders,
+  rosterMeta: string,
   totalLen: number,
 ): Promise<Response> {
   if (totalLen === 0) throw new HttpError(400, "request body is empty");
@@ -276,6 +293,7 @@ async function handlePutKnownLength(
   }
   const storedSize = stored.size ?? totalLen;
   await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, storedSize);
+  await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
   return json(201, {
     ok: true,
     pull: n,
@@ -300,6 +318,7 @@ async function handlePut(
     throw new HttpError(400, "uploads require pull summary headers");
   }
   const uploader: UploadSummaryHeaders = parsedUploader;
+  const rosterMeta = rosterMetadataValue(parseRosterHeader(request.headers.get("X-Pull-Roster")));
   if (declared !== null && /^[0-9]+$/.test(declared)) {
     const totalLen = Number(declared);
     if (!Number.isSafeInteger(totalLen)) {
@@ -308,14 +327,14 @@ async function handlePut(
     if (totalLen > MAX_COMPRESSED_BYTES) {
       throw new HttpError(413, `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`);
     }
-    return handlePutKnownLength(request, env, raidId, n, auth, uploader, totalLen);
+    return handlePutKnownLength(request, env, raidId, n, auth, uploader, rosterMeta, totalLen);
   }
   // Chunked request body (no Content-Length): R2 streams require a known
   // length, so buffer this bounded fallback path.
   const compressed = await readBodyCapped(request, MAX_COMPRESSED_BYTES);
   if (compressed.length === 0) throw new HttpError(400, "request body is empty");
   const prefix = await parseUploadPrefix(compressed);
-  return storeBufferedUpload(env, raidId, n, auth, prefix, uploader, compressed);
+  return storeBufferedUpload(env, raidId, n, auth, prefix, uploader, rosterMeta, compressed);
 }
 
 function metadataNumber(raw: unknown): number | null {
@@ -326,6 +345,7 @@ function metadataNumber(raw: unknown): number | null {
 }
 
 async function handleList(env: Env, raidId: string): Promise<Response> {
+  const rosterMap = await listRostersForRaid(env.LOGS, raidId);
   const prefix = `raids/${raidId}/pulls/`;
   const keyRe = new RegExp(`^raids/${raidId}/pulls/(\\d{3})\\.txt\\.gz$`);
   const pulls: Array<{
@@ -338,6 +358,7 @@ async function handleList(env: Env, raidId: string): Promise<Response> {
     startMs: number | null;
     durationMs: number | null;
     zone: string;
+    roster: RosterEntry[];
   }> = [];
   let cursor: string | undefined;
   for (;;) {
@@ -361,6 +382,7 @@ async function handleList(env: Env, raidId: string): Promise<Response> {
         startMs: startMs !== null && startMs > 0 ? startMs : null,
         durationMs,
         zone: cleanMetaText(typeof meta.zone === "string" ? meta.zone : ""),
+        roster: rosterMap.get(pull) ?? [],
       });
     }
     if (!listed.truncated) break;
@@ -457,7 +479,7 @@ function handleHome(): Response {
   const headers = baseHeaders("text/html; charset=utf-8");
   headers.set(
     "Content-Security-Policy",
-    `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+    `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
   );
   headers.set("X-Frame-Options", "DENY");
   return new Response(homeHtml(), { status: 200, headers });
@@ -516,10 +538,77 @@ function parsePullNumber(raw: string): number {
 }
 
 
+async function readTinyBody(request: Request, max: number): Promise<Uint8Array> {
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > max) {
+        await reader.cancel().catch(() => undefined);
+        throw new HttpError(413, "heartbeat body is too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+async function handleHeartbeat(request: Request, env: Env, raidId: string): Promise<Response> {
+  await authorizeHeartbeat(request, env, raidId);
+  const bytes = await readTinyBody(request, 64);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new HttpError(400, "invalid heartbeat body");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "invalid heartbeat body");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "invalid heartbeat body");
+  }
+  const keys = Object.keys(parsed as Record<string, unknown>);
+  if (keys.length !== 1 || keys[0] !== "state") {
+    throw new HttpError(400, "invalid heartbeat body");
+  }
+  const state = (parsed as Record<string, unknown>).state;
+  if (state !== "live" && state !== "ended") {
+    throw new HttpError(400, "invalid heartbeat body");
+  }
+  const at = await putHeartbeat(env.LOGS, raidId, state === "ended");
+  return json(200, { ok: true, state, serverNow: at });
+}
+
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   let m: RegExpExecArray | null;
+
+  if ((m = /^\/api\/raids\/([^/]+)\/heartbeat$/.exec(path))) {
+    if (request.method !== "POST") return methodNotAllowed("POST");
+    const raidId = parseRaidId(m[1]);
+    return handleHeartbeat(request, env, raidId);
+  }
 
   if ((m = /^\/api\/raids\/([^/]+)\/pulls\/([^/]+)\/raw$/.exec(path))) {
     const raidId = parseRaidId(m[1]);

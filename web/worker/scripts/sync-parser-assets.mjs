@@ -59,6 +59,8 @@ const homeLimits = JSON.stringify({
   maxSessionGapMs: limits.MAX_SESSION_GAP_MS,
   maxRawMib: limits.MAX_RAW_MIB,
   maxGzipMib: limits.MAX_GZIP_MIB,
+  parserWorkerUrl: workerPath,
+  parserWasmUrl: wasmPath,
 });
 const homeJs = pullcut + "\n" + HOME_SCRIPT.replace("__LIMITS_JSON__", homeLimits) + "\n";
 const homeCss = REPORT_CSS + HOME_CSS + "\n";
