@@ -13,6 +13,13 @@ function gz(buf) {
   return zlib.gzipSync(buf);
 }
 
+async function waitAwayFromRateWindowEdge() {
+  // Simple rate limits use fixed 60 s windows; avoid starting a burst close
+  // enough to a minute boundary that it could straddle two windows.
+  const remaining = 60000 - (Date.now() % 60000);
+  if (remaining < 12000) await new Promise((r) => setTimeout(r, remaining + 200));
+}
+
 function hit() {
   return crypto.randomBytes(16).toString("hex");
 }
@@ -107,6 +114,7 @@ test("PUBLIC_UPLOADS=false makes the service read-only for every upload", async 
 });
 
 test("rate limits and daily session cap fail closed", { timeout: 180000 }, async () => {
+  await waitAwayFromRateWindowEdge();
   limitedServer = await startWorker();
   const base = limitedServer.base;
   const body = gz(synth("Limit Zone", "Limit Boss"));
