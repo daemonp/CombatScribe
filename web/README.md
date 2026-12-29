@@ -308,10 +308,7 @@ Objects are stored in the `LOGS` bucket:
 One `list` with prefix `raids/<raidId>/` and `startAfter` `raids/<raidId>/pulls/`
 returns pull metadata, `record.json`, rosters and `status.json` in a single
 Class A operation (following R2 cursors with `include: ["customMetadata"]` for
-raids past 1000 keys); legacy `parsed/`, `rosters/` and `heartbeats/` objects
-are not read. `GET /api/raids/:raidId` uses the same single list. Old
-`rosters/<raidId>/<nnn>.json` objects can be backfilled to the new key layout
-with `/tmp/opencode/csl-backfill` (scratch tool, not part of this repo).
+raids past 1000 keys). `GET /api/raids/:raidId` uses the same single list.
 
 ### Shared list cache
 

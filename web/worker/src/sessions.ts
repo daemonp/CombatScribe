@@ -276,10 +276,9 @@ export function parseHeartbeatMetadata(meta: Record<string, string> | undefined)
   return { at, ended: meta.ended === "1" };
 }
 
-// One bounded listing per raid returns pull metadata, roster objects, the
-// optional old parsed/ keys skip target, record.json and status.json. It
-// starts after the pull prefix so legacy parsed/ keys are skipped, and follows
-// R2 cursors for raids with more than 1000 keys.
+// One bounded listing per raid returns pull metadata, roster objects,
+// record.json and status.json. It starts at the pull prefix, and follows R2
+// cursors for raids with more than 1000 keys.
 export async function listRaidObjects(bucket: R2Bucket, raidId: string): Promise<R2Object[]> {
   const prefix = `raids/${raidId}/`;
   const startAfter = `raids/${raidId}/pulls/`;
@@ -330,7 +329,7 @@ function metadataNumber(raw: unknown): number | null {
 }
 
 // One bounded R2 list per raid returns pulls, their rosters and heartbeat
-// state. Legacy parsed/, rosters/ and heartbeats/ keys are not read.
+// state.
 export async function listRaidPulls(
   bucket: R2Bucket,
   raidId: string,
