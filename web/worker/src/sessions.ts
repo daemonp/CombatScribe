@@ -318,9 +318,13 @@ async function writeAnchorSummaryConditional(
       meta[SUMMARY_META_KEY] = SUMMARY_OMITTED_MARKER;
     }
   }
+  // R2's etag for a single-part put is the MD5 of the body only; custom
+  // metadata is not part of it. Change the body on every summary write with
+  // a random revision so an etag from before another upload cannot match.
+  const body = JSON.stringify({ ...anchor, rev: randomHex(8) });
   let stored: R2Object | null = null;
   try {
-    stored = await bucket.put(key, JSON.stringify(anchor), {
+    stored = await bucket.put(key, body, {
       httpMetadata: { contentType: "application/json; charset=utf-8", cacheControl: "no-store" },
       customMetadata: meta,
       onlyIf: { etagMatches: etag },
@@ -1053,6 +1057,24 @@ async function listLiveStatuses(
   return out;
 }
 
+async function invalidateAnchorSummaryBestEffort(bucket: R2Bucket, key: string | null): Promise<void> {
+  if (!key) return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const head = await bucket.head(key);
+      if (!head) return;
+      const raw = head.customMetadata?.[SUMMARY_META_KEY];
+      if (raw === undefined || raw === SUMMARY_OMITTED_MARKER) return;
+      const anchor = parseAnchorMetadata(head);
+      if (!anchor) return;
+      const wrote = await writeAnchorSummaryConditional(bucket, key, anchor, null, head.etag, head.customMetadata);
+      if (wrote) return;
+    } catch {
+      return;
+    }
+  }
+}
+
 export async function refreshRaidSummary(
   bucket: R2Bucket,
   raidId: string,
@@ -1060,36 +1082,46 @@ export async function refreshRaidSummary(
   now = Date.now(),
 ): Promise<boolean> {
   let key = preferredAnchorKey ?? null;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const objects = await listRaidObjects(bucket, raidId);
-    if (!key) {
-      const record = await getRaidRecord(bucket, raidId);
-      key = record?.anchorKey ?? null;
-      if (!key) return false;
-    }
-    const head = await bucket.head(key);
-    if (!head) {
-      const record = await getRaidRecord(bucket, raidId);
-      if (record?.anchorKey && record.anchorKey !== key) { key = record.anchorKey; continue; }
-      return false;
-    }
-    const anchor = parseAnchorMetadata(head);
-    if (!anchor) return false;
-    const agg = aggregateRaidObjects(objects, anchor, new Map());
-    const summary = agg ? summaryFromAggregate(agg, now) : null;
-    let wrote = false;
-    try {
-      wrote = await writeAnchorSummaryConditional(bucket, key, anchor, summary, head.etag, head.customMetadata);
-    } catch {
-      wrote = false;
-    }
-    if (wrote) {
-      if (agg && agg.heartbeatAt !== null) {
-        await putLiveHeartbeatIfAbsent(bucket, key, raidId, agg.heartbeatEnded, agg.heartbeatAt).catch(() => undefined);
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      // Read the anchor etag before listing the raid on every attempt. If
+      // another upload changes the anchor after this head, the conditional
+      // put is refused and the next attempt re-reads both.
+      if (!key) {
+        const record = await getRaidRecord(bucket, raidId);
+        key = record?.anchorKey ?? null;
+        if (!key) return false;
       }
-      return true;
+      const head = await bucket.head(key);
+      if (!head) {
+        const record = await getRaidRecord(bucket, raidId);
+        if (record?.anchorKey && record.anchorKey !== key) { key = record.anchorKey; continue; }
+        return false;
+      }
+      const anchor = parseAnchorMetadata(head);
+      if (!anchor) return false;
+      const objects = await listRaidObjects(bucket, raidId);
+      const agg = aggregateRaidObjects(objects, anchor, new Map());
+      const summary = agg ? summaryFromAggregate(agg, now) : null;
+      let wrote = false;
+      try {
+        wrote = await writeAnchorSummaryConditional(bucket, key, anchor, summary, head.etag, head.customMetadata);
+      } catch {
+        wrote = false;
+      }
+      if (wrote) {
+        if (agg && agg.heartbeatAt !== null) {
+          await putLiveHeartbeatIfAbsent(bucket, key, raidId, agg.heartbeatEnded, agg.heartbeatAt).catch(() => undefined);
+        }
+        return true;
+      }
     }
+  } catch {
+    // A failed refresh must not leave a stale summary trusted for five
+    // minutes. Fall through to best-effort summary invalidation so the next
+    // read aggregates from the raid list and writes a repaired summary.
   }
+  await invalidateAnchorSummaryBestEffort(bucket, key);
   return false;
 }
 

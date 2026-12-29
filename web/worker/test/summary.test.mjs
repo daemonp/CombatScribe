@@ -25,24 +25,29 @@ class FakeR2 {
   constructor() {
     this.store = new Map();
     this.ops = [];
-    this.seq = 0;
     this.failPutOnce = null;
+    this.failPutIf = null;
+    this.onPut = null;
+    this.onList = null;
   }
   resetOps() { this.ops = []; }
   async put(key, value, opts = {}) {
     this.ops.push({ op: "put", key });
-    if (this.failPutOnce && this.failPutOnce(key)) return null;
+    if (this.failPutOnce && this.failPutOnce(key, opts)) return null;
+    if (this.failPutIf && this.failPutIf(key, opts)) return null;
+    if (this.onPut) await this.onPut(key, value, opts);
+    let body;
+    if (typeof value === "string") body = Uint8Array.from(Buffer.from(value, "utf8"));
+    else if (value instanceof Uint8Array) body = Uint8Array.from(value);
+    else body = new Uint8Array(await new Response(value).arrayBuffer());
     const existing = this.store.get(key);
     const cond = opts.onlyIf;
     if (cond instanceof Headers && cond.get("If-None-Match") === "*" && existing) return null;
     if (cond && typeof cond === "object" && "etagMatches" in cond && existing && existing.etag !== cond.etagMatches) return null;
     if (cond && typeof cond === "object" && "etagMatches" in cond && !existing) return null;
-    let body;
-    if (typeof value === "string") body = Uint8Array.from(Buffer.from(value, "utf8"));
-    else if (value instanceof Uint8Array) body = Uint8Array.from(value);
-    else body = new Uint8Array(await new Response(value).arrayBuffer());
+    const etag = crypto.createHash("md5").update(Buffer.from(body)).digest("hex");
     const obj = {
-      key, body, etag: "e" + String(++this.seq),
+      key, body, etag,
       customMetadata: opts.customMetadata ? { ...opts.customMetadata } : {},
       uploaded: new Date(), size: body.length,
     };
@@ -78,7 +83,9 @@ class FakeR2 {
     });
     const next = start + slice.length;
     const truncated = next < keys.length;
-    return { objects, truncated, cursor: truncated ? String(next) : undefined };
+    const result = { objects, truncated, cursor: truncated ? String(next) : undefined };
+    if (this.onList) await this.onList(opts, result);
+    return result;
   }
 }
 
@@ -117,6 +124,14 @@ async function seedRaid(bucket, raidId, {
   }
   if (makeSummary) assert.equal(await refreshRaidSummary(bucket, raidId, key, summaryNow), true);
   return { key, anchor };
+}
+
+async function addSecondPull(bucket, raidId, base, { boss = "Boss 2", result = "wipe" } = {}) {
+  const summary = pullSummary({ boss, result, startMs: base + 60000 });
+  await bucket.put(`raids/${raidId}/pulls/002.txt.gz`, new Uint8Array([2]), {
+    customMetadata: pullMetadata(summary, "c".repeat(64)),
+  });
+  await putRoster(bucket, raidId, 2, rosterMetadataValue(roster(2, "R02P")));
 }
 
 after(() => {});
@@ -351,6 +366,210 @@ test("heartbeats update live status without rewriting the summary anchor", async
   assert.equal(ended.sessions[0].live, false);
 });
 
+test("anchor summary writes change the body revision while old anchors still parse", async () => {
+  const bucket = new FakeR2();
+  const raidId = "8".repeat(32);
+  const base = Date.UTC(2026, 11, 1, 20, 0, 0);
+  const { key } = await seedRaid(bucket, raidId, {
+    pulls: 1, startBase: base, makeSummary: false, rosterSize: 2,
+  });
+  const before = bucket.store.get(key);
+  const oldBody = JSON.parse(Buffer.from(before.body).toString("utf8"));
+  assert.equal(oldBody.rev, undefined, "old anchor body has no revision");
+  assert.equal(oldBody.raidId, raidId);
+  const beforeEtag = before.etag;
+  const page = await listSessions(bucket, undefined, 20, base + 1000);
+  assert.equal(page.sessions.length, 1, "old anchor parses and backfills");
+  const after = bucket.store.get(key);
+  assert.notEqual(after.etag, beforeEtag, "summary write changes body and R2 etag");
+  const newBody = JSON.parse(Buffer.from(after.body).toString("utf8"));
+  assert.equal(newBody.raidId, raidId);
+  assert.equal(newBody.startMs, base);
+  assert.equal(newBody.zone, "Summary Zone");
+  assert.match(newBody.rev, /^[0-9a-f]{16}$/);
+});
+
+test("race: metadata-only anchor rewrite cannot let a stale summary overwrite a newer fight", async () => {
+  const bucket = new FakeR2();
+  const raidId = "1".repeat(32);
+  const base = Date.UTC(2026, 11, 1, 20, 0, 0);
+  const { key } = await seedRaid(bucket, raidId, {
+    pulls: 1, startBase: base, makeSummary: true, summaryNow: base, rosterSize: 2,
+  });
+  let reachedPut;
+  const atPut = new Promise((resolve) => { reachedPut = resolve; });
+  let releasePut;
+  const release = new Promise((resolve) => { releasePut = resolve; });
+  let paused = false;
+  bucket.onPut = async (k) => {
+    if (k === key && !paused) {
+      paused = true;
+      reachedPut();
+      await release;
+    }
+  };
+  // A lists [pull 1], reads head, computes the stale summary, and pauses at its put.
+  const staleWrite = refreshRaidSummary(bucket, raidId, key, base + 10000);
+  await atPut;
+  // While A is paused, B sees pull 2 and writes a newer summary.
+  await addSecondPull(bucket, raidId, base);
+  assert.equal(await refreshRaidSummary(bucket, raidId, key, base + 20000), true);
+  releasePut();
+  assert.equal(await staleWrite, true);
+  bucket.onPut = null;
+  const page = await listSessions(bucket, undefined, 20, base + 20000);
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].kills, 1);
+  assert.equal(page.sessions[0].wipes, 1, "stale summary must not overwrite the newer fight");
+  assert.deepEqual(page.sessions[0].bosses, ["Boss 1", "Boss 2"]);
+});
+
+test("race: refresh reads the anchor etag before listing the raid on every attempt", async () => {
+  const bucket = new FakeR2();
+  const raidId = "2".repeat(32);
+  const base = Date.UTC(2026, 11, 1, 20, 0, 0);
+  const { key } = await seedRaid(bucket, raidId, {
+    pulls: 1, startBase: base, makeSummary: true, summaryNow: base, rosterSize: 2,
+  });
+  let reachedList;
+  const atList = new Promise((resolve) => { reachedList = resolve; });
+  let releaseList;
+  const release = new Promise((resolve) => { releaseList = resolve; });
+  let paused = false;
+  bucket.onList = async (opts) => {
+    if (!paused && opts.prefix === `raids/${raidId}/`) {
+      paused = true;
+      reachedList();
+      await release;
+    }
+  };
+  // A holds a list snapshot of [pull 1] and pauses before returning from list.
+  const staleWrite = refreshRaidSummary(bucket, raidId, key, base + 10000);
+  await atList;
+  await addSecondPull(bucket, raidId, base);
+  assert.equal(await refreshRaidSummary(bucket, raidId, key, base + 20000), true);
+  releaseList();
+  assert.equal(await staleWrite, true);
+  bucket.onList = null;
+  const page = await listSessions(bucket, undefined, 20, base + 20000);
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].kills, 1);
+  assert.equal(page.sessions[0].wipes, 1, "refresh must not write a stale snapshot using a newer head etag");
+  assert.deepEqual(page.sessions[0].bosses, ["Boss 1", "Boss 2"]);
+});
+
+test("read-path backfill and revalidation keep newer anchor summaries", async () => {
+  for (const mode of ["backfill", "revalidate"]) {
+    const bucket = new FakeR2();
+    const raidId = (mode === "backfill" ? "3" : "4").repeat(32);
+    const base = Date.UTC(2026, 11, 1, 20, 0, 0);
+    const { key } = await seedRaid(bucket, raidId, {
+      pulls: 1,
+      startBase: base,
+      makeSummary: mode === "revalidate",
+      summaryNow: base,
+      rosterSize: 2,
+    });
+    let reachedList;
+    const atList = new Promise((resolve) => { reachedList = resolve; });
+    let releaseList;
+    const release = new Promise((resolve) => { releaseList = resolve; });
+    let paused = false;
+    bucket.onList = async (opts, result) => {
+      if (!paused && opts.prefix === `raids/${raidId}/`) {
+        paused = true;
+        reachedList(result);
+        await release;
+      }
+    };
+    const pageNow = mode === "revalidate" ? base + 1000 + SUMMARY_REVALIDATE_MS : base + 1000;
+    const pagePromise = listSessions(bucket, undefined, 20, pageNow);
+    await atList;
+    await addSecondPull(bucket, raidId, base);
+    assert.equal(await refreshRaidSummary(bucket, raidId, key, base + 10000), true);
+    releaseList();
+    await pagePromise;
+    bucket.onList = null;
+    const next = await listSessions(bucket, undefined, 20, base + 20000);
+    assert.equal(next.sessions.length, 1);
+    assert.equal(next.sessions[0].kills, 1, `${mode} kept newer kills`);
+    assert.equal(next.sessions[0].wipes, 1, `${mode} did not overwrite newer summary`);
+    assert.deepEqual(next.sessions[0].bosses, ["Boss 1", "Boss 2"]);
+  }
+});
+
+test("failed summary refresh invalidates so the next read repairs immediately", async () => {
+  const bucket = new FakeR2();
+  const raidId = "5".repeat(32);
+  const base = Date.UTC(2026, 11, 1, 20, 0, 0);
+  const { key } = await seedRaid(bucket, raidId, {
+    pulls: 1, startBase: base, makeSummary: true, summaryNow: base, rosterSize: 2,
+  });
+  await addSecondPull(bucket, raidId, base);
+  let summaryPuts = 0;
+  bucket.failPutIf = (k, opts) => {
+    if (k === key && opts.customMetadata && Object.prototype.hasOwnProperty.call(opts.customMetadata, SUMMARY_META_KEY)) {
+      summaryPuts++;
+      return summaryPuts <= 5;
+    }
+    return false;
+  };
+  assert.equal(await refreshRaidSummary(bucket, raidId, key, base + 10000), false);
+  assert.ok(summaryPuts >= 5, "all retry attempts failed before invalidation");
+  // Within the old 5-minute trust window, the next read must not serve the old summary.
+  const page = await listSessions(bucket, undefined, 20, base + 20000);
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].kills, 1);
+  assert.equal(page.sessions[0].wipes, 1);
+  assert.deepEqual(page.sessions[0].bosses, ["Boss 1", "Boss 2"]);
+  assert.ok(bucket.store.get(key).customMetadata[SUMMARY_META_KEY], "read backfilled the repaired summary");
+});
+
+test("refresh error after pull stored invalidates so the next read repairs immediately", async () => {
+  const bucket = new FakeR2();
+  const raidId = "6".repeat(32);
+  const base = Date.UTC(2026, 11, 1, 20, 0, 0);
+  const { key } = await seedRaid(bucket, raidId, {
+    pulls: 1, startBase: base, makeSummary: true, summaryNow: base, rosterSize: 2,
+  });
+  await addSecondPull(bucket, raidId, base);
+  const originalList = bucket.list.bind(bucket);
+  let failed = false;
+  bucket.list = async (opts) => {
+    if (!failed && opts.prefix === `raids/${raidId}/`) {
+      failed = true;
+      throw new Error("injected raid list failure");
+    }
+    return originalList(opts);
+  };
+  assert.equal(await refreshRaidSummary(bucket, raidId, key, base + 10000), false);
+  bucket.list = originalList;
+  const page = await listSessions(bucket, undefined, 20, base + 20000);
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].kills, 1);
+  assert.equal(page.sessions[0].wipes, 1);
+  assert.deepEqual(page.sessions[0].bosses, ["Boss 1", "Boss 2"]);
+});
+
+test("raid whose pulls are all deleted disappears after revalidation", async () => {
+  const bucket = new FakeR2();
+  const raidId = "7".repeat(32);
+  const base = Date.UTC(2026, 11, 1, 20, 0, 0);
+  const { key } = await seedRaid(bucket, raidId, {
+    pulls: 2, startBase: base, makeSummary: true, summaryNow: base, rosterSize: 2,
+  });
+  const before = await listSessions(bucket, undefined, 20, base + 1000);
+  assert.equal(before.sessions.length, 1);
+  bucket.store.delete(`raids/${raidId}/pulls/001.txt.gz`);
+  bucket.store.delete(`raids/${raidId}/pulls/002.txt.gz`);
+  const later = base + 1000 + SUMMARY_REVALIDATE_MS;
+  const after = await listSessions(bucket, undefined, 20, later);
+  assert.equal(after.sessions.length, 0, "deleted raid must disappear, not keep an old summary");
+  assert.equal(bucket.store.get(key).customMetadata[SUMMARY_META_KEY], undefined);
+  const next = await listSessions(bucket, undefined, 20, later + 1000);
+  assert.equal(next.sessions.length, 0);
+});
+
 // ---- Worker HTTP integration: parallel upload races, re-upload, fresh rate limit.
 
 async function seedHttpLog(zone, boss, start = "11/16/2026 20:00:00.000") {
@@ -408,6 +627,134 @@ test("HTTP uploads in parallel race safely and re-upload updates totals", async 
     assert.equal(found.wipes, 2);
     assert.ok(found.bosses.includes("Boss Changed"));
     assert.ok(!found.bosses.includes("Boss One"));
+  } finally {
+    await server.stop();
+  }
+});
+
+function logTimestamp(ms) {
+  const d = new Date(ms);
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}/${d.getUTCFullYear()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(), 3)}`;
+}
+
+function recomputeRaidFromPulls(pulls, fingerprintsByPull) {
+  const ordered = pulls.slice().sort((a, b) => a.pull - b.pull);
+  let startMs = 0;
+  let lastBossEndMs = 0;
+  let totalFightMs = 0;
+  let kills = 0;
+  let wipes = 0;
+  let zone = "Unknown zone";
+  let earliestPull = null;
+  const bossResults = [];
+  const rosterSeen = new Set();
+  const roster = [];
+  for (const p of ordered) {
+    if (p.startMs !== null) {
+      const endMs = p.startMs + (p.durationMs ?? 0);
+      if (startMs === 0 || p.startMs < startMs) {
+        startMs = p.startMs;
+        earliestPull = p;
+        if (p.zone) zone = p.zone;
+      }
+      if (endMs > lastBossEndMs) lastBossEndMs = endMs;
+    }
+    if (p.durationMs) totalFightMs += p.durationMs;
+    let br = bossResults.find((r) => r.name === p.boss);
+    if (!br) {
+      br = { name: p.boss, kills: 0, wipes: 0 };
+      bossResults.push(br);
+    }
+    if (p.result === "kill") { kills++; br.kills++; }
+    else if (p.result === "wipe") { wipes++; br.wipes++; }
+    for (const e of p.roster) {
+      if (roster.length >= 40) break;
+      if (rosterSeen.has(e.name)) continue;
+      rosterSeen.add(e.name);
+      roster.push(e);
+    }
+  }
+  roster.sort((a, b) => a.class !== b.class ? (a.class < b.class ? -1 : 1) : (a.name !== b.name ? (a.name < b.name ? -1 : 1) : 0));
+  if (lastBossEndMs === 0) lastBossEndMs = startMs;
+  return {
+    zone,
+    startMs,
+    lastBossEndMs,
+    bosses: bossResults.map((r) => r.name),
+    bossResults,
+    kills,
+    wipes,
+    totalFightMs,
+    roster,
+    fingerprint: earliestPull ? fingerprintsByPull.get(earliestPull.pull) : "",
+  };
+}
+
+test("real workerd: 20 parallel uploads to one raid converge to full recompute 10 times", { timeout: 240000 }, async () => {
+  const server = await startWorker();
+  try {
+    const key = "0123456789abcdef0123456789abcdef";
+    for (let round = 0; round < 10; round++) {
+      const raidId = (0xabc000 + round).toString(16).padStart(32, "0");
+      const base = Date.UTC(2026, 10, 1 + round, 20, 0, 0);
+      const specs = [];
+      for (let n = 1; n <= 20; n++) {
+        const startMs = base + (n - 1) * 120000;
+        const boss = `Boss ${n}`;
+        const ts = logTimestamp(startMs);
+        const raw = Buffer.from(
+          `${ts}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n` +
+          `${ts}  ZONE_CHANGE,1,"Race Zone",1\n` +
+          `${ts}  ENCOUNTER_START,${n},"${boss}",1,5,1\n` +
+          `${ts}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,Creature-1,"Target",0xa48,0x80,1,2,3\n` +
+          `${ts}  ENCOUNTER_END,${n},"${boss}",1,5,1,180000\n`,
+          "utf8",
+        );
+        const result = n % 2 === 1 ? "kill" : "wipe";
+        const durationMs = 60000 + n * 1000;
+        const players = [
+          { name: `R${round}P${n}A`, class: CLASSES[(n + round) % CLASSES.length] },
+          { name: `R${round}P${n}B`, class: CLASSES[(n + round + 3) % CLASSES.length] },
+        ];
+        specs.push({ n, boss, result, durationMs, startMs, raw, players, fingerprint: crypto.createHash("sha256").update(raw).digest("hex") });
+      }
+      const uploads = await Promise.all(specs.map((spec) => {
+        const ip = `198.51.100.${1 + round * 20 + (spec.n - 1)}`;
+        return fetch(`${server.base}/api/raids/${raidId}/pulls/${spec.n}`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/gzip",
+            "CF-Connecting-IP": ip,
+            "X-Edit-Key": key,
+            "X-Pull-Result": spec.result,
+            "X-Pull-Duration-Ms": String(spec.durationMs),
+            "X-Pull-End": "1",
+            "X-Pull-Fingerprint": spec.fingerprint,
+            "X-Pull-Roster": encodeRosterHeader(spec.players),
+          },
+          body: zlib.gzipSync(spec.raw),
+        }).then(async (res) => ({ status: res.status, text: await res.text(), n: spec.n }));
+      }));
+      for (const u of uploads) assert.equal(u.status, 201, `round ${round} pull ${u.n}: ${u.text}`);
+      const reportRes = await fetch(`${server.base}/api/raids/${raidId}?fresh=race-report-${round}`, {
+        headers: { "CF-Connecting-IP": `203.0.113.${round + 1}` },
+      });
+      assert.equal(reportRes.status, 200);
+      const report = await reportRes.json();
+      const fingerprints = new Map(specs.map((s) => [s.n, s.fingerprint]));
+      const expected = recomputeRaidFromPulls(report.pulls, fingerprints);
+      const sessionsRes = await fetch(`${server.base}/api/sessions?fresh=race-sessions-${round}`, {
+        headers: { "CF-Connecting-IP": `203.0.113.${round + 21}` },
+      });
+      assert.equal(sessionsRes.status, 200);
+      const sessions = await sessionsRes.json();
+      const actual = sessions.sessions.find((s) => s.raidId === raidId);
+      assert.ok(actual, `round ${round}: raid missing from sessions`);
+      for (const field of ["zone", "startMs", "lastBossEndMs", "bosses", "bossResults", "kills", "wipes", "totalFightMs", "roster", "fingerprint"]) {
+        assert.deepEqual(actual[field], expected[field], `round ${round} ${field}`);
+      }
+    }
   } finally {
     await server.stop();
   }

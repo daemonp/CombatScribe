@@ -73,7 +73,7 @@ class FakeR2 {
     const obj = {
       key,
       body,
-      etag: "e" + String(++this.seq),
+      etag: crypto.createHash("md5").update(Buffer.from(body)).digest("hex"),
       customMetadata: opts.customMetadata ? { ...opts.customMetadata } : {},
       uploaded: new Date(),
       size: body.length,

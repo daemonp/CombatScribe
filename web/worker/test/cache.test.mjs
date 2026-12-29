@@ -2,6 +2,7 @@
 // error non-caching and fail-open behaviour.
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { withSharedCache, invalidateSharedCache, sharedCacheKey } from "../src/cache.ts";
 import {
   listRaidPulls,
@@ -75,7 +76,7 @@ class FakeR2 {
     else if (value instanceof Uint8Array) body = Uint8Array.from(value);
     else body = new Uint8Array(await new Response(value).arrayBuffer());
     const obj = {
-      key, body, etag: "e" + String(++this.seq),
+      key, body, etag: crypto.createHash("md5").update(Buffer.from(body)).digest("hex"),
       customMetadata: opts.customMetadata ? { ...opts.customMetadata } : {},
       uploaded: new Date(), size: body.length,
     };

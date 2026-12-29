@@ -324,9 +324,15 @@ raids past 1000 keys). `GET /api/raids/:raidId` uses the same single list.
 ### Raid summaries and list reads
 
 Uploading a pull recomputes the raid summary from its bounded raid list and
-writes it with an etag-conditional anchor put; refused writes retry from a
-fresh list, so two racing uploads cannot lose a fight or an updated roster.
-Re-uploading a pull therefore refreshes the summary immediately.
+writes it with an etag-conditional anchor put; each attempt reads the anchor
+etag before listing the raid, and each write changes the anchor body with a
+random revision because a single-part R2 etag is only the MD5 of the body
+(not custom metadata). Refused writes retry from a fresh head/list, so two
+racing uploads cannot lose a fight or an updated roster. Re-uploading a pull
+therefore refreshes the summary immediately. If all retries fail or the
+refresh throws after the pull was stored, a best-effort conditional write
+removes the summary so the next read aggregates from the raid list and
+backfills immediately instead of trusting stale metadata for five minutes.
 
 `GET /api/sessions` normally spends one Class A list on `sessions/` anchor
 metadata and one Class A list on the matching `live/` range, and no per-raid
@@ -337,8 +343,9 @@ revalidated from its raid list, at most one oldest-stale entry per uncached
 origin request; re-uploads and summary-object/marker corruption repair
 immediately, while direct R2 edits or deletions can remain reflected in list
 metadata for at most the 5-minute trust window plus page rotation. Summaries
-of deleted pulls are repaired by the same rotation and summary objects of
-removed raids are left for normal R2 cleanup.
+of deleted pulls are repaired by the same rotation; if all pulls of a raid
+are deleted, revalidation removes its summary and the raid disappears from the
+list. Summary objects of removed raids are left for normal R2 cleanup.
 
 ### Shared list cache
 
