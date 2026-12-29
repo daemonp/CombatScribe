@@ -13,10 +13,9 @@
   state and body into `ParseCursor` (`parse_begin`, `ParseCursor.feed_line`,
   `ParseCursor.finish`); `parse_log` feeds the same lines through the same
   functions. No parsing logic changed.
-- `src/wasm_wrapper.blood` replaces the spike's 8-u64 probe export with
-  `scribe_parse_json`, which parses one pull and writes JSON (encounter,
-  players, pet owners, deaths, timelines and the live extensions below), plus
-  the streaming exports `scribe_stream_begin` / `scribe_stream_feed` /
+- `src/wasm_wrapper.blood` exports `scribe_parse_json`, which parses one pull
+  and writes JSON (encounter, players, pet owners, deaths, timelines and the
+  live extensions below), plus the streaming exports `scribe_stream_begin` / `scribe_stream_feed` /
   `scribe_stream_finish` / `scribe_stream_free`. It also adds the lazily
   consumed live exports `scribe_stream_finish_detail`,
   `scribe_stream_finish_timeline`, `scribe_stream_finish_auras`,

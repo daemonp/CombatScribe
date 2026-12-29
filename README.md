@@ -134,12 +134,12 @@ cargo build --release
 
 ## Live Web Version
 
-A self-hosted web version lives in [`web/`](web/). It compiles the Blood parser
-to WebAssembly, runs on a Cloudflare Worker with R2 storage for gzipped boss
-pulls, serves a public session list and report pages, supports browser uploads,
-and includes a live log tailer/uploader helper. It is public by default: the
-session list, report links and character names are visible to anyone with the
-link. See [`web/README.md`](web/README.md) for layout, local dev, tests,
+A self-hosted web version lives in [`web/`](web/). It runs the Blood parser as
+WebAssembly in the viewer's browser. A Cloudflare Worker with R2 storage keeps
+the gzipped boss pulls and serves the session list, report pages and browser
+uploads, and a helper program follows a live log and uploads each pull. It is
+public by default: anyone who can open the site can see the session list,
+reports and character names. See [`web/README.md`](web/README.md) for layout, local dev, tests,
 privacy settings and deployment to your own Cloudflare account.
 
 ## License

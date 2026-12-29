@@ -198,7 +198,7 @@ built helper binary out of git.
 
 ## Browser parsing, static assets and caching
 
-- The Worker no longer parses logs or writes parsed caches. The report page
+- The Worker does not parse logs or store parsed results. The report page
   HTML shell is small and loads content-hashed `report.<hash>.js` and
   `report.<hash>.css` from `public/assets` (same for `home.<hash>.*`). Static
   assets are served by the Workers static-asset layer with
@@ -227,8 +227,8 @@ built helper binary out of git.
   still works from the network and the UI still renders. A re-uploaded pull
   has a new etag and bypasses old entries.
 - Lazy views (`detail`, `timeline`, `auras`, `events`, `deaths`) are produced
-  locally in the worker from the same wasm exports and query semantics as the
-  old endpoints (paging/filtering/order/window/type validation), and the
+  locally in the web worker from the same wasm exports, including paging,
+  filtering, ordering and window/type validation, and the
   viewer's parsed result always wins over the stored upload summary when they
   disagree.
 - `GET /api/raids/:raidId` returns per-fight list metadata (`pull`, `size`,
@@ -293,32 +293,13 @@ Other routes:
   `GET /r/:raidId`, `GET /`, `GET /favicon.svg`,
   `GET /assets/class-icons/:class.png`, `GET /assets/fonts/*` keep their
   public behavior; sessions list aggregate stored pull metadata.
-- Server-side parsed/lazy routes (`GET /api/raids/:raidId/pulls/:n`,
-  `/detail`, `/timeline`, `/auras`, `/events`, `/deaths`) are removed: GET on
-  the pull path returns 405 `Allow: PUT`, the old lazy paths 404, and no
-  parser wasm is bundled or run in the Worker.
-
-## Old R2 objects to clean up later
-
-Parsed objects written by older deployments remain in R2 and are no longer
-read or written. Their key prefix is:
-
-```
-raids/<raidId>/parsed/<nnn>/<old PARSER_VERSION>/
-  <etag>.json
-  timeline.json
-  auras.json
-  detail/<sha256(player)>.json
-  events/manifest.json
-  events/<chunk>.ndjson
-```
-
-They can be listed/deleted later with that `raids/.../parsed/` prefix (they are
-unreachable from the UI and do not affect new uploads).
+- There are no server-side parsed routes. `GET /api/raids/:raidId/pulls/:n`
+  returns 405 with `Allow: PUT`, and no parser wasm is bundled or run in the
+  Worker.
 
 ## Known limits
 
-- Local development only; nothing here deploys or provisions R2.
+- Nothing here creates the R2 bucket or deploys for you.
 - Viewing has no auth beyond the 128-bit raid id in the URL. Public session
   listing and browser uploads are open by design; abuse limits are approximate
   and there is no account system. Cloudflare Access can be plugged into
@@ -332,10 +313,6 @@ unreachable from the UI and do not affect new uploads).
   limits when parsing.
 - IndexedDB cache is bounded (64 MiB, LRU) and fail-open; private windows or
   full storage simply disable persistent caching for that session.
-- Local CPU measurements in `/proc` include local workerd HTTP/R2/static-asset
-  process work as well as Worker script CPU, so they are not Cloudflare
-  production CPU accounting; they show growth/no growth relative to a trivial
-  baseline route and a baseline Worker streaming the same body into R2.
 
 ## Licences
 
