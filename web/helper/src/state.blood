@@ -20,6 +20,11 @@ pub struct State {
     pub head_hash: u64,
     pub has_log: bool,
     pub claimed: bool,
+    pub run_initialized: bool,
+    pub run_map_id: u64,
+    pub run_copy: str,
+    pub run_last_end_ms: u64,
+    pub run_killed: Vec<str>,
     pub raid_keys: Vec<RaidKey>,
 }
 
@@ -39,6 +44,11 @@ pub fn new_state(raid_id: str, now: u64) -> State {
         head_hash: 0,
         has_log: false,
         claimed: false,
+        run_initialized: false,
+        run_map_id: 0,
+        run_copy: "",
+        run_last_end_ms: 0,
+        run_killed: Vec.new(),
         raid_keys: Vec.new(),
     }
 }
@@ -142,6 +152,17 @@ pub fn state_serialize(s: State) -> str {
     out.push("head_hash=${s.head_hash}\n")
     out.push("has_log=${s.has_log}\n")
     out.push("claimed=${s.claimed}\n")
+    out.push("run_initialized=${s.run_initialized}\n")
+    out.push("run_map_id=${s.run_map_id}\n")
+    out.push("run_copy=${s.run_copy}\n")
+    out.push("run_last_end_ms=${s.run_last_end_ms}\n")
+    let ki: u64 = 0
+    while ki < s.run_killed.len() {
+        out.push("run_killed_hex=")
+        out.push(hex_encode_str(s.run_killed[ki]))
+        out.push("\n")
+        ki += 1
+    }
     let i: u64 = 0
     while i < s.raid_keys.len() {
         out.push("raid_key=${s.raid_keys[i].raid_id}:${s.raid_keys[i].edit_key}\n")
@@ -165,6 +186,11 @@ pub fn state_parse(text: str) -> State fails { AppError } {
     let head_hash: u64 = 0
     let has_log = false
     let claimed = false
+    let run_initialized = false
+    let run_map_id: u64 = 0
+    let run_copy = ""
+    let run_last_end_ms: u64 = 0
+    let run_killed: Vec<str> = Vec.new()
     let raid_keys: Vec<RaidKey> = Vec.new()
     for line in text.split("\n") {
         if line.len() == 0 {
@@ -204,6 +230,17 @@ pub fn state_parse(text: str) -> State fails { AppError } {
             has_log = val == "true"
         } else if key == "claimed" {
             claimed = val == "true"
+        } else if key == "run_initialized" {
+            run_initialized = val == "true"
+        } else if key == "run_map_id" {
+            run_map_id = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: run_map_id" }
+        } else if key == "run_copy" {
+            run_copy = val.clone()
+        } else if key == "run_last_end_ms" {
+            run_last_end_ms = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: run_last_end_ms" }
+        } else if key == "run_killed_hex" {
+            let decoded = hex_decode_str(val) ?? fail AppError { msg: "invalid state file: run_killed_hex" }
+            run_killed.push(decoded)
         } else if key == "raid_key" {
             let colon = find_byte_from(val, 0, ':') ?? fail AppError { msg: "invalid state file: raid_key" }
             let rk_raid: str = val[0..colon]
@@ -244,6 +281,11 @@ pub fn state_parse(text: str) -> State fails { AppError } {
         head_hash,
         has_log,
         claimed,
+        run_initialized,
+        run_map_id,
+        run_copy,
+        run_last_end_ms,
+        run_killed,
         raid_keys,
     }
 }

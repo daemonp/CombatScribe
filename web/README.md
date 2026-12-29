@@ -215,8 +215,13 @@ default, skips fights already finished at startup and prints a one-line
 stderr hint with the previous link when the last report had a recent fight;
 `--resume` continues the last saved report with its key and catches up fights
 finished while stopped, refusing with exit 2 when there is nothing to resume
-or the saved site URL differs. It prints the report link after each upload,
-sends the pull summary headers, and keeps the built helper binary out of git.
+or the saved site URL differs. Helper stream/upload and browser upload split
+one report per dungeon run: a new map, a new run copy from the pull's
+matching-map creature GUIDs (with the raid exception for group size 10+ and a
+repeated killed boss), or a gap of over 4 hours starts a new report, while a
+pull without a usable creature GUID keeps the last copy. It prints the report
+link after each upload, sends the pull summary headers, and keeps the built
+helper binary out of git.
 
 ## Browser parsing, static assets and caching
 

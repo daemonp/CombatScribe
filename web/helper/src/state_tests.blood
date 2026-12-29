@@ -3,6 +3,9 @@ namespace helper
 test "state serialize parse round trip keeps edit key and known raid keys" {
     let keys: Vec<RaidKey> = Vec.new()
     keys.push(RaidKey { raid_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", edit_key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })
+    let killed: Vec<str> = Vec.new()
+    killed.push("Boss One")
+    killed.push("Boss Two")
     let s = State {
         version: 2,
         raid_id: "0123456789abcdef0123456789abcdef",
@@ -18,6 +21,11 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
         head_hash: 44,
         has_log: true,
         claimed: true,
+        run_initialized: true,
+        run_map_id: 48,
+        run_copy: "6101-48-2001",
+        run_last_end_ms: 1798480123456,
+        run_killed: killed,
         raid_keys: keys,
     }
     let text = state_serialize(s)
@@ -36,6 +44,13 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
     assert back.head_hash == 44
     assert back.has_log
     assert back.claimed
+    assert back.run_initialized
+    assert back.run_map_id == 48
+    assert back.run_copy == "6101-48-2001"
+    assert back.run_last_end_ms == 1798480123456
+    assert back.run_killed.len() == 2
+    assert back.run_killed[0] == "Boss One"
+    assert back.run_killed[1] == "Boss Two"
     assert back.raid_keys.len() == 1
     assert back.raid_keys[0].raid_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert !text.contains("token")
@@ -48,6 +63,11 @@ test "older version 2 state without site_url parses as resumable" {
     assert !state_is_legacy(st)
     assert st.site_url == ""
     assert st.claimed
+    assert !st.run_initialized
+    assert st.run_map_id == 0
+    assert st.run_copy == ""
+    assert st.run_last_end_ms == 0
+    assert st.run_killed.len() == 0
 }
 
 test "legacy version 1 state parses as legacy without edit key" {

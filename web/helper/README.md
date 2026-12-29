@@ -61,6 +61,26 @@ never blocks a pull upload.
 `stream` follows the newest `WoWCombatLog*.txt` in `<Logs directory>`, chosen
 by modification time, and polls about once a second.
 
+Reports follow one dungeon run. A finished pull is assigned using its
+`ENCOUNTER_START` map id (last field), its raid flag (`ENCOUNTER_START` group
+size field is 10 or more; 10-player Blackrock Spire logs as 5) and the most
+common `Creature-0-<server>-<map>-<uid>-...` or `Vehicle-0-...` GUID within
+the pull whose map matches the encounter map. A new report starts on a
+different map, a different (server, uid) copy for non-raids, a raid copy
+change when a boss already killed in the current report is pulled again, or
+a gap of more than 4 hours between finished pulls. A pull with no usable
+matching creature GUID has an unknown copy, never triggers the copy split and
+keeps the last known copy. Incomplete or oversized pulls never affect
+splitting. The same rules are used by `upload` and the browser uploader.
+
+While stream is running, a split sends an ended heartbeat for the old report,
+starts a new report with its own key and pull numbers from 1, mentions the new
+run in one line with the new link, and keeps old pending pulls uploading to
+the old report with its key. Shutdown lists every report from the session.
+The run identity (map, copy, killed bosses, last pull end) is stored in state;
+`--resume` behaves the same across splits and old state without an identity
+adopts the first resumed pull without splitting.
+
 - Every start creates a new report and edit key by default. It skips pulls
   already finished at startup and keeps an in-progress pull to upload when it
   ends (the old `--new` behaviour; `--new` is now a usage error).
@@ -110,9 +130,12 @@ Two signals are watched:
 ### upload
 
 `upload` reads one combat log file incrementally (never holding the whole file
-in memory), cuts the same pulls and splits sessions exactly like the browser
-upload (`groupSessions`: same zone, next start within four hours of the
-previous end). Each session gets its own new raid id and edit key, one report.
+in memory), cuts the same pulls and splits sessions with the same map, run
+copy, raid-exception and four hour gap rules as stream and the browser upload
+(`groupSessions`). Each session gets its own new raid id and edit key, one
+report. Duplicate detection still checks the first pull fingerprint of each
+session, so reports uploaded before run splitting are found when the first
+fight is unchanged.
 Before uploading a session it checks `/api/sessions/check?fp=<fingerprint>`
 for the first pull; a duplicate prints the existing report link and uploads
 nothing. It prints per-pull progress and each report line, then a short
@@ -130,15 +153,18 @@ logs with no boss pulls are reported clearly with nonzero exit.
 The directory is created mode 0700.
 
 - `state` (0600): schema version 2, current raid id, current edit key, saved
-  `site_url`, any edit keys still needed for older pending raids, `claimed`,
-  next pull number, last pull wall time, current log name (hex-encoded, name
-  only), committed byte offset, inode/device identity and a 256-byte head
-  fingerprint. The edit key is written before the first upload to a new raid.
+  `site_url`, run identity (`run_initialized`, `run_map_id`, `run_copy`,
+  `run_last_end_ms` and `run_killed_hex` boss names for the raid exception),
+  any edit keys still needed for older pending raids, `claimed`, next pull
+  number, last pull wall time, current log name (hex-encoded, name only),
+  committed byte offset, inode/device identity and a 256-byte head fingerprint.
+  The edit key is written before the first upload to a new raid. State from
+  before run identity existed adopts the first resumed pull without splitting.
 - `previous` (0600): snapshot of the last claimed report (same format as
-  `state`) kept when a default start creates a new report. It is used by
-  `--resume` only while the active report has no successful upload, and is
-  cleared once a resume succeeds. Older state files without `site_url` are
-  accepted as resumable.
+  `state`) kept when a default start or a stream split creates a new report.
+  It is used by `--resume` only while the active report has no uploads and no
+  fights assigned yet, and is cleared once a resume or new claim succeeds.
+  Older state files without `site_url` are accepted as resumable.
 - `pending/<raid>/<n>.txt.gz` (0600): gzipped prefixed pulls waiting to upload.
   Pulls for an older raid upload with that raid's own key.
 - `pending/<raid>/<n>.meta` (0600): summary sidecar written with completed

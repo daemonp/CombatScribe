@@ -1,0 +1,131 @@
+namespace helper
+
+fn test_pull(
+    n: u64,
+    map_id: u64,
+    copy: str,
+    boss: str,
+    result: str,
+    start_ms: u64,
+    end_ms: u64,
+    group_size: u64,
+) -> PullInfo {
+    PullInfo {
+        number: n,
+        boss: boss.clone(),
+        zone: "Test Zone",
+        result: result.clone(),
+        start_ms,
+        end_ms,
+        duration_ms: end_ms - start_ms,
+        complete: true,
+        map_id,
+        group_size,
+        copy: copy.clone(),
+        prefix: "",
+        start_offset: 0,
+        end_offset: 0,
+        size: 0,
+    }
+}
+
+test "split rules: map, copy, gap and unknown copy" {
+    let a = test_pull(1, 48, "6101-48-2001", "Boss A", "kill", 1000, 2000, 5)
+    let same_copy = test_pull(2, 48, "6101-48-2001", "Boss B", "wipe", 100000, 101000, 5)
+    let new_copy = test_pull(3, 48, "6101-48-9999", "Boss C", "kill", 200000, 201000, 5)
+    let unknown = test_pull(4, 48, "", "Boss D", "kill", 300000, 301000, 5)
+    let new_map = test_pull(5, 33, "6101-33-2001", "Boss E", "kill", 400000, 401000, 5)
+    let far = test_pull(6, 48, "6101-48-2001", "Boss F", "kill", MAX_SESSION_GAP_MS + 2001, MAX_SESSION_GAP_MS + 3000, 5)
+    let killed: Vec<str> = Vec.new()
+    killed.push("Boss A")
+
+    assert !pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, same_copy.map_id, false, same_copy.copy.clone(), same_copy.boss.clone(), same_copy.start_ms, MAX_SESSION_GAP_MS)
+    assert pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, new_copy.map_id, false, new_copy.copy.clone(), new_copy.boss.clone(), new_copy.start_ms, MAX_SESSION_GAP_MS)
+    // Unknown copy never triggers the copy rule.
+    assert !pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, unknown.map_id, false, unknown.copy.clone(), unknown.boss.clone(), unknown.start_ms, MAX_SESSION_GAP_MS)
+    assert pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, new_map.map_id, false, new_map.copy.clone(), new_map.boss.clone(), new_map.start_ms, MAX_SESSION_GAP_MS)
+    // Gap over four hours splits.
+    assert pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, far.map_id, false, far.copy.clone(), far.boss.clone(), far.start_ms, MAX_SESSION_GAP_MS)
+}
+
+test "split rules: raid exception allows new copy until a killed boss returns" {
+    let a = test_pull(1, 100, "1-100-10", "Raid Boss A", "kill", 1000, 2000, 20)
+    let b = test_pull(2, 100, "2-100-20", "Raid Boss B", "wipe", 100000, 101000, 20)
+    let repeat = test_pull(3, 100, "2-100-20", "Raid Boss A", "kill", 200000, 201000, 20)
+    let small_raid = test_pull(4, 100, "2-100-20", "Raid Boss B", "kill", 300000, 301000, 5)
+    let killed: Vec<str> = Vec.new()
+    killed.push("Raid Boss A")
+
+    assert !pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, b.map_id, true, b.copy.clone(), b.boss.clone(), b.start_ms, MAX_SESSION_GAP_MS)
+    assert pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, repeat.map_id, true, repeat.copy.clone(), repeat.boss.clone(), repeat.start_ms, MAX_SESSION_GAP_MS)
+    // A group size under 10 (e.g. 10-player Blackrock Spire logs as 5) is not a raid.
+    assert pull_starts_new_report(a.map_id, a.copy.clone(), clone_strs(killed), a.end_ms, small_raid.map_id, false, small_raid.copy.clone(), small_raid.boss.clone(), small_raid.start_ms, MAX_SESSION_GAP_MS)
+}
+
+test "cutter picks the most common matching copy and ignores other maps" {
+    let c = cutter_new(true, 1)
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:00.000  ZONE_CHANGE,77,\"Test Zone\",1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,1,\"Boss\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  SWING_DAMAGE,Creature-0-123-77-456-99-0001,\"Boss\",0xa48,0x80,Creature-0-999-88-777-1-02,\"Outside\",0xa48,0x80")
+    lines.push("11/16/2026 20:00:03.000  SWING_DAMAGE,Creature-0-999-88-777-1-02,\"Outside\",0xa48,0x80,Creature-0-999-88-777-1-02,\"Outside\",0xa48,0x80")
+    lines.push("11/16/2026 20:00:04.000  SWING_DAMAGE,Vehicle-0-123-77-456-99-0001,\"Boss\",0xa48,0x80,Creature-0-999-88-777-1-02,\"Outside\",0xa48,0x80")
+    lines.push("11/16/2026 20:00:05.000  ENCOUNTER_END,1,\"Boss\",1,5,1,4000")
+    let got: Option<CutPull> = .None
+    let off: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let end = off + line.len() + 1
+        match cutter_line(mut c, line, off, end) {
+            .Some(cut) => { got = .Some(cut) },
+            .None => {},
+        }
+        off = end
+        i += 1
+    }
+    let .Some(cut) = got else {
+        fail AppError { msg: "no cut" }
+    }
+    assert cut.map_id == 77
+    assert cut.group_size == 5
+    assert cut.copy == "123-77-456"
+}
+
+test "cutter leaves copy empty when no matching creature guid exists" {
+    let c = cutter_new(true, 1)
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,1,\"Boss\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-999-88-1-1-02,\"Outside\",0xa48,0x80")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_END,1,\"Boss\",1,5,1,2000")
+    let got: Option<CutPull> = .None
+    let off: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let end = off + line.len() + 1
+        match cutter_line(mut c, line, off, end) {
+            .Some(cut) => { got = .Some(cut) },
+            .None => {},
+        }
+        off = end
+        i += 1
+    }
+    let .Some(cut) = got else {
+        fail AppError { msg: "no cut" }
+    }
+    assert cut.map_id == 77
+    assert cut.copy == ""
+}
+
+priv fn clone_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}

@@ -346,6 +346,20 @@ async function listPulls(raidId) {
   return (await res.json()).pulls;
 }
 
+async function findSession(raidId) {
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    let url = `${server.base}/api/sessions?limit=50`;
+    if (cursor) url += `&cursor=${encodeURIComponent(cursor)}`;
+    const body = await (await fetch(url)).json();
+    const found = (body.sessions || []).find((x) => x.raidId === raidId);
+    if (found) return found;
+    if (!body.nextCursor) break;
+    cursor = body.nextCursor;
+  }
+  return null;
+}
+
 async function waitPulls(raidId, count, timeoutMs = 15000) {
   return waitFor(async () => {
     const pulls = await listPulls(raidId);
@@ -420,6 +434,66 @@ function syntheticLog({ zone = "Test Zone", boss = "Test Boss", date = "11/16/20
     `${ts}  ENCOUNTER_END,${id},"${boss}",1,5,${success},${dur}`,
   ];
   return lines.join("\n") + "\n";
+}
+
+function fmtLogTs(ms) {
+  const d = new Date(ms);
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}/${d.getUTCFullYear()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(), 3)}`;
+}
+
+function inventedLog({
+  zone = "Invented Zone",
+  mapId = 101,
+  server = 7001,
+  uid = 5001,
+  groupSize = 5,
+  boss = "Invented Boss",
+  startMs = Date.UTC(2026, 10, 1, 20, 0, 0),
+  durationMs = 60000,
+  success = 1,
+  id = 1,
+  withGuid = true,
+  otherMap = 0,
+  otherCount = 0,
+} = {}) {
+  const ts = fmtLogTs(startMs);
+  const endTs = fmtLogTs(startMs + durationMs);
+  const lines = [
+    `${ts}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${ts}  ZONE_CHANGE,${mapId},"${zone}",1`,
+    `${ts}  ENCOUNTER_START,${id},"${boss}",1,${groupSize},${mapId}`,
+  ];
+  if (withGuid) {
+    const guid = `Creature-0-${server}-${mapId}-${uid}-990001-0000A0B001`;
+    lines.push(`${ts}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,${guid},"${boss}",0xa48,0x80,1,2,3`);
+    lines.push(`${ts}  SWING_DAMAGE,${guid},"${boss}",0xa48,0x80,Player-1,"Tester",0x511,0x80000000,1,2,3`);
+  }
+  if (otherMap > 0) {
+    const otherGuid = `Creature-0-${server}-${otherMap}-777-880001-0000A0B002`;
+    for (let i = 0; i < otherCount; i++) {
+      lines.push(`${ts}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,${otherGuid},"Outside",0xa48,0x80,1,2,3`);
+    }
+  }
+  lines.push(`${endTs}  ENCOUNTER_END,${id},"${boss}",1,${groupSize},${success},${durationMs}`);
+  return Buffer.from(lines.join("\n") + "\n", "utf8");
+}
+
+const FOREVER_CONTINUATION_MS = Date.UTC(2026, 10, 1, 21, 0, 0);
+function foreverContinuation(n, overrides = {}) {
+  return inventedLog({
+    zone: "Blackfathom Deeps",
+    mapId: 48,
+    server: 6101,
+    uid: 2001,
+    groupSize: 5,
+    boss: `Continuation Boss ${n}`,
+    startMs: FOREVER_CONTINUATION_MS + (n - 2) * 10 * 60 * 1000,
+    durationMs: 20000,
+    success: 1,
+    id: 500 + n,
+    ...overrides,
+  });
 }
 
 function classLog() {
@@ -576,7 +650,8 @@ async function scenarioTruncation() {
   console.log("scenario: truncation restarts from the top");
   const s = newScenario("truncation");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
+  const replacement = foreverContinuation(3);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   try {
@@ -592,12 +667,12 @@ async function scenarioTruncation() {
     assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
     assertParsedMatches("post-truncation pull matches full parse", await getParsed(raid, 2), second);
     const tmpReplacement = path.join(s.logsDir, "replacement.tmp");
-    fs.writeFileSync(tmpReplacement, first);
+    fs.writeFileSync(tmpReplacement, replacement);
     fs.renameSync(tmpReplacement, logPath);
     await waitFor(() => h.stderr.includes("replaced"), 4000, "replacement warning");
     const pulls3 = await waitPulls(raid, 3);
     assert.deepEqual(pulls3.map((p) => p.pull), [1, 2, 3]);
-    assertParsedMatches("replacement pull matches full parse", await getParsed(raid, 3), first);
+    assertParsedMatches("replacement pull matches full parse", await getParsed(raid, 3), replacement);
   } finally {
     await h.stop();
   }
@@ -607,7 +682,7 @@ async function scenarioNewerFile() {
   console.log("scenario: newer log file appears");
   const s = newScenario("newer");
   const oldBytes = fixture("forever");
-  const newBytes = fixture("spans");
+  const newBytes = foreverContinuation(2);
   const oldPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const newPath = path.join(s.logsDir, "WoWCombatLog-2.txt");
   const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
@@ -681,7 +756,7 @@ async function scenarioRestartMidRaid() {
   console.log("scenario: restart mid-raid continues same raid and key without duplicating or skipping");
   const s = newScenario("restart");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid;
@@ -816,7 +891,7 @@ async function scenarioRotationOldPendingKey() {
   console.log("scenario: rotation uploads old-raid pending pulls with that raid's key");
   const s = newScenario("rotation-pending");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid1;
@@ -899,7 +974,7 @@ async function scenarioOversizedGzip() {
   console.log("scenario: gzipped pull over 8 MiB is rejected clearly");
   const s = newScenario("oversized-gzip");
   const base = fixture("forever");
-  const next = fixture("spans");
+  const next = foreverContinuation(2);
   const lines = base.toString("utf8").split("\n");
   const startIdx = lines.findIndex((l) => l.includes("ENCOUNTER_START"));
   const noisy = randomBytes(9000000).toString("base64");
@@ -925,7 +1000,7 @@ async function scenarioPullNumberLimit() {
   console.log("scenario: pull number over 999 is kept locally with a clear message");
   const s = newScenario("pull-limit");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid;
@@ -1084,8 +1159,10 @@ async function scenarioUploadSeveralSessions() {
   const s = newScenario("upload-several");
   const stateRoot = path.join(s.root, "upload state");
   fs.mkdirSync(stateRoot);
-  const secondSession = Buffer.from(fixture("acl").toString("utf8").split('"Shadowfang Keep"').join('"Second Session Zone"'), "utf8");
-  const logBytes = Buffer.concat([fixture("reload"), Buffer.from("\n"), secondSession]);
+  const logBytes = Buffer.concat([
+    inventedLog({ zone: "First Dungeon", mapId: 201, server: 7001, uid: 5001, boss: "First Boss", startMs: Date.UTC(2026, 10, 16, 23, 0, 0) }),
+    inventedLog({ zone: "Second Dungeon", mapId: 202, server: 7001, uid: 5002, boss: "Second Boss", startMs: Date.UTC(2026, 10, 16, 23, 30, 0), durationMs: 90000 }),
+  ]);
   const logPath = path.join(s.root, "several.txt");
   fs.writeFileSync(logPath, logBytes);
   const r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
@@ -1317,8 +1394,8 @@ async function scenarioServerDownThenBack() {
   console.log("scenario: server down then back, queued pulls uploaded in order");
   const s = newScenario("server-down");
   const first = fixture("forever");
-  const second = fixture("spans");
-  const third = fixture("acl");
+  const second = foreverContinuation(2);
+  const third = foreverContinuation(3);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid;
@@ -1356,7 +1433,7 @@ async function scenario4xx() {
   console.log("scenario: non-auth 4xx keeps pull file locally and moves on");
   const s = newScenario("4xx");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const badBase = `${server.base}/not-an-api`;
   const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: badBase });
@@ -1450,7 +1527,7 @@ async function scenarioFromStartWithState() {
   {
     const s = newScenario("from-start-same-log");
     const first = fixture("forever");
-    const second = fixture("spans");
+    const second = foreverContinuation(2);
     const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
     const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
     let raid1;
@@ -1510,7 +1587,7 @@ async function scenarioDefaultHintAndResumeAfterUnusedNewStart() {
   console.log("scenario: default after recent run hints new report; resume after an unused new start reaches previous report");
   const s = newScenario("resume-unused");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid1;
@@ -1562,8 +1639,8 @@ async function scenarioResumeAfter4HoursAndTwice() {
   console.log("scenario: resume ignores the 4 hour limit, records site_url for old state, and resumes twice");
   const s = newScenario("resume-4h-twice");
   const first = fixture("forever");
-  const second = fixture("spans");
-  const third = fixture("acl");
+  const second = foreverContinuation(2);
+  const third = foreverContinuation(3);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid;
@@ -1686,7 +1763,7 @@ async function scenarioCrashMidFightThenResume() {
   console.log("scenario: crash mid-fight then --resume continues the report and uploads the finished fight");
   const s = newScenario("crash-mid-fight");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
   const tokenPos = second.indexOf(Buffer.from("ENCOUNTER_START"));
   assert.ok(tokenPos > 0);
   const lineStartPos = second.lastIndexOf(0x0a, tokenPos) + 1;
@@ -1733,7 +1810,7 @@ async function scenarioPendingOlderReportResume() {
   console.log("scenario: resume uploads a pending fight from an older report with that report's key");
   const s = newScenario("pending-older-resume");
   const first = fixture("forever");
-  const second = fixture("spans");
+  const second = foreverContinuation(2);
   const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
   const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
   let raid1;
@@ -2001,7 +2078,8 @@ async function scenarioSignalServerDownAndNextStart() {
     writeChunk(logPath3, fixture("forever"), "w");
     await waitPulls(raid3, 1);
     await server.stop();
-    writeChunk(logPath3, fixture("spans"));
+    const pendingSecond = foreverContinuation(2);
+    writeChunk(logPath3, pendingSecond);
     const pending = path.join(h3.stateDir, "pending", raid3, "2.txt.gz");
     await waitFor(() => fs.existsSync(pending), 6000, "pending pull 2");
     h3.signal("SIGINT");
@@ -2018,7 +2096,7 @@ async function scenarioSignalServerDownAndNextStart() {
       await h4.raidId();
       const pulls = await waitPulls(raid3, 2, 20000);
       assert.deepEqual(pulls.map((p) => p.pull), [1, 2]);
-      assertParsedMatches("pending pull uploaded on next start", await getParsed(raid3, 2), fixture("spans"));
+      assertParsedMatches("pending pull uploaded on next start", await getParsed(raid3, 2), pendingSecond);
     } finally {
       await h4.stop();
     }
@@ -2124,8 +2202,7 @@ async function scenarioRosterParity() {
   assert.deepEqual(helperRoster, browserRoster, "upload roster matches browser parser roster");
   const expectedNames = ["Druid", "Hunter", "Mage", "Paladin", "Priest", "Rogue", "Shaman", "Warlock", "Warrior"];
   assert.deepEqual(helperRoster.map((p) => p.name), expectedNames);
-  const sessions = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
-  assert.deepEqual(sessions.sessions.find((x) => x.raidId === raid).roster, helperRoster, "session roster union");
+  assert.deepEqual((await findSession(raid)).roster, helperRoster, "session roster union");
   // Stream mode uses the same extraction.
   const s2 = newScenario("roster-parity-stream");
   fs.writeFileSync(path.join(s2.logsDir, "WoWCombatLog-1.txt"), bytes);
@@ -2151,19 +2228,16 @@ async function scenarioHeartbeatGrowth() {
     const raid = await h.raidId();
     await waitPulls(raid, 1);
     await sleep(1800);
-    let sessions = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
-    let found = sessions.sessions.find((x) => x.raidId === raid);
+    let found = await findSession(raid);
     assert.equal(found.heartbeatAt, null, "old static log sends no heartbeat");
     assert.equal(found.live, false);
-    writeChunk(logPath, fixture("spans"));
+    writeChunk(logPath, foreverContinuation(2));
     await waitPulls(raid, 2);
     await waitFor(async () => {
-      const body = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
-      const rec = body.sessions.find((x) => x.raidId === raid);
+      const rec = await findSession(raid);
       return !!(rec && rec.live && rec.heartbeatAt > 0);
     }, 8000, "live heartbeat after log growth");
-    sessions = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
-    found = sessions.sessions.find((x) => x.raidId === raid);
+    found = await findSession(raid);
     assert.equal(found.heartbeatEnded, false);
     assert.ok(found.lastBossEndMs > found.startMs);
     h.assertRunning();
@@ -2171,8 +2245,7 @@ async function scenarioHeartbeatGrowth() {
     const res = await h.waitExit(8000);
     assert.equal(res.code, 0, `exit 0, stderr=${h.stderr}`);
     await waitFor(async () => {
-      const body = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
-      const rec = body.sessions.find((x) => x.raidId === raid);
+      const rec = await findSession(raid);
       return !!(rec && rec.heartbeatEnded && !rec.live);
     }, 5000, "ended heartbeat");
   } finally {
@@ -2200,7 +2273,7 @@ async function scenarioHeartbeatDeadServerSilent() {
     const raid = await h.raidId();
     writeChunk(logPath, fixture("forever"), "w");
     await waitFor(() => puts === 1, 4000, "first upload");
-    writeChunk(logPath, fixture("spans"));
+    writeChunk(logPath, foreverContinuation(2));
     const started = Date.now();
     await waitFor(() => puts === 2, 4000, "second upload while heartbeat is stuck");
     assert.ok(Date.now() - started < 2500, "fight upload not blocked by heartbeat");
@@ -2212,6 +2285,430 @@ async function scenarioHeartbeatDeadServerSilent() {
     await h.stop();
     await fake.close();
   }
+}
+
+async function scenarioRunSplitRulesUploadParity() {
+  console.log("scenario: upload splits by run map/copy/raid rules and matches browser grouping on invented logs");
+  const s = newScenario("split-rules-upload");
+  const stateRoot = path.join(s.root, "upload state");
+  fs.mkdirSync(stateRoot);
+  const t0 = Date.UTC(2026, 10, 2, 20, 0, 0);
+  const at = (m) => t0 + m * 60000;
+  const parts = [];
+  const add = (opts) => parts.push(inventedLog({ startMs: at(opts.minute), durationMs: 60000, ...opts }));
+  // One dungeon run: wipes, leaving/re-entering the zone, unknown-GUID pull and
+  // an outside pet GUID with a misleading map.
+  add({ minute: 0, zone: "Dungeon A", mapId: 101, server: 7001, uid: 5001, boss: "A1", success: 1, id: 1, otherMap: 202, otherCount: 8 });
+  const incomplete = inventedLog({ zone: "Wrong Map", mapId: 999, server: 9999, uid: 9999, boss: "Unfinished", startMs: at(5), success: 1, id: 99 });
+  parts.push(Buffer.from(incomplete.toString("utf8").split("\n").filter((l) => !l.includes("ENCOUNTER_END")).join("\n"), "utf8"));
+  add({ minute: 10, zone: "Dungeon A", mapId: 101, server: 7001, uid: 5001, boss: "A2", success: 0, id: 2 });
+  parts.push(Buffer.from(`${fmtLogTs(at(15))}  ZONE_CHANGE,999,"Outside",1\n`, "utf8"));
+  add({ minute: 20, zone: "Dungeon A", mapId: 101, server: 7001, uid: 5001, boss: "A3", success: 1, id: 3 });
+  add({ minute: 30, zone: "Dungeon A", mapId: 101, boss: "A4", success: 1, id: 4, withGuid: false });
+  add({ minute: 40, zone: "Dungeon A", mapId: 101, server: 7001, uid: 5001, boss: "A5", success: 1, id: 5 });
+  // Same dungeon again 25+ minutes later: same map, different copy.
+  add({ minute: 50, zone: "Dungeon A", mapId: 101, server: 7001, uid: 5002, boss: "B1", success: 1, id: 6 });
+  add({ minute: 60, zone: "Dungeon A", mapId: 101, server: 7001, uid: 5002, boss: "B2", success: 0, id: 7 });
+  // Different dungeon map.
+  add({ minute: 70, zone: "Dungeon B", mapId: 202, server: 7002, uid: 6001, boss: "C1", success: 1, id: 8 });
+  // No-GUID first pull adopts unknown, then known copy, then a different copy splits.
+  add({ minute: 80, zone: "Dungeon D", mapId: 303, boss: "D1", success: 1, id: 9, withGuid: false });
+  add({ minute: 90, zone: "Dungeon D", mapId: 303, server: 7003, uid: 6002, boss: "D2", success: 1, id: 10 });
+  add({ minute: 100, zone: "Dungeon D", mapId: 303, server: 7003, uid: 6003, boss: "D3", success: 1, id: 11 });
+  // Raid: changed uid allowed until a previously killed boss is pulled again.
+  add({ minute: 110, zone: "Raid Zone", mapId: 404, server: 8001, uid: 7001, groupSize: 20, boss: "R1", success: 1, id: 12 });
+  add({ minute: 120, zone: "Raid Zone", mapId: 404, server: 8002, uid: 7002, groupSize: 20, boss: "R2", success: 0, id: 13 });
+  add({ minute: 130, zone: "Raid Zone", mapId: 404, server: 8002, uid: 7002, groupSize: 20, boss: "R1", success: 0, id: 14 });
+  add({ minute: 140, zone: "Raid Zone", mapId: 404, server: 8003, uid: 7003, groupSize: 20, boss: "R2", success: 1, id: 15 });
+  // Group size 5 on the same map is not a raid: copy change splits.
+  add({ minute: 150, zone: "Dungeon S", mapId: 505, server: 9001, uid: 1001, groupSize: 5, boss: "S1", success: 1, id: 16 });
+  add({ minute: 160, zone: "Dungeon S", mapId: 505, server: 9002, uid: 1002, groupSize: 5, boss: "S2", success: 1, id: 17 });
+  // More than 4 hours after S2 ends: gap splits even with same copy.
+  add({ minute: 160 + 4 * 60 + 2, zone: "Dungeon S", mapId: 505, server: 9002, uid: 1002, groupSize: 5, boss: "S3", success: 1, id: 18 });
+  const expectedBosses = [
+    ["A1", "A2", "A3", "A4", "A5"],
+    ["B1", "B2"],
+    ["C1"],
+    ["D1", "D2"],
+    ["D3"],
+    ["R1", "R2"],
+    ["R1", "R2"],
+    ["S1"],
+    ["S2"],
+    ["S3"],
+  ];
+  const logBytes = Buffer.concat(parts);
+  const logPath = path.join(s.root, "split-rules.txt");
+  fs.writeFileSync(logPath, logBytes);
+  const r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /uploaded 18 pulls in 10 sessions/);
+  const reportLines = r.stdout.split("\n").filter((l) => /^report: /.test(l));
+  assert.equal(reportLines.length, 10);
+  const browserPulls = [];
+  const cutter = CslPullCut.createCutter({ onPull: (p) => browserPulls.push(p) });
+  for (let i = 0; i < logBytes.length; i += 79) cutter.push(logBytes.subarray(i, Math.min(logBytes.length, i + 79)));
+  cutter.finish();
+  const groups = CslPullCut.groupSessions(browserPulls, 4 * 60 * 60 * 1000);
+  assert.equal(groups.length, 10, "browser session count");
+  assert.deepEqual(groups.map((g) => g.bosses), expectedBosses, "browser split rules");
+  for (let si = 0; si < groups.length; si++) {
+    const raidId = reportLines[si].trim().split(" ")[1].split("/r/")[1];
+    const pulls = await waitPulls(raidId, groups[si].pulls.length);
+    assert.deepEqual(pulls.map((p) => p.boss), expectedBosses[si], `session ${si} bosses`);
+    for (let pi = 0; pi < groups[si].pulls.length; pi++) {
+      const expected = Buffer.from(groups[si].pulls[pi].bytes);
+      const actual = (await getRawPull(raidId, pi + 1)).raw;
+      assert.ok(actual.equals(expected), `session ${si} pull ${pi + 1} raw bytes`);
+    }
+  }
+}
+
+async function scenarioStreamSplitsAndSummary() {
+  console.log("scenario: stream splits on new runs, ends old heartbeat, and shutdown lists every report");
+  const s = newScenario("stream-splits");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const t0 = Date.UTC(2026, 10, 3, 20, 0, 0);
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  try {
+    const raidA = await h.raidId();
+    const keyA = h.key();
+    const a1 = inventedLog({ zone: "Run Zone", mapId: 101, server: 7001, uid: 5001, boss: "Run1 Boss1", startMs: t0, success: 1, id: 1 });
+    writeChunk(logPath, a1, "w");
+    await waitPulls(raidA, 1);
+    const a2 = inventedLog({ zone: "Run Zone", mapId: 101, server: 7001, uid: 5001, boss: "Run1 Boss2", startMs: t0 + 10 * 60000, success: 0, id: 2 });
+    writeChunk(logPath, a2);
+    await waitPulls(raidA, 2);
+    const b1 = inventedLog({ zone: "Run Zone", mapId: 101, server: 7001, uid: 5002, boss: "Run2 Boss1", startMs: t0 + 20 * 60000, success: 1, id: 3 });
+    writeChunk(logPath, b1);
+    await waitFor(() => /new run detected/.test(h.stdout), 8000, "first split line");
+    const split1 = h.stdout.split("\n").filter((l) => l.includes("new run detected"));
+    assert.equal(split1.length, 1);
+    assert.match(split1[0], /^new run detected; starting a new report: /);
+    const links1 = uniqueLinks(h.stdout);
+    assert.equal(links1.length, 2);
+    assert.ok(links1[0].endsWith(`/r/${raidA}`), "first report keeps startup link");
+    const raidB = links1[1].split("/r/")[1];
+    assert.notEqual(raidB, raidA);
+    await waitPulls(raidB, 1);
+    assert.notEqual(h.key(), keyA, "new report has its own key");
+    assert.deepEqual((await listPulls(raidA)).map((p) => p.pull), [1, 2]);
+    assert.deepEqual((await listPulls(raidB)).map((p) => p.pull), [1]);
+    await waitFor(async () => {
+      const res = await fetch(`${server.base}/api/raids/${raidA}?fresh=splitend-${Date.now()}`, { headers: { "CF-Connecting-IP": "198.51.100.241" } });
+      const j = await res.json();
+      return j.heartbeatEnded === true;
+    }, 6000, "old report ended heartbeat");
+    const b2 = inventedLog({ zone: "Run Zone", mapId: 101, server: 7001, uid: 5002, boss: "Run2 Boss2", startMs: t0 + 30 * 60000, success: 1, id: 4 });
+    writeChunk(logPath, b2);
+    await waitPulls(raidB, 2);
+    const c1 = inventedLog({ zone: "Other Zone", mapId: 202, server: 7002, uid: 6001, boss: "Run3 Boss1", startMs: t0 + 40 * 60000, success: 1, id: 5 });
+    writeChunk(logPath, c1);
+    await waitFor(() => (h.stdout.match(/new run detected/g) || []).length === 2, 8000, "second split line");
+    const links2 = uniqueLinks(h.stdout);
+    assert.equal(links2.length, 3);
+    const raidC = links2[2].split("/r/")[1];
+    assert.notEqual(raidC, raidB);
+    await waitPulls(raidC, 1);
+    h.signal("SIGINT");
+    const res = await h.waitExit(12000);
+    assert.equal(res.code, 0, `exit 0, stderr=${h.stderr}`);
+    const reportLines = h.stdout.split("\n").filter((l) => /^report: /.test(l));
+    const lastThree = reportLines.slice(-3).map((l) => l.split(" ")[1]);
+    assert.deepEqual(lastThree, [
+      `${server.base}/r/${raidA}`,
+      `${server.base}/r/${raidB}`,
+      `${server.base}/r/${raidC}`,
+    ]);
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioIncompletePullDoesNotAffectSplitting() {
+  console.log("scenario: incomplete pull with another map/copy does not split the stream report");
+  const s = newScenario("incomplete-no-split");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const t0 = Date.UTC(2026, 10, 9, 20, 0, 0);
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  try {
+    const raid = await h.raidId();
+    writeChunk(logPath, inventedLog({ zone: "Inc Zone", mapId: 101, server: 7001, uid: 5001, boss: "Inc A1", startMs: t0, success: 1, id: 1 }), "w");
+    await waitPulls(raid, 1);
+    const unfinished = inventedLog({ zone: "Other", mapId: 202, server: 7002, uid: 6002, boss: "Inc B1", startMs: t0 + 10 * 60000, success: 1, id: 2 });
+    writeChunk(logPath, Buffer.from(unfinished.toString("utf8").split("\n").filter((l) => !l.includes("ENCOUNTER_END")).join("\n"), "utf8"));
+    writeChunk(logPath, inventedLog({ zone: "Inc Zone", mapId: 101, server: 7001, uid: 5001, boss: "Inc A2", startMs: t0 + 20 * 60000, success: 1, id: 3 }));
+    await waitFor(() => h.stderr.includes("skipped incomplete pull 2"), 6000, "incomplete skip");
+    const pulls = await waitPulls(raid, 2);
+    assert.deepEqual(pulls.map((p) => p.pull), [1, 3], "incomplete pull skipped and did not split");
+    assert.ok(!h.stdout.includes("new run detected"), "no split from unfinished pull");
+    assert.equal(uniqueLinks(h.stdout).length, 1);
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioSplitWhileServerDown() {
+  console.log("scenario: split while server is down keeps old/new pending fights with their keys");
+  const s = newScenario("split-down");
+  const oldServer = server;
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const t0 = Date.UTC(2026, 10, 4, 20, 0, 0);
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: oldServer.base });
+  let restored = false;
+  const restore = async () => {
+    if (!restored) {
+      restored = true;
+      server = await spawnWrangler(oldServer.port, oldServer.persistDir);
+    }
+  };
+  try {
+    const raidA = await h.raidId();
+    const keyA = h.key();
+    const a1 = inventedLog({ zone: "Down Zone", mapId: 101, server: 7001, uid: 5001, boss: "Down A1", startMs: t0, success: 1, id: 1 });
+    writeChunk(logPath, a1, "w");
+    await waitPulls(raidA, 1);
+    await oldServer.stop();
+    const a2 = inventedLog({ zone: "Down Zone", mapId: 101, server: 7001, uid: 5001, boss: "Down A2", startMs: t0 + 10 * 60000, success: 1, id: 2 });
+    writeChunk(logPath, a2);
+    await waitFor(() => fs.existsSync(path.join(h.stateDir, "pending", raidA, "2.txt.gz")), 6000, "old pending pull");
+    const b1 = inventedLog({ zone: "Down Zone", mapId: 101, server: 7001, uid: 5002, boss: "Down B1", startMs: t0 + 20 * 60000, success: 1, id: 3 });
+    writeChunk(logPath, b1);
+    await waitFor(() => /new run detected/.test(h.stdout), 10000, "split line while server down");
+    const links = uniqueLinks(h.stdout);
+    assert.equal(links.length, 2);
+    const raidB = links[1].split("/r/")[1];
+    assert.notEqual(raidB, raidA);
+    await waitFor(() => fs.existsSync(path.join(h.stateDir, "pending", raidB, "1.txt.gz")), 6000, "new pending pull");
+    await waitFor(() => new RegExp(`^raid_key=${raidA}:${keyA}$`, "m").test(h.stateText()), 4000, "old key retained");
+    await restore();
+    const oldPulls = await waitPulls(raidA, 2, 20000);
+    assert.deepEqual(oldPulls.map((p) => p.pull), [1, 2]);
+    assertParsedMatches("old pending uploaded with old key", await getParsed(raidA, 2), a2);
+    const newPulls = await waitPulls(raidB, 1, 20000);
+    assert.deepEqual(newPulls.map((p) => p.pull), [1]);
+    assertParsedMatches("new pending uploaded with new key", await getParsed(raidB, 1), b1);
+  } finally {
+    await h.stop();
+    await restore();
+  }
+}
+
+async function scenarioCtrlCRightAfterSplit() {
+  console.log("scenario: Ctrl+C right after a split lists every report from the session");
+  const s = newScenario("split-ctrlc");
+  const oldServer = server;
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const t0 = Date.UTC(2026, 10, 5, 20, 0, 0);
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: oldServer.base });
+  let restored = false;
+  const restore = async () => {
+    if (!restored) {
+      restored = true;
+      server = await spawnWrangler(oldServer.port, oldServer.persistDir);
+    }
+  };
+  try {
+    const raidA = await h.raidId();
+    const a1 = inventedLog({ zone: "Stop Zone", mapId: 101, server: 7001, uid: 5001, boss: "Stop A1", startMs: t0, success: 1, id: 1 });
+    writeChunk(logPath, a1, "w");
+    await waitPulls(raidA, 1);
+    await oldServer.stop();
+    const b1 = inventedLog({ zone: "Stop Zone", mapId: 101, server: 7001, uid: 5002, boss: "Stop B1", startMs: t0 + 10 * 60000, success: 1, id: 2 });
+    writeChunk(logPath, b1);
+    await waitFor(() => /new run detected/.test(h.stdout), 10000, "split line");
+    const links = uniqueLinks(h.stdout);
+    assert.equal(links.length, 2);
+    const raidB = links[1].split("/r/")[1];
+    await waitFor(() => fs.existsSync(path.join(h.stateDir, "pending", raidB, "1.txt.gz")), 6000, "new pending pull");
+    h.signal("SIGINT");
+    const res = await h.waitExit(12000);
+    assert.equal(res.timeout, undefined, "exited within grace");
+    assert.notEqual(res.code, 0, "pending fight makes shutdown nonzero");
+    const reportLines = h.stdout.split("\n").filter((l) => /^report: /.test(l));
+    const tail = reportLines.slice(-2).map((l) => l.split(" ")[1]);
+    assert.deepEqual(tail, [`${oldServer.base}/r/${raidA}`, `${oldServer.base}/r/${raidB}`]);
+  } finally {
+    await h.stop();
+    await restore();
+  }
+}
+
+async function scenarioResumeAcrossSplitAndOldState() {
+  console.log("scenario: resume across a split, and old state without run identity adopts first pull without splitting");
+  const s = newScenario("resume-split");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const t0 = Date.UTC(2026, 10, 6, 20, 0, 0);
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raidA;
+  let keyA;
+  try {
+    raidA = await h1.raidId();
+    keyA = h1.key();
+    writeChunk(logPath, inventedLog({ zone: "Resume Zone", mapId: 101, server: 7001, uid: 5001, boss: "Res A1", startMs: t0, success: 1, id: 1 }), "w");
+    await waitPulls(raidA, 1);
+  } finally {
+    await h1.stop();
+  }
+  writeChunk(logPath, inventedLog({ zone: "Resume Zone", mapId: 101, server: 7001, uid: 5001, boss: "Res A2", startMs: t0 + 10 * 60000, success: 1, id: 2 }));
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  let raidB;
+  let keyB;
+  try {
+    assert.equal(await h2.raidId(), raidA);
+    assert.equal(h2.key(), keyA);
+    await waitPulls(raidA, 2);
+    writeChunk(logPath, inventedLog({ zone: "Resume Zone", mapId: 101, server: 7001, uid: 5002, boss: "Res B1", startMs: t0 + 20 * 60000, success: 1, id: 3 }));
+    await waitFor(() => /new run detected/.test(h2.stdout), 8000, "split on resume");
+    const links = uniqueLinks(h2.stdout);
+    assert.equal(links.length, 2);
+    raidB = links[1].split("/r/")[1];
+    assert.notEqual(raidB, raidA);
+    await waitPulls(raidB, 1);
+    keyB = h2.key();
+    assert.notEqual(keyB, keyA);
+  } finally {
+    await h2.stop();
+  }
+  writeChunk(logPath, inventedLog({ zone: "Resume Zone", mapId: 101, server: 7001, uid: 5002, boss: "Res B2", startMs: t0 + 30 * 60000, success: 1, id: 4 }));
+  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h3.raidId(), raidB, "resume after split continues the new report");
+    assert.equal(h3.key(), keyB);
+    await waitPulls(raidB, 2);
+    assert.ok(!h3.stdout.includes("new run detected"), "same run after split does not split again");
+  } finally {
+    await h3.stop();
+  }
+
+  const s2 = newScenario("resume-old-state-no-identity");
+  const logPath2 = path.join(s2.logsDir, "WoWCombatLog-1.txt");
+  const h4 = startHelper({ logsDir: s2.logsDir, stateRoot: s2.stateRoot, url: server.base });
+  let raidOld;
+  let keyOld;
+  try {
+    raidOld = await h4.raidId();
+    keyOld = h4.key();
+    writeChunk(logPath2, inventedLog({ zone: "Old State Zone", mapId: 101, server: 7001, uid: 5001, boss: "Old A1", startMs: t0, success: 1, id: 1 }), "w");
+    await waitPulls(raidOld, 1);
+  } finally {
+    await h4.stop();
+  }
+  const stateFile = path.join(h4.stateDir, "state");
+  const withoutIdentity = fs.readFileSync(stateFile, "utf8").split("\n").filter((l) => !l.startsWith("run_")).join("\n");
+  fs.writeFileSync(stateFile, withoutIdentity);
+  writeChunk(logPath2, inventedLog({ zone: "Old State Zone", mapId: 101, server: 7001, uid: 5002, boss: "Old B1", startMs: t0 + 10 * 60000, success: 1, id: 2 }));
+  const h5 = startHelper({ logsDir: s2.logsDir, stateRoot: s2.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h5.raidId(), raidOld);
+    assert.equal(h5.key(), keyOld);
+    await waitPulls(raidOld, 2, 12000);
+    assert.ok(!h5.stdout.includes("new run detected"), "old state adopts first pull run identity without splitting");
+    writeChunk(logPath2, inventedLog({ zone: "Old State Zone", mapId: 101, server: 7001, uid: 5002, boss: "Old B2", startMs: t0 + 20 * 60000, success: 1, id: 3 }));
+    await waitPulls(raidOld, 3, 12000);
+    writeChunk(logPath2, inventedLog({ zone: "Old State Zone", mapId: 101, server: 7001, uid: 5003, boss: "Old C1", startMs: t0 + 30 * 60000, success: 1, id: 4 }));
+    await waitFor(() => /new run detected/.test(h5.stdout), 8000, "split after adopted identity");
+    const links = uniqueLinks(h5.stdout);
+    assert.equal(links.length, 2);
+    const raidNew = links[1].split("/r/")[1];
+    await waitPulls(raidNew, 1);
+  } finally {
+    await h5.stop();
+  }
+}
+
+async function scenarioResumeAfterSplitUnclaimed() {
+  console.log("scenario: resume after a split whose new report has only a pending fight continues that report");
+  const s = newScenario("resume-split-unclaimed");
+  const oldServer = server;
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const t0 = Date.UTC(2026, 10, 8, 20, 0, 0);
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: oldServer.base });
+  let raidA;
+  let keyA;
+  try {
+    raidA = await h1.raidId();
+    keyA = h1.key();
+    writeChunk(logPath, inventedLog({ zone: "Split Resume Zone", mapId: 101, server: 7001, uid: 5001, boss: "SplitRes A1", startMs: t0, success: 1, id: 1 }), "w");
+    await waitPulls(raidA, 1);
+  } finally {
+    await h1.stop();
+  }
+  await oldServer.stop();
+  let restored = false;
+  const restore = async () => {
+    if (!restored) {
+      restored = true;
+      server = await spawnWrangler(oldServer.port, oldServer.persistDir);
+    }
+  };
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: oldServer.base, args: ["--resume"] });
+  let raidB;
+  let keyB;
+  try {
+    writeChunk(logPath, inventedLog({ zone: "Split Resume Zone", mapId: 101, server: 7001, uid: 5002, boss: "SplitRes B1", startMs: t0 + 10 * 60000, success: 1, id: 2 }));
+    await waitFor(() => /new run detected/.test(h2.stdout), 10000, "split while down");
+    const links = uniqueLinks(h2.stdout);
+    assert.equal(links.length, 2);
+    raidB = links[1].split("/r/")[1];
+    assert.notEqual(raidB, raidA);
+    keyB = h2.key();
+    await waitFor(() => fs.existsSync(path.join(h2.stateDir, "pending", raidB, "1.txt.gz")), 6000, "new report pending fight");
+    assert.ok(fs.existsSync(path.join(h2.stateDir, "previous")), "old claimed report snapshot kept as previous");
+    const stateText = h2.stateText();
+    assert.match(stateText, /^run_initialized=true$/m);
+    assert.match(stateText, new RegExp(`^raid_id=${raidB}$`, "m"));
+  } finally {
+    await h2.stop();
+  }
+  await restore();
+  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: oldServer.base, args: ["--resume"] });
+  try {
+    assert.equal(await h3.raidId(), raidB, "resume continues the split report with its pending fight");
+    assert.equal(h3.key(), keyB);
+    const pullsB = await waitPulls(raidB, 1, 20000);
+    assert.deepEqual(pullsB.map((p) => p.pull), [1]);
+    const pullsA = await waitFor(async () => {
+      const got = await listPulls(raidA);
+      return got.length >= 1 ? got : null;
+    }, 5000, "old report remains");
+    assert.deepEqual(pullsA.map((p) => p.pull), [1], "old report unchanged");
+    assert.ok(h3.key() !== keyA);
+  } finally {
+    await h3.stop();
+    await restore();
+  }
+}
+
+async function scenarioUploadDuplicateAfterSplit() {
+  console.log("scenario: duplicate detection finds an earlier report when the first fight is unchanged");
+  const s = newScenario("duplicate-split");
+  const stateRoot = path.join(s.root, "upload state");
+  fs.mkdirSync(stateRoot);
+  const t0 = Date.UTC(2026, 10, 7, 20, 0, 0);
+  const first = inventedLog({ zone: "Dup Zone", mapId: 101, server: 7001, uid: 5001, boss: "Dup A1", startMs: t0, success: 1, id: 1 });
+  const second = inventedLog({ zone: "Dup Zone", mapId: 101, server: 7001, uid: 5002, boss: "Dup B1", startMs: t0 + 10 * 60000, success: 1, id: 2 });
+  const firstPath = path.join(s.root, "first.txt");
+  fs.writeFileSync(firstPath, first);
+  let r = await runOnce(["upload", firstPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 0, r.stderr);
+  const oldLink = uniqueLinks(r.stdout)[0];
+  const oldRaid = oldLink.split("/r/")[1];
+  const combinedPath = path.join(s.root, "combined.txt");
+  fs.writeFileSync(combinedPath, Buffer.concat([first, second]));
+  r = await runOnce(["upload", combinedPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /already uploaded/);
+  const links = uniqueLinks(r.stdout);
+  assert.ok(links.includes(oldLink), "existing report link printed");
+  assert.equal(links.length, 2, "old duplicate plus new run report");
+  for (const link of links) {
+    if (link === oldLink) continue;
+    const raid = link.split("/r/")[1];
+    const pulls = await waitPulls(raid, 1);
+    assert.equal(pulls[0].boss, "Dup B1");
+  }
+  assert.deepEqual((await listPulls(oldRaid)).map((p) => p.boss), ["Dup A1"], "old report unchanged");
 }
 
 async function main() {
@@ -2253,6 +2750,14 @@ async function main() {
     scenarioResumeErrors,
     scenarioCrashMidFightThenResume,
     scenarioPendingOlderReportResume,
+    scenarioRunSplitRulesUploadParity,
+    scenarioStreamSplitsAndSummary,
+    scenarioIncompletePullDoesNotAffectSplitting,
+    scenarioSplitWhileServerDown,
+    scenarioCtrlCRightAfterSplit,
+    scenarioResumeAcrossSplitAndOldState,
+    scenarioResumeAfterSplitUnclaimed,
+    scenarioUploadDuplicateAfterSplit,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,

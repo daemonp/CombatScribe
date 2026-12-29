@@ -12,6 +12,9 @@ pub struct CutPull {
     pub duration_ms: u64,
     pub complete: bool,
     pub oversized: bool,
+    pub map_id: u64,
+    pub group_size: u64,
+    pub copy: str,
     pub prefix: str,
     pub start_offset: u64,
     pub end_offset: u64,
@@ -28,10 +31,25 @@ pub struct PullInfo {
     pub end_ms: u64,
     pub duration_ms: u64,
     pub complete: bool,
+    pub map_id: u64,
+    pub group_size: u64,
+    pub copy: str,
     pub prefix: str,
     pub start_offset: u64,
     pub end_offset: u64,
     pub size: u64,
+}
+
+struct GuidCount {
+    key: str,
+    count: u64,
+}
+
+struct GuidParts {
+    end: u64,
+    server: str,
+    map_id: u64,
+    uid: str,
 }
 
 pub struct Cutter {
@@ -55,6 +73,9 @@ pub struct Cutter {
     cur_has_end: bool,
     cur_start_offset: u64,
     cur_last_end: u64,
+    cur_map_id: u64,
+    cur_group_size: u64,
+    guid_counts: Vec<GuidCount>,
     has_non_empty: bool,
     first_non_empty: str,
 }
@@ -94,6 +115,9 @@ pub fn cutter_new(collect_raw: bool, next_pull: u64) -> Cutter {
         cur_has_end: false,
         cur_start_offset: 0,
         cur_last_end: 0,
+        cur_map_id: 0,
+        cur_group_size: 0,
+        guid_counts: Vec.new(),
         has_non_empty: false,
         first_non_empty: "",
     }
@@ -109,6 +133,170 @@ pub fn cutter_first_non_empty(c: Cutter) -> str {
 
 pub fn cutter_has_non_empty(c: Cutter) -> bool {
     c.has_non_empty
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn find_prefix_from(s: str, from: u64, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || from + m > n {
+        return .None
+    }
+    let i = from
+    while i + m <= n {
+        let j: u64 = 0
+        let ok = true
+        while j < m {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn last_csv_field(line: str) -> str {
+    let i: u64 = 0
+    let last = ""
+    let more = true
+    while more {
+        match nth_field(line, i) {
+            .Some(v) => {
+                last = v.clone()
+                i += 1
+            },
+            .None => { more = false },
+        }
+    }
+    last
+}
+
+fn parse_guid_parts(line: str, start: u64) -> Option<GuidParts> {
+    let n = line.len()
+    let j = start
+    let s0 = j
+    while j < n && is_digit_byte(line.byte(j)) {
+        j += 1
+    }
+    if j == s0 || j >= n || line.byte(j) != '-' {
+        return .None
+    }
+    let server: str = line[s0..j].clone()
+    j += 1
+    let m0 = j
+    while j < n && is_digit_byte(line.byte(j)) {
+        j += 1
+    }
+    if j == m0 || j >= n || line.byte(j) != '-' {
+        return .None
+    }
+    let mtext: str = line[m0..j].clone()
+    let map_id = parse_u64_text(mtext) ?? return .None
+    j += 1
+    let u0 = j
+    while j < n && is_digit_byte(line.byte(j)) {
+        j += 1
+    }
+    if j == u0 || j >= n || line.byte(j) != '-' {
+        return .None
+    }
+    let uid: str = line[u0..j].clone()
+    .Some(GuidParts { end: j + 1, server, map_id, uid })
+}
+
+fn add_guid_count(mut counts: Vec<GuidCount>, key: str) {
+    let i: u64 = 0
+    while i < counts.len() {
+        if counts[i].key == key {
+            counts[i].count += 1
+            return
+        }
+        i += 1
+    }
+    counts.push(GuidCount { key: key.clone(), count: 1 })
+}
+
+fn scan_guid_line(line: str, encounter_map_id: u64, mut counts: Vec<GuidCount>) {
+    if encounter_map_id == 0 {
+        return
+    }
+    if !line.contains("Creature-0-") && !line.contains("Vehicle-0-") {
+        return
+    }
+    let n = line.len()
+    let pos = 0
+    while pos < n {
+        let c = find_prefix_from(line, pos, "Creature-0-")
+        let v = find_prefix_from(line, pos, "Vehicle-0-")
+        let start = 0
+        let plen: u64 = 0
+        let have = false
+        match c {
+            .Some(x) => {
+                start = x
+                plen = 11
+                have = true
+            },
+            .None => {},
+        }
+        match v {
+            .Some(x) => {
+                if !have || x < start {
+                    start = x
+                    plen = 10
+                    have = true
+                }
+            },
+            .None => {},
+        }
+        if !have {
+            break
+        }
+        match parse_guid_parts(line, start + plen) {
+            .Some(parts) => {
+                if parts.map_id == encounter_map_id {
+                    let key = "${parts.server}-${parts.map_id}-${parts.uid}"
+                    add_guid_count(mut counts, key)
+                }
+                pos = parts.end
+            },
+            .None => { pos = start + 1 },
+        }
+    }
+}
+
+fn best_guid_copy(counts: Vec<GuidCount>) -> str {
+    let best = ""
+    let best_count: u64 = 0
+    let i: u64 = 0
+    while i < counts.len() {
+        if counts[i].count > best_count {
+            best_count = counts[i].count
+            best = counts[i].key.clone()
+        }
+        i += 1
+    }
+    best
+}
+
+fn str_list_contains(list: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 fn update_zone(mut c: Cutter, line: str) {
@@ -155,6 +343,7 @@ fn finish_current(mut c: Cutter, end_offset: u64) -> CutPull {
     let was_oversized = c.oversized || c.total_bytes > MAX_RAW_BYTES
     let complete = c.cur_has_end
     let size = if was_oversized { 0 } else { c.total_bytes }
+    let copy = best_guid_copy(c.guid_counts)
     let prefix = c.prefix.clone()
     let raw_taken = if c.collect_raw {
         std.mem.replace(mut c.raw, std.bytes.Bytes.new())
@@ -171,6 +360,9 @@ fn finish_current(mut c: Cutter, end_offset: u64) -> CutPull {
         duration_ms: c.cur_duration_ms,
         complete,
         oversized: was_oversized,
+        map_id: c.cur_map_id,
+        group_size: c.cur_group_size,
+        copy,
         prefix,
         start_offset: c.cur_start_offset,
         end_offset,
@@ -192,6 +384,9 @@ fn finish_current(mut c: Cutter, end_offset: u64) -> CutPull {
     c.cur_has_end = false
     c.cur_start_offset = 0
     c.cur_last_end = 0
+    c.cur_map_id = 0
+    c.cur_group_size = 0
+    c.guid_counts.clear()
     out
 }
 
@@ -223,6 +418,9 @@ pub fn cutter_line(mut c: Cutter, line: str, line_start: u64, line_end: u64) -> 
         c.cur_end_ms = 0
         c.cur_duration_ms = 0
         c.cur_has_end = false
+        c.cur_map_id = parse_u64_text(trim_text(last_csv_field(line))) ?? 0
+        c.cur_group_size = parse_u64_text(trim_text(nth_field(line, 4) ?? "")) ?? 0
+        c.guid_counts.clear()
         let start_len = c.prefix.len() + line.len() + 1
         if start_len > MAX_RAW_BYTES {
             c.oversized = true
@@ -242,6 +440,9 @@ pub fn cutter_line(mut c: Cutter, line: str, line_start: u64, line_end: u64) -> 
         return out
     }
     if c.active {
+        if !c.oversized {
+            scan_guid_line(line, c.cur_map_id, mut c.guid_counts)
+        }
         if ev == "ENCOUNTER_END" {
             if !c.oversized {
                 let _ = append_line(mut c, line)
@@ -340,6 +541,9 @@ pub fn cutter_reset(mut c: Cutter, next_pull: u64) {
     c.cur_has_end = false
     c.cur_start_offset = 0
     c.cur_last_end = 0
+    c.cur_map_id = 0
+    c.cur_group_size = 0
+    c.guid_counts.clear()
     c.has_non_empty = false
     c.first_non_empty = ""
 }
@@ -354,11 +558,48 @@ pub fn pull_info(cut: CutPull) -> PullInfo {
         end_ms: cut.end_ms,
         duration_ms: cut.duration_ms,
         complete: cut.complete,
+        map_id: cut.map_id,
+        group_size: cut.group_size,
+        copy: cut.copy.clone(),
         prefix: cut.prefix.clone(),
         start_offset: cut.start_offset,
         end_offset: cut.end_offset,
         size: cut.size,
     }
+}
+
+/// Shared split rule with the browser groupSessions: map change, gap over
+/// max_gap_ms, copy change on non-raids, and copy change on raids unless the
+/// boss was not previously killed in the current report. Unknown copy never
+/// triggers the copy rule.
+pub fn pull_starts_new_report(
+    cur_map_id: u64,
+    cur_copy: str,
+    cur_killed: Vec<str>,
+    prev_end_ms: u64,
+    p_map_id: u64,
+    p_is_raid: bool,
+    p_copy: str,
+    p_boss: str,
+    p_start_ms: u64,
+    max_gap_ms: u64,
+) -> bool {
+    if p_map_id != cur_map_id {
+        return true
+    }
+    if p_start_ms > prev_end_ms && p_start_ms - prev_end_ms > max_gap_ms {
+        return true
+    }
+    if p_copy.len() > 0 && p_is_raid && str_list_contains(cur_killed, p_boss) {
+        return true
+    }
+    if p_copy.len() > 0 && cur_copy.len() > 0 && p_copy != cur_copy {
+        if p_is_raid {
+            return false
+        }
+        return true
+    }
+    false
 }
 
 /// Matches the browser's session grouping exactly.
@@ -376,14 +617,27 @@ pub fn group_sessions(pulls: Vec<PullInfo>, max_gap_ms: u64) -> Vec<SessionGroup
         total_bytes: 0,
         pull_indices: Vec.new(),
     }
+    let cur_map_id: u64 = 0
+    let cur_copy = ""
+    let cur_killed: Vec<str> = Vec.new()
     let prev_end: u64 = 0
     let i: u64 = 0
     while i < pulls.len() {
         let p = pulls[i]
         if p.complete && p.result.len() > 0 {
             let same = if have_current {
-                cur.zone == p.zone && p.start_ms > 0 && prev_end > 0 &&
-                    p.start_ms >= prev_end && p.start_ms - prev_end <= max_gap_ms
+                !pull_starts_new_report(
+                    cur_map_id,
+                    cur_copy.clone(),
+                    cur_killed,
+                    prev_end,
+                    p.map_id,
+                    p.group_size >= 10,
+                    p.copy.clone(),
+                    p.boss.clone(),
+                    p.start_ms,
+                    max_gap_ms,
+                )
             } else {
                 false
             }
@@ -402,7 +656,17 @@ pub fn group_sessions(pulls: Vec<PullInfo>, max_gap_ms: u64) -> Vec<SessionGroup
                     total_bytes: 0,
                     pull_indices: Vec.new(),
                 }
+                cur_map_id = 0
+                cur_copy = ""
+                cur_killed = Vec.new()
                 have_current = true
+            }
+            cur_map_id = p.map_id
+            if p.copy.len() > 0 {
+                cur_copy = p.copy.clone()
+            }
+            if p.result == "kill" && !str_list_contains(cur_killed, p.boss) {
+                cur_killed.push(p.boss.clone())
             }
             let has_boss = false
             let bi: u64 = 0

@@ -50,6 +50,12 @@ struct Session {
     committed_offset: u64,
     head_hash: u64,
     claimed: bool,
+    run_initialized: bool,
+    run_map_id: u64,
+    run_copy: str,
+    run_last_end_ms: u64,
+    run_killed: Vec<str>,
+    reports: Vec<str>,
     last_growth_sec: u64,
     last_seen_len: u64,
     last_seen_mtime_ns: i64,
@@ -99,15 +105,15 @@ priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
 }
 
 fn top_help() -> str {
-    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (a new report by default; --resume continues the last saved report)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
+    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
 }
 
 fn stream_help() -> str {
-    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
+    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
 }
 
 fn upload_help() -> str {
-    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each session gets\nits own report link; pulls already uploaded are skipped.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each dungeon run\ngets its own report link (a new map or run copy, or a gap over 4 hours,\nstarts a new report); pulls already uploaded are skipped.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
 }
 
 fn usage_line() -> str {
@@ -326,6 +332,27 @@ priv fn clone_keys(keys: Vec<RaidKey>) -> Vec<RaidKey> {
     out
 }
 
+priv fn clone_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn str_in_list(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn start_new_hint(a: StreamArgs) -> str {
     "start a new report with: helper stream \"${a.logs_dir}\" --url ${a.url}"
 }
@@ -373,6 +400,12 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         committed_offset: 0,
         head_hash: 0,
         claimed: false,
+        run_initialized: false,
+        run_map_id: 0,
+        run_copy: "",
+        run_last_end_ms: 0,
+        run_killed: Vec.new(),
+        reports: Vec.new(),
         last_growth_sec: 0,
         last_seen_len: 0,
         last_seen_mtime_ns: 0,
@@ -393,7 +426,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
             fail AppError { msg: "nothing to resume: saved state has no edit key; ${start_new_hint(a)}" }
         }
         saved_serial = state_serialize(st)
-        let use_prev = !st.claimed
+        let use_prev = !st.claimed && !st.run_initialized && st.next_pull <= 1
         let prev_opt: Option<State> = .None
         if use_prev {
             let prev_loaded: Result<Option<State>, AppError> = try {
@@ -420,6 +453,11 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         let target_offset = st.log_offset
         let target_hash = st.head_hash
         let target_claimed = st.claimed
+        let target_run_initialized = st.run_initialized
+        let target_run_map_id = st.run_map_id
+        let target_run_copy = st.run_copy.clone()
+        let target_run_last_end_ms = st.run_last_end_ms
+        let target_run_killed = clone_strings(st.run_killed)
         let target_keys = clone_keys(st.raid_keys)
         match prev_opt {
             .Some(prev) => {
@@ -439,6 +477,11 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
                 target_offset = prev.log_offset
                 target_hash = prev.head_hash
                 target_claimed = prev.claimed
+                target_run_initialized = prev.run_initialized
+                target_run_map_id = prev.run_map_id
+                target_run_copy = prev.run_copy.clone()
+                target_run_last_end_ms = prev.run_last_end_ms
+                target_run_killed = clone_strings(prev.run_killed)
                 let pkeys = clone_keys(prev.raid_keys)
                 let pi: u64 = 0
                 while pi < pkeys.len() {
@@ -475,6 +518,11 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         s.committed_offset = target_offset
         s.head_hash = target_hash
         s.claimed = target_claimed
+        s.run_initialized = target_run_initialized
+        s.run_map_id = target_run_map_id
+        s.run_copy = target_run_copy
+        s.run_last_end_ms = target_run_last_end_ms
+        s.run_killed = target_run_killed
         s.continuing_raid = true
         s.cutter = cutter_new(true, s.next_pull)
     } else {
@@ -544,6 +592,11 @@ priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
         head_hash: s.head_hash,
         has_log: s.has_log,
         claimed: s.claimed,
+        run_initialized: s.run_initialized,
+        run_map_id: s.run_map_id,
+        run_copy: s.run_copy.clone(),
+        run_last_end_ms: s.run_last_end_ms,
+        run_killed: clone_strings(s.run_killed),
         raid_keys: retain_pending_keys(s.state_dir, clone_keys(s.raid_keys)),
     }
 }
@@ -584,24 +637,111 @@ priv fn note_upload(mut run: RunState, raid_id: str) {
     run.uploads.push(ReportCount { raid_id: raid_id.clone(), count: 1 })
 }
 
+priv fn note_session_report(mut s: Session, raid_id: str) {
+    if !str_in_list(s.reports, raid_id) {
+        s.reports.push(raid_id.clone())
+    }
+}
+
+priv fn send_ended_heartbeat_for(s: Session, raid_id: str, edit_key: str) needs { std.sys.Host } {
+    let cfg_path = std.path.join(s.state_dir, "heartbeat-ended.config")
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(spawn_heartbeat(s.base_url, cfg_path, raid_id, edit_key, true)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+    }
+    match spawned {
+        .Ok(c) => {
+            let _closed = try {
+                let _ = std.sys.IoChild.close(move c)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .Err(_) => {},
+    }
+    remove_quiet(cfg_path)
+}
+
 priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if s.pre_start_suppress {
         return
     }
-    let n = cut.number
+    let cut_n = cut.number
     if !cut.complete {
-        std.sys.Stdio.eprintln("skipped incomplete pull $n: no matching ENCOUNTER_END")
-        s.next_pull = n + 1
+        std.sys.Stdio.eprintln("skipped incomplete pull $cut_n: no matching ENCOUNTER_END")
+        s.next_pull = cut_n + 1
         s.last_pull_sec = now_secs()
         return
     }
     if cut.oversized {
-        std.sys.Stdio.eprintln("pull $n is too big: exceeds the 32 MiB raw limit; not uploaded")
-        s.next_pull = n + 1
+        std.sys.Stdio.eprintln("pull $cut_n is too big: exceeds the 32 MiB raw limit; not uploaded")
+        s.next_pull = cut_n + 1
         s.last_pull_sec = now_secs()
         return
     }
+    let boss = cut.boss.clone()
     let result = cut.result.clone()
+    let cut_map_id = cut.map_id
+    let cut_group_size = cut.group_size
+    let cut_copy = cut.copy.clone()
+    let cut_start_ms = cut.start_ms
+    let cut_end_ms = cut.end_ms
+    let cut_duration_ms = cut.duration_ms
+    let n = cut.number
+    let new_run = false
+    if s.run_initialized {
+        let is_raid = cut_group_size >= 10
+        if pull_starts_new_report(
+            s.run_map_id,
+            s.run_copy.clone(),
+            clone_strings(s.run_killed),
+            s.run_last_end_ms,
+            cut_map_id,
+            is_raid,
+            cut_copy.clone(),
+            boss.clone(),
+            cut_start_ms,
+            MAX_SESSION_GAP_MS,
+        ) {
+            new_run = true
+            if s.claimed {
+                previous_state_save(s.state_dir, session_state(s))?
+            }
+            let old_raid = s.raid_id.clone()
+            let old_key = s.edit_key.clone()
+            remember_key(mut s.raid_keys, old_raid.clone(), old_key.clone())
+            s.raid_keys = retain_pending_keys(s.state_dir, s.raid_keys)
+            s.raid_id = new_raid_id()?
+            s.edit_key = new_edit_key()?
+            s.claimed = false
+            s.next_pull = 1
+            s.run_initialized = false
+            s.run_map_id = 0
+            s.run_copy = ""
+            s.run_last_end_ms = 0
+            s.run_killed.clear()
+            n = 1
+            send_ended_heartbeat_for(s, old_raid, old_key)
+            say("new run detected; starting a new report: ${report_url(s.base_url, s.raid_id)}")
+        }
+    }
+    // The finished pull is assigned to the active report before any queue or
+    // limit failure below, so its run identity is saved even if it cannot upload.
+    s.run_initialized = true
+    s.run_map_id = cut_map_id
+    if cut_copy.len() > 0 {
+        s.run_copy = cut_copy
+    }
+    if result == "kill" && !str_in_list(s.run_killed, boss) {
+        s.run_killed.push(boss.clone())
+    }
+    s.run_last_end_ms = if cut_end_ms > 0 { cut_end_ms } else { cut_start_ms + cut_duration_ms }
+    note_session_report(mut s, s.raid_id.clone())
+    if new_run {
+        cutter_renumber_active(mut s.cutter, n + 1)
+    }
     let duration_ms = cut.duration_ms
     let raw = cut.raw
     let fingerprint = sha256_hex(raw.view_of())
@@ -1434,21 +1574,30 @@ priv fn print_shutdown_summary(s: Session, run: RunState, pending_count: u64) ne
             say("${pending_count} fights are still waiting and will be uploaded next time")
         }
     }
-    if total > 0 {
-        if active_count == 0 {
-            say("no boss fights were uploaded to this report")
+    if total > 0 && active_count == 0 {
+        say("no boss fights were uploaded to this report")
+    }
+    let printed: Vec<str> = Vec.new()
+    let si: u64 = 0
+    while si < s.reports.len() {
+        let r = s.reports[si]
+        if r != s.raid_id && !str_in_list(printed, r) {
+            printed.push(r.clone())
+            say("report: ${report_url(s.base_url, r)}")
         }
-        let j: u64 = 0
-        while j < run.uploads.len() {
-            let r = run.uploads[j]
-            if r.raid_id != s.raid_id && r.count > 0 {
-                say("report: ${report_url(s.base_url, r.raid_id)}")
-            }
-            j += 1
+        si += 1
+    }
+    let j: u64 = 0
+    while j < run.uploads.len() {
+        let r = run.uploads[j]
+        if r.raid_id != s.raid_id && r.count > 0 && !str_in_list(printed, r.raid_id) {
+            printed.push(r.raid_id.clone())
+            say("report: ${report_url(s.base_url, r.raid_id)}")
         }
-        if active_count > 0 {
-            say("report: ${report_url(s.base_url, s.raid_id)}")
-        }
+        j += 1
+    }
+    if active_count > 0 || str_in_list(s.reports, s.raid_id) {
+        say("report: ${report_url(s.base_url, s.raid_id)}")
     }
 }
 

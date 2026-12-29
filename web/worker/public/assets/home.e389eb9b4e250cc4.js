@@ -148,6 +148,92 @@ var CslPullCut = (function () {
     return Date.UTC(year, month - 1, day, hour, min, sec, Number(frac || "0"));
   }
 
+  function lastField(line) {
+    var i = 0;
+    var last = "";
+    for (;;) {
+      var f = nthField(line, i);
+      if (f === null) break;
+      last = f;
+      i++;
+    }
+    return last;
+  }
+
+  function isDigitCode(c) {
+    return c >= 48 && c <= 57;
+  }
+
+  function parseGuidParts(line, start) {
+    var n = line.length;
+    var j = start;
+    var s0 = j;
+    while (j < n && isDigitCode(line.charCodeAt(j))) j++;
+    if (j === s0 || j >= n || line.charAt(j) !== "-") return null;
+    var server = line.slice(s0, j);
+    j++;
+    var m0 = j;
+    while (j < n && isDigitCode(line.charCodeAt(j))) j++;
+    if (j === m0 || j >= n || line.charAt(j) !== "-") return null;
+    var mapId = Number(line.slice(m0, j));
+    if (!Number.isSafeInteger(mapId) || mapId < 0) return null;
+    j++;
+    var u0 = j;
+    while (j < n && isDigitCode(line.charCodeAt(j))) j++;
+    if (j === u0 || j >= n || line.charAt(j) !== "-") return null;
+    var uid = line.slice(u0, j);
+    return { end: j + 1, server: server, mapId: mapId, uid: uid };
+  }
+
+  function addGuidCount(counts, key) {
+    var prev = counts.get(key);
+    if (prev === undefined) counts.set(key, 1);
+    else counts.set(key, prev + 1);
+  }
+
+  function scanGuidLine(line, encounterMapId, counts) {
+    if (!encounterMapId) return;
+    if (line.indexOf("Creature-0-") === -1 && line.indexOf("Vehicle-0-") === -1) return;
+    var n = line.length;
+    var pos = 0;
+    while (pos < n) {
+      var c = line.indexOf("Creature-0-", pos);
+      var v = line.indexOf("Vehicle-0-", pos);
+      var start = -1;
+      var plen = 0;
+      if (c !== -1) {
+        start = c;
+        plen = 11;
+      }
+      if (v !== -1 && (start === -1 || v < start)) {
+        start = v;
+        plen = 10;
+      }
+      if (start === -1) break;
+      var parts = parseGuidParts(line, start + plen);
+      if (!parts) {
+        pos = start + 1;
+        continue;
+      }
+      if (parts.mapId === encounterMapId) {
+        addGuidCount(counts, parts.server + "-" + parts.mapId + "-" + parts.uid);
+      }
+      pos = parts.end;
+    }
+  }
+
+  function bestGuidCopy(counts) {
+    var best = "";
+    var bestCount = 0;
+    counts.forEach(function (count, key) {
+      if (count > bestCount) {
+        bestCount = count;
+        best = key;
+      }
+    });
+    return best;
+  }
+
   function concatBytes(parts, total) {
     if (parts.length === 1) return parts[0];
     var out = new Uint8Array(total);
@@ -177,6 +263,7 @@ var CslPullCut = (function () {
     var firstNonEmpty = "";
     var pullCount = 0;
     var ended = false;
+    var guidCounts = new Map();
 
     function finishPull(endOffset) {
       if (!active) return;
@@ -194,6 +281,8 @@ var CslPullCut = (function () {
       if (!meta) return;
       meta.endOffset = endOffset;
       meta.prefix = p;
+      meta.copy = bestGuidCopy(guidCounts);
+      guidCounts = new Map();
       if (wasOversized) {
         if (handlers.onOversized) handlers.onOversized(meta);
         return;
@@ -214,6 +303,13 @@ var CslPullCut = (function () {
         prefix = buildPrefix(ctx, line);
         prefixBytes = ENC.encode(prefix).length;
         var encLine = ENC.encode(line + "\n");
+        var mapRaw = lastField(line).trim();
+        var mapId = /^[0-9]+$/.test(mapRaw) ? Number(mapRaw) : 0;
+        if (!Number.isSafeInteger(mapId) || mapId < 0) mapId = 0;
+        var groupRaw = nthField(line, 4);
+        var groupSize = groupRaw !== null && /^[0-9]+$/.test(groupRaw.trim()) ? Number(groupRaw.trim()) : 0;
+        if (!Number.isSafeInteger(groupSize) || groupSize < 0) groupSize = 0;
+        guidCounts = new Map();
         pull = {
           startOffset: lineStart,
           endOffset: lineEnd,
@@ -227,6 +323,9 @@ var CslPullCut = (function () {
           durationMs: 0,
           hasEnd: false,
           complete: false,
+          mapId: mapId,
+          groupSize: groupSize,
+          copy: "",
           prefix: prefix,
           prefixBytes: prefixBytes,
         };
@@ -245,6 +344,7 @@ var CslPullCut = (function () {
         return;
       }
       if (active) {
+        if (!oversized && pull) scanGuidLine(line, pull.mapId || 0, guidCounts);
         if (ev === "ENCOUNTER_END") {
           if (!oversized) {
             var endLineBytes = ENC.encode(line + "\n");
@@ -418,15 +518,46 @@ var CslPullCut = (function () {
     return zone || "Unknown zone";
   }
 
+  // Shared split rule with helper cutter.blood: map change, gap > maxGapMs,
+  // copy change for non-raids, and copy change for raids (group size >= 10)
+  // unless the pulled boss was not killed earlier in the current report.
+  // Unknown copy never triggers the copy rule.
+  function pullStartsNewReport(curMapId, curCopy, curKilled, prevEndMs, pMapId, pIsRaid, pCopy, pBoss, pStartMs, maxGapMs) {
+    if (pMapId !== curMapId) return true;
+    if (pStartMs > prevEndMs && pStartMs - prevEndMs > maxGapMs) return true;
+    if (pCopy && pIsRaid && curKilled.indexOf(pBoss) !== -1) return true;
+    if (pCopy && curCopy && pCopy !== curCopy) {
+      if (pIsRaid) return false;
+      return true;
+    }
+    return false;
+  }
+
   function groupSessions(pulls, maxGapMs) {
     var sessions = [];
     var current = null;
     var prevEnd = 0;
+    var curMapId = 0;
+    var curCopy = "";
+    var curKilled = [];
     for (var i = 0; i < pulls.length; i++) {
       var p = pulls[i];
       if (!p.complete || !p.result) continue;
-      var same = current && current.zone === p.zone && p.startMs > 0 && prevEnd > 0 &&
-        p.startMs >= prevEnd && p.startMs - prevEnd <= maxGapMs;
+      var same = false;
+      if (current) {
+        same = !pullStartsNewReport(
+          curMapId,
+          curCopy,
+          curKilled,
+          prevEnd,
+          p.mapId || 0,
+          (p.groupSize || 0) >= 10,
+          p.copy || "",
+          p.boss,
+          p.startMs,
+          maxGapMs
+        );
+      }
       if (!same) {
         current = {
           zone: p.zone,
@@ -441,7 +572,13 @@ var CslPullCut = (function () {
           skipped: [],
         };
         sessions.push(current);
+        curMapId = 0;
+        curCopy = "";
+        curKilled = [];
       }
+      curMapId = p.mapId || 0;
+      if (p.copy) curCopy = p.copy;
+      if (p.result === "kill" && curKilled.indexOf(p.boss) === -1) curKilled.push(p.boss);
       if (current.bosses.indexOf(p.boss) === -1) current.bosses.push(p.boss);
       if (p.result === "kill") current.kills++;
       else if (p.result === "wipe") current.wipes++;
@@ -479,6 +616,7 @@ var CslPullCut = (function () {
     buildRawPullBytes: buildRawPullBytes,
     normalizeSlice: normalizeSlice,
     groupSessions: groupSessions,
+    pullStartsNewReport: pullStartsNewReport,
     timestampMs: timestampMs,
     isForeverFirstLine: isForeverFirstLine,
     looksLikeVanilla: looksLikeVanilla,
@@ -1308,6 +1446,9 @@ var CslPullCut = (function () {
           durationMs: p.durationMs,
           zone: p.zone,
           complete: p.complete,
+          mapId: p.mapId,
+          groupSize: p.groupSize,
+          copy: p.copy,
           prefix: p.prefix,
           startOffset: p.startOffset,
           endOffset: p.endOffset,

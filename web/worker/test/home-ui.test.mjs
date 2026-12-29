@@ -25,6 +25,27 @@ function synth({ zone = "UI Zone", boss = "UI Boss", start = "11/16/2026 20:00:0
   );
 }
 
+function fmtRunTs(ms) {
+  const d = new Date(ms);
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}/${d.getUTCFullYear()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(), 3)}`;
+}
+
+function inventedRunLog({ zone = "UI Run Zone", mapId = 101, server = 7001, uid = 5001, boss, startMs, id = 1 } = {}) {
+  const ts = fmtRunTs(startMs);
+  const endTs = fmtRunTs(startMs + 60000);
+  const guid = `Creature-0-${server}-${mapId}-${uid}-990001-0000A0B001`;
+  return Buffer.from(
+    `${ts}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n` +
+      `${ts}  ZONE_CHANGE,${mapId},"${zone}",1\n` +
+      `${ts}  ENCOUNTER_START,${id},"${boss}",1,5,${mapId}\n` +
+      `${ts}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,${guid},"${boss}",0xa48,0x80,1,2,3\n` +
+      `${ts}  SWING_DAMAGE,${guid},"${boss}",0xa48,0x80,Player-1,"Tester",0x511,0x80000000,1,2,3\n` +
+      `${endTs}  ENCOUNTER_END,${id},"${boss}",1,5,1,60000\n`,
+    "utf8",
+  );
+}
+
 let tmpDir;
 function writeLog(name, bytes) {
   const p = path.join(tmpDir, name);
@@ -338,6 +359,33 @@ test("browser upload: preview, streaming, localStorage edit key, share links, pu
   const warn = await cdp.evaluate("({ text: document.querySelector('.upload-session-warn').textContent, href: document.querySelector('.upload-session-warn a') && document.querySelector('.upload-session-warn a').getAttribute('href') })");
   assert.ok(warn.text.includes("already uploaded"));
   assert.equal(warn.href, `/r/${raidId}`);
+});
+
+test("browser upload preview splits dungeon runs into two sessions", { timeout: 90000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not available");
+  control.failSessions = false;
+  control.putMode = "pass";
+  control.putRequests = 0;
+  control.putHeaders = [];
+  await openHome(cdp, server.base);
+  const t0 = Date.UTC(2026, 11, 10, 20, 0, 0);
+  const log = Buffer.concat([
+    inventedRunLog({ boss: "Run One Boss", startMs: t0, uid: 5001, id: 1 }),
+    inventedRunLog({ boss: "Run Two Boss", startMs: t0 + 10 * 60000, uid: 5002, id: 2 }),
+  ]);
+  const logPath = writeLog("split-runs.txt", log);
+  await chooseFile(cdp, logPath);
+  await cdp.waitFor("document.getElementById('preview').hidden === false && document.querySelectorAll('#upload-sessions .upload-session').length === 2", { timeout: 15000 });
+  const summary = await cdp.evaluate("document.getElementById('preview-summary').textContent");
+  assert.ok(summary.includes("2 sessions"), summary);
+  const texts = await cdp.evaluate("Array.from(document.querySelectorAll('#upload-sessions .upload-session')).map(function (e) { return e.innerText; })");
+  assert.ok(texts[0].includes("Run One Boss") && !texts[0].includes("Run Two Boss"), texts[0]);
+  assert.ok(texts[1].includes("Run Two Boss") && !texts[1].includes("Run One Boss"), texts[1]);
+  await cdp.evaluate("document.getElementById('start-upload').click()");
+  await cdp.waitFor("document.getElementById('share-links').hidden === false", { timeout: 20000 });
+  const share = await cdp.evaluate("document.getElementById('share-list').innerText");
+  const links = share.match(/\/r\/[0-9a-f]{32}/g) || [];
+  assert.equal(new Set(links).size, 2, "two reports uploaded for two runs");
 });
 
 test("clear error messages: wrong type, Turtle log, non-Forever, no boss pulls", { timeout: 60000 }, async (t) => {
