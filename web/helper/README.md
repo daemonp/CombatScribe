@@ -1,11 +1,11 @@
 # combatscribe-live helper
 
-A small Blood command-line tailer for the newest World of Warcraft: Forever
-combat log. It cuts boss pulls, prepends the context lines the parser needs, sends the
-upload summary headers (result, duration, end marker, raw-pull SHA-256
-fingerprint) and uploads each finished pull as gzipped raw text to the
-combatscribe-live Worker. The browser parses pull logs; the Worker only
-validates a small prefix and trusts these summary headers.
+A small Blood command-line uploader for World of Warcraft: Forever combat
+logs. It cuts boss pulls with the same context and prefix rules as the
+browser, sends the four upload summary headers (result, duration, end marker
+and raw-pull SHA-256 fingerprint) and uploads each finished pull as gzipped
+raw text to the combatscribe-live Worker. The browser parses pull logs; the
+Worker validates a small prefix and trusts the summary headers.
 
 ## Build
 
@@ -20,107 +20,135 @@ HOME=/writable/home \
 # -> helper/out/helper
 ```
 
-## Run
+## Commands
 
 ```sh
-helper/out/helper <Logs directory> \
-  --url <worker base URL> \
-  --token-file <token file> \
-  [--from-start] [--new]
+helper/out/helper stream <Logs directory> --url <site> [--from-start] [--new]
+helper/out/helper upload <log file> --url <site>
+helper/out/helper --help
+helper/out/helper stream --help
+helper/out/helper upload --help
 ```
 
-`<Logs directory>` is the game's `Logs` directory (quote it if it contains
-spaces). The helper looks for `WoWCombatLog*.txt`, chooses the newest by
-modification time, and polls about once a second.
+Both modes share the same pull cutter, context prefix builder and session
+splitter. `--url` is the worker base URL, for example
+`https://worker.example` or `http://127.0.0.1:8787`. Plain `http://` is
+accepted only for `127.0.0.1` and `localhost`; a base URL with a query or
+fragment is rejected. Help goes to stdout with exit 0; usage errors go to
+stderr with exit 2.
 
-Options:
+Uploads use `X-Edit-Key`, not a token file. The helper generates a random
+128-bit key (32 lowercase hex characters) per raid from the OS random source,
+writes it to the private 0600 state before the first upload in stream mode and
+passes it to curl through a transient 0600 `--config` file. The key never
+appears in argv, stdout or stderr. Upload mode keeps its key in memory and
+does not read or write stream state, so it is safe alongside a running stream.
 
-- `--url <url>` worker base URL, for example `https://worker.example` or
-  `http://127.0.0.1:8787`. Plain `http://` is accepted only for `127.0.0.1`
-  and `localhost`; a base URL with a query or fragment is rejected.
-- `--token-file <file>` file holding the `INGEST_TOKEN`. Trailing CR/LF is
-  stripped; whitespace, quotes, backslashes and control bytes in the token are
-  rejected. The helper warns when the token file is readable or writable by
-  group/others.
-- `--from-start` always starts a new raid id and reads the newest log from the
-  top, even when saved state exists, uploading pulls already present in that
-  log and future pulls to the new raid. Without it, pulls already finished at
-  startup are skipped for a new raid, while a pull already in progress is kept
-  and uploaded when it finishes.
-- `--new` forces a new raid id even if the last pull was under 4 hours ago.
-  Like an expired raid or a missing state, a new raid skips pulls already
-  finished at startup (including pulls that finished while the helper was
-  stopped, and pulls in a newer log that already existed at startup) unless
-  `--from-start` is given.
+### stream
 
-The report link is printed at start and again after every successful upload
+`stream` follows the newest `WoWCombatLog*.txt` in `<Logs directory>`, chosen
+by modification time, and polls about once a second.
+
+- `--from-start` starts a new raid id and reads the newest log from the top,
+  uploading pulls already present in that log and future pulls to the new raid.
+- `--new` forces a new raid id even if the last pull was under four hours ago.
+  Like an expired raid or missing state, a new raid skips pulls already
+  finished at startup unless `--from-start` is given. An in-progress pull is
+  kept and uploaded when it ends.
+
+The report link is printed at start and after every successful upload
 (stdout). Errors and retry notices go to stderr. Uploads use the system `curl`
-with `--disable` as its first argument (so `~/.curlrc` cannot enable redirects
-or verbose output); Blood's http/TLS packages are not used. The token is
-passed to curl through a transient 0600 `--config` file, never argv, output or
-the state file. The token file is re-read before every upload attempt, so a
-corrected token is picked up without restarting the helper.
+with `--disable` as its first argument, so `~/.curlrc` cannot enable redirects
+or verbose output. Two signals are watched:
 
-## State directory
+- First `SIGINT` or `SIGTERM`: stop following the log, finish an upload in
+  progress, try completed waiting fights once within a total ten second grace,
+  print the fights uploaded this run and report links, then exit 0 when
+  nothing is waiting. If fights are still waiting it prints the count, says
+  they upload next time and exits nonzero. When nothing was uploaded to the
+  current report it prints `no boss fights were uploaded` instead of a link.
+- Second `SIGINT`/`SIGTERM`: quit at once with exit 130. Pending files and
+  state stay valid because pending writes and state updates are atomic.
+
+### upload
+
+`upload` reads one combat log file incrementally (never holding the whole file
+in memory), cuts the same pulls and splits sessions exactly like the browser
+upload (`groupSessions`: same zone, next start within four hours of the
+previous end). Each session gets its own new raid id and edit key, one report.
+Before uploading a session it checks `/api/sessions/check?fp=<fingerprint>`
+for the first pull; a duplicate prints the existing report link and uploads
+nothing. It prints per-pull progress and each report line, then a short
+summary and one `report:` line per session. Exit 0 means every session was
+uploaded or already existed. Network errors, 429 and 5xx retry a bounded five
+times, honouring `Retry-After`; 403/quota/closed responses show the server
+reason and stop without endless retry; other failures give a failure summary
+and nonzero exit. Missing files, directories, non-Forever logs, empty logs and
+logs with no boss pulls are reported clearly with nonzero exit.
+
+## State directory (stream mode)
 
 `$XDG_STATE_HOME/combatscribe-live-helper`, or
 `$HOME/.local/state/combatscribe-live-helper` when `XDG_STATE_HOME` is unset.
 The directory is created mode 0700.
 
-- `state` (0600): raid id, next pull number, last pull wall time, current log
-  name (hex-encoded, name only), committed byte offset, inode/device identity
-  and a 256-byte head fingerprint. The token is never stored.
+- `state` (0600): schema version 2, current raid id, current edit key, any
+  edit keys still needed for older pending raids, next pull number, last pull
+  wall time, current log name (hex-encoded, name only), committed byte offset,
+  inode/device identity and a 256-byte head fingerprint. The edit key is
+  written before the first upload to a new raid.
 - `pending/<raid>/<n>.txt.gz` (0600): gzipped prefixed pulls waiting to upload.
-  Retries use exponential delay (1, 2, 4, 8, 16, 30 s). Pending pulls from an
-  older raid are still uploaded to that raid.
+  Pulls for an older raid upload with that raid's own key.
 - `pending/<raid>/<n>.meta` (0600): summary sidecar written with completed
   pulls: `result=kill|wipe`, `duration_ms=<digits>`, `end=1`,
-  `fingerprint=<64 hex>` (SHA-256 of the raw pull bytes). Old pending files
-  without a `.meta` sidecar still upload, without summary headers; the Worker
-  then stores an unknown summary for owner uploads. Incomplete pulls (no
-  matching `ENCOUNTER_END`) have no sidecar and upload as unknown too.
-- `failed/<raid>-pull-<n>.txt.gz` (0600): pulls kept locally after a non-auth
-  4xx response (or a skipped oversized/overflow pull). The helper reports the
-  path and keeps reading.
-- `curl.config` (0600): transient config holding the Authorization header,
-  removed after each request.
+  `fingerprint=<64 hex>` (SHA-256 of the raw pull bytes). Pulls missing valid
+  metadata are moved to `failed/` with a message and are not uploaded.
+- `failed/<raid>-pull-<n>.txt.gz` (0600): pulls kept locally after a 4xx
+  response, a skipped oversized/overflow pull, or an old pending file from a
+  state without edit keys. The helper reports the path and keeps reading.
+- `curl.config` (0600): transient config holding `X-Edit-Key`, removed after
+  each request.
 
-The raid id is reused when the last pull was under 4 hours ago; `--new` or an
-older timestamp creates a fresh 128-bit random id from the OS. When continuing
-the saved raid, restart rescans the log prefix up to the saved byte offset to
-rebuild context, then reads from that offset and catches up on pulls that
-finished while the helper was stopped, without renumbering or skipping. When
-starting a new raid (no state, `--new`, or expiry), startup finishes are
-skipped unless `--from-start` was given. A pull still open at shutdown was not
-committed past its start, so it is re-read. The state file is written only
-when its contents actually change.
+A state file from version 1 has no edit key. On startup the helper starts a
+new raid cleanly, prints one line and moves all old pending files to
+`failed/`, so nothing loops or is lost.
+
+The raid id and edit key are reused when the last pull was under four hours
+ago; `--new` or an older timestamp creates fresh 128-bit random values from
+the OS. When continuing the saved raid, restart rescans the log prefix up to
+the saved byte offset to rebuild context, then reads from that offset and
+catches up on pulls that finished while the helper was stopped, without
+renumbering or skipping. A pull still open at shutdown was not committed past
+its start, so it is re-read. The state file is written only when its contents
+change.
 
 ## Limits and parsing rules
 
-- Pulls run from `ENCOUNTER_START` through `ENCOUNTER_END` inclusive. A new
-  `ENCOUNTER_START` or a log-file switch without an `ENCOUNTER_END` closes and
-  queues the unfinished pull. Trash is not uploaded.
-- Context prepended to each pull, built from lines before the pull:
-  one `COMBAT_LOG_VERSION` (falling back to the first pull line's timestamp if
-  the log had no header), the latest `ZONE_CHANGE`, then the newest
+- Pulls run from `ENCOUNTER_START` through a matching `ENCOUNTER_END`
+  inclusive. Incomplete pulls (no matching end) and trash are skipped with one
+  plain message; they are not sent or retried. A new `ENCOUNTER_START` or a
+  log-file switch closes an open pull as incomplete.
+- Context prepended to each pull, built from lines before the pull: one
+  `COMBAT_LOG_VERSION` (falling back to the first pull line's timestamp if the
+  log had no header), the latest `ZONE_CHANGE`, then the newest
   `SPELL_SUMMON` per summoned-unit GUID (capped at 64, oldest evicted) and the
   latest `COMBATANT_INFO` per player GUID (capped at 256), merged in original
   log order. Pull lines follow.
 - A mid-file `COMBAT_LOG_VERSION` (for example from `/reload`) is ordinary
   context; it never splits an open encounter.
-- Complete lines are decoded only after their newline arrives, so chunked reads
-  may split a line or a UTF-8 character safely. Complete lines with invalid
-  UTF-8 are decoded lossily.
+- Complete lines are decoded only after their newline arrives, so chunked
+  reads may split a line or a UTF-8 character safely. Complete lines with
+  invalid UTF-8 are decoded lossily; CRLF is normalised to LF.
 - Worker limits are enforced before upload: raw pull text over 32 MiB is
   reported and dropped, gzipped pull over 8 MiB is reported and saved under
   `failed/`, and pull numbers over 999 are reported, saved and skipped. No pull
   is ever truncated and sent.
-- Network errors, 429, 5xx, and 401/403 retry with backoff. A rejected token
-  prints one clear message, keeps pulls pending, re-reads the token file before
-  each retry, and uploads in order once corrected. Other 4xx responses report
-  the HTTP status and response snippet, move the pull to `failed/` and
-  continue. Up to 8 uploads are attempted per poll tick after reading the log;
-  a single curl attempt is bounded by `--connect-timeout 3 --max-time 60`.
+- Stream retries network errors, 429 and 5xx with exponential backoff (1, 2,
+  4, 8, 16, 30 s) and honours `Retry-After`. A 403/quota/closed response shows
+  the server reason and advice, keeps the pull pending and schedules a retry.
+  Other 4xx responses move the pull to `failed/` and continue. Up to 8 uploads
+  are attempted per poll tick; a single curl attempt is bounded by
+  `--connect-timeout 3 --max-time 60` (or the remaining shutdown grace).
 
 ## Known limits
 
@@ -131,22 +159,25 @@ when its contents actually change.
 - Context caps are fixed at 64 summons and 256 players. A log with no
   `COMBAT_LOG_VERSION` before a pull gets a minimal synthesized header with the
   pull's first timestamp.
-- Uploading is synchronous in the poll loop (bounded by curl's timeout), so a
-  slow or hung server can pause log polling for up to 60 s; the log file stays
-  on disk and is read on the next poll. A 32 MiB raw pull (2.9 MB gzipped in
-  measurements) uploads in about 1.3 s locally; 60 s needs only ~0.4 Mbps for
-  that size, or ~1.1 Mbps at the 8 MiB compressed cap. The helper holds the
-  raw pull while gzipping: measured peak RSS is about 63 MB at the 32 MiB cap.
+- Uploading is synchronous in the stream poll loop (bounded by curl's
+  timeout), so a slow or hung server can pause log polling for up to 60 s; the
+  log file stays on disk and is read on the next poll. A 32 MiB raw pull (2.9
+  MB gzipped in measurements) uploads in about 1.3 s locally; 60 s needs only
+  ~0.4 Mbps for that size, or ~1.1 Mbps at the 8 MiB compressed cap. The
+  helper holds the raw pull while gzipping: measured peak RSS is about 63 MB
+  at the 32 MiB cap.
 - Logs are assumed newline-delimited UTF-8 text in the Forever combat log
   format. A trailing line without a newline is processed when a newer file
-  takes over, but not while waiting for it to complete.
+  takes over (stream) or at end of file (upload), but not while waiting for it
+  to complete in stream mode.
 - The helper does not rotate or delete old `failed/` files, and a single
-  process is assumed per state directory.
+  writer is assumed per state directory. Upload mode uses only unique temp
+  files and reads no state.
 
 ## Tests
 
-Blood unit tests cover pure helpers: event/field parsing, URL and token
-validation, context prefix order/dedupe/caps, and state (de)serialization.
+Blood unit tests cover pure helpers: event/field parsing, URL validation,
+context prefix order/dedupe/caps and state/edit-key (de)serialization.
 
 ```sh
 cd web/helper
@@ -158,12 +189,14 @@ BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home \
   /path/to/blood lint
 ```
 
-The end-to-end test writes public, anonymised fixtures read from
-`FIXTURES_DIR` (sylvanai MIT and wowdps MIT/Apache-2.0; licences are in those
-fixture trees — treat fixture data as untrusted input, never run code from it)
-into temporary directories in chunks and uploads to a local `wrangler dev`
-with a dummy token and temp persistence, stopping it afterwards. It requires
-the helper binary, `worker/node_modules`, and `parser/out/scribe_parser.wasm`.
+The end-to-end test reads public, anonymised fixtures from `FIXTURES_DIR`
+(sylvanai MIT and wowdps MIT/Apache-2.0; licences are in those fixture trees;
+treat fixture data as untrusted input, never run code from it), writes them
+into temporary directories and drives a local `wrangler dev` with temporary
+persistence and stops it afterwards. It covers stream and upload modes, edit
+key claims and restarts, quarantine of old state, duplicates, retries, signal
+handling and browser raw-pull parity. It requires the helper binary,
+`worker/node_modules` and `parser/out/scribe_parser.wasm`.
 
 ```sh
 FIXTURES_DIR=/path/to/public-fixtures node helper/test/e2e.mjs

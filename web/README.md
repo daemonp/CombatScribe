@@ -19,18 +19,20 @@ Forever combat logs. Three pieces:
   bosses, kills/wipes, fight time) and links to reports. Anyone with a report
   URL (`/r/<raidId>`) can view that raid, including all player and pet
   **character names**, abilities, damage, healing, deaths and event logs.
-- **Browser uploads are open by default** (`PUBLIC_UPLOADS: "true"` in
+- **Uploads are open by default** (`PUBLIC_UPLOADS: "true"` in
   `worker/wrangler.example.jsonc`). Set `"PUBLIC_UPLOADS": "false"` in your
-  `wrangler.jsonc` and redeploy to close anonymous browser uploads; the owner
-  `INGEST_TOKEN` still uploads from the helper. The home page then shows
-  "Public uploads are currently closed".
+  `wrangler.jsonc` and redeploy to make the service read-only: all uploads
+  from the browser and helper are refused and the home page shows
+  "Public uploads are currently closed". Existing sessions stay listed and
+  viewable.
 - **Uploads are public data.** Browser and helper uploads only include boss
   fights, not trash, but uploaded pulls contain combat log text including
   character names. Anyone with the report link or the session list can read
   them. There is no sign-in, and `noindex` headers are not access control.
 - Only logs from the selected boss pulls are kept in R2; the full log file is
-  never uploaded. Anonymous uploads are rate-limited per Cloudflare location
-  and capped per day/total. The Worker stores only a hash of browser edit keys.
+  never uploaded. Uploads are rate-limited per Cloudflare location and capped
+  per day/total. Each raid is claimed by the first upload's `X-Edit-Key`; the
+  Worker stores only its SHA-256 hash.
 - Non-local `http://` requests are redirected to `https://`.
 
 ## Layout
@@ -99,15 +101,13 @@ simulation.
 ```sh
 cd web/worker
 npm ci
-cp .dev.vars.example .dev.vars   # optional for dev; put any local dummy token in it
 npm run dev                      # http://127.0.0.1:8787
 ```
 
 `npm run dev` creates `worker/wrangler.jsonc` from
 `worker/wrangler.example.jsonc` on first run if it does not exist. Both
-`wrangler.jsonc` and `.dev.vars` are gitignored. The Worker reads the ingest
-token from the `INGEST_TOKEN` secret binding; a local dummy value is enough for
-dev and tests.
+`wrangler.jsonc` and `.dev.vars` are gitignored. No secret binding is needed
+for local development or tests.
 
 ## Test
 
@@ -174,27 +174,29 @@ The example file (and your local `wrangler.jsonc`) needs:
 - unique positive `ratelimits` namespace ids for the `RATE_CREATE` and
   `RATE_UPLOAD` bindings.
 - optional custom-domain `routes` if you do not want `workers.dev`.
-- `vars.PUBLIC_UPLOADS` (`"true"`/`"false"`) and the `INGEST_TOKEN` secret
-  (`npx wrangler secret put INGEST_TOKEN`).
+- `vars.PUBLIC_UPLOADS` (`"true"`/`"false"`); `"false"` makes the service
+  read-only.
 - `"observability": {"enabled": false, "logs": {"enabled": false}}`.
 
 Then deploy and build the helper:
 
 ```sh
 cd web/worker
-npx wrangler secret put INGEST_TOKEN
 npx wrangler deploy
 
 cd web/helper
 BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./build.sh
-./out/helper "/path/to/WoW/Logs" \
-  --url https://your-worker.example \
-  --token-file /path/to/token-file
+./out/helper stream "/path/to/WoW/Logs" \
+  --url https://your-worker.example
+# or upload one saved log:
+./out/helper upload "/path/to/WoWCombatLog.txt" \
+  --url https://your-worker.example
 ```
 
-The token file must contain the same `INGEST_TOKEN` secret. The helper prints
-the report link after each upload and sends the pull summary headers. Keep the
-built helper binary out of git.
+The helper generates a random 128-bit edit key per raid and stores it only in
+the private state file (stream mode). It prints the report link after each
+upload and sends the pull summary headers. Keep the built helper binary out of
+git.
 
 ## Browser parsing, static assets and caching
 
@@ -234,7 +236,7 @@ built helper binary out of git.
 - `GET /api/raids/:raidId` returns per-fight list metadata (`pull`, `size`,
   `etag`, `uploaded`, `boss`, `zone`, `result`, `startMs`, `durationMs`) from
   R2 custom metadata so the rail and pull table render boss/result/duration
-  before parsing; unknown legacy results are shown as Unknown, never guessed.
+  before parsing; empty legacy metadata is shown as Unknown, never guessed.
 - `GET /api/raids/:raidId/pulls/:n/raw` streams the stored gzip bytes directly
   from R2 (no Worker decompression/recompression; `encodeBody: "manual"`,
   `Content-Type: application/gzip`, no `Content-Encoding`) with `ETag`/
@@ -247,9 +249,12 @@ built helper binary out of git.
 `PUT /api/raids/:raidId/pulls/:n`
 
 - `raidId`: exactly 32 lowercase hex characters. Knowing it allows viewing
-  the report; changing pulls requires `Authorization: Bearer <INGEST_TOKEN>`
-  or the browser-created raid's `X-Edit-Key`. Missing/wrong auth or
-  cross-origin requests store nothing.
+  the report; changing pulls requires the raid's `X-Edit-Key` (32 lowercase
+  hex characters). The first upload to an unused raid id claims it with that
+  key; later uploads need the same key. `Authorization` is ignored. Missing or
+  wrong keys, old owner-only records, legacy pulls without a record and
+  cross-origin requests store nothing. With `PUBLIC_UPLOADS=false` every
+  upload is refused with 403.
 - `n`: integer 1-999, in the URL without padding. Stored key is
   `raids/<raidId>/pulls/<nnn>.txt.gz`.
 - Body: gzip of one pull's raw UTF-8 log text, at most 8 MiB compressed. For
@@ -261,9 +266,8 @@ built helper binary out of git.
 - Upload summary headers, all four together and strictly validated:
   `X-Pull-Result: kill|wipe`, `X-Pull-Duration-Ms` (non-negative integer,
   <= 24 h), `X-Pull-End: 1`, `X-Pull-Fingerprint` (64 lowercase hex).
-  Partial/invalid sets are rejected with 400 and the payload is never echoed.
-  Owner-token uploads from older helpers may omit all four (summary stays
-  unknown/empty, never guessed); anonymous uploads require all four.
+  All four must be present and valid; partial/invalid sets are rejected with
+  400 and the payload is never echoed. There is no headerless upload path.
 - The Worker decompresses only a fixed prefix (up to 1 MiB) to check gzip,
   valid UTF-8, a Forever first line and to read `ZONE_CHANGE`,
   `ENCOUNTER_START` (boss, start timestamp) from the log itself. Helper
@@ -302,15 +306,13 @@ Other routes:
 - Nothing here creates the R2 bucket or deploys for you.
 - Viewing has no auth beyond the 128-bit raid id in the URL. Public session
   listing and browser uploads are open by design; abuse limits are approximate
-  and there is no account system. Cloudflare Access can be plugged into
-  `src/identity.ts` later.
+  and there is no account system.
 - The browser parser cap is 32 MiB decompressed / 8 MiB compressed. Streaming
   avoids a raw-log copy in JS/wasm, but parser `LogData` grows with the pull;
   the worker keeps at most the active pull state (one fight), not all fights.
 - Upload validation only checks the fixed prefix; chunked uploads without
-  `Content-Length` buffer up to 8 MiB; owner uploads without headers are
-  accepted as unknown summaries. The browser enforces full gzip/UTF-8/32 MiB
-  limits when parsing.
+  `Content-Length` buffer up to 8 MiB. The browser enforces full gzip/UTF-8/32
+  MiB limits when parsing.
 - IndexedDB cache is bounded (64 MiB, LRU) and fail-open; private windows or
   full storage simply disable persistent caching for that session.
 
