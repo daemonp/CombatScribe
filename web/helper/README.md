@@ -52,8 +52,9 @@ does not read or write stream state, so it is safe alongside a running stream.
 
 Both modes run the staged CombatScribe parser on each finished pull (the same
 wasm parser the browser uses) and send the deduced roster as
-`X-Pull-Roster`: player names and classes only, no pets or NPCs. The Worker
-validates it again; a roster failure never stops a pull upload.
+`X-Pull-Roster`: player names and classes only, no pets or NPCs, sorted by
+class then name. The Worker validates and sorts it again; a roster failure
+never blocks a pull upload.
 
 ### stream
 

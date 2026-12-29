@@ -13,6 +13,11 @@
   // Add a custom domain here for deployment, e.g.
   // "routes": [{ "pattern": "raids.example.com", "custom_domain": true }],
   "preview_urls": false,
+  // Short edge cache for session/raid list JSON responses (15 s) on any
+  // hostname, including workers.dev; writes purge it.
+  "cache": {
+    "enabled": true
+  },
   "observability": {
     "enabled": false,
     "logs": { "enabled": false }

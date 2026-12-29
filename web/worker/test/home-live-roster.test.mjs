@@ -93,11 +93,22 @@ async function openHome() {
 function installRefreshTrap() {
   return cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: `(function () {
-      var real = window.setInterval;
-      window.__refresh30 = null;
-      window.setInterval = function (fn, ms) {
-        if (ms === 30000) { window.__refresh30 = fn; return 0; }
-        return real.call(window, fn, ms);
+      var realTimeout = window.setTimeout;
+      window.__refresh = { delay: null, fn: null, calls: [] };
+      window.setTimeout = function (fn, ms) {
+        if (ms === 30000 || ms === 60000) {
+          window.__refresh.delay = ms;
+          window.__refresh.fn = fn;
+          window.__refresh.calls.push(ms);
+          return 0;
+        }
+        return realTimeout.call(window, fn, ms);
+      };
+      window.__fireRefresh = function () {
+        var fn = window.__refresh.fn;
+        window.__refresh.fn = null;
+        if (fn) fn();
+        return !!fn;
       };
     })();`,
   });
@@ -162,8 +173,8 @@ test("live badge, last boss text, live-first sorting, rosters and expansion", { 
     assert.equal(liveCard.extraCount, 10);
     assert.equal(liveCard.toggleText, "+10 more");
     assert.equal(liveCard.toggleExpanded, "false");
-    assert.ok(liveCard.firstClass.includes("cls-warrior") && liveCard.firstClass.includes("roster-player"));
-    assert.equal(liveCard.firstIcon, "/assets/class-icons/warrior.png");
+    assert.ok(liveCard.firstClass.includes("cls-druid") && liveCard.firstClass.includes("roster-player"));
+    assert.equal(liveCard.firstIcon, "/assets/class-icons/druid.png");
     assert.equal(liveCard.cardTag, "A");
     assert.equal(liveCard.nestedAnchors, 0);
 
@@ -222,7 +233,7 @@ test("live badge, last boss text, live-first sorting, rosters and expansion", { 
       return true;
     })()`);
     const beforeRefresh = await cdp.evaluate(`({ y: window.scrollY, cls: document.activeElement.className, raid: document.activeElement.closest('.session-item').dataset.raidId })`);
-    await cdp.evaluate(`window.__refresh30(); true`);
+    await cdp.evaluate(`window.__fireRefresh()`);
     await cdp.waitFor(
       `document.querySelector('#sessions-list .session-item[data-raid-id="${finished.raidId}"] .live-badge').hidden === false`,
       { timeout: 10000, label: "quiet refresh live badge" },
@@ -235,7 +246,7 @@ test("live badge, last boss text, live-first sorting, rosters and expansion", { 
 
     // Ending a live run makes the badge disappear on refresh.
     await heartbeat(finished.raidId, finished.key, "ended");
-    await cdp.evaluate(`window.__refresh30(); true`);
+    await cdp.evaluate(`window.__fireRefresh()`);
     await cdp.waitFor(
       `document.querySelector('#sessions-list .session-item[data-raid-id="${finished.raidId}"] .live-badge').hidden === true`,
       { timeout: 10000, label: "quiet refresh ended" },
@@ -306,15 +317,15 @@ test("browser upload sends the same parser roster as the helper", { timeout: 600
   const raidId = /\/r\/([0-9a-f]{32})/.exec(share)[1];
   const pulls = (await (await fetch(`${server.base}/api/raids/${raidId}`)).json()).pulls;
   assert.deepEqual(pulls[0].roster, [
-    { name: "Warrior", class: "warrior" },
-    { name: "Paladin", class: "paladin" },
-    { name: "Hunter", class: "hunter" },
-    { name: "Rogue", class: "rogue" },
-    { name: "Priest", class: "priest" },
-    { name: "Shaman", class: "shaman" },
-    { name: "Mage", class: "mage" },
-    { name: "Warlock", class: "warlock" },
     { name: "Druid", class: "druid" },
+    { name: "Hunter", class: "hunter" },
+    { name: "Mage", class: "mage" },
+    { name: "Paladin", class: "paladin" },
+    { name: "Priest", class: "priest" },
+    { name: "Rogue", class: "rogue" },
+    { name: "Shaman", class: "shaman" },
+    { name: "Warlock", class: "warlock" },
+    { name: "Warrior", class: "warrior" },
   ]);
 });
 
@@ -345,7 +356,7 @@ test("quiet refresh leaves an upload in progress alone", { timeout: 60000 }, asy
     await cdp.send("DOM.setFileInputFiles", { files: [tmp], nodeId: node.nodeId });
     await cdp.waitFor("document.getElementById('preview').hidden === false", { timeout: 15000 });
     await cdp.evaluate("document.getElementById('start-upload').click()");
-    await cdp.waitFor("window.__refresh30 && true", { timeout: 5000 }).catch(() => {});
+    await cdp.waitFor("window.__refresh.fn && true", { timeout: 5000 }).catch(() => {});
     // Wait for the PUT to be held.
     for (let i = 0; i < 100 && !held; i++) await sleep(50);
     assert.ok(held, "upload PUT was intercepted");
@@ -357,7 +368,7 @@ test("quiet refresh leaves an upload in progress alone", { timeout: 60000 }, asy
     assert.equal(before.progressHidden, false);
     assert.equal(before.buttonDisabled, true);
     // Trigger quiet refresh while the upload PUT is held.
-    await cdp.evaluate("window.__refresh30(); true");
+    await cdp.evaluate("window.__fireRefresh()");
     await sleep(300);
     const during = await cdp.evaluate(`({
       progressHidden: document.getElementById('progress-wrap').hidden,

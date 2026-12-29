@@ -101,6 +101,10 @@ async function openReport(raidId) {
   await cdp.waitFor("document.readyState === 'complete' && !!document.getElementById('status')", { timeout: 10000 });
 }
 
+async function pollNow() {
+  await cdp.evaluate('window.dispatchEvent(new Event("focus")); true');
+}
+
 async function fetchParsed(raidId, n) {
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}/raw`);
   assert.equal(res.status, 200, `raw pull ${n}`);
@@ -486,6 +490,7 @@ test("attempts: re-uploading a pull under a different boss recomputes the raid's
   // Replace pull 2 with another boss; pull 3 drops from Attempt 3 to Attempt 2.
   resetControl();
   await putPull(raid, 2, sfk);
+  await pollNow();
   await waitUntil(() => control.parseRequests.some((r) => r.pull === 2) && control.inFlight === 0, 10000, "re-uploaded pull 2 parsed");
   await cdp.waitFor('document.querySelectorAll("#pulls button[data-pull] .pull-name")[1].textContent === "Razorclaw the Butcher"');
   await cdp.waitFor('document.getElementById("summary").textContent.includes("Attempt 2")');
@@ -531,12 +536,14 @@ test("4xx parse failure is not retried until the pull's etag changes", { timeout
   await cdp.waitFor('document.querySelectorAll("#pulls button[data-pull]")[0].textContent.includes("(error)")');
   assert.equal(control.parseRequests.filter((r) => r.pull === 1).length, 1);
 
-  // Two more 5 s list polls pass: the failed pull must not be requested again.
-  await sleep(11000);
+  // A manual list refresh with the same etag must not request the failed pull again.
+  await pollNow();
+  await sleep(600);
   assert.equal(control.parseRequests.filter((r) => r.pull === 1).length, 1);
 
   // Re-upload pull 1 with valid content: etag changes, state is dropped, pull reloads.
   await putPull(raid, 1, sfk);
+  await pollNow();
   await waitUntil(() => control.parseRequests.filter((r) => r.pull === 1).length === 2, 10000, "reload after etag change");
   await cdp.waitFor('!document.querySelectorAll("#pulls button[data-pull]")[0].textContent.includes("(error)")', { timeout: 10000 });
   await cdp.evaluate('document.querySelectorAll("#pulls button[data-pull]")[0].click()');
@@ -585,6 +592,7 @@ test("re-uploaded pull on an open page: etag change drops state and reloads", { 
   assert.equal(control.parseRequests.filter((r) => r.pull === 1).length, 1);
 
   await putPull(raid, 1, acl);
+  await pollNow();
   await cdp.waitFor('document.getElementById("summary").textContent.includes("Fenrus the Devourer")', { timeout: 10000 });
   assert.equal(control.parseRequests.filter((r) => r.pull === 1).length, 2);
   const pets = await cdp.evaluate('document.getElementById("pets").textContent');
@@ -594,7 +602,8 @@ test("re-uploaded pull on an open page: etag change drops state and reloads", { 
   assert.ok(damage.includes("Player5 Realm"));
 
   // Later polls with the same etag do not reload it again.
-  await sleep(6000);
+  await pollNow();
+  await sleep(600);
   assert.equal(control.parseRequests.filter((r) => r.pull === 1).length, 2);
 });
 
@@ -611,6 +620,7 @@ test("follows newest pull unless an older pull was clicked; clicking newest resu
 
   // New pull 3 arrives while following: auto-followed even from the initial overview.
   await putPull(raid, 3, sfk);
+  await pollNow();
   await cdp.waitFor(
     'document.getElementById("summary").textContent.includes("Razorclaw the Butcher") && document.getElementById("summary").textContent.includes("Pull 3")',
     { timeout: 10000 },
@@ -626,6 +636,7 @@ test("follows newest pull unless an older pull was clicked; clicking newest resu
 
   // New pull 4 arrives: selection stays on pull 1, pull 4 still loads in background.
   await putPull(raid, 4, context);
+  await pollNow();
   await cdp.waitFor('document.querySelectorAll("#pulls button[data-pull]").length === 4', { timeout: 10000 });
   await waitUntil(() => control.parseRequests.some((r) => r.pull === 4), 5000, "pull 4 loaded");
   await waitUntil(() => control.inFlight === 0 && control.parseRequests.length === 4, 5000, "pull 4 parsed");
@@ -644,6 +655,7 @@ test("follows newest pull unless an older pull was clicked; clicking newest resu
 
   // New pull 5 arrives: auto-followed again.
   await putPull(raid, 5, sfk);
+  await pollNow();
   await cdp.waitFor(
     'document.getElementById("summary").textContent.includes("Razorclaw the Butcher") && document.getElementById("summary").textContent.includes("Pull 5")',
     { timeout: 10000 },

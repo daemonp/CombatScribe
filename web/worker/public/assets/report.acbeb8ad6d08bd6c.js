@@ -513,6 +513,7 @@
   var pullsEl = document.getElementById("pulls");
   var summaryEl = document.getElementById("summary");
   var lastUpdatedEl = document.getElementById("last-updated");
+  var liveBadgeEl = document.getElementById("report-live-badge");
   var damageEl = document.getElementById("damage");
   var healingEl = document.getElementById("healing");
   var damageSubEl = document.getElementById("damage-sub");
@@ -626,6 +627,15 @@
     retryTimer: null,
     retryAt: 0,
     polling: false,
+    pollTimer: null,
+    refreshStopped: false,
+    refreshQueued: false,
+    lastChangeAt: 0,
+    serverNowBase: 0,
+    serverNowPerf: 0,
+    heartbeatAt: null,
+    heartbeatEnded: false,
+    live: false,
     healingMode: "effective",
     visibility: { dps: true, hps: true, dtps: true, deaths: true, bossHeals: true, bigHit: true, alive: true, dispels: true },
     chartModel: null,
@@ -4998,7 +5008,7 @@
     overviewProgressEl.textContent = prog.total === 0 ? "" : prog.text;
     overviewProgressEl.hidden = prog.final || prog.total === 0;
     if (state.pulls.length === 0) {
-      overviewPullsEl.appendChild(el("div", "No pulls uploaded yet. This page checks for new pulls every 5 seconds.", "empty"));
+      overviewPullsEl.appendChild(el("div", "No pulls uploaded yet. This page checks for new pulls automatically.", "empty"));
       return;
     }
     var byNum = new Map();
@@ -5108,7 +5118,7 @@
     var parsed = parsedPullsInOrder();
     var prog = overviewProgress();
     if (state.pulls.length === 0) {
-      renderStatePanel("No pulls uploaded yet.", "This page checks for new pulls every 5 seconds.", false);
+      renderStatePanel("No pulls uploaded yet.", "This page checks for new pulls automatically.", false);
     } else {
       renderOverviewSummary(parsed, prog);
       document.title = "Raid overview — CombatScribe";
@@ -6449,23 +6459,104 @@
     return changed;
   }
 
-  function refresh() {
-    if (state.polling) return;
+  function applyServerNow(value) {
+    var n = Number(value);
+    if (isFinite(n) && n > 0) {
+      state.serverNowBase = n;
+      state.serverNowPerf = performance.now();
+    }
+  }
+
+  function serverNow() {
+    if (state.serverNowBase > 0) return state.serverNowBase + (performance.now() - state.serverNowPerf);
+    return Date.now();
+  }
+
+  function reportIsLive() {
+    if (state.heartbeatEnded) return false;
+    if (typeof state.heartbeatAt === "number" && isFinite(state.heartbeatAt) && state.heartbeatAt > 0) {
+      var diff = serverNow() - state.heartbeatAt;
+      return diff >= -5000 && diff <= 180000;
+    }
+    return false;
+  }
+
+  function updateLiveBadge() {
+    if (liveBadgeEl) liveBadgeEl.hidden = !state.live;
+  }
+
+  function pollDelayMs() {
+    return state.live ? 15000 : 60000;
+  }
+
+  function scheduleRefresh() {
+    if (state.pollTimer !== null) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    if (state.refreshStopped || document.hidden) return;
+    state.pollTimer = setTimeout(function () {
+      state.pollTimer = null;
+      if (!document.hidden) refresh(false);
+    }, pollDelayMs());
+  }
+
+  function resumeRefresh() {
+    if (document.hidden) return;
+    if (state.pollTimer !== null) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.refreshStopped = false;
+    state.lastChangeAt = Date.now();
+    refresh(true);
+  }
+
+  function applyHeartbeat(body) {
+    var wasLive = state.live;
+    state.heartbeatAt = body && typeof body.heartbeatAt === "number" && isFinite(body.heartbeatAt) ? body.heartbeatAt : null;
+    state.heartbeatEnded = !!(body && body.heartbeatEnded === true);
+    if (state.heartbeatAt === null && body && body.live === true) {
+      state.live = true;
+    } else {
+      state.live = reportIsLive();
+    }
+    updateLiveBadge();
+    return wasLive !== state.live;
+  }
+
+  function refresh(fresh) {
+    if (state.polling) {
+      if (fresh) state.refreshQueued = true;
+      return;
+    }
     state.polling = true;
-    fetch(apiBase, { cache: "no-store" })
+    var refreshUrl = apiBase + (fresh ? "?fresh=" + Date.now() : "");
+    fetch(refreshUrl)
       .then(function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.json();
       })
       .then(function (body) {
         state.pollFailed = false;
+        applyServerNow(body && body.now);
         var changed = applyList(body);
+        var liveChanged = applyHeartbeat(body);
+        if (changed || liveChanged || state.lastChangeAt === 0) state.lastChangeAt = Date.now();
+        if (!state.live && state.lastChangeAt > 0 && Date.now() - state.lastChangeAt >= 30 * 60 * 1000) {
+          state.refreshStopped = true;
+        } else if (state.live) {
+          state.refreshStopped = false;
+        }
+        updateLiveBadge();
         if (state.pulls.length === 0) {
           setStatus("No pulls yet.", false);
         } else if (state.capabilityError) {
           setStatus(state.capabilityError, true);
+        } else if (state.refreshStopped) {
+          setStatus("Pulls: " + state.pulls.length + " · paused after 30 min without changes", false);
         } else {
-          setStatus("Pulls: " + state.pulls.length + " · checking every 5s", false);
+          setStatus("Pulls: " + state.pulls.length + " · " + (state.live ? "live · checking every 15s" : "checking every 60s"), false);
         }
         updateLastUpdated();
         if (changed) render();
@@ -6478,6 +6569,11 @@
       })
       .then(function () {
         state.polling = false;
+        scheduleRefresh();
+        if (state.refreshQueued) {
+          state.refreshQueued = false;
+          refresh(true);
+        }
       });
   }
 
@@ -6832,8 +6928,13 @@
   syncAuraToggle();
   updateLastUpdated();
   render();
-  refresh();
-  setInterval(refresh, 5000);
+  refresh(false);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) resumeRefresh();
+  });
+  window.addEventListener("focus", function () {
+    if (!document.hidden) resumeRefresh();
+  });
   setInterval(updateLastUpdated, 1000);
 })();
 

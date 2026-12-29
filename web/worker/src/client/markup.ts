@@ -5,7 +5,7 @@ export const REPORT_BODY = String.raw`
   <header class="topbar">
     <div class="brand-wrap">
       <a class="brand-name" href="/">COMBATSCRIBE</a>
-      <span class="brand-live">LIVE</span>
+      <span id="report-live-badge" class="live-badge" hidden><span class="live-dot" aria-hidden="true"></span>LIVE</span>
     </div>
     <div class="topbar-right">
       <a class="top-link" href="/">Sessions</a>

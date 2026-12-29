@@ -10,10 +10,20 @@ import {
 } from "./limits.ts";
 import { cleanMetaText, fitMetadata } from "./logmeta.ts";
 import {
-  mergeRosters,
   parseRosterMetadata,
+  sortRoster,
   type RosterEntry,
 } from "./roster.ts";
+
+// Reuse parsed rosters within one request; fights in a raid and raids in a
+// page usually share the same player roster string.
+function parseRosterCached(raw: string, cache: Map<string, RosterEntry[]>): RosterEntry[] {
+  const hit = cache.get(raw);
+  if (hit) return hit;
+  const entries = parseRosterMetadata(raw);
+  if (cache.size < 256) cache.set(raw, entries);
+  return entries;
+}
 
 export interface RaidRecord {
   v: 1;
@@ -218,7 +228,11 @@ export interface HeartbeatMeta {
 }
 
 export function heartbeatKey(raidId: string): string {
-  return `heartbeats/${raidId}.json`;
+  return `raids/${raidId}/status.json`;
+}
+
+export function rosterKey(raidId: string, n: number): string {
+  return `raids/${raidId}/rosters/${String(n).padStart(3, "0")}.json`;
 }
 
 export const HEARTBEAT_LIVE_MS = 3 * 60 * 1000;
@@ -242,37 +256,6 @@ export async function putHeartbeat(
   return now;
 }
 
-// One R2 list covers every heartbeat so the session list pays no extra read
-// per session.
-export async function listHeartbeats(bucket: R2Bucket): Promise<Map<string, HeartbeatMeta>> {
-  const out = new Map<string, HeartbeatMeta>();
-  let cursor: string | undefined;
-  for (;;) {
-    const listed = await bucket.list({
-      prefix: "heartbeats/",
-      cursor,
-      limit: 1000,
-      include: ["customMetadata"],
-    });
-    for (const obj of listed.objects) {
-      const m = /^heartbeats\/([0-9a-f]{32})\.json$/.exec(obj.key);
-      if (!m) continue;
-      const meta = obj.customMetadata;
-      if (!meta || meta.v !== "1") continue;
-      const at = Number(meta.at);
-      if (!Number.isFinite(at) || at <= 0) continue;
-      out.set(m[1], { at, ended: meta.ended === "1" });
-    }
-    if (!listed.truncated) break;
-    cursor = listed.cursor;
-  }
-  return out;
-}
-
-export function rosterKey(raidId: string, n: number): string {
-  return `rosters/${raidId}/${String(n).padStart(3, "0")}.json`;
-}
-
 export async function putRoster(
   bucket: R2Bucket,
   raidId: string,
@@ -286,59 +269,123 @@ export async function putRoster(
   });
 }
 
-// One R2 list covers every session roster.
-export async function listRosters(bucket: R2Bucket): Promise<Map<string, RosterEntry[]>> {
-  const out = new Map<string, RosterEntry[]>();
+export function parseHeartbeatMetadata(meta: Record<string, string> | undefined): HeartbeatMeta | null {
+  if (!meta || meta.v !== "1") return null;
+  const at = Number(meta.at);
+  if (!Number.isFinite(at) || at <= 0) return null;
+  return { at, ended: meta.ended === "1" };
+}
+
+// One bounded listing per raid returns pull metadata, roster objects, the
+// optional old parsed/ keys skip target, record.json and status.json. It
+// starts after the pull prefix so legacy parsed/ keys are skipped, and follows
+// R2 cursors for raids with more than 1000 keys.
+export async function listRaidObjects(bucket: R2Bucket, raidId: string): Promise<R2Object[]> {
+  const prefix = `raids/${raidId}/`;
+  const startAfter = `raids/${raidId}/pulls/`;
+  const out: R2Object[] = [];
   let cursor: string | undefined;
   for (;;) {
     const listed = await bucket.list({
-      prefix: "rosters/",
+      prefix,
       cursor,
+      startAfter: cursor === undefined ? startAfter : undefined,
       limit: 1000,
       include: ["customMetadata"],
     });
-    for (const obj of listed.objects) {
-      const m = /^rosters\/([0-9a-f]{32})\/\d{3}\.json$/.exec(obj.key);
-      if (!m) continue;
-      const meta = obj.customMetadata;
-      if (!meta || meta.v !== "1" || typeof meta.r !== "string") continue;
-      const entries = parseRosterMetadata(meta.r);
-      if (entries.length === 0) continue;
-      const current = out.get(m[1]) ?? [];
-      out.set(m[1], mergeRosters(current, entries));
-    }
+    for (const obj of listed.objects) out.push(obj);
     if (!listed.truncated) break;
+    if (!listed.cursor || listed.cursor === cursor) break;
     cursor = listed.cursor;
   }
   return out;
 }
 
-export async function listRostersForRaid(
+export interface RaidPullView {
+  pull: number;
+  size: number;
+  etag: string;
+  uploaded: string;
+  boss: string;
+  result: "kill" | "wipe" | "";
+  startMs: number | null;
+  durationMs: number | null;
+  zone: string;
+  roster: RosterEntry[];
+}
+
+export interface RaidListView {
+  pulls: RaidPullView[];
+  now: number;
+  heartbeatAt: number | null;
+  heartbeatEnded: boolean;
+  live: boolean;
+}
+
+function metadataNumber(raw: unknown): number | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 20) return null;
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+// One bounded R2 list per raid returns pulls, their rosters and heartbeat
+// state. Legacy parsed/, rosters/ and heartbeats/ keys are not read.
+export async function listRaidPulls(
   bucket: R2Bucket,
   raidId: string,
-): Promise<Map<number, RosterEntry[]>> {
-  const out = new Map<number, RosterEntry[]>();
-  let cursor: string | undefined;
-  for (;;) {
-    const listed = await bucket.list({
-      prefix: `rosters/${raidId}/`,
-      cursor,
-      limit: 1000,
-      include: ["customMetadata"],
-    });
-    for (const obj of listed.objects) {
-      const m = /^rosters\/[0-9a-f]{32}\/(\d{3})\.json$/.exec(obj.key);
-      if (!m) continue;
+  now = Date.now(),
+): Promise<RaidListView> {
+  const objects = await listRaidObjects(bucket, raidId);
+  const pullRe = new RegExp(`^raids/${raidId}/pulls/(\\d{3})\\.txt\\.gz$`);
+  const rosterRe = new RegExp(`^raids/${raidId}/rosters/(\\d{3})\\.json$`);
+  const heartbeatRe = new RegExp(`^raids/${raidId}/status\\.json$`);
+  const rosterMap = new Map<number, RosterEntry[]>();
+  const rosterCache = new Map<string, RosterEntry[]>();
+  let heartbeatAt: number | null = null;
+  let heartbeatEnded = false;
+  for (const obj of objects) {
+    if (rosterRe.test(obj.key)) {
+      const m = rosterRe.exec(obj.key)!;
       const meta = obj.customMetadata;
-      if (!meta || meta.v !== "1" || typeof meta.r !== "string") continue;
-      const entries = parseRosterMetadata(meta.r);
-      if (entries.length === 0) continue;
-      out.set(Number(m[1]), entries);
+      if (meta && meta.v === "1" && typeof meta.r === "string") {
+        const entries = parseRosterCached(meta.r, rosterCache);
+        if (entries.length > 0) rosterMap.set(Number(m[1]), entries);
+      }
+    } else if (heartbeatRe.test(obj.key)) {
+      const hb = parseHeartbeatMetadata(obj.customMetadata);
+      if (hb) {
+        heartbeatAt = hb.at;
+        heartbeatEnded = hb.ended;
+      }
     }
-    if (!listed.truncated) break;
-    cursor = listed.cursor;
   }
-  return out;
+  const pulls: RaidPullView[] = [];
+  for (const obj of objects) {
+    const m = pullRe.exec(obj.key);
+    if (!m) continue;
+    const pull = Number(m[1]);
+    if (!Number.isInteger(pull) || pull < 1 || pull > 999) continue;
+    const meta = obj.customMetadata ?? {};
+    const result = meta.res === "kill" || meta.res === "wipe" ? meta.res : "";
+    const startMs = metadataNumber(meta.start);
+    const durationMs = metadataNumber(meta.dur);
+    pulls.push({
+      pull,
+      size: obj.size,
+      etag: obj.etag,
+      uploaded: obj.uploaded.toISOString(),
+      boss: cleanMetaText(typeof meta.boss === "string" ? meta.boss : ""),
+      result,
+      startMs: startMs !== null && startMs > 0 ? startMs : null,
+      durationMs,
+      zone: cleanMetaText(typeof meta.zone === "string" ? meta.zone : ""),
+      roster: rosterMap.get(pull) ?? [],
+    });
+  }
+  pulls.sort((a, b) => a.pull - b.pull);
+  const live = heartbeatAt !== null && !heartbeatEnded && heartbeatIsLive(heartbeatAt, heartbeatEnded, now);
+  return { pulls, now, heartbeatAt, heartbeatEnded, live };
 }
 
 // ---------------------------------------------------------------------------
@@ -534,58 +581,83 @@ interface SessionView {
 async function aggregateSession(
   bucket: R2Bucket,
   anchor: AnchorMeta,
+  rosterCache: Map<string, RosterEntry[]>,
 ): Promise<SessionView | null> {
-  const prefix = `raids/${anchor.raidId}/pulls/`;
-  let cursor: string | undefined;
+  const objects = await listRaidObjects(bucket, anchor.raidId);
+  const pullRe = new RegExp(`^raids/${anchor.raidId}/pulls/(\\d{3})\\.txt\\.gz$`);
+  const rosterRe = new RegExp(`^raids/${anchor.raidId}/rosters/(\\d{3})\\.json$`);
+  const heartbeatRe = new RegExp(`^raids/${anchor.raidId}/status\\.json$`);
   let startMs = 0;
   let zone = anchor.zone;
   let fingerprint = anchor.fingerprint;
   const bosses: string[] = [];
   const bossResults: BossResult[] = [];
+  const roster: RosterEntry[] = [];
+  const rosterSeen = new Set<string>();
   let kills = 0;
   let wipes = 0;
   let totalFightMs = 0;
   let lastBossEndMs = 0;
   let labeled = 0;
-  for (;;) {
-    const listed = await bucket.list({ prefix, cursor, limit: 1000, include: ["customMetadata"] });
-    for (const obj of listed.objects) {
+  let heartbeatAt: number | null = null;
+  let heartbeatEnded = false;
+  for (const obj of objects) {
+    if (rosterRe.test(obj.key)) {
       const meta = obj.customMetadata;
-      if (!meta || meta.v !== "1") continue;
-      const pStart = Number(meta.start);
-      const pDur = Number(meta.dur);
-      const boss = cleanMetaText(meta.boss ?? "");
-      const pZone = cleanMetaText(meta.zone ?? "");
-      const pFp = typeof meta.fp === "string" ? meta.fp : "";
-      if (!Number.isFinite(pStart) || pStart <= 0 || boss.length === 0) continue;
-      labeled++;
-      const pEnd = pStart + (Number.isFinite(pDur) && pDur > 0 ? pDur : 0);
-      if (pEnd > lastBossEndMs) lastBossEndMs = pEnd;
-      if (startMs === 0 || pStart < startMs) {
-        startMs = pStart;
-        fingerprint = /^[0-9a-f]{64}$/.test(pFp) ? pFp : fingerprint;
-        if (pZone.length > 0) zone = pZone;
+      if (meta && meta.v === "1" && typeof meta.r === "string" && roster.length < 40) {
+        const entries = parseRosterCached(meta.r, rosterCache);
+        for (const e of entries) {
+          if (roster.length >= 40) break;
+          if (rosterSeen.has(e.name)) continue;
+          rosterSeen.add(e.name);
+          roster.push(e);
+        }
       }
-      if (zone.length === 0 && pZone.length > 0) zone = pZone;
-      if (!bosses.includes(boss)) bosses.push(boss);
-      let brIdx = -1;
-      for (let bi = 0; bi < bossResults.length; bi++) {
-        if (bossResults[bi].name === boss) { brIdx = bi; break; }
-      }
-      if (brIdx < 0) {
-        brIdx = bossResults.length;
-        bossResults.push({ name: boss, kills: 0, wipes: 0 });
-      }
-      if (meta.res === "kill") { kills++; bossResults[brIdx].kills++; }
-      else if (meta.res === "wipe") { wipes++; bossResults[brIdx].wipes++; }
-      if (Number.isFinite(pDur) && pDur > 0) totalFightMs += pDur;
+      continue;
     }
-    if (!listed.truncated) break;
-    cursor = listed.cursor;
+    if (heartbeatRe.test(obj.key)) {
+      const hb = parseHeartbeatMetadata(obj.customMetadata);
+      if (hb) {
+        heartbeatAt = hb.at;
+        heartbeatEnded = hb.ended;
+      }
+      continue;
+    }
+    if (!pullRe.test(obj.key)) continue;
+    const meta = obj.customMetadata;
+    if (!meta || meta.v !== "1") continue;
+    const pStart = Number(meta.start);
+    const pDur = Number(meta.dur);
+    const boss = cleanMetaText(meta.boss ?? "");
+    const pZone = cleanMetaText(meta.zone ?? "");
+    const pFp = typeof meta.fp === "string" ? meta.fp : "";
+    if (!Number.isFinite(pStart) || pStart <= 0 || boss.length === 0) continue;
+    labeled++;
+    const pEnd = pStart + (Number.isFinite(pDur) && pDur > 0 ? pDur : 0);
+    if (pEnd > lastBossEndMs) lastBossEndMs = pEnd;
+    if (startMs === 0 || pStart < startMs) {
+      startMs = pStart;
+      fingerprint = /^[0-9a-f]{64}$/.test(pFp) ? pFp : fingerprint;
+      if (pZone.length > 0) zone = pZone;
+    }
+    if (zone.length === 0 && pZone.length > 0) zone = pZone;
+    if (!bosses.includes(boss)) bosses.push(boss);
+    let brIdx = -1;
+    for (let bi = 0; bi < bossResults.length; bi++) {
+      if (bossResults[bi].name === boss) { brIdx = bi; break; }
+    }
+    if (brIdx < 0) {
+      brIdx = bossResults.length;
+      bossResults.push({ name: boss, kills: 0, wipes: 0 });
+    }
+    if (meta.res === "kill") { kills++; bossResults[brIdx].kills++; }
+    else if (meta.res === "wipe") { wipes++; bossResults[brIdx].wipes++; }
+    if (Number.isFinite(pDur) && pDur > 0) totalFightMs += pDur;
   }
-  if (labeled === 0) return null; // anchor without a stored pull is not listed
+  if (labeled === 0) return null;
   if (startMs === 0) startMs = anchor.startMs;
   if (lastBossEndMs === 0) lastBossEndMs = startMs;
+  const sortedRoster = sortRoster(roster);
   return {
     raidId: anchor.raidId,
     link: `/r/${anchor.raidId}`,
@@ -598,9 +670,9 @@ async function aggregateSession(
     wipes,
     totalFightMs,
     fingerprint,
-    roster: [],
-    heartbeatAt: null,
-    heartbeatEnded: false,
+    roster: sortedRoster,
+    heartbeatAt,
+    heartbeatEnded,
     live: false,
   };
 }
@@ -611,8 +683,8 @@ export async function listSessions(
   limit = SESSION_PAGE_SIZE,
 ): Promise<{ sessions: SessionView[]; nextCursor: string | null; now: number }> {
   const pageLimit = Math.max(1, Math.min(50, Math.floor(limit) || SESSION_PAGE_SIZE));
-  const [heartbeats, rosters] = await Promise.all([listHeartbeats(bucket), listRosters(bucket)]);
   const now = Date.now();
+  const rosterCache = new Map<string, RosterEntry[]>();
   const result: SessionView[] = [];
   let nextCursor: string | null = null;
   let inCursor = cursor;
@@ -628,16 +700,12 @@ export async function listSessions(
       const meta = parseAnchorMetadata(obj);
       if (meta) anchors.push(meta);
     }
-    const views = await Promise.all(anchors.map((a) => aggregateSession(bucket, a)));
+    const views = await Promise.all(anchors.map((a) => aggregateSession(bucket, a, rosterCache)));
     for (const view of views) {
       if (!view) continue;
       if (result.some((r) => r.raidId === view.raidId)) continue;
-      view.roster = rosters.get(view.raidId) ?? [];
-      const hb = heartbeats.get(view.raidId);
-      if (hb) {
-        view.heartbeatAt = hb.at;
-        view.heartbeatEnded = hb.ended;
-        view.live = heartbeatIsLive(hb.at, hb.ended, now);
+      if (view.heartbeatAt !== null) {
+        view.live = heartbeatIsLive(view.heartbeatAt, view.heartbeatEnded, now);
       }
       result.push(view);
       if (result.length >= pageLimit) break;

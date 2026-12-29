@@ -211,11 +211,24 @@ test("roster validation drops HTML, bad classes, duplicates and over-cap entries
   for (let i = 0; i < 60; i++) input.push([`Player${i}`, "warrior"]);
   const norm = normalizeRosterEntries(input);
   assert.equal(norm.length, ROSTER_MAX_PLAYERS);
-  assert.deepEqual(norm.slice(0, 3), [
-    { name: "Thraxx", class: "warrior" },
-    { name: "Mírelle", class: "priest" },
+  assert.deepEqual(norm.slice(0, 4), [
     { name: "Kael'thar", class: "hunter" },
+    { name: "Mírelle", class: "priest" },
+    { name: "Player0", class: "warrior" },
+    { name: "Player1", class: "warrior" },
   ]);
+  const classes = norm.map((e) => e.class);
+  assert.deepEqual(classes, classes.slice().sort(), "roster sorted by class");
+  // Same-class players are sorted by name, and a stable sort does not depend
+  // on the order the uploader sent them.
+  const shuffled = normalizeRosterEntries([["Zed", "mage"], ["Bob", "druid"], ["Amy", "priest"], ["Amy", "mage"]]);
+  assert.deepEqual(shuffled, [
+    { name: "Bob", class: "druid" },
+    { name: "Zed", class: "mage" },
+    { name: "Amy", class: "priest" },
+  ]);
+  const reordered = normalizeRosterEntries([["Amy", "priest"], ["Zed", "mage"], ["Bob", "druid"], ["Amy", "mage"]]);
+  assert.deepEqual(reordered, shuffled);
   assert.ok(!norm.some((e) => e.name.includes("<") || e.class === "necromancer"));
   // Malformed headers/metadata never throw.
   assert.deepEqual(parseRosterHeader(null), []);
@@ -260,19 +273,19 @@ test("roster uploads: malformed header never blocks, union across fights, old re
 
   const pulls = (await getJson(server.base, `/api/raids/${raidId}`)).json.pulls;
   assert.deepEqual(pulls[0].roster, [
-    { name: "Thraxx", class: "warrior" },
     { name: "Mírelle", class: "priest" },
+    { name: "Thraxx", class: "warrior" },
   ]);
   assert.deepEqual(pulls[1].roster, [
-    { name: "Mírelle", class: "priest" },
     { name: "Kael'thar", class: "hunter" },
+    { name: "Mírelle", class: "priest" },
   ]);
   const sessions = await getJson(server.base, "/api/sessions");
   const found = sessions.json.sessions.find((s) => s.raidId === raidId);
   assert.deepEqual(found.roster, [
-    { name: "Thraxx", class: "warrior" },
-    { name: "Mírelle", class: "priest" },
     { name: "Kael'thar", class: "hunter" },
+    { name: "Mírelle", class: "priest" },
+    { name: "Thraxx", class: "warrior" },
   ]);
   assert.deepEqual(found.bossResults, [
     { name: "Boss A", kills: 1, wipes: 0 },
@@ -280,4 +293,74 @@ test("roster uploads: malformed header never blocks, union across fights, old re
   ]);
   const malformedSession = sessions.json.sessions.find((s) => s.raidId === malformedRaid);
   assert.deepEqual(malformedSession.roster, []);
+});
+test("HTTP list cache: hit within window, fresh bypass, upload and heartbeat invalidate", async () => {
+  if (!server) server = await startWorker();
+  const raidId = hit();
+  const key = hit();
+  const start = "11/16/2026 20:00:00.000";
+  const up = await putPull(server.base, raidId, 1, syntheticLog({ zone: "Cache Zone", boss: "Cache Boss", start }), key);
+  assert.equal(up.status, 201, up.text);
+
+  let r = await fetch(`${server.base}/api/sessions`);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-cache"), "MISS");
+  assert.equal(r.headers.get("cache-control"), "public, max-age=0, s-maxage=15");
+  assert.equal(r.headers.get("cache-tag"), "sessions");
+  await r.text();
+  r = await fetch(`${server.base}/api/sessions`);
+  assert.equal(r.headers.get("x-cache"), "HIT");
+  assert.equal(r.headers.get("cache-control"), "public, max-age=0, s-maxage=15");
+  let body = await r.json();
+  assert.equal(body.sessions.find((s) => s.raidId === raidId).kills, 1);
+
+  // Fresh bypass skips both reading and writing the shared cache.
+  r = await fetch(`${server.base}/api/sessions?fresh=123`);
+  assert.equal(r.headers.get("x-cache"), null);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  await r.text();
+
+  // Raid list has its own cache entry and includes roster/live state.
+  r = await fetch(`${server.base}/api/raids/${raidId}`);
+  assert.equal(r.headers.get("x-cache"), "MISS");
+  assert.equal(r.headers.get("cache-tag"), `sessions,raid-${raidId}`);
+  await r.text();
+  r = await fetch(`${server.base}/api/raids/${raidId}`);
+  assert.equal(r.headers.get("x-cache"), "HIT");
+  body = await r.json();
+  assert.equal(body.pulls.length, 1);
+  assert.equal(body.live, false);
+  assert.equal(body.heartbeatAt, null);
+
+  // Heartbeat invalidates both list entries so live status appears at once.
+  let hb = await heartbeat(server.base, raidId, key, JSON.stringify({ state: "live" }));
+  assert.equal(hb.status, 200, hb.text);
+  r = await fetch(`${server.base}/api/sessions`);
+  assert.equal(r.headers.get("x-cache"), "MISS");
+  body = await r.json();
+  assert.equal(body.sessions.find((s) => s.raidId === raidId).live, true);
+  r = await fetch(`${server.base}/api/raids/${raidId}`);
+  assert.equal(r.headers.get("x-cache"), "MISS");
+  body = await r.json();
+  assert.equal(body.live, true);
+  assert.equal(body.pulls.length, 1);
+
+  // A new pull invalidates the cached list so viewers see it immediately.
+  const up2 = await putPull(server.base, raidId, 2, syntheticLog({ zone: "Cache Zone", boss: "Cache Boss", start: "11/16/2026 20:05:00.000" }), key, encodeRosterHeader([
+    { name: "Zed", class: "warrior" },
+    { name: "Amy", class: "mage" },
+  ]));
+  assert.equal(up2.status, 201, up2.text);
+  r = await fetch(`${server.base}/api/raids/${raidId}`);
+  assert.equal(r.headers.get("x-cache"), "MISS");
+  body = await r.json();
+  assert.equal(body.pulls.length, 2);
+  assert.deepEqual(body.pulls[1].roster, [
+    { name: "Amy", class: "mage" },
+    { name: "Zed", class: "warrior" },
+  ]);
+  r = await fetch(`${server.base}/api/sessions`);
+  assert.equal(r.headers.get("x-cache"), "MISS");
+  body = await r.json();
+  assert.equal(body.sessions.find((s) => s.raidId === raidId).kills, 2);
 });

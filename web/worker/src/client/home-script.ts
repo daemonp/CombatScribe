@@ -62,7 +62,10 @@ export const HOME_SCRIPT = String.raw`
     sessionById: {},
     sessionEls: {},
     rosterExpanded: {},
-    quietInFlight: false
+    quietInFlight: false,
+    refreshTimer: null,
+    refreshStopped: false,
+    lastListChangeAt: 0
   };
 
   // ---------------------------------------------------------------------
@@ -104,6 +107,11 @@ export const HOME_SCRIPT = String.raw`
       seen[name] = true;
       out.push([name, cls]);
     }
+    out.sort(function (a, b) {
+      if (a[1] !== b[1]) return a[1] < b[1] ? -1 : 1;
+      if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+      return 0;
+    });
     return out;
   }
 
@@ -549,29 +557,62 @@ export const HOME_SCRIPT = String.raw`
     }
   }
 
+  function anySessionLive() {
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (sessionIsLive(state.sessions[i])) return true;
+    }
+    return false;
+  }
+
+  function sessionChangeKey(s) {
+    return JSON.stringify([
+      s.raidId, s.zone, s.startMs, s.lastBossEndMs, s.bosses, s.bossResults,
+      s.kills, s.wipes, s.totalFightMs, s.fingerprint, s.roster,
+      s.heartbeatEnded, sessionIsLive(s)
+    ]);
+  }
+
+  function updateSessionsSub() {
+    var liveCount = 0;
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (sessionIsLive(state.sessions[i])) liveCount++;
+    }
+    var sub;
+    if (state.refreshStopped) sub = "Paused after 30 min without changes";
+    else sub = liveCount > 0 ? "Live first" : "Newest first";
+    if (state.totalShown > 0) sub += " · " + state.totalShown + " shown";
+    sessionsSub.textContent = sub;
+  }
+
   function mergeSessions(sessions, reset) {
     var focusInfo = reset ? null : captureSessionFocus();
+    var changed = false;
     if (reset) {
       clear(sessionsList);
       state.sessions = [];
       state.sessionById = {};
       state.sessionEls = {};
       state.totalShown = 0;
+      changed = true;
     }
     for (var i = 0; i < sessions.length; i++) {
       var incoming = sessions[i];
       if (!incoming || typeof incoming.raidId !== "string") continue;
       var existing = state.sessionById[incoming.raidId];
       if (existing) {
+        var before = sessionChangeKey(existing);
         for (var k in incoming) {
           if (Object.prototype.hasOwnProperty.call(incoming, k)) existing[k] = incoming[k];
         }
+        if (before !== sessionChangeKey(existing)) changed = true;
       } else {
         state.sessions.push(incoming);
         state.sessionById[incoming.raidId] = incoming;
         state.totalShown++;
+        changed = true;
       }
     }
+    if (changed) state.lastListChangeAt = Date.now();
     sortSessionList();
     for (var si = 0; si < state.sessions.length; si++) {
       var s = state.sessions[si];
@@ -589,37 +630,64 @@ export const HOME_SCRIPT = String.raw`
       if (current !== desired) sessionsList.insertBefore(desired, current);
     }
     restoreSessionFocus(focusInfo);
-    var liveCount = 0;
-    for (var li2 = 0; li2 < state.sessions.length; li2++) {
-      if (sessionIsLive(state.sessions[li2])) liveCount++;
-    }
-    var sub = liveCount > 0 ? "Live first" : "Newest first";
-    if (state.totalShown > 0) sub += " · " + state.totalShown + " shown";
-    sessionsSub.textContent = sub;
-    show(sessionsEmpty, state.totalShown === 0);
+    updateSessionsSub();
+    return changed;
   }
 
-  async function quietRefresh() {
-    if (document.hidden || state.quietInFlight || !state.firstPageLoaded) return;
-    if (state.loadingSessions) return;
+  function scheduleQuietRefresh() {
+    if (state.refreshTimer !== null) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    if (state.refreshStopped || document.hidden) return;
+    var delay = anySessionLive() ? 30000 : 60000;
+    state.refreshTimer = setTimeout(function () {
+      state.refreshTimer = null;
+      if (!document.hidden) quietRefresh(false);
+    }, delay);
+  }
+
+  async function quietRefresh(fresh) {
+    if (state.quietInFlight || !state.firstPageLoaded || state.loadingSessions) return;
+    if (document.hidden) return;
     state.quietInFlight = true;
     try {
-      var res = await fetch("/api/sessions?limit=50", { cache: "no-store" });
+      var url = "/api/sessions";
+      if (fresh) url += "?fresh=" + Date.now();
+      var res = await fetch(url);
       if (!res.ok) return;
       var body = await res.json();
       applyServerNow(body.now);
       var sessions = Array.isArray(body.sessions) ? body.sessions : [];
       mergeSessions(sessions, false);
+      if (!anySessionLive() && Date.now() - state.lastListChangeAt >= 30 * 60 * 1000) {
+        state.refreshStopped = true;
+      }
+      updateSessionsSub();
       show(sessionsLoading, false);
       show(sessionsError, false);
     } catch (e) {
       // quiet background refresh failures leave the current list alone
     } finally {
       state.quietInFlight = false;
+      scheduleQuietRefresh();
     }
   }
 
-  async function loadSessions(reset) {
+  function resumeQuietRefresh() {
+    if (document.hidden) return;
+    if (state.refreshTimer !== null) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    state.refreshStopped = false;
+    state.lastListChangeAt = Date.now();
+    updateSessionsSub();
+    if (!state.firstPageLoaded || state.loadingSessions) return;
+    if (!state.quietInFlight) quietRefresh(true);
+  }
+
+  async function loadSessions(reset, fresh) {
     if (state.loadingSessions) return;
     state.loadingSessions = true;
     if (reset) {
@@ -629,6 +697,11 @@ export const HOME_SCRIPT = String.raw`
       state.sessionById = {};
       state.sessionEls = {};
       state.totalShown = 0;
+      state.refreshStopped = false;
+      if (state.refreshTimer !== null) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = null;
+      }
       show(sessionsEmpty, false);
       show(sessionsMoreWrap, false);
       show(sessionsLoading, true);
@@ -637,13 +710,20 @@ export const HOME_SCRIPT = String.raw`
     setSessionsError(false);
     try {
       var url = "/api/sessions";
-      if (!reset && state.cursor) url += "?cursor=" + encodeURIComponent(state.cursor);
-      var res = await fetch(url, { cache: "no-store" });
+      var params = [];
+      if (!reset && state.cursor) params.push("cursor=" + encodeURIComponent(state.cursor));
+      if (fresh) params.push("fresh=" + Date.now());
+      if (params.length > 0) url += "?" + params.join("&");
+      var res = await fetch(url);
       if (!res.ok) throw new Error("HTTP " + res.status);
       var body = await res.json();
       applyServerNow(body.now);
       var sessions = Array.isArray(body.sessions) ? body.sessions : [];
       mergeSessions(sessions, reset);
+      if (reset) {
+        state.lastListChangeAt = Date.now();
+        updateSessionsSub();
+      }
       state.cursor = typeof body.nextCursor === "string" && body.nextCursor.length > 0 ? body.nextCursor : null;
       show(sessionsLoading, false);
       show(sessionsEmpty, reset && state.totalShown === 0);
@@ -651,9 +731,9 @@ export const HOME_SCRIPT = String.raw`
       sessionsMoreBtn.disabled = false;
       sessionsMoreBtn.textContent = "Load more sessions";
       state.firstPageLoaded = true;
+      scheduleQuietRefresh();
     } catch (err) {
       show(sessionsLoading, false);
-      state.firstPageLoaded = true;
       setSessionsError(true);
     } finally {
       state.loadingSessions = false;
@@ -1078,7 +1158,7 @@ export const HOME_SCRIPT = String.raw`
       show(cancelBtn, false);
       show(resumeBtn, false);
       startBtn.disabled = true;
-      await loadSessions(true);
+      await loadSessions(true, true);
       for (var pl = 0; pl < pendingShareLinks.length; pl++) {
         addShareLink(pendingShareLinks[pl].sess, pendingShareLinks[pl].raidId);
       }
@@ -1237,12 +1317,12 @@ export const HOME_SCRIPT = String.raw`
     setDropDisabled(!state.uploadsOpen);
     openUploadBtn.disabled = !state.uploadsOpen;
     if (!state.uploadsOpen) setUploadStatus("Public uploads are currently closed.", false);
-    loadSessions(true);
-    setInterval(function () {
-      if (!document.hidden) quietRefresh();
-    }, 30000);
+    loadSessions(true, false);
     document.addEventListener("visibilitychange", function () {
-      if (!document.hidden) quietRefresh();
+      if (!document.hidden) resumeQuietRefresh();
+    });
+    window.addEventListener("focus", function () {
+      if (!document.hidden) resumeQuietRefresh();
     });
   }
 

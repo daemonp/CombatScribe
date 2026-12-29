@@ -115,7 +115,10 @@ class FakeR2 {
   async list(opts = {}) {
     this.ops.push({ op: "list", prefix: opts.prefix ?? "" });
     const prefix = opts.prefix ?? "";
-    const keys = [...this.store.keys()].filter((k) => k.startsWith(prefix)).sort();
+    const after = typeof opts.startAfter === "string" ? opts.startAfter : "";
+    const keys = [...this.store.keys()]
+      .filter((k) => k.startsWith(prefix) && (after === "" || k > after))
+      .sort();
     const start = opts.cursor ? Number(opts.cursor) : 0;
     const limit = opts.limit ?? 1000;
     const slice = keys.slice(start, start + limit);
@@ -254,7 +257,7 @@ test("concurrent shard update refusal retries instead of losing an increment", a
   assert.equal(summary.totalBytes, 777);
 });
 
-test("50-session list costs 53 R2 list operations and heartbeat CPU stays small", async () => {
+test("50-session list costs one bounded R2 list per session", async () => {
   const bucket = new FakeR2();
   const baseStart = Date.UTC(2026, 11, 28, 20, 0, 0);
   const roster = rosterMetadataValue([{ name: "Thraxx", class: "warrior" }]);
@@ -279,8 +282,72 @@ test("50-session list costs 53 R2 list operations and heartbeat CPU stays small"
   const listOps = bucket.ops.filter((o) => o.op === "list").length;
   const otherOps = bucket.ops.filter((o) => o.op !== "list").length;
   assert.equal(otherOps, 0, "no extra per-session gets/reads");
-  assert.equal(listOps, 53, "1 anchors + 50 pull lists + 1 heartbeat list + 1 roster list");
+  assert.equal(listOps, 51, "1 anchor list + 50 per-raid lists carrying pulls, rosters and status");
   assert.ok(elapsed < 1000, `in-memory list took ${elapsed.toFixed(1)} ms`);
+});
+
+test("raid listing follows R2 cursors past 1000 keys and skips parsed/ keys", async () => {
+  const bucket = new FakeR2();
+  const raidId = "b".repeat(32);
+  // Legacy parsed keys sort before pulls/ and must be skipped by startAfter.
+  await bucket.put(`raids/${raidId}/parsed/legacy.json`, "legacy");
+  await bucket.put(`raids/${raidId}/record.json`, JSON.stringify({ v: 1, created: "2026-01-01T00:00:00.000Z" }));
+  for (let n = 1; n <= 600; n++) {
+    const log = syntheticLog("Cursor Zone", `Boss ${n % 5}`, "11/16/2026 20:00:00.000", 1000, 1);
+    const summary = summarizeLog(log);
+    await bucket.put(`raids/${raidId}/pulls/${String(n).padStart(3, "0")}.txt.gz`, new Uint8Array([1]), {
+      customMetadata: pullMetadata({ ...summary, boss: `Boss ${n % 5}`, zone: "Cursor Zone" }, "a".repeat(64)),
+    });
+    await putRoster(bucket, raidId, n, rosterMetadataValue([{ name: `Player${n}`, class: "warrior" }]));
+  }
+  await putHeartbeat(bucket, raidId, false, Date.now());
+  await putAnchorIfAbsent(bucket, { raidId, startMs: Date.UTC(2026, 11, 28, 20, 0, 0), zone: "Cursor Zone", fingerprint: "" });
+  bucket.resetOps();
+  const page = await listSessions(bucket, undefined, 1);
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].kills, 600, "all pulls survived pagination");
+  assert.equal(page.sessions[0].roster.length, 40, "roster union capped at 40");
+  assert.equal(page.sessions[0].live, true);
+  const listOps = bucket.ops.filter((o) => o.op === "list");
+  // 1 anchor list + 2 per-raid lists (1202 keys in two pages); legacy parsed key never listed.
+  assert.equal(listOps.length, 3, JSON.stringify(listOps));
+});
+
+test("old raids do not add R2 work or roster parsing to a bounded session page", async () => {
+  const bucket = new FakeR2();
+  const oldStart = Date.UTC(2026, 10, 1, 20, 0, 0);
+  const oldRoster = rosterMetadataValue([{ name: "OldPlayer", class: "mage" }]);
+  for (let i = 0; i < 100; i++) {
+    const raidId = (i + 1).toString(16).padStart(32, "0");
+    await putAnchorIfAbsent(bucket, { raidId, startMs: oldStart + i * 60_000, zone: "Old Zone", fingerprint: "" });
+    await bucket.put(`raids/${raidId}/pulls/001.txt.gz`, new Uint8Array([1]), {
+      customMetadata: pullMetadata({ ...summarizeLog(syntheticLog("Old Zone", "Old Boss", "11/16/2026 20:00:00.000", 1000, 1)), boss: "Old Boss", zone: "Old Zone" }, "a".repeat(64)),
+    });
+    for (let n = 1; n <= 20; n++) {
+      await bucket.put(`raids/${raidId}/rosters/${String(n).padStart(3, "0")}.json`, oldRoster, {
+        customMetadata: { v: "1", r: oldRoster },
+      });
+    }
+    await putHeartbeat(bucket, raidId, false, Date.now());
+  }
+  const newRaid = "f".repeat(32);
+  await putAnchorIfAbsent(bucket, { raidId: newRaid, startMs: Date.UTC(2026, 11, 29, 20, 0, 0), zone: "New Zone", fingerprint: "" });
+  await bucket.put(`raids/${newRaid}/pulls/001.txt.gz`, new Uint8Array([1]), {
+    customMetadata: pullMetadata({ ...summarizeLog(syntheticLog("New Zone", "New Boss", "12/29/2026 20:00:00.000", 1000, 1)), boss: "New Boss", zone: "New Zone" }, "a".repeat(64)),
+  });
+  await putRoster(bucket, newRaid, 1, rosterMetadataValue([{ name: "NewPlayer", class: "priest" }]));
+  await putHeartbeat(bucket, newRaid, false, Date.now());
+  bucket.resetOps();
+  const page = await listSessions(bucket, undefined, 1);
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].raidId, newRaid);
+  assert.equal(page.sessions[0].roster.length, 1);
+  assert.equal(page.sessions[0].roster[0].name, "NewPlayer");
+  // 1 anchor list + 1 per-raid list; none of the 100 old raids or their
+  // 2000 roster objects were listed or parsed.
+  const listOps = bucket.ops.filter((o) => o.op === "list");
+  assert.equal(listOps.length, 2, JSON.stringify(listOps));
+  assert.ok(bucket.ops.every((o) => o.op === "list"), "no gets/reads");
 });
 
 test("retry after record write failure is consistent and listed", async () => {

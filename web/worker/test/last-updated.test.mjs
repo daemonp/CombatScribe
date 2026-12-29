@@ -85,6 +85,10 @@ async function openReport(raidId) {
   );
 }
 
+async function pollNow() {
+  await cdp.evaluate('window.dispatchEvent(new Event("focus")); true');
+}
+
 async function lastUpdated() {
   return cdp.evaluate(`(function () {
     var box = document.getElementById('last-updated');
@@ -207,6 +211,7 @@ test("last updated ticks without re-rendering or stealing focus, updates on re-u
   // Next poll sees a re-uploaded pull with a new uploaded timestamp.
   const reuploaded = new Date(Date.now() - 30000).toISOString();
   control.overrideBody = { pulls: list.pulls.map((p) => ({ ...p, uploaded: reuploaded, etag: '"reuploaded"' })) };
+  await pollNow();
   await cdp.waitFor(`document.querySelector('#last-updated time') && document.querySelector('#last-updated time').getAttribute('datetime') === ${JSON.stringify(reuploaded)}`, { timeout: 8000 });
   const updated = await lastUpdated();
   assert.ok(updated.text.startsWith("Last updated just now"), updated.text);
@@ -214,6 +219,7 @@ test("last updated ticks without re-rendering or stealing focus, updates on re-u
 
   // A failing poll keeps the last known time and adds the failure notice.
   control.mode = "fail";
+  await pollNow();
   await cdp.waitFor("document.getElementById('last-updated').textContent.indexOf(\"Can't reach server\") !== -1", { timeout: 8000 });
   const failed = await lastUpdated();
   assert.match(failed.text, /^Last updated .+ \(\d{2}:\d{2}\) · Can't reach server$/);
@@ -221,6 +227,7 @@ test("last updated ticks without re-rendering or stealing focus, updates on re-u
 
   // Recovery clears the notice.
   control.mode = "override";
+  await pollNow();
   await cdp.waitFor("document.getElementById('last-updated').textContent.indexOf(\"Can't reach server\") === -1", { timeout: 8000 });
   control.mode = "pass";
 });

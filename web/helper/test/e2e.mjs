@@ -1824,7 +1824,7 @@ async function scenarioRosterParity() {
   const parsed = parseFull(raw);
   const browserRoster = normalizeRosterEntries(parsed.players.map((p) => [p.name, p.class]));
   assert.deepEqual(helperRoster, browserRoster, "upload roster matches browser parser roster");
-  const expectedNames = ["Warrior", "Paladin", "Hunter", "Rogue", "Priest", "Shaman", "Mage", "Warlock", "Druid"];
+  const expectedNames = ["Druid", "Hunter", "Mage", "Paladin", "Priest", "Rogue", "Shaman", "Warlock", "Warrior"];
   assert.deepEqual(helperRoster.map((p) => p.name), expectedNames);
   const sessions = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
   assert.deepEqual(sessions.sessions.find((x) => x.raidId === raid).roster, helperRoster, "session roster union");

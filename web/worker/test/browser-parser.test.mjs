@@ -143,6 +143,10 @@ async function openReport(raidId) {
   await cdp.waitFor("document.readyState === 'complete' && !!document.getElementById('status')", { timeout: 15000 });
 }
 
+async function pollNow() {
+  await cdp.evaluate('window.dispatchEvent(new Event("focus")); true');
+}
+
 before(async () => {
   if (!hasChromium) return;
   server = await startWorker();
@@ -431,6 +435,7 @@ test("live pull arriving mid-parse cancels the old parse, follows the new pull a
     await sleep(20);
   }
   await uploadPull(raid, 2, sfk);
+  await pollNow();
   await cdp.waitFor('document.getElementById("summary").textContent.includes("Razorclaw the Butcher") && document.getElementById("summary").textContent.includes("Pull 2")', { timeout: 15000 });
   assert.equal(control.rawRequests.filter((x) => x.pull === 2 && !x.view).length, 1, "new pull parsed after cancelling held pull");
   releasePull(1);

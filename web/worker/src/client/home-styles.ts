@@ -199,32 +199,6 @@ export const HOME_CSS = String.raw`
 .session-card-wrap .session-card:hover { background: transparent; }
 .session-card-wrap.is-live { border-left: 2px solid var(--red); padding-left: 8px; background: rgba(255, 90, 100, 0.045); }
 .session-title-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.live-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 1px 5px;
-  border: 1px solid var(--red);
-  border-radius: 2px;
-  background: rgba(255, 90, 100, 0.13);
-  color: var(--text-strong);
-  font-size: 11px;
-  line-height: 1.4;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-.live-badge[hidden], .live-last[hidden] { display: none; }
-.live-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--red);
-  animation: live-pulse 1.8s ease-in-out infinite;
-}
-@keyframes live-pulse {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(255, 90, 100, 0.45); }
-  50% { opacity: 0.45; box-shadow: 0 0 0 3px rgba(255, 90, 100, 0); }
-}
 .live-last { color: var(--text); font-variant-numeric: tabular-nums; }
 .boss-chip { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 4px; margin-right: 8px; }
 .boss-result { font-size: 12px; color: var(--text-secondary); }
@@ -280,6 +254,5 @@ export const HOME_CSS = String.raw`
 }
 @media (prefers-reduced-motion: reduce) {
   .drop-zone, .btn { transition: none; }
-  .live-dot { animation: none; }
 }
 `;

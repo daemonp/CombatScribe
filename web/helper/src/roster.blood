@@ -140,6 +140,13 @@ pub fn roster_header_for(raw: [u8]) -> str {
     if entries.len() == 0 {
         return ""
     }
+    entries.sort_by { a, b =>
+        if a.class != b.class {
+            a.class.cmp(b.class)
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
     let json = "["
     let j: u64 = 0
     while j < entries.len() {

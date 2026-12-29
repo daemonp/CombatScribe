@@ -172,6 +172,10 @@ async function openRaid() {
   );
 }
 
+async function pollNow() {
+  await cdp.evaluate('window.dispatchEvent(new Event("focus")); true');
+}
+
 async function waitModel(expr, timeout = 15000) {
   await cdp.waitFor(
     `(function(){ var m = document.getElementById('overview-timeline-chart')._model; return !!m && (${expr}); })()`,
@@ -440,6 +444,7 @@ test("live pull arrival keeps hover, focus and toggles", { timeout: 60000 }, asy
   control.listPulls = [1, 2, 3];
   control.parsed.set(3, makeParsed({ boss: "Live Three", duration: 10, step: 1 }));
   control.status.set(3, '"e3"');
+  await pollNow();
   await cdp.waitFor("(function(){ var m=document.getElementById('overview-timeline-chart')._model; return m && m.segments.length === 3 && m.segments[2].kind === 'fight'; })()", { timeout: 12000 });
   const state = await cdp.evaluate(`({
     focusBand: document.activeElement && document.activeElement.getAttribute('data-band-pull'),

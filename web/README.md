@@ -20,7 +20,11 @@ Forever combat logs. Three pieces:
   heartbeat state) and links to reports. Anyone with a report URL
   (`/r/<raidId>`) can view that raid, including all player and pet **character
   names**, abilities, damage, healing, deaths and event logs. The session list
-  refreshes quietly about every 30 seconds while the tab is visible.
+  refreshes quietly every 30 seconds while any visible run is live and every
+  60 seconds otherwise, pauses when the tab is hidden, refreshes immediately
+  on focus, and stops after 30 minutes without changes. The report page uses
+  the same rules with 15 seconds while its run is live and 60 seconds
+  otherwise, and shows a LIVE badge from the same list response.
 - **Uploads are open by default** (`PUBLIC_UPLOADS: "true"` in
   `worker/wrangler.example.jsonc`). Set `"PUBLIC_UPLOADS": "false"` in your
   `wrangler.jsonc` and redeploy to make the service read-only: all uploads
@@ -40,7 +44,9 @@ Forever combat logs. Three pieces:
   heartbeat about every 60 seconds only after the raid is claimed and only
   while the combat log has grown in the last ten minutes. A session is live
   when its heartbeat is under three minutes old and not ended. Browser uploads
-  and `helper upload` are never live.
+  and `helper upload` are never live. Heartbeats are stored under
+  `raids/<raidId>/status.json` so the session list reads them in the same
+  bounded per-raid list as pulls and rosters.
 - Non-local `http://` requests are redirected to `https://`.
 
 ## Layout
@@ -116,7 +122,9 @@ npm run dev                      # http://127.0.0.1:8787
 `npm run dev` creates `worker/wrangler.jsonc` from
 `worker/wrangler.example.jsonc` on first run if it does not exist. Both
 `wrangler.jsonc` and `.dev.vars` are gitignored. No secret binding is needed
-for local development or tests.
+for local development or tests. The example config enables Workers Cache
+(`"cache": { "enabled": true }`) for the short list cache; keep that block in
+your `wrangler.jsonc`.
 
 ## Test
 
@@ -241,9 +249,10 @@ git.
   viewer's parsed result always wins over the stored upload summary when they
   disagree.
 - `GET /api/raids/:raidId` returns per-fight list metadata (`pull`, `size`,
-  `etag`, `uploaded`, `boss`, `zone`, `result`, `startMs`, `durationMs`) from
-  R2 custom metadata so the rail and pull table render boss/result/duration
-  before parsing; empty legacy metadata is shown as Unknown, never guessed.
+  `etag`, `uploaded`, `boss`, `zone`, `result`, `startMs`, `durationMs`),
+  each pull's `roster`, plus `now`, `heartbeatAt`, `heartbeatEnded` and
+  `live` for the report LIVE badge. It uses the same single raid list as the
+  session list; empty legacy metadata is shown as Unknown, never guessed.
 - `GET /api/raids/:raidId/pulls/:n/raw` streams the stored gzip bytes directly
   from R2 (no Worker decompression/recompression; `encodeBody: "manual"`,
   `Content-Type: application/gzip`, no `Content-Encoding`) with `ETag`/
@@ -263,30 +272,73 @@ Objects are stored in the `LOGS` bucket:
   metadata used for the public list.
 - `fingerprints/<64hex>.json`: duplicate-upload index pointing at a raid.
 - `usage/shard/<nn>.json`: 64 fixed anonymous usage shard counters.
-- `heartbeats/<raidId>.json`: tiny heartbeat object; metadata has `v="1"`,
+- `raids/<raidId>/status.json`: tiny heartbeat object; metadata has `v="1"`,
   `at=<server ms>`, `ended="0"|"1"`. Written only for an existing raid
   record with the matching edit key; never creates a record.
-- `rosters/<raidId>/<nnn>.json`: one roster per stored pull; metadata has
-  `v="1"`, `r=<compact JSON [[name,class],...]>` (at most 3000 bytes). The
-  session roster is the union across its fight rosters.
+- `raids/<raidId>/rosters/<nnn>.json`: one roster per stored pull; metadata has
+  `v="1"`, `r=<compact JSON [[name,class],...]>` (at most 3000 bytes, sorted by
+  class then name). The session roster is the union across its fight rosters.
 
-Cost shape, against R2's free tier (1M Class A writes/lists and 10M Class B
-reads per month):
+One `list` with prefix `raids/<raidId>/` and `startAfter` `raids/<raidId>/pulls/`
+returns pull metadata, `record.json`, rosters and `status.json` in a single
+Class A operation (following R2 cursors with `include: ["customMetadata"]` for
+raids past 1000 keys); legacy `parsed/`, `rosters/` and `heartbeats/` objects
+are not read. `GET /api/raids/:raidId` uses the same single list. Old
+`rosters/<raidId>/<nnn>.json` objects can be backfilled to the new key layout
+with `/tmp/opencode/csl-backfill` (scratch tool, not part of this repo).
 
-- A four-hour raid with a heartbeat every 60 seconds is 240 heartbeats =
-  240 Class A writes plus 240 Class B reads (`GET record` to check the key
-  hash); about 0.024% of the monthly Class A allowance and 0.0024% of Class B.
-- A session list request covering 50 sessions costs 53 R2 list operations
-  (1 anchor list, 50 per-session pull-metadata lists, 1 heartbeat list and
-  1 roster list); heartbeat and roster state add two list operations in total,
-  not one read per session. The heartbeat endpoint is a small body
-  parse plus two SHA-256 operations and one record read plus one small write;
-  it stays well under 10 ms CPU. Roster parsing at list time is bounded by
-  the 3000-byte metadata cap.
+### Shared list cache
 
-The report page does not show a live badge: it polls pull metadata every
-five seconds, so adding heartbeat state there would add a per-report R2 read
-on every poll.
+`GET /api/sessions` and `GET /api/raids/:raidId` sit behind a 15 second shared
+cache keyed by path and query string. Two layers cover both deployment styles:
+Workers Cache (`"cache": { "enabled": true }` in `wrangler.example.jsonc`)
+caches cacheable `Cache-Control: public, max-age=0, s-maxage=15` responses on
+any hostname including `*.workers.dev`, while the Cache API (`caches.default`)
+also works on custom domains and routes. Cache hits still count as Worker
+requests, but Workers Cache hits skip Worker execution and consume no CPU;
+Cache API hits run the Worker briefly but do no R2 work. Uploads and
+heartbeats purge/delete both layers, `?fresh=<ms>` bypasses them for focus and
+upload refreshes, only status 200 responses are stored, and every cache
+failure falls through to the origin. Error responses are never cached.
+
+### Cost shape for the target workload
+
+Assumptions: one 4 hour raid night with 20 pulls, 40 people with a report
+open and 10 with the session list open for all 4 hours, heartbeats every 60
+seconds while live (240), 50 sessions in the bounded session-list page, and
+3 nights per week (13 nights per month). Static page assets and one-time
+page loads are excluded; they are negligible next to polling. A report poll
+costs 1 Class A list (single raid list), and a session-list page costs 51
+Class A lists (1 anchor list + 50 bounded per-raid lists). Shared cache
+origins are bounded by one computation per 15 seconds per endpoint plus at
+most one after each heartbeat invalidation, and 40 report viewers share one
+`/api/raids/:raidId` cache entry.
+
+| Metric | Before / raid night | After / raid night | Before / month | After / month | Free limit |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Worker requests | 121,060 | 44,260 | 1,573,780 | 575,380 | 100,000 per day |
+| R2 Class A (writes + lists) | 485,125 | 62,725 | 6,306,625 | 815,425 | 1,000,000 per month |
+| R2 Class B (reads) | 1,119 | 1,119 | 14,547 | 14,547 | 10,000,000 per month |
+| CPU per invocation | report list 0.1 ms; session-list refresh 53 lists, 3.3 ms local synthetic for a 50-session page x 20 pulls x 40-player rosters | cache hits ~0 ms (Workers Cache); origin miss report list 0.1 ms, session-list origin 3.3 ms | same | cache hits ~0 ms | 10 ms per invocation |
+
+Details behind the totals: before, report polling is 115,200 requests at 5
+seconds each with 2 Class A lists (pulls + rosters) = 230,400, and the
+session list is 4,800 requests at 30 seconds with 53 lists = 254,400.
+After, report polling is 38,400 requests at 15 seconds with at most 1,200
+origin computations (960 at one per 15 seconds + 240 heartbeat invalidations)
+= 1,200 Class A lists, and the session list is 4,800 requests at 30 seconds
+with at most 1,200 origin computations x 51 lists = 61,200. Raw pull loads
+(40 viewers x 20 pulls = 800 Class B), 20 uploads (85 Class A + 79 Class B)
+and 240 heartbeats (240 Class A + 240 Class B) are the same in both columns.
+Before exceeds the 100,000 request/day free cap on a raid night and uses
+about 6.3M of the 1M monthly Class A allowance (overage is billed); after is
+under both, at about 82% of the monthly Class A allowance, with Class B far
+under its free allowance. R2 overage is billed if usage grows past the free
+tier. CPU figures are local synthetic measurements (Node worker tests) of
+the list compute with in-memory R2 list results; R2 network latency is not
+CPU, and cache hits perform no R2 work. A full 50-session page at 20 pulls
+with 40-player rosters is the worst case and measures 3.3 ms, well under the
+free 10 ms CPU limit; Workers Cache hits skip Worker execution entirely.
 
 ## Upload contract and what the server verifies
 
@@ -343,19 +395,21 @@ Success: `201` with `{"ok":true,"pull":n,"size":<stored bytes>,"etag":"\"<md5>\"
 
 Other routes:
 
-- `GET /api/raids/:raidId` -> `{"pulls":[{pull,size,etag,uploaded,boss,zone,result,startMs,durationMs}]}`
-  sorted by pull number. Unknown raids return an empty list.
+- `GET /api/raids/:raidId` -> `{"pulls":[{pull,size,etag,uploaded,boss,zone,result,startMs,durationMs,roster}],now,heartbeatAt,heartbeatEnded,live}`
+  sorted by pull number, cached for 15 seconds (bypass with `?fresh=<ms>`).
+  Unknown raids return an empty list.
 - `POST /api/raids/:raidId/heartbeat`: `X-Edit-Key` required, body is exactly
   `{"state":"live"}` or `{"state":"ended"}` (at most 64 bytes, no other
   fields, server clock only), rate limited via the upload rate binding. It
   returns 403 for an unclaimed raid, an old owner-only record, a wrong key or
   when `PUBLIC_UPLOADS=false`; it never creates or claims a raid. Success is
   `200 {"ok":true,"state":"live|ended","serverNow":<ms>}`.
-- `GET /api/sessions` returns `{sessions, nextCursor, now}`. Each session
-  includes `live`, `heartbeatAt`, `heartbeatEnded`, `lastBossEndMs`,
-  `bossResults` (per-boss kills/wipes) and the union `roster`
-  (`[{name,class}]`). The page computes live status and the "last boss N min
-  ago" text from the server `now` value, not the viewer's clock.
+- `GET /api/sessions` returns `{sessions, nextCursor, now}`, cached for 15
+  seconds (bypass with `?fresh=<ms>`). Each session includes `live`,
+  `heartbeatAt`, `heartbeatEnded`, `lastBossEndMs`, `bossResults` (per-boss
+  kills/wipes) and the union `roster` (`[{name,class}]`, sorted by class then
+  name). The page computes live status and the "last boss N min ago" text
+  from the server `now` value, not the viewer's clock.
 - `GET /api/sessions/check?fp=...`, `GET /api/config`, `GET /r/:raidId`,
   `GET /`, `GET /favicon.svg`, `GET /assets/class-icons/:class.png`,
   `GET /assets/fonts/*` keep their public behavior; sessions list aggregate

@@ -27,7 +27,7 @@ import type { PullSummary, UploadSummaryHeaders } from "./logmeta";
 import {
   checkFingerprint,
   deleteRaidRecord,
-  listRostersForRaid,
+  listRaidPulls,
   listSessions,
   publicUploadsEnabled,
   putHeartbeat,
@@ -36,8 +36,13 @@ import {
 import {
   parseRosterHeader,
   rosterMetadataValue,
-  type RosterEntry,
 } from "./roster";
+import {
+  defaultSharedCache,
+  invalidateSharedCache,
+  withSharedCache,
+  type SharedCachePurger,
+} from "./cache";
 import {
   authorizeHeartbeat,
   authorizeUpload,
@@ -191,6 +196,7 @@ async function storeBufferedUpload(
   uploader: UploadSummaryHeaders,
   rosterMeta: string,
   compressed: Uint8Array,
+  purger?: SharedCachePurger | null,
 ): Promise<Response> {
   const { summary, fingerprint } = uploadSummaryFromPrefix(prefix, uploader);
   await checkPublicCaps(env, auth, compressed.length);
@@ -207,6 +213,7 @@ async function storeBufferedUpload(
   }
   await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, compressed.length);
   await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
+  await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(201, {
     ok: true,
     pull: n,
@@ -224,6 +231,7 @@ async function handlePutKnownLength(
   uploader: UploadSummaryHeaders,
   rosterMeta: string,
   totalLen: number,
+  purger?: SharedCachePurger | null,
 ): Promise<Response> {
   if (totalLen === 0) throw new HttpError(400, "request body is empty");
   if (!request.body) throw new HttpError(400, "request body is empty");
@@ -294,6 +302,7 @@ async function handlePutKnownLength(
   const storedSize = stored.size ?? totalLen;
   await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, storedSize);
   await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
+  await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(201, {
     ok: true,
     pull: n,
@@ -307,6 +316,7 @@ async function handlePut(
   env: Env,
   raidId: string,
   n: number,
+  purger?: SharedCachePurger | null,
 ): Promise<Response> {
   const auth = await authorizeUpload(request, env, raidId);
   const declared = request.headers.get("Content-Length");
@@ -327,14 +337,14 @@ async function handlePut(
     if (totalLen > MAX_COMPRESSED_BYTES) {
       throw new HttpError(413, `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`);
     }
-    return handlePutKnownLength(request, env, raidId, n, auth, uploader, rosterMeta, totalLen);
+    return handlePutKnownLength(request, env, raidId, n, auth, uploader, rosterMeta, totalLen, purger);
   }
   // Chunked request body (no Content-Length): R2 streams require a known
   // length, so buffer this bounded fallback path.
   const compressed = await readBodyCapped(request, MAX_COMPRESSED_BYTES);
   if (compressed.length === 0) throw new HttpError(400, "request body is empty");
   const prefix = await parseUploadPrefix(compressed);
-  return storeBufferedUpload(env, raidId, n, auth, prefix, uploader, rosterMeta, compressed);
+  return storeBufferedUpload(env, raidId, n, auth, prefix, uploader, rosterMeta, compressed, purger);
 }
 
 function metadataNumber(raw: unknown): number | null {
@@ -344,52 +354,8 @@ function metadataNumber(raw: unknown): number | null {
   return Number.isSafeInteger(value) ? value : null;
 }
 
-async function handleList(env: Env, raidId: string): Promise<Response> {
-  const rosterMap = await listRostersForRaid(env.LOGS, raidId);
-  const prefix = `raids/${raidId}/pulls/`;
-  const keyRe = new RegExp(`^raids/${raidId}/pulls/(\\d{3})\\.txt\\.gz$`);
-  const pulls: Array<{
-    pull: number;
-    size: number;
-    etag: string;
-    uploaded: string;
-    boss: string;
-    result: "kill" | "wipe" | "";
-    startMs: number | null;
-    durationMs: number | null;
-    zone: string;
-    roster: RosterEntry[];
-  }> = [];
-  let cursor: string | undefined;
-  for (;;) {
-    const listed = await env.LOGS.list({ prefix, cursor, limit: 1000, include: ["customMetadata"] });
-    for (const obj of listed.objects) {
-      const m = keyRe.exec(obj.key);
-      if (!m) continue;
-      const pull = Number(m[1]);
-      if (!Number.isInteger(pull) || pull < 1 || pull > 999) continue;
-      const meta = obj.customMetadata ?? {};
-      const result = meta.res === "kill" || meta.res === "wipe" ? meta.res : "";
-      const startMs = metadataNumber(meta.start);
-      const durationMs = metadataNumber(meta.dur);
-      pulls.push({
-        pull,
-        size: obj.size,
-        etag: obj.etag,
-        uploaded: obj.uploaded.toISOString(),
-        boss: cleanMetaText(typeof meta.boss === "string" ? meta.boss : ""),
-        result,
-        startMs: startMs !== null && startMs > 0 ? startMs : null,
-        durationMs,
-        zone: cleanMetaText(typeof meta.zone === "string" ? meta.zone : ""),
-        roster: rosterMap.get(pull) ?? [],
-      });
-    }
-    if (!listed.truncated) break;
-    cursor = listed.cursor;
-  }
-  pulls.sort((a, b) => a.pull - b.pull);
-  return json(200, { pulls });
+export async function handleList(env: Env, raidId: string): Promise<Response> {
+  return json(200, await listRaidPulls(env.LOGS, raidId));
 }
 
 function rawEtagMatches(header: string, httpEtag: string, etag: string): boolean {
@@ -569,7 +535,12 @@ async function readTinyBody(request: Request, max: number): Promise<Uint8Array> 
   return out;
 }
 
-async function handleHeartbeat(request: Request, env: Env, raidId: string): Promise<Response> {
+async function handleHeartbeat(
+  request: Request,
+  env: Env,
+  raidId: string,
+  purger?: SharedCachePurger | null,
+): Promise<Response> {
   await authorizeHeartbeat(request, env, raidId);
   const bytes = await readTinyBody(request, 64);
   let text: string;
@@ -596,10 +567,15 @@ async function handleHeartbeat(request: Request, env: Env, raidId: string): Prom
     throw new HttpError(400, "invalid heartbeat body");
   }
   const at = await putHeartbeat(env.LOGS, raidId, state === "ended");
+  await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(200, { ok: true, state, serverNow: at });
 }
 
-async function route(request: Request, env: Env): Promise<Response> {
+async function route(
+  request: Request,
+  env: Env,
+  purger?: SharedCachePurger | null,
+): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   let m: RegExpExecArray | null;
@@ -607,7 +583,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if ((m = /^\/api\/raids\/([^/]+)\/heartbeat$/.exec(path))) {
     if (request.method !== "POST") return methodNotAllowed("POST");
     const raidId = parseRaidId(m[1]);
-    return handleHeartbeat(request, env, raidId);
+    return handleHeartbeat(request, env, raidId, purger);
   }
 
   if ((m = /^\/api\/raids\/([^/]+)\/pulls\/([^/]+)\/raw$/.exec(path))) {
@@ -621,7 +597,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (request.method === "PUT") {
       const raidId = parseRaidId(m[1]);
       const n = parsePullNumber(m[2]);
-      return handlePut(request, env, raidId, n);
+      return handlePut(request, env, raidId, n, purger);
     }
     const raidId = parseRaidId(m[1]);
     parsePullNumber(m[2]);
@@ -632,7 +608,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if ((m = /^\/api\/raids\/([^/]+)$/.exec(path))) {
     const raidId = parseRaidId(m[1]);
     if (request.method !== "GET") return methodNotAllowed("GET");
-    return handleList(env, raidId);
+    return withSharedCache(request, defaultSharedCache(), () => handleList(env, raidId));
   }
 
   if (path === "/api/config") {
@@ -645,12 +621,14 @@ async function route(request: Request, env: Env): Promise<Response> {
     const cursor = url.searchParams.get("cursor") ?? undefined;
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit === null ? undefined : Number(rawLimit);
-    const page = await listSessions(
-      env.LOGS,
-      cursor && cursor.length > 0 ? cursor : undefined,
-      Number.isFinite(limit) ? limit : undefined,
-    );
-    return json(200, page);
+    return withSharedCache(request, defaultSharedCache(), async () => {
+      const page = await listSessions(
+        env.LOGS,
+        cursor && cursor.length > 0 ? cursor : undefined,
+        Number.isFinite(limit) ? limit : undefined,
+      );
+      return json(200, page);
+    });
   }
 
   if (path === "/api/sessions/check") {
@@ -698,7 +676,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
       if (url.protocol === "http:" && !isLocalHost(url.hostname)) {
@@ -706,7 +684,7 @@ export default {
         headers.set("Location", "https://" + url.host + url.pathname + url.search);
         return new Response(null, { status: 308, headers });
       }
-      return await route(request, env);
+      return await route(request, env, ctx && ctx.cache ? ctx.cache : null);
     } catch (err) {
       if (err instanceof HttpError) {
         return errorJson(err.status, err.message, err.headers);
