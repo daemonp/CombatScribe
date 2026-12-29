@@ -2979,6 +2979,50 @@ async function scenarioLootStreamLateAndSplit() {
   }
 }
 
+async function scenarioLootWaitsForPendingKill() {
+  console.log("scenario: loot after a kill waits while the pull is still pending, then lands on that pull");
+  const g = makeGame("loot-pending");
+  const oldServer = server;
+  const logPath = path.join(g.logsDir, "WoWCombatLog-pending.txt");
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: oldServer.base });
+  let restored = false;
+  const restore = async () => {
+    if (!restored) {
+      restored = true;
+      server = await spawnWrangler(oldServer.port, oldServer.persistDir);
+    }
+  };
+  try {
+    const raid = await h.raidId();
+    await oldServer.stop();
+    const t0 = Date.UTC(2026, 11, 13, 20, 0, 0);
+    writeChunk(logPath, inventedLog({ zone: "Pending Loot Zone", mapId: 101, server: 7001, uid: 5001, boss: "Pending Loot Boss", startMs: t0, durationMs: 60000, success: 1, id: 1 }), "w");
+    await waitFor(() => fs.existsSync(path.join(h.stateDir, "pending", raid, "1.txt.gz")), 8000, "pending pull 1");
+    const killSec = Math.floor((t0 + 60000) / 1000);
+    writeOFA(g, [{
+      t0: killSec - 60, ts: killSec, last: killSec + 120, kills: [{ name: "Pending Loot Boss", duration: 0 }],
+      rolls: [{ t: killSec + 2, id: 5001, name: "Pending Boss Drop", quality: 3, winner: "Alice", rollID: 7, players: [{ name: "Alice", cls: "MAGE", choice: "need", roll: 77 }] }],
+    }]);
+    await sleep(1800);
+    assert.ok(!/loot uploaded:/.test(h.stdout), "roll after a pending kill is not uploaded early");
+    h.assertRunning();
+    await restore();
+    await waitPulls(raid, 1, 20000);
+    const loot = await waitLoot(raid, (d) => d.items.some((x) => x.name === "Pending Boss Drop"), "deferred loot uploaded after kill", 12000);
+    assert.equal(loot.items.length, 1);
+    assert.equal(loot.items[0].pull, 1);
+    assert.equal(loot.items[0].rollId, 7);
+    // A later check does not add a pull:null copy.
+    await sleep(1600);
+    const again = await getLoot(raid);
+    assert.equal(again.items.length, 1);
+    assert.equal(again.items[0].pull, 1);
+  } finally {
+    await h.stop();
+    await restore();
+  }
+}
+
 async function scenarioLootTimezoneDst() {
   console.log("scenario: loot matches local combat-log times across timezones and DST");
   const g = makeGame("loot-tz");
@@ -3108,6 +3152,7 @@ async function main() {
     scenarioUploadDuplicateAfterSplit,
     scenarioLootUploadCommandsAndShrink,
     scenarioLootStreamLateAndSplit,
+    scenarioLootWaitsForPendingKill,
     scenarioLootTimezoneDst,
     scenarioLootMergedAddonRunSplit,
     scenarioCurlrcDisable,

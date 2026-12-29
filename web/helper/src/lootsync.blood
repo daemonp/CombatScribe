@@ -423,6 +423,40 @@ fn raid_in_list(ids: Vec<str>, raid_id: str) -> bool {
 
 /// Matches cached OneForAll rolls to recent report records for one site and
 /// uploads reports whose loot changed. Never erases: the Worker unions.
+pub fn collect_pending_kills(state_dir: str) -> Vec<PendingKill> needs { std.sys.Fs } {
+    let out: Vec<PendingKill> = Vec.new()
+    let items = pending_list(state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingItem> = Vec.new()
+            empty
+        },
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i]
+        let mp = pending_meta_path(state_dir.clone(), item.raid.clone(), item.n)
+        let mt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(mp)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match mt {
+            .Some(text) => match parse_pending_meta(text) {
+                .Some(meta) => {
+                    if meta.result == "kill" && meta.end_ms > 0 {
+                        out.push(PendingKill { boss: meta.boss.clone(), end_ms: meta.end_ms })
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    out
+}
+
 pub fn sync_loot_changed(
     state_dir: str,
     base_url: str,
@@ -446,7 +480,8 @@ pub fn sync_loot_changed(
     if records.len() == 0 {
         return LootSyncResult { reports: 0, uploaded: 0, failed: 0, items: 0 }
     }
-    let matched = match_loot(records.clone(), runs)
+    let pending = collect_pending_kills(state_dir.clone())
+    let matched = match_loot_with_pending(records.clone(), runs, pending)
     let mut_reports: u64 = records.len()
     let mut_uploaded: u64 = 0
     let mut_failed: u64 = 0
@@ -504,7 +539,8 @@ pub fn loot_command(state_dir: str, base_url: str, site_url: str, game_root: str
         say("no recent reports for this site; loot skipped")
         return 0
     }
-    let matched = match_loot(records.clone(), data.runs)
+    let pending = collect_pending_kills(state_dir.clone())
+    let matched = match_loot_with_pending(records.clone(), data.runs, pending)
     let failures: u64 = 0
     let mi: u64 = 0
     while mi < matched.len() {

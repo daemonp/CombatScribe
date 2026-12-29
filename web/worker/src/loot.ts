@@ -26,6 +26,7 @@ export interface LootItem {
   name: string;
   quality: number;
   rollAt: number;
+  rollId: number | null;
   pull: number | null;
   winner: string | null;
   players: LootPlayer[];
@@ -71,7 +72,7 @@ function validName(v: unknown, where: string): string {
 
 function parseItem(raw: unknown, where: string): LootItem {
   if (!isPlainObject(raw)) throw new LootValidationError(`${where}: item must be an object`);
-  exactKeys(raw, ["id", "name", "quality", "rollAt", "pull", "winner", "players"], where);
+  exactKeys(raw, ["id", "name", "quality", "rollAt", "rollId", "pull", "winner", "players"], where);
   const id = raw.id;
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || id > 1_000_000_000) {
     throw new LootValidationError(`${where}: invalid item id`);
@@ -84,6 +85,13 @@ function parseItem(raw: unknown, where: string): LootItem {
   const rollAt = raw.rollAt;
   if (typeof rollAt !== "number" || !Number.isSafeInteger(rollAt) || rollAt < 0 || rollAt > 4_102_444_800_000) {
     throw new LootValidationError(`${where}: invalid roll time`);
+  }
+  let rollId: number | null = null;
+  if (raw.rollId !== null) {
+    if (typeof raw.rollId !== "number" || !Number.isSafeInteger(raw.rollId) || raw.rollId < 0 || raw.rollId > 1_000_000_000) {
+      throw new LootValidationError(`${where}: invalid roll id`);
+    }
+    rollId = raw.rollId;
   }
   let pull: number | null = null;
   if (raw.pull !== null) {
@@ -129,7 +137,7 @@ function parseItem(raw: unknown, where: string): LootItem {
     }
     players.push({ name: pn, class: cls, choice, roll });
   }
-  return { id, name, quality, rollAt, pull, winner, players };
+  return { id, name, quality, rollAt, rollId, pull, winner, players };
 }
 
 /** Strictly validates one loot JSON document. */
@@ -144,27 +152,61 @@ export function validateLootDocument(raw: unknown, maxItems: number): LootDocume
   return { v: LOOT_VERSION, items };
 }
 
-export function lootItemKey(item: Pick<LootItem, "id" | "rollAt" | "pull">): string {
-  return `${item.id}|${item.rollAt}|${item.pull === null ? "" : item.pull}`;
+/** Base identity for a roll: item, roll start, and roll id. Pull is metadata. */
+export function lootItemBaseKey(item: Pick<LootItem, "id" | "rollAt" | "rollId">): string {
+  return `${item.id}|${item.rollAt}|${item.rollId === null ? "" : item.rollId}`;
 }
 
-function mergeChoice(a: LootChoice | null, b: LootChoice | null): LootChoice | null {
+interface KeyedItem {
+  item: LootItem;
+  key: string;
+  ordinal: number;
+}
+
+// A document's items in order. Items without a roll id (old rolls) are kept
+// apart by their order among identical item/time entries in that document.
+function indexDocument(doc: LootDocument): KeyedItem[] {
+  const nullCounts = new Map<string, number>();
+  const out: KeyedItem[] = [];
+  for (const item of doc.items) {
+    let key: string;
+    let ordinal = 0;
+    if (item.rollId === null) {
+      const base = `${item.id}|${item.rollAt}`;
+      ordinal = nullCounts.get(base) ?? 0;
+      nullCounts.set(base, ordinal + 1);
+      key = `${base}|null:${ordinal}`;
+    } else {
+      key = lootItemBaseKey(item);
+    }
+    out.push({ item, key, ordinal });
+  }
+  return out;
+}
+
+function combineChoice(a: LootChoice | null, b: LootChoice | null): LootChoice | null {
   if (a === null) return b;
   if (b === null) return a;
   return a <= b ? a : b;
 }
 
-function mergeClass(a: LootClass | null, b: LootClass | null): LootClass | null {
+function combineClass(a: LootClass | null, b: LootClass | null): LootClass | null {
   if (a === null) return b;
   if (b === null) return a;
   return a <= b ? a : b;
+}
+
+function combinePull(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.min(a, b);
 }
 
 function mergePlayer(a: LootPlayer, b: LootPlayer): LootPlayer {
   return {
     name: a.name,
-    class: mergeClass(a.class, b.class),
-    choice: mergeChoice(a.choice, b.choice),
+    class: combineClass(a.class, b.class),
+    choice: combineChoice(a.choice, b.choice),
     roll: a.roll === null ? b.roll : (b.roll === null ? a.roll : Math.max(a.roll, b.roll)),
   };
 }
@@ -184,40 +226,61 @@ function mergeItem(a: LootItem, b: LootItem): LootItem {
     name: a.name,
     quality: Math.max(a.quality, b.quality),
     rollAt: a.rollAt,
-    pull: a.pull,
+    rollId: a.rollId,
+    pull: combinePull(a.pull, b.pull),
     winner,
     players,
   };
 }
 
-function compareItems(a: LootItem, b: LootItem): number {
-  if (a.rollAt !== b.rollAt) return a.rollAt - b.rollAt;
-  if (a.pull !== b.pull) {
-    if (a.pull === null) return 1;
-    if (b.pull === null) return -1;
-    return a.pull - b.pull;
+function compareKeyed(a: KeyedItem, b: KeyedItem): number {
+  if (a.item.rollAt !== b.item.rollAt) return a.item.rollAt - b.item.rollAt;
+  if (a.item.id !== b.item.id) return a.item.id - b.item.id;
+  const ar = a.item.rollId;
+  const br = b.item.rollId;
+  if (ar !== br) {
+    if (ar === null) return 1;
+    if (br === null) return -1;
+    return ar - br;
   }
-  if (a.id !== b.id) return a.id - b.id;
-  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+  if (ar === null && a.ordinal !== b.ordinal) return a.ordinal - b.ordinal;
+  const ap = a.item.pull;
+  const bp = b.item.pull;
+  if (ap !== bp) {
+    if (ap === null) return 1;
+    if (bp === null) return -1;
+    return ap - bp;
+  }
+  if (a.item.name !== b.item.name) return a.item.name < b.item.name ? -1 : 1;
   return 0;
 }
 
-function normalizeDocument(items: LootItem[]): LootDocument {
-  const map = new Map<string, LootItem>();
-  for (const item of items) {
-    const key = lootItemKey(item);
-    const prev = map.get(key);
-    map.set(key, prev ? mergeItem(prev, item) : item);
+function canonicalFromKeyed(entries: KeyedItem[]): LootDocument {
+  const map = new Map<string, KeyedItem>();
+  for (const entry of entries) {
+    const prev = map.get(entry.key);
+    if (!prev) {
+      map.set(entry.key, entry);
+      continue;
+    }
+    const merged = mergeItem(prev.item, entry.item);
+    map.set(entry.key, { item: merged, key: entry.key, ordinal: prev.ordinal });
   }
-  return { v: LOOT_VERSION, items: Array.from(map.values()).sort(compareItems) };
+  const list = Array.from(map.values());
+  list.sort(compareKeyed);
+  return { v: LOOT_VERSION, items: list.map((x) => x.item) };
 }
 
-/** Commutative union: missing/shrunk updates never erase stored loot. */
+function normalizeDocument(items: LootItem[]): LootDocument {
+  return canonicalFromKeyed(indexDocument({ v: LOOT_VERSION, items }));
+}
+
+/** Commutative union without pulling: missing/shrunk updates never erase loot. */
 export function mergeLootDocuments(existing: LootDocument | null, incoming: LootDocument): LootDocument {
-  const all: LootItem[] = [];
-  if (existing) for (const item of existing.items) all.push(item);
-  for (const item of incoming.items) all.push(item);
-  return normalizeDocument(all);
+  const entries: KeyedItem[] = [];
+  if (existing) for (const e of indexDocument(existing)) entries.push(e);
+  for (const e of indexDocument(incoming)) entries.push(e);
+  return canonicalFromKeyed(entries);
 }
 
 export function serializeLootDocument(doc: LootDocument): string {

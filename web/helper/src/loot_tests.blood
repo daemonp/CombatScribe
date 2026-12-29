@@ -228,3 +228,91 @@ test "loot json escapes hostile names and keeps only valid rolls" {
     assert !j.contains("Bad")
     assert !j.contains("gold")
 }
+
+test "loot matching keeps twin rolls apart and puts rollId in the document" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let f: Vec<ReportFight> = Vec.new()
+    f.push(test_fight(1, "Boss One", t + 10000, "kill"))
+    reports.push(test_report("55555555555555555555555555555555", move f))
+    let ps1: Vec<LootPlayer> = Vec.new()
+    ps1.push(test_lp("Ann", "mage", "need", 91))
+    let ps2: Vec<LootPlayer> = Vec.new()
+    ps2.push(test_lp("Bob", "warrior", "greed", 42))
+    let rolls: Vec<LootRoll> = Vec.new()
+    rolls.push(test_roll(50, "Twin Item", t + 11000, 10, "Ann", move ps1))
+    rolls.push(test_roll(50, "Twin Item", t + 11000, 11, "Bob", move ps2))
+    // Old roll without a roll ID, twice in the same document in a fixed order.
+    let ps3: Vec<LootPlayer> = Vec.new()
+    ps3.push(test_lp("Cara", "priest", "need", 70))
+    let ps4: Vec<LootPlayer> = Vec.new()
+    ps4.push(test_lp("Dan", "rogue", "greed", 60))
+    rolls.push(test_roll(51, "Old Twin", t + 12000, 0, "Cara", move ps3))
+    rolls.push(test_roll(51, "Old Twin", t + 12000, 0, "Dan", move ps4))
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(test_run("dungeon", t, t + 1000, 9000, "Boss One", move rolls))
+    let matched = match_loot(reports.clone(), runs)
+    let j = matched[0].json
+    assert count_report_items(j) == 4
+    assert j.contains("\"rollId\":10")
+    assert j.contains("\"rollId\":11")
+    assert j.contains("\"rollId\":null")
+    assert j.contains("Twin Item")
+    assert j.contains("Old Twin")
+    // Recomputed from the same data: same count and order.
+    let runs2: Vec<LootRun> = Vec.new()
+    let p5: Vec<LootPlayer> = Vec.new()
+    p5.push(test_lp("Ann", "mage", "need", 91))
+    let p6: Vec<LootPlayer> = Vec.new()
+    p6.push(test_lp("Bob", "warrior", "greed", 42))
+    let p7: Vec<LootPlayer> = Vec.new()
+    p7.push(test_lp("Cara", "priest", "need", 70))
+    let p8: Vec<LootPlayer> = Vec.new()
+    p8.push(test_lp("Dan", "rogue", "greed", 60))
+    let rolls2: Vec<LootRoll> = Vec.new()
+    rolls2.push(test_roll(50, "Twin Item", t + 11000, 10, "Ann", move p5))
+    rolls2.push(test_roll(50, "Twin Item", t + 11000, 11, "Bob", move p6))
+    rolls2.push(test_roll(51, "Old Twin", t + 12000, 0, "Cara", move p7))
+    rolls2.push(test_roll(51, "Old Twin", t + 12000, 0, "Dan", move p8))
+    runs2.push(test_run("dungeon", t, t + 1000, 9000, "Boss One", move rolls2))
+    let matched2 = match_loot(reports, runs2)
+    assert matched2[0].json == j
+}
+
+test "loot matching defers a roll after an unrecorded or pending kill" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let f: Vec<ReportFight> = Vec.new()
+    f.push(test_fight(1, "Boss One", t + 60000, "kill"))
+    reports.push(test_report("66666666666666666666666666666666", move f))
+    // The addon run knows Boss Two died at t + 120000 but no report has that
+    // kill yet. Its drop must wait instead of landing as trash.
+    let ps: Vec<LootPlayer> = Vec.new()
+    ps.push(test_lp("Ann", "mage", "need", 91))
+    let rolls: Vec<LootRoll> = Vec.new()
+    rolls.push(test_roll(60, "Drop One", t + 62000, 1, "Ann", clone_players(ps)))
+    rolls.push(test_roll(61, "Pending Drop", t + 122000, 2, "Ann", clone_players(ps)))
+    let runs: Vec<LootRun> = Vec.new()
+    let run = test_run("dungeon", t, t + 10000, 50000, "Boss One", rolls)
+    run.kills.push(RunKill { name: "Boss Two", duration_ms: 110000 })
+    runs.push(run)
+    let matched = match_loot(reports.clone(), runs.clone())
+    let j = matched[0].json
+    assert j.contains("Drop One")
+    assert !j.contains("Pending Drop")
+    assert count_report_items(j) == 1
+
+    // A pending kill in the helper queue defers its trash-window roll too.
+    let rolls2: Vec<LootRoll> = Vec.new()
+    rolls2.push(test_roll(62, "Queued Drop", t + 182000, 3, "Ann", clone_players(ps)))
+    let runs2: Vec<LootRun> = Vec.new()
+    runs2.push(test_run("dungeon", t, t + 1000, 59000, "Boss One", move rolls2))
+    let pending: Vec<PendingKill> = Vec.new()
+    pending.push(PendingKill { boss: "Boss Three", end_ms: t + 180000 })
+    let with_pending = match_loot_with_pending(reports.clone(), runs2.clone(), pending)
+    assert !with_pending[0].json.contains("Queued Drop")
+    let without_pending: Vec<PendingKill> = Vec.new()
+    let as_trash = match_loot_with_pending(reports, runs2, without_pending)
+    assert as_trash[0].json.contains("Queued Drop")
+    assert count_report_items(as_trash[0].json) == 1
+}

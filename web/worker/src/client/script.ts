@@ -1057,6 +1057,7 @@ export const REPORT_SCRIPT = String.raw`
     warrior: 1, paladin: 1, hunter: 1, rogue: 1, priest: 1,
     shaman: 1, mage: 1, warlock: 1, druid: 1
   };
+  var LOOT_ROLL_STALE_MS = 5 * 60 * 1000;
 
   function lootItems() {
     return Array.isArray(state.loot) ? state.loot : [];
@@ -1106,7 +1107,14 @@ export const REPORT_SCRIPT = String.raw`
       if (p.roll === null || p.roll === undefined) complete = false;
     }
     if (allPass) return { text: "All passed", cls: "loot-winner loot-none" };
-    if (!complete) return { text: "Still rolling", cls: "loot-winner loot-rolling" };
+    if (!complete) {
+      var rollAt = item ? Number(item.rollAt) : NaN;
+      var age = isFinite(rollAt) && rollAt > 0 ? serverNow() - rollAt : Infinity;
+      if (age >= -60000 && age <= LOOT_ROLL_STALE_MS) {
+        return { text: "Still rolling", cls: "loot-winner loot-rolling" };
+      }
+      return { text: "No winner recorded", cls: "loot-winner loot-none" };
+    }
     return { text: "No winner", cls: "loot-winner loot-none" };
   }
 
@@ -1123,10 +1131,25 @@ export const REPORT_SCRIPT = String.raw`
     return ps;
   }
 
+  function lootItemKey(item) {
+    var base = Number(item.id || 0) + ":" + Number(item.rollAt || 0) + ":" +
+      (item.rollId === null || item.rollId === undefined ? "n" : String(Number(item.rollId)));
+    var arr = lootItems();
+    var ordinal = 0;
+    for (var i = 0; i < arr.length; i++) {
+      var other = arr[i] || {};
+      var otherBase = Number(other.id || 0) + ":" + Number(other.rollAt || 0) + ":" +
+        (other.rollId === null || other.rollId === undefined ? "n" : String(Number(other.rollId)));
+      if (otherBase !== base) continue;
+      if (other === item) break;
+      ordinal++;
+    }
+    return base + "#" + ordinal;
+  }
+
   function makeLootItem(item, contextKey) {
     var wrap = el("div", "", "loot-item-wrap");
-    var key = contextKey + ":" + (item.pull === null || item.pull === undefined ? "t" : item.pull) + ":" +
-      Number(item.rollAt || 0) + ":" + Number(item.id || 0);
+    var key = lootItemKey(item);
     var open = !!state.lootOpen[key];
     var btn = document.createElement("button");
     btn.type = "button";
@@ -1308,7 +1331,6 @@ export const REPORT_SCRIPT = String.raw`
         state.lootVersion = null;
         state.lootFetchVersion = null;
         state.loot = null;
-        state.lootOpen = {};
         if (state.pullTab === "loot") state.pullTab = "meters";
         return true;
       }
@@ -1326,7 +1348,6 @@ export const REPORT_SCRIPT = String.raw`
         if (state.lootFetchVersion !== v) return;
         var items = body && Array.isArray(body.items) ? body.items : [];
         state.loot = items;
-        state.lootOpen = {};
         render();
       })
       .catch(function () {

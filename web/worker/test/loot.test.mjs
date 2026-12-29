@@ -31,6 +31,7 @@ function item(over = {}) {
     name: "High Councillor's Pants",
     quality: 3,
     rollAt: 1700000000000,
+    rollId: null,
     pull: 1,
     winner: "Alice",
     players: [
@@ -126,6 +127,10 @@ test("loot: strict validation rejects extra fields, bad values and wrong shapes"
     { v: 1, items: [item({ quality: 9 })] },
     { v: 1, items: [item({ rollAt: -1 })] },
     { v: 1, items: [item({ rollAt: 1.5 })] },
+    { v: 1, items: [item({ rollId: "7" })] },
+    { v: 1, items: [item({ rollId: -1 })] },
+    { v: 1, items: [item({ rollId: 1.5 })] },
+    { v: 1, items: [(() => { const x = item(); delete x.rollId; return x; })()] },
     { v: 1, items: [item({ pull: 0 })] },
     { v: 1, items: [item({ pull: "1" })] },
     { v: 1, items: [item({ name: "" })] },
@@ -233,4 +238,83 @@ test("loot: public uploads closed refuses loot writes and reads still work", asy
   } finally {
     await closed.stop();
   }
+});
+
+test("loot: pull is not identity and a real pull wins over null", async () => {
+  const raidId = await seedPull();
+  const t = 1700000001234;
+  const proper = item({ id: 77, name: "Pull Move Item", rollAt: t, rollId: 9, pull: null, winner: "Alice" });
+  const first = await putLoot(raidId, { v: 1, items: [proper] });
+  assert.equal(first.status, 200, first.body);
+  assert.equal((await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json()).items[0].pull, null);
+  const known = { ...proper, pull: 2 };
+  const second = await putLoot(raidId, { v: 1, items: [known] });
+  assert.equal(second.status, 200, second.body);
+  let stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].pull, 2);
+  // Re-sending the older unknown-pull copy must not erase the known pull.
+  const late = await putLoot(raidId, { v: 1, items: [proper] });
+  assert.equal(late.status, 200, late.body);
+  assert.equal(JSON.parse(late.body).changed, false);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].pull, 2);
+
+  // Simultaneous writers where only one knows the pull.
+  const t2 = 1700000002234;
+  const base2 = item({ id: 78, name: "Race Pull Item", rollAt: t2, rollId: null, pull: null });
+  const known2 = { ...base2, pull: 3 };
+  const results = await Promise.all([
+    putLoot(raidId, { v: 1, items: [base2] }),
+    putLoot(raidId, { v: 1, items: [known2] }),
+  ]);
+  for (const r of results) assert.equal(r.status, 200, r.body);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  const race = stored.items.filter((x) => x.id === 78);
+  assert.equal(race.length, 1);
+  assert.equal(race[0].pull, 3);
+});
+
+test("loot: two identical items at once stay apart with roll IDs and null-ID order, idempotent", async () => {
+  const raidId = await seedPull();
+  const t = 1700000005000;
+  const a = item({
+    id: 91, name: "Twin Ring", rollAt: t, rollId: 41, pull: 1, winner: "Alice",
+    players: [{ name: "Alice", class: "mage", choice: "need", roll: 91 }],
+  });
+  const b = item({
+    id: 91, name: "Twin Ring", rollAt: t, rollId: 42, pull: 1, winner: "Bob",
+    players: [{ name: "Bob", class: "warrior", choice: "greed", roll: 42 }],
+  });
+  const doc = { v: 1, items: [a, b] };
+  assert.equal((await putLoot(raidId, doc)).status, 200);
+  const again = await putLoot(raidId, doc);
+  assert.equal(again.status, 200);
+  assert.equal(JSON.parse(again.body).changed, false);
+  let stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 2);
+  assert.deepEqual(stored.items.map((x) => x.rollId).sort((x, y) => x - y), [41, 42]);
+
+  // Old rolls without a roll ID stay apart by their order in the document and
+  // remain stable when the same document is re-sent.
+  const t2 = 1700000006000;
+  const oldA = item({
+    id: 92, name: "Old Twin", rollAt: t2, rollId: null, pull: null, winner: "Alice",
+    players: [{ name: "Alice", class: "mage", choice: "need", roll: 91 }],
+  });
+  const oldB = item({
+    id: 92, name: "Old Twin", rollAt: t2, rollId: null, pull: null, winner: "Bob",
+    players: [{ name: "Bob", class: "warrior", choice: "greed", roll: 42 }],
+  });
+  const oldDoc = { v: 1, items: [oldA, oldB] };
+  assert.equal((await putLoot(raidId, oldDoc)).status, 200);
+  const oldAgain = await putLoot(raidId, oldDoc);
+  assert.equal(oldAgain.status, 200);
+  assert.equal(JSON.parse(oldAgain.body).changed, false);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  const olds = stored.items.filter((x) => x.id === 92);
+  assert.equal(olds.length, 2);
+  assert.ok(olds.some((x) => x.winner === "Alice"));
+  assert.ok(olds.some((x) => x.winner === "Bob"));
 });

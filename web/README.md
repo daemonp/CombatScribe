@@ -380,23 +380,34 @@ the page fetches `GET /api/raids/:raidId/loot` only when `lootVersion` changes.
   several characters' files are merged by item/time/pull with players and
   classes unioned. `t` is Unix time while combat logs are local wall clock;
   conversion uses the local zone and DST, tested under a non-UTC `TZ`.
-- Stored JSON: `{"v":1,"items":[{"id","name","quality","rollAt","pull","winner","players":[{"name","class","choice","roll"}]}]}`
-  where `quality` is 0-6, `rollAt` is Unix milliseconds, `pull` is the kill
-  pull number or `null` for Trash and other, `winner` is a name or `null`,
-  class is the nine lowercase class names or `null`, choice is
-  `need|greed|de|pass` or `null`, and roll is 1-100 or `null`. The Worker
-  rejects any extra field, wrong type or value, over 256 KiB, over 200 items
-  or over 40 players per item with 400/413. `PUT /api/raids/:raidId/loot`
-  requires an existing raid record and its `X-Edit-Key`, uses the same upload
-  rate limiter and anonymous storage caps, and merges with the stored document
-  using conditional R2 writes so concurrent writers cannot lose items. It is
-  idempotent (`changed:false` when the canonical union is unchanged).
+- Stored JSON: `{"v":1,"items":[{"id","name","quality","rollAt","rollId","pull","winner","players":[{"name","class","choice","roll"}]}]}`
+  where `quality` is 0-6, `rollAt` is Unix milliseconds, `rollId` is the
+  addon roll ID or `null` for old rolls without one, `pull` is the kill pull
+  number or `null` for Trash and other, `winner` is a name or `null`, class is
+  the nine lowercase class names or `null`, choice is `need|greed|de|pass` or
+  `null`, and roll is 1-100 or `null`. The Worker rejects any extra field,
+  wrong type or value, over 256 KiB, over 200 items or over 40 players per
+  item with 400/413. `PUT /api/raids/:raidId/loot` requires an existing raid
+  record and its `X-Edit-Key`, uses the same upload rate limiter and anonymous
+  storage caps, and merges with the stored document using conditional R2
+  writes so concurrent writers cannot lose items. Identity is item id + roll
+  time + roll ID; `pull` is not identity and a real pull always wins over
+  `null`. Items without a roll ID are kept apart by their order among
+  identical item/time entries in the same document (stable when re-sent). It
+  is idempotent (`changed:false` when the canonical union is unchanged).
+- The helper does not send a roll that follows a kill which is still pending
+  or not yet recorded in a report; it waits until the pull is uploaded and the
+  next check records the kill, so the roll arrives once on the real pull.
+  Roll IDs are unique within a run but repeat between game sessions, so they
+  are only used together with item id and roll time.
   `GET /api/raids/:raidId/loot` is public, `no-store`, and 404 when no loot
   exists. The page lists loot by boss pull in kill order then Trash and other,
   shows each kill's drops with winner, colours quality and class, expands to
-  everyone's choice/roll highest first, handles all passed, still rolling and
-  no winner, filters to the selected boss in pull view, and hides the tab when
-  there is no loot.
+  everyone's choice/roll highest first, handles all passed and shows Still
+  rolling only for an incomplete roll under five minutes old (older ones say
+  No winner recorded), filters to the selected boss in pull view, keeps
+  expanded items open across live loot updates, and hides the tab when there
+  is no loot.
 
 ### Raid summaries and list reads
 
@@ -599,7 +610,9 @@ Other routes:
   run, reports without an addon kill match get no loot, and a roll that a
   player opened much later than 15 s after a kill is treated as Trash and
   other. The helper keeps at most 64 recent report records for late loot;
-  older keys are pruned.
+  older keys are pruned. Roll IDs come from the game's `START_LOOT_ROLL`;
+  the addon stores them verbatim, they are unique within a run and reset or
+  repeat between play sessions.
 
 ## Licences
 

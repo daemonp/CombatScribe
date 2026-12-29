@@ -69,6 +69,7 @@ function item(over) {
     name: "Test Item",
     quality: 3,
     rollAt: 1700000000000,
+    rollId: null,
     pull: 1,
     winner: "Alice",
     players: [
@@ -90,7 +91,11 @@ function inventedLoot() {
       ],
     }),
     item({
-      id: 3, name: "Purple Rolling", quality: 4, rollAt: 3000, pull: 2, winner: null,
+      id: 3, name: "Purple Rolling", quality: 4, rollAt: Date.now() - 30000, pull: 2, winner: null,
+      players: [{ name: "Cara", class: "priest", choice: "need", roll: null }],
+    }),
+    item({
+      id: 7, name: "Old Rolling", quality: 3, rollAt: Date.now() - 3 * 24 * 60 * 60 * 1000, pull: 2, winner: null,
       players: [{ name: "Cara", class: "priest", choice: "need", roll: null }],
     }),
     item({
@@ -157,6 +162,15 @@ test("loot tab, boss drops, roll details, filters, escaping and phone layout", {
   assert.ok(pullLoot.text.includes("Still rolling"));
   assert.ok(pullLoot.text.includes("Orange No Winner"));
   assert.ok(pullLoot.text.includes("No winner"));
+  assert.ok(pullLoot.text.includes("Old Rolling"));
+  assert.ok(pullLoot.text.includes("No winner recorded"));
+  const rollingStates = await cdp.evaluate(`(function () {
+    var rows = Array.from(document.querySelectorAll('#pull-loot .loot-item')).map(function (b) { return b.innerText; });
+    return { recent: rows.find(function (r) { return r.indexOf('Purple Rolling') !== -1; }) || '', old: rows.find(function (r) { return r.indexOf('Old Rolling') !== -1; }) || '' };
+  })()`);
+  assert.ok(rollingStates.recent.includes("Still rolling"), rollingStates.recent);
+  assert.ok(rollingStates.old.includes("No winner recorded"), rollingStates.old);
+  assert.ok(!rollingStates.old.includes("Still rolling"), rollingStates.old);
   assert.ok(pullLoot.text.includes('Hostile <img src=x onerror=alert(1)> & "quote"'));
   assert.ok(pullLoot.text.includes("Alice"));
   assert.equal(await cdp.evaluate("document.querySelectorAll('#pull-loot img, #pull-loot script').length"), 0);
@@ -229,6 +243,8 @@ test("loot tab, boss drops, roll details, filters, escaping and phone layout", {
   assert.ok(sessionText.includes("Trash Ring"));
   assert.ok(sessionText.includes("All passed"));
   assert.ok(sessionText.includes("Still rolling"));
+  assert.ok(sessionText.includes("No winner recorded"));
+  assert.ok(sessionText.includes("Old Rolling"));
   assert.ok(sessionText.includes("No winner"));
 
   // Selecting a boss filters again.
@@ -287,17 +303,26 @@ test("no-loot report hides the tab; live loot arrives on version change without 
     await waitFor(() => cdp.evaluate("document.getElementById('tab-btn-loot').hidden === false && document.getElementById('pull-loot').innerText.includes('Late Loot')"), "live loot");
     assert.equal(await cdp.evaluate("window.__lootFetches.length"), 1);
     assert.equal(await cdp.evaluate("document.getElementById('tab-btn-loot').textContent"), "Loot");
+    await cdp.evaluate("document.querySelector('#pull-loot .loot-item').click()");
+    await waitFor(() => cdp.evaluate("!!document.querySelector('#pull-loot .loot-detail:not([hidden])')"), "expanded before update");
 
     // Another refresh with the same loot version does not fetch again.
     await cdp.evaluate("window.dispatchEvent(new Event('focus')); true");
     await sleep(400);
     assert.equal(await cdp.evaluate("window.__lootFetches.length"), 1);
 
-    // A changed version fetches once more and updates in place.
-    await putLoot(raidId, [item({ id: 10, name: "Second Late", pull: 1, rollAt: 10000 })]);
+    // A changed version fetches once more and updates in place, keeping the
+    // expanded item open.
+    await putLoot(raidId, [item({ id: 9, name: "Late Loot", rollId: null, pull: 1, rollAt: 9000 }), item({ id: 10, name: "Second Late", rollId: null, pull: 1, rollAt: 10000 })]);
     await cdp.evaluate("window.dispatchEvent(new Event('focus')); true");
     await waitFor(() => cdp.evaluate("document.getElementById('pull-loot').innerText.includes('Second Late') && document.getElementById('pull-loot').innerText.includes('Late Loot')"), "loot update keeps old");
     assert.equal(await cdp.evaluate("window.__lootFetches.length"), 2);
+    const stillOpen = await cdp.evaluate(`(function () {
+      var open = document.querySelector('#pull-loot .loot-item[aria-expanded="true"]');
+      return { text: open ? open.innerText : '', detail: !!document.querySelector('#pull-loot .loot-detail:not([hidden])') };
+    })()`);
+    assert.ok(stillOpen.text.includes("Late Loot"), stillOpen.text);
+    assert.equal(stillOpen.detail, true);
   } finally {
     if (trap && trap.identifier) await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: trap.identifier }).catch(() => {});
   }

@@ -87,7 +87,13 @@ pub struct LootItem {
     pub winner: str,
     pub has_winner: bool,
     pub roll_id: u64,
+    pub roll_ord: u64,
     pub players: Vec<LootPlayer>,
+}
+
+pub struct PendingKill {
+    pub boss: str,
+    pub end_ms: u64,
 }
 
 pub struct ReportLoot {
@@ -1462,6 +1468,7 @@ fn clone_item(it: LootItem) -> LootItem {
         winner: it.winner.clone(),
         has_winner: it.has_winner,
         roll_id: it.roll_id,
+        roll_ord: it.roll_ord,
         players: ps,
     }
 }
@@ -1485,8 +1492,10 @@ priv fn merge_player(a: LootPlayer, b: LootPlayer) -> LootPlayer {
 }
 
 fn item_key(it: LootItem) -> str {
-    let pull: u64 = if it.has_pull { it.pull } else { 0 }
-    "${it.id}|${it.roll_at_ms}|${pull}|${it.roll_id}"
+    if it.roll_id > 0 {
+        return "${it.id}|${it.roll_at_ms}|r${it.roll_id}"
+    }
+    "${it.id}|${it.roll_at_ms}|n${it.roll_ord}"
 }
 
 fn add_player(mut list: Vec<LootPlayer>, move p: LootPlayer) {
@@ -1509,6 +1518,10 @@ fn merge_item(move target: LootItem, incoming: LootItem) -> LootItem {
     }
     if incoming.quality > target.quality {
         target.quality = incoming.quality
+    }
+    if incoming.has_pull && (!target.has_pull || incoming.pull < target.pull) {
+        target.pull = incoming.pull
+        target.has_pull = true
     }
     let i: u64 = 0
     while i < incoming.players.len() {
@@ -1563,11 +1576,23 @@ priv fn sanitize_roll(roll: LootRoll) -> Option<LootItem> {
         winner: mut_winner,
         has_winner: mut_has_winner,
         roll_id: roll.roll_id,
+        roll_ord: 0,
         players: ps,
     })
 }
 
 fn add_item(mut items: Vec<LootItem>, move item: LootItem) {
+    if item.roll_id == 0 {
+        let ord: u64 = 0
+        let ci: u64 = 0
+        while ci < items.len() {
+            if items[ci].id == item.id && items[ci].roll_at_ms == item.roll_at_ms && items[ci].roll_id == 0 {
+                ord += 1
+            }
+            ci += 1
+        }
+        item.roll_ord = ord
+    }
     let k = item_key(item)
     let i: u64 = 0
     while i < items.len() {
@@ -1583,6 +1608,39 @@ fn add_item(mut items: Vec<LootItem>, move item: LootItem) {
 }
 
 pub fn match_loot(reports: Vec<ReportRecord>, runs: Vec<LootRun>) -> Vec<ReportLoot> {
+    match_loot_with_pending(reports, runs, Vec.new())
+}
+
+fn clone_run_kill_time(k: RunKillTime) -> RunKillTime {
+    RunKillTime { name: k.name.clone(), time_ms: k.time_ms, has_time: k.has_time }
+}
+
+fn kill_recorded(ak: RunKillTime, linked: Vec<LinkedReport>, reports: Vec<ReportRecord>) -> bool {
+    if !ak.has_time {
+        return false
+    }
+    let li: u64 = 0
+    while li < linked.len() {
+        let rec = reports[linked[li].raid_idx]
+        let kills = report_kills(rec)
+        let ki: u64 = 0
+        while ki < kills.len() {
+            let rk = kills[ki]
+            if rk.boss == ak.name && abs_diff(rk.end_ms, ak.time_ms) <= KILL_MATCH_TOLERANCE_MS {
+                return true
+            }
+            ki += 1
+        }
+        li += 1
+    }
+    false
+}
+
+pub fn match_loot_with_pending(
+    reports: Vec<ReportRecord>,
+    runs: Vec<LootRun>,
+    pending: Vec<PendingKill>,
+) -> Vec<ReportLoot> {
     let all_items: Vec<Vec<LootItem>> = Vec.new()
     let ri: u64 = 0
     while ri < reports.len() {
@@ -1595,6 +1653,16 @@ pub fn match_loot(reports: Vec<ReportRecord>, runs: Vec<LootRun>) -> Vec<ReportL
         let run = runs[run_idx]
         let linked = link_reports(run, reports)
         if linked.len() > 0 {
+            let info = run_info(run)
+            let unrecorded: Vec<RunKillTime> = Vec.new()
+            let uki: u64 = 0
+            while uki < info.kills.len() {
+                let ak = info.kills[uki]
+                if ak.has_time && !kill_recorded(ak, linked, reports) {
+                    unrecorded.push(clone_run_kill_time(ak))
+                }
+                uki += 1
+            }
             let ri2: u64 = 0
             while ri2 < run.rolls.len() {
                 let roll = run.rolls[ri2]
@@ -1637,10 +1705,37 @@ pub fn match_loot(reports: Vec<ReportRecord>, runs: Vec<LootRun>) -> Vec<ReportL
                             winner: base_item.winner.clone(),
                             has_winner: base_item.has_winner,
                             roll_id: base_item.roll_id,
+                            roll_ord: 0,
                             players: base_item.players,
                         }
                         add_item(mut all_items[mut_boss_report], item)
                     } else {
+                        // Defer rolls that follow a kill which is still pending
+                        // or has not been recorded in a report yet.
+                        let mut_deferred = false
+                        let ud: u64 = 0
+                        while ud < unrecorded.len() {
+                            let ak = unrecorded[ud]
+                            if base_item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= ak.time_ms && base_item.roll_at_ms <= ak.time_ms + LOOT_MATCH_WINDOW_MS {
+                                mut_deferred = true
+                                break
+                            }
+                            ud += 1
+                        }
+                        if !mut_deferred {
+                            let pd: u64 = 0
+                            while pd < pending.len() {
+                                let pk = pending[pd]
+                                if pk.end_ms > 0 && base_item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= pk.end_ms && base_item.roll_at_ms <= pk.end_ms + LOOT_MATCH_WINDOW_MS {
+                                    mut_deferred = true
+                                    break
+                                }
+                                pd += 1
+                            }
+                        }
+                        if mut_deferred {
+                            // wait for the kill's pull to be uploaded and recorded
+                        } else {
                         // Trash and other: split merged addon runs by the midpoint
                         // between consecutive reports' matched kills.
                         let mut_target: u64 = 0
@@ -1671,9 +1766,11 @@ pub fn match_loot(reports: Vec<ReportRecord>, runs: Vec<LootRun>) -> Vec<ReportL
                             winner: base_item.winner.clone(),
                             has_winner: base_item.has_winner,
                             roll_id: base_item.roll_id,
+                            roll_ord: 0,
                             players: base_item.players,
                         }
                         add_item(mut all_items[mut_target], item)
+                        }
                     }
                 }
             }
@@ -1733,13 +1830,25 @@ fn item_before(a: LootItem, b: LootItem) -> bool {
     if a.roll_at_ms != b.roll_at_ms {
         return a.roll_at_ms < b.roll_at_ms
     }
+    if a.id != b.id {
+        return a.id < b.id
+    }
+    if a.roll_id != b.roll_id {
+        if a.roll_id == 0 {
+            return false
+        }
+        if b.roll_id == 0 {
+            return true
+        }
+        return a.roll_id < b.roll_id
+    }
+    if a.roll_id == 0 && a.roll_ord != b.roll_ord {
+        return a.roll_ord < b.roll_ord
+    }
     let ap = if a.has_pull { a.pull } else { 9999 }
     let bp = if b.has_pull { b.pull } else { 9999 }
     if ap != bp {
         return ap < bp
-    }
-    if a.id != b.id {
-        return a.id < b.id
     }
     a.name < b.name
 }
@@ -1768,6 +1877,12 @@ pub fn loot_json(items: Vec<LootItem>) -> str {
         out.push_u64(it.quality)
         out.push(",\"rollAt\":")
         out.push_u64(it.roll_at_ms)
+        out.push(",\"rollId\":")
+        if it.roll_id > 0 {
+            out.push_u64(it.roll_id)
+        } else {
+            out.push("null")
+        }
         out.push(",\"pull\":")
         if it.has_pull {
             out.push_u64(it.pull)

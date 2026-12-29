@@ -186,11 +186,18 @@ kill's `ENCOUNTER_END`; on the full real data 54 boss drops fell inside 15 s
 (53 at 0.0-3.6 s, one late drop at 10.9 s) and the nearest other roll was at
 27.0 s (next at 30.0 s), so 15 s cleanly separates them. Other rolls in a
 matched addon run are Trash and other. Rolls from runs with no uploaded report
-are dropped. If one addon run merged two reports we split, boss drops attach
-to the matching kill and other rolls split at the midpoint between the
-reports' matched kills. Duplicate rolls across characters merge with player
-and class union. Only item id/name/quality/roll time, pull, winner and each
-player's name/class/choice/roll are uploaded.
+are dropped. A roll that follows a kill still pending in the queue or not yet
+recorded in a report is deferred until the next check after the pull uploads,
+so it is stored once on its real pull rather than first as Trash. If one
+addon run merged two reports we split, boss drops attach to the matching kill
+and other rolls split at the midpoint between the reports' matched kills.
+Duplicate rolls across characters merge with player and class union. Only
+item id/name/quality/roll time/roll ID, pull, winner and each player's
+name/class/choice/roll are uploaded. Roll IDs from the game's
+`START_LOOT_ROLL` are unique within a run, strictly increasing within a play
+session but reset and repeat between sessions (real data: 129 distinct IDs,
+816 cross-run repeats), so identity is item + time + roll ID; old rolls with
+no ID keep copies apart by their order in the same document.
 
 ## State directory
 
@@ -223,7 +230,8 @@ The directory is created mode 0700 and is used by stream, upload and loot.
   state without edit keys. The helper reports the path and keeps reading.
 - `reports/<raid_id>` (0600, directory `reports/` 0700): bounded recent-report
   records (64 newest by last fight) with raid id, edit key, site URL, fight
-  pulls with kill times/boss/result and the last loot hash. Used by `stream`,
+  pulls with kill times/boss/result and the last loot hash. Pending kills in
+  `pending/*.meta` are used to defer loot rolls that follow them. Used by `stream`,
   `upload` and `loot` to send late loot after a run ends or the helper stops.
 - `curl.config` and `heartbeat.config` (0600): transient configs holding
   `X-Edit-Key` for fight uploads, loot uploads and heartbeats, removed after
