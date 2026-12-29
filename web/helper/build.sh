@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the combatscribe-live helper.
+# Build the combatscribe-live helper. Parser sources come from ../../blood/src
+# at build time, staged beside the helper modules.
 #
 # Tool paths come from the environment; nothing is hard-coded:
 #   BLOOD      Blood compiler binary (default: blood on PATH)
@@ -30,13 +31,17 @@ if [ "$missing" -ne 0 ]; then
 fi
 
 mkdir -p "$out_dir"
-export BLOOD_CC="$BLOOD_CC_BIN"
-cd "$here"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/combatscribe-helper-build.XXXXXX")"
 tmp="$out.tmp.$$"
 cleanup() {
   rm -f "$tmp"
+  rm -rf "$stage"
 }
 trap cleanup EXIT
+cp "$here/package.blood" "$stage/"
+"$here/stage-src.sh" "$stage/src"
+export BLOOD_CC="$BLOOD_CC_BIN"
+cd "$stage"
 "$BLOOD_BIN" build helper.main --release -o "$tmp"
 if [ ! -s "$tmp" ]; then
   echo "error: build produced no output at $out" >&2
@@ -45,4 +50,5 @@ fi
 chmod +x "$tmp"
 mv -f "$tmp" "$out"
 trap - EXIT
+rm -rf "$stage"
 echo "built $out ($(wc -c < "$out") bytes)"

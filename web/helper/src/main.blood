@@ -48,6 +48,11 @@ struct Session {
     read_offset: u64,
     committed_offset: u64,
     head_hash: u64,
+    claimed: bool,
+    last_growth_sec: u64,
+    last_seen_len: u64,
+    last_seen_mtime_ns: i64,
+    last_heartbeat_sec: u64,
     cutter: Cutter,
     pending_buf: std.bytes.Bytes,
     retry_key: str,
@@ -355,6 +360,11 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         read_offset: 0,
         committed_offset: 0,
         head_hash: 0,
+        claimed: false,
+        last_growth_sec: 0,
+        last_seen_len: 0,
+        last_seen_mtime_ns: 0,
+        last_heartbeat_sec: 0,
         cutter: cutter_new(true, 1),
         pending_buf: std.bytes.Bytes.new(),
         retry_key: "",
@@ -387,6 +397,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
                 s.read_offset = st.log_offset
                 s.committed_offset = st.log_offset
                 s.head_hash = st.head_hash
+                s.claimed = st.claimed
                 s.cutter = cutter_new(true, s.next_pull)
             } else {
                 let keys = clone_keys(st.raid_keys)
@@ -429,6 +440,7 @@ priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
         log_dev: s.dev,
         head_hash: s.head_hash,
         has_log: s.has_log,
+        claimed: s.claimed,
         raid_keys: retain_pending_keys(s.state_dir, clone_keys(s.raid_keys)),
     }
 }
@@ -490,6 +502,7 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
     let duration_ms = cut.duration_ms
     let raw = cut.raw
     let fingerprint = sha256_hex(raw.view_of())
+    let roster = roster_header_for(raw.view_of())
     let gz = std.compress.gzip.compress(raw.view_of())
     if n > PULL_NUMBER_LIMIT {
         std.sys.Stdio.eprintln("pull $n cannot be uploaded: pull number limit is 999; kept locally")
@@ -512,6 +525,9 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
     write_private_file(dest, gz)?
     let meta_path = pending_meta_path(s.state_dir, s.raid_id, n)
     let meta = "result=${result}\nduration_ms=${duration_ms}\nend=1\nfingerprint=${fingerprint}\n"
+    if roster.len() > 0 {
+        meta.push("roster=${roster}\n")
+    }
     write_private_file(meta_path, meta)?
     s.next_pull = n + 1
     s.last_pull_sec = now_secs()
@@ -648,6 +664,36 @@ priv fn rebuild_context_prefix(path: str, upto: u64, mut cutter: Cutter) needs {
     }
 }
 
+priv fn init_log_growth(mut s: Session, path: str) needs { std.sys.Host } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match st_opt {
+        .Some(st) => {
+            s.last_seen_len = st.len
+            s.last_seen_mtime_ns = st.modified.ns
+            let mtime_sec: u64 = if st.modified.ns > 0 {
+                (st.modified.ns / 1000000000).to_u64()
+            } else {
+                0
+            }
+            let now = now_secs()
+            if st.len > 0 && mtime_sec > 0 && now >= mtime_sec && now - mtime_sec <= 600 {
+                s.last_growth_sec = mtime_sec
+            } else {
+                s.last_growth_sec = 0
+            }
+        },
+        .None => {
+            s.last_seen_len = 0
+            s.last_seen_mtime_ns = 0
+            s.last_growth_sec = 0
+        },
+    }
+}
+
 priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if cutter_is_active(s.cutter) {
         close_active_pull(mut s)?
@@ -660,6 +706,9 @@ priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) ne
     s.read_offset = 0
     s.committed_offset = 0
     s.head_hash = 0
+    s.last_growth_sec = 0
+    s.last_seen_len = 0
+    s.last_seen_mtime_ns = 0
     s.cutter = cutter_new(true, s.next_pull)
     s.pending_buf.clear()
     s.pre_start_suppress = suppress
@@ -670,6 +719,7 @@ priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) ne
     let path = std.path.join(s.logs_dir, s.log_name)
     s.head_hash = head_hash_of(path)?
     read_to_eof(mut s)?
+    init_log_growth(mut s, path)
     cutter_renumber_active(mut s.cutter, s.next_pull)
     s.pre_start_suppress = false
 }
@@ -683,6 +733,9 @@ priv fn clear_log_state(mut s: Session) {
     s.read_offset = 0
     s.committed_offset = 0
     s.head_hash = 0
+    s.last_growth_sec = 0
+    s.last_seen_len = 0
+    s.last_seen_mtime_ns = 0
     s.cutter = cutter_new(true, s.next_pull)
     s.pending_buf.clear()
     s.pre_start_suppress = false
@@ -715,6 +768,7 @@ priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std
                     s.pending_buf.clear()
                     s.pre_start_suppress = false
                     s.waiting_announced = false
+                    init_log_growth(mut s, path)
                     if resume_at > 0 {
                         say("resuming ${s.log_name} at byte ${resume_at}")
                     }
@@ -949,6 +1003,10 @@ priv fn upload_pending(
                         remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
                         say("uploaded pull ${item.n}: ${report_url(s.base_url, item.raid)}")
                         note_upload(mut run, item.raid)
+                        if item.raid == s.raid_id && !s.claimed {
+                            s.claimed = true
+                            save_session_state(mut s)?
+                        }
                         s.retry_key = ""
                         s.retry_attempts = 0
                         s.retry_next_sec = 0
@@ -1043,6 +1101,120 @@ priv fn sleep_interruptible(mut run: RunState, w: std.sys.SignalWatcher, total_m
     0
 }
 
+priv fn reap_heartbeat(move hb: Option<std.sys.IoChild>, cfg_path: str, mut s: Session) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    match hb {
+        .Some(c) => {
+            let cc = c
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .Some(_) => {
+                    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                        .Ok(std.sys.IoChild.close(move cc)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                    }
+                    match closed {
+                        .Ok(out) => {
+                            let ok = out.status is .Code { code: 0 }
+                            if !ok {
+                                s.last_heartbeat_sec = 0
+                            }
+                        },
+                        .Err(_) => {
+                            s.last_heartbeat_sec = 0
+                        },
+                    }
+                    remove_quiet(cfg_path)
+                    .None
+                },
+                .None => .Some(cc),
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn abort_heartbeat(move hb: Option<std.sys.IoChild>, cfg_path: str) needs { std.sys.Host } {
+    match hb {
+        .Some(c) => {
+            std.sys.IoChild.abort(move c)
+            remove_quiet(cfg_path)
+        },
+        .None => {},
+    }
+}
+
+priv fn start_heartbeat(s: Session, cfg_path: str, ended: bool) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(spawn_heartbeat(s.base_url, cfg_path, s.raid_id, s.edit_key, ended)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+    }
+    match spawned {
+        .Ok(c) => .Some(c),
+        .Err(_) => {
+            remove_quiet(cfg_path)
+            .None
+        },
+    }
+}
+
+priv fn finish_ended_heartbeat(
+    move hb: Option<std.sys.IoChild>,
+    cfg_path: str,
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    end_deadline: u64,
+) -> u8 needs { std.sys.Host, std.sys.Clock, std.sys.Signals } {
+    match hb {
+        .None => 0,
+        .Some(c) => {
+            let cc = c
+            loop {
+                let waited: Option<std.sys.Exit> = try {
+                    std.sys.IoChild.try_wait(mut cc)?
+                } catch {
+                    std.sys.IoError { .. } => .Some(.Unknown),
+                }
+                match waited {
+                    .Some(_) => {
+                        let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                            .Ok(std.sys.IoChild.close(move cc)?)
+                        } catch {
+                            std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                        }
+                        match closed {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        remove_quiet(cfg_path)
+                        return 0
+                    },
+                    .None => {
+                        let sg = poll_watcher(mut run, w)
+                        if sg == 2 {
+                            std.sys.IoChild.abort(move cc)
+                            remove_quiet(cfg_path)
+                            return 2
+                        }
+                        if now_ms() >= end_deadline {
+                            std.sys.IoChild.abort(move cc)
+                            remove_quiet(cfg_path)
+                            return 0
+                        }
+                        std.time.sleep(std.time.millis(25))
+                    },
+                }
+            }
+            0
+        },
+    }
+}
+
 priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if !s.has_log || s.log_name.len() == 0 {
         match select_newest_log(s.logs_dir)? {
@@ -1086,6 +1258,12 @@ priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.s
     let .Some(st) = st_opt else {
         return
     }
+    let now_growth = now_secs()
+    if st.len > s.last_seen_len {
+        s.last_growth_sec = now_growth
+    }
+    s.last_seen_len = st.len
+    s.last_seen_mtime_ns = st.modified.ns
     let cur_head = head_hash_of(path)?
     let identity_changed = st.inode != s.inode || st.inode_hi != s.inode_hi || st.dev != s.dev
     let truncated = st.len < s.read_offset
@@ -1199,40 +1377,111 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
     say_report(s.base_url, s.raid_id)
     prepare_log(mut s)?
     say_report(s.base_url, s.raid_id)
+    let hb_cfg = std.path.join(s.state_dir, "heartbeat.config")
+    let hb_child: Option<std.sys.IoChild> = .None
     while true {
         let rc = poll_watcher(mut run, w)
         if rc == 2 {
+            abort_heartbeat(move hb_child, hb_cfg)
             return 130
         }
         if rc == 1 {
             break
         }
-        poll_file(mut s)?
+        let _: () = try {
+            poll_file(mut s)?
+        } catch {
+            AppError { msg } => {
+                abort_heartbeat(move hb_child, hb_cfg)
+                fail AppError { msg }
+            },
+            std.sys.IoError { kind, path } => {
+                abort_heartbeat(move hb_child, hb_cfg)
+                fail std.sys.IoError { kind, path }
+            },
+        }
         let rc2 = poll_watcher(mut run, w)
         if rc2 == 2 {
+            abort_heartbeat(move hb_child, hb_cfg)
             return 130
         }
         if rc2 == 1 {
             break
         }
-        let up = upload_pending(mut s, mut run, w, false)?
+        let up = try {
+            upload_pending(mut s, mut run, w, false)?
+        } catch {
+            AppError { msg } => {
+                abort_heartbeat(move hb_child, hb_cfg)
+                fail AppError { msg }
+            },
+            std.sys.IoError { kind, path } => {
+                abort_heartbeat(move hb_child, hb_cfg)
+                fail std.sys.IoError { kind, path }
+            },
+        }
         if up == 2 {
+            abort_heartbeat(move hb_child, hb_cfg)
             return 130
         }
         if run.stopping {
             break
         }
+        hb_child = reap_heartbeat(move hb_child, hb_cfg, mut s)
+        hb_child = match move hb_child {
+            .Some(c) => .Some(c),
+            .None => {
+                let now_hb = now_secs()
+                let growing = s.claimed && s.last_growth_sec > 0 && now_hb >= s.last_growth_sec && now_hb - s.last_growth_sec <= 600
+                if growing && (s.last_heartbeat_sec == 0 || now_hb >= s.last_heartbeat_sec + 60) {
+                    let started = start_heartbeat(s, hb_cfg, false)
+                    if started is .Some(_) {
+                        s.last_heartbeat_sec = now_hb
+                    }
+                    started
+                } else {
+                    .None
+                }
+            },
+        }
         let sl = sleep_interruptible(mut run, w, 1000)
         if sl == 2 {
+            abort_heartbeat(move hb_child, hb_cfg)
             return 130
         }
         if sl == 1 {
             break
         }
     }
+    abort_heartbeat(move hb_child, hb_cfg)
     save_session_state(mut s)?
-    let sc = upload_pending(mut s, mut run, w, true)?
+    let ended_child: Option<std.sys.IoChild> = if s.claimed {
+        start_heartbeat(s, hb_cfg, true)
+    } else {
+        .None
+    }
+    let sc = try {
+        upload_pending(mut s, mut run, w, true)?
+    } catch {
+        AppError { msg } => {
+            abort_heartbeat(move ended_child, hb_cfg)
+            fail AppError { msg }
+        },
+        std.sys.IoError { kind, path } => {
+            abort_heartbeat(move ended_child, hb_cfg)
+            fail std.sys.IoError { kind, path }
+        },
+    }
     if sc == 2 {
+        abort_heartbeat(move ended_child, hb_cfg)
+        return 130
+    }
+    // The ended heartbeat runs while pending fights drain; wait at most two
+    // seconds for it inside the existing shutdown grace.
+    let wait_until = now_ms() + 2000
+    let end_deadline = if run.deadline_ms > 0 && run.deadline_ms < wait_until { run.deadline_ms } else { wait_until }
+    let end_code = finish_ended_heartbeat(move ended_child, hb_cfg, mut run, w, end_deadline)
+    if end_code == 2 {
         return 130
     }
     save_session_state(mut s)?

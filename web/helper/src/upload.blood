@@ -311,6 +311,7 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
             let n = pi + 1
             let raw = if pi == 0 { first_raw } else { build_raw_pull(file_path, info)? }
             let fingerprint = sha256_hex(raw.view_of())
+            let roster = roster_header_for(raw.view_of())
             let gz = std.compress.gzip.compress(raw.view_of())
             if gz.len() > MAX_GZIP_BYTES {
                 std.sys.Stdio.eprintln("skipped pull ${n}: compressed size ${gz.len()} exceeds the 8 MiB limit")
@@ -325,6 +326,7 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host } fa
                 result: info.result.clone(),
                 duration_ms: info.duration_ms,
                 fingerprint,
+                roster,
             }
             let outcome = upload_pull(base_url, cfg_path, data_path, raid_id, n, edit_key, meta)?
             remove_quiet(data_path)

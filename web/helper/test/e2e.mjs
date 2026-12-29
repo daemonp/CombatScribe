@@ -18,6 +18,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { exampleConfig } from "../../worker/test/config.mjs";
 import { PULLCUT_SOURCE } from "../../worker/src/client/pullcut.ts";
+import { normalizeRosterEntries } from "../../worker/src/roster.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
@@ -419,6 +420,27 @@ function syntheticLog({ zone = "Test Zone", boss = "Test Boss", date = "11/16/20
     `${ts}  ENCOUNTER_END,${id},"${boss}",1,5,${success},${dur}`,
   ];
   return lines.join("\n") + "\n";
+}
+
+function classLog() {
+  const ts = "11/16/2026 20:00:00.000";
+  const classes = [
+    ["Warrior", 12294], ["Paladin", 635], ["Hunter", 2973], ["Rogue", 1752],
+    ["Priest", 585], ["Shaman", 403], ["Mage", 133], ["Warlock", 686], ["Druid", 5176],
+  ];
+  const lines = [
+    `${ts}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${ts}  ZONE_CHANGE,1,"Class Zone",1`,
+    `${ts}  ENCOUNTER_START,77,"Class Boss",1,5,1`,
+  ];
+  for (let i = 0; i < classes.length; i++) {
+    const [name, id] = classes[i];
+    const guid = `Player-1-0A1B2C0${i}`;
+    lines.push(`${ts}  SWING_DAMAGE,${guid},"${name}",0x511,0x80000000,Creature-1,"Boss",0xa48,0x80,${guid},0000000000000000,2,3,4,0,5,0,0,0,1,84,100,0,0,0,0,0,0,100,200,-1,1,0,0,0,nil,nil,nil`);
+    lines.push(`${ts}  SPELL_CAST_SUCCESS,${guid},"${name}",0x511,0x80000000,Creature-1,"Boss",0xa48,0x80,${id},"Spell",0x1`);
+  }
+  lines.push(`${ts}  ENCOUNTER_END,77,"Class Boss",1,5,1,1000`);
+  return Buffer.from(lines.join("\n") + "\n", "utf8");
 }
 
 async function runOnce(args, { envExtra = {}, timeoutMs = 20000 } = {}) {
@@ -1025,13 +1047,13 @@ async function scenarioUploadOneAndDuplicate() {
   assert.match(r.stdout.trim().split("\n").at(-1), new RegExp(`^report: .*/r/${raid}$`));
   await waitPulls(raid, 1);
   assertParsedMatches("uploaded pull matches full parse", await getParsed(raid, 1), bytes);
-  const sessionsBefore = (await (await fetch(`${server.base}/api/sessions`)).json()).sessions.length;
+  const sessionsBefore = (await (await fetch(`${server.base}/api/sessions?limit=50`)).json()).sessions.length;
   r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /already uploaded/);
   assert.ok(r.stdout.includes(links[0]), "duplicate prints existing link");
   assert.match(r.stdout.trim().split("\n").at(-1), /^report: .*\(already uploaded\)$/);
-  const sessionsAfter = (await (await fetch(`${server.base}/api/sessions`)).json()).sessions.length;
+  const sessionsAfter = (await (await fetch(`${server.base}/api/sessions?limit=50`)).json()).sessions.length;
   assert.equal(sessionsAfter, sessionsBefore, "duplicate created no new session");
 }
 
@@ -1474,7 +1496,7 @@ async function scenarioCurlrcDisable() {
   const wrapper = path.join(fakeBin, "curl");
   fs.writeFileSync(
     wrapper,
-    `#!/bin/sh\n{\n  for a in "$@"; do printf '%s\\n' "$a"; done\n} > "$CURL_ARGS_LOG"\nprev=""\nfor a in "$@"; do if [ "$prev" = "--config" ]; then cp "$a" "$CFG_COPY_LOG"; fi; prev="$a"; done\nexec "$REAL_CURL" "$@"\n`,
+    `#!/bin/sh\n{\n  for a in "$@"; do printf '%s\\n' "$a"; done\n} >> "$CURL_ARGS_LOG"\nprev=""\nfor a in "$@"; do if [ "$prev" = "--config" ]; then cp "$a" "$CFG_COPY_LOG"; fi; prev="$a"; done\nexec "$REAL_CURL" "$@"\n`,
     { mode: 0o755 },
   );
   fs.chmodSync(wrapper, 0o755);
@@ -1499,6 +1521,7 @@ async function scenarioCurlrcDisable() {
     assert.equal(args[0], "--disable", "--disable must be the first curl argument");
     const pulls = await waitPulls(raid, 1);
     const argsText = args.join("\n");
+    assert.ok(argsText.includes("--request\nPUT"), "PUT invocation logged");
     assert.ok(!argsText.includes(key), "edit key absent from curl argv");
     assert.match(argsText, /--header\nX-Pull-Result: (kill|wipe)\n/);
     assert.match(argsText, /--header\nX-Pull-Duration-Ms: [0-9]+\n/);
@@ -1780,6 +1803,119 @@ async function scenarioParityFixtures() {
   }
 }
 
+async function scenarioRosterParity() {
+  console.log("scenario: helper and browser wasm parser produce the same roster");
+  const s = newScenario("roster-parity");
+  const stateRoot = path.join(s.root, "upload state");
+  fs.mkdirSync(stateRoot);
+  const bytes = classLog();
+  const logPath = path.join(s.root, "classes.txt");
+  fs.writeFileSync(logPath, bytes);
+  const r = await runOnce(["upload", logPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: stateRoot } });
+  assert.equal(r.code, 0, r.stderr);
+  const links = uniqueLinks(r.stdout);
+  assert.equal(links.length, 1);
+  const raid = links[0].split("/r/")[1];
+  const pulls = await waitPulls(raid, 1);
+  const helperRoster = pulls[0].roster;
+  assert.equal(helperRoster.length, 9, JSON.stringify(helperRoster));
+  assert.ok(helperRoster.every((p) => typeof p.class === "string" && p.class === p.class.toLowerCase()));
+  const raw = (await getRawPull(raid, 1)).raw;
+  const parsed = parseFull(raw);
+  const browserRoster = normalizeRosterEntries(parsed.players.map((p) => [p.name, p.class]));
+  assert.deepEqual(helperRoster, browserRoster, "upload roster matches browser parser roster");
+  const expectedNames = ["Warrior", "Paladin", "Hunter", "Rogue", "Priest", "Shaman", "Mage", "Warlock", "Druid"];
+  assert.deepEqual(helperRoster.map((p) => p.name), expectedNames);
+  const sessions = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
+  assert.deepEqual(sessions.sessions.find((x) => x.raidId === raid).roster, helperRoster, "session roster union");
+  // Stream mode uses the same extraction.
+  const s2 = newScenario("roster-parity-stream");
+  fs.writeFileSync(path.join(s2.logsDir, "WoWCombatLog-1.txt"), bytes);
+  const h = startHelper({ logsDir: s2.logsDir, stateRoot: s2.stateRoot, url: server.base, args: ["--from-start"] });
+  try {
+    const raid2 = await h.raidId();
+    const pulls2 = await waitPulls(raid2, 1);
+    assert.deepEqual(pulls2[0].roster, browserRoster, "stream roster matches browser parser roster");
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioHeartbeatGrowth() {
+  console.log("scenario: stream heartbeat only while the log grows, live in list, ended on SIGINT");
+  const s = newScenario("heartbeat-growth");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  fs.writeFileSync(logPath, fixture("forever"));
+  const old = new Date(Date.now() - 20 * 60 * 1000);
+  fs.utimesSync(logPath, old, old);
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--from-start"] });
+  try {
+    const raid = await h.raidId();
+    await waitPulls(raid, 1);
+    await sleep(1800);
+    let sessions = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
+    let found = sessions.sessions.find((x) => x.raidId === raid);
+    assert.equal(found.heartbeatAt, null, "old static log sends no heartbeat");
+    assert.equal(found.live, false);
+    writeChunk(logPath, fixture("spans"));
+    await waitPulls(raid, 2);
+    await waitFor(async () => {
+      const body = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
+      const rec = body.sessions.find((x) => x.raidId === raid);
+      return !!(rec && rec.live && rec.heartbeatAt > 0);
+    }, 8000, "live heartbeat after log growth");
+    sessions = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
+    found = sessions.sessions.find((x) => x.raidId === raid);
+    assert.equal(found.heartbeatEnded, false);
+    assert.ok(found.lastBossEndMs > found.startMs);
+    h.assertRunning();
+    h.signal("SIGINT");
+    const res = await h.waitExit(8000);
+    assert.equal(res.code, 0, `exit 0, stderr=${h.stderr}`);
+    await waitFor(async () => {
+      const body = await (await fetch(`${server.base}/api/sessions?limit=50`)).json();
+      const rec = body.sessions.find((x) => x.raidId === raid);
+      return !!(rec && rec.heartbeatEnded && !rec.live);
+    }, 5000, "ended heartbeat");
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioHeartbeatDeadServerSilent() {
+  console.log("scenario: heartbeat failures stay silent and never delay fight uploads");
+  const s = newScenario("slow-hb");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  let puts = 0;
+  const fake = await startFakeServer(async (info) => {
+    if (info.method === "POST" && info.url.includes("/heartbeat")) {
+      return { status: 200, body: { ok: true }, delayMs: 5000 };
+    }
+    if (info.method === "PUT") {
+      puts++;
+      return { status: 201, body: { ok: true } };
+    }
+    return { status: 404, body: { error: "not found" } };
+  });
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: fake.base });
+  try {
+    const raid = await h.raidId();
+    writeChunk(logPath, fixture("forever"), "w");
+    await waitFor(() => puts === 1, 4000, "first upload");
+    writeChunk(logPath, fixture("spans"));
+    const started = Date.now();
+    await waitFor(() => puts === 2, 4000, "second upload while heartbeat is stuck");
+    assert.ok(Date.now() - started < 2500, "fight upload not blocked by heartbeat");
+    await sleep(1000);
+    assert.ok(!/heartbeat/i.test(h.stderr), `heartbeat failures are silent: ${h.stderr}`);
+    assert.ok(!/heartbeat/i.test(h.stdout));
+    h.assertRunning();
+  } finally {
+    await h.stop();
+    await fake.close();
+  }
+}
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -1822,6 +1958,9 @@ async function main() {
     scenarioSignalServerDownAndNextStart,
     scenarioSecondCtrlC,
     scenarioParityFixtures,
+    scenarioRosterParity,
+    scenarioHeartbeatGrowth,
+    scenarioHeartbeatDeadServerSilent,
   ];
   for (const fn of scenarios) {
     await fn();

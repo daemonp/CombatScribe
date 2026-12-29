@@ -18,6 +18,7 @@ pub struct State {
     pub log_dev: u64,
     pub head_hash: u64,
     pub has_log: bool,
+    pub claimed: bool,
     pub raid_keys: Vec<RaidKey>,
 }
 
@@ -35,6 +36,7 @@ pub fn new_state(raid_id: str, now: u64) -> State {
         log_dev: 0,
         head_hash: 0,
         has_log: false,
+        claimed: false,
         raid_keys: Vec.new(),
     }
 }
@@ -132,6 +134,7 @@ pub fn state_serialize(s: State) -> str {
     out.push("log_dev=${s.log_dev}\n")
     out.push("head_hash=${s.head_hash}\n")
     out.push("has_log=${s.has_log}\n")
+    out.push("claimed=${s.claimed}\n")
     let i: u64 = 0
     while i < s.raid_keys.len() {
         out.push("raid_key=${s.raid_keys[i].raid_id}:${s.raid_keys[i].edit_key}\n")
@@ -153,6 +156,7 @@ pub fn state_parse(text: str) -> State fails { AppError } {
     let log_dev: u64 = 0
     let head_hash: u64 = 0
     let has_log = false
+    let claimed = false
     let raid_keys: Vec<RaidKey> = Vec.new()
     for line in text.split("\n") {
         if line.len() == 0 {
@@ -188,6 +192,8 @@ pub fn state_parse(text: str) -> State fails { AppError } {
             head_hash = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: head_hash" }
         } else if key == "has_log" {
             has_log = val == "true"
+        } else if key == "claimed" {
+            claimed = val == "true"
         } else if key == "raid_key" {
             let colon = find_byte_from(val, 0, ':') ?? fail AppError { msg: "invalid state file: raid_key" }
             let rk_raid: str = val[0..colon]
@@ -220,6 +226,7 @@ pub fn state_parse(text: str) -> State fails { AppError } {
         log_dev,
         head_hash,
         has_log,
+        claimed,
         raid_keys,
     }
 }

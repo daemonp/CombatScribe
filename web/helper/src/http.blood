@@ -4,6 +4,7 @@ pub struct UploadMeta {
     pub result: str,
     pub duration_ms: u64,
     pub fingerprint: str,
+    pub roster: str,
 }
 
 pub enum CurlOutcome {
@@ -24,6 +25,7 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
     let meta_duration = ""
     let meta_end = ""
     let meta_fp = ""
+    let meta_roster = ""
     for mline in text.split("\n") {
         if mline.len() == 0 {
             continue
@@ -39,6 +41,8 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
             meta_end = mval.clone()
         } else if mkey == "fingerprint" {
             meta_fp = mval.clone()
+        } else if mkey == "roster" {
+            meta_roster = mval.clone()
         }
     }
     let result_ok = meta_result == "kill" || meta_result == "wipe"
@@ -51,6 +55,7 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
             result: meta_result,
             duration_ms: parse_u64_text(meta_duration) ?? 0,
             fingerprint: meta_fp,
+            roster: meta_roster,
         })
     }
     .None
@@ -149,6 +154,10 @@ pub fn spawn_put(
     std.sys.arg(mut cmd, "X-Pull-End: 1")
     std.sys.arg(mut cmd, "--header")
     std.sys.arg(mut cmd, "X-Pull-Fingerprint: ${meta.fingerprint}")
+    if meta.roster.len() > 0 {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Pull-Roster: ${meta.roster}")
+    }
     let data_arg = "@${data_path}"
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, data_arg)
@@ -180,6 +189,43 @@ pub fn spawn_check(base_url: str, fingerprint: str) -> std.sys.IoChild needs { s
     std.sys.arg(mut cmd, "=http,https")
     std.sys.arg(mut cmd, "--include")
     let url = "${base_url}/api/sessions/check?fp=${fingerprint}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_heartbeat(
+    base_url: str,
+    cfg_path: str,
+    raid_id: str,
+    edit_key: str,
+    ended: bool,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let body = if ended { "{\"state\":\"ended\"}" } else { "{\"state\":\"live\"}" }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, body)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    let url = "${base_url}/api/raids/${raid_id}/heartbeat"
     std.sys.arg(mut cmd, "--url")
     std.sys.arg(mut cmd, url)
     let opts = std.sys.SpawnOptions.piped()

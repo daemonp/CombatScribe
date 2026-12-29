@@ -16,6 +16,7 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
         log_dev: 33,
         head_hash: 44,
         has_log: true,
+        claimed: true,
         raid_keys: keys,
     }
     let text = state_serialize(s)
@@ -32,6 +33,7 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
     assert back.log_dev == 33
     assert back.head_hash == 44
     assert back.has_log
+    assert back.claimed
     assert back.raid_keys.len() == 1
     assert back.raid_keys[0].raid_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert !text.contains("token")
