@@ -755,7 +755,7 @@ test("player detail: ability tables, damage taken, deaths, Escape and browser ba
     return true;
   })()`;
   assert.equal(await cdp.evaluate(openPlayer3), true);
-  await cdp.waitFor('document.getElementById("detail-dialog").open && document.getElementById("detail-title").textContent === "Player3 Realm"');
+  await cdp.waitFor('document.getElementById("detail-dialog").open && document.getElementById("detail-title").textContent === "Player3 Realm" && !document.querySelector("#detail-dialog .detail-load-state")', { timeout: 15000 });
 
   const detail = await cdp.evaluate(`(function () {
     var body = document.getElementById("detail-body");
