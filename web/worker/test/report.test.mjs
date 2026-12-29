@@ -1149,7 +1149,7 @@ test("friendly damage, utility/buff/consumable tabs, teammate labels and death r
   await cdp.evaluate('document.querySelector("#pull-tabs button[data-tab=consumes]").click(); true');
   await cdp.waitFor('!document.getElementById("tab-consumes").hidden');
   body = await cdp.evaluate('document.getElementById("consumables-body").textContent');
-  assert.match(body, /Partial data/);
+  assert.match(body, /uses before the pull are missing/i);
   assert.match(body, /Restore Mana/);
   assert.match(body, /Potions/);
 

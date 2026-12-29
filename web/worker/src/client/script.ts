@@ -6105,7 +6105,7 @@ export const REPORT_SCRIPT = String.raw`
     }
     consumablesBodyEl.appendChild(viewTabs);
 
-    consumablesBodyEl.appendChild(el("div", "Partial data: uses before the pull are missing; only consumable uses recorded inside the encounter are listed.", "note-banner cons-partial"));
+    consumablesBodyEl.appendChild(el("div", "Uses before the pull are missing: only consumable uses recorded inside the encounter are listed.", "note-banner cons-partial"));
     if (uses.length === 0) {
       consumablesBodyEl.appendChild(el("div", "No consumable usage recorded", "empty"));
       return;

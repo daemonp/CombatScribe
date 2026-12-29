@@ -471,10 +471,10 @@ test("PR4 tabs: utility, death log, timeline auras/zoom, consumes, events agains
   await cdp.evaluate('Array.from(document.querySelectorAll("#timeline-log-filters .filter-btn")).find(function (b) { return b.textContent === "Death Log"; }).click(); true');
   await cdp.waitFor('document.querySelector("#timeline-log").innerText.includes("Mírelle died")');
 
-  // Consumes: partial note, use row, category, by-player view.
+  // Consumes: pre-pull note, use row, category, breakdown view.
   await clickTab("consumes");
   text = await cdp.evaluate('document.getElementById("consumables-body").innerText');
-  assert.match(text, /Partial data/);
+  assert.match(text, /uses before the pull are missing/i);
   assert.match(text, /Restore Mana/);
   assert.match(text, /Potions/);
   assert.match(text, /0:49|0:4\d/);
