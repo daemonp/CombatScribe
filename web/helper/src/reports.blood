@@ -15,6 +15,7 @@ pub fn report_record_serialize(rec: ReportRecord) -> str {
     out.push("raid_id=${rec.raid_id}\n")
     out.push("edit_key=${rec.edit_key}\n")
     out.push("site_url=${rec.site_url}\n")
+    out.push("map_id=${rec.map_id}\n")
     out.push("loot_hash=${rec.loot_hash}\n")
     let i: u64 = 0
     while i < rec.fights.len() {
@@ -33,6 +34,7 @@ pub fn report_record_parse(text: str) -> Option<ReportRecord> fails { AppError }
     let edit_key = ""
     let site_url = ""
     let loot_hash = ""
+    let map_id: u64 = 0
     let fights: Vec<ReportFight> = Vec.new()
     for line in text.split("\n") {
         if line.len() == 0 {
@@ -51,6 +53,8 @@ pub fn report_record_parse(text: str) -> Option<ReportRecord> fails { AppError }
             site_url = val.clone()
         } else if key == "loot_hash" {
             loot_hash = val.clone()
+        } else if key == "map_id" {
+            map_id = parse_u64_text(val) ?? fail AppError { msg: "invalid report record map id" }
         } else if key == "fight" {
             let c1 = find_byte_from(val, 0, ':') ?? fail AppError { msg: "invalid report fight" }
             let c2 = find_byte_from(val, c1 + 1, ':') ?? fail AppError { msg: "invalid report fight" }
@@ -73,7 +77,7 @@ pub fn report_record_parse(text: str) -> Option<ReportRecord> fails { AppError }
     if version != 1 || !validate_raid_id(raid_id) || !validate_raid_id(edit_key) || site_url.len() == 0 {
         fail AppError { msg: "invalid report record" }
     }
-    .Some(ReportRecord { raid_id, edit_key, site_url, loot_hash, fights })
+    .Some(ReportRecord { raid_id, edit_key, site_url, loot_hash, map_id, fights })
 }
 
 pub fn report_record_load(state_dir: str, raid_id: str) -> Option<ReportRecord> needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
@@ -147,6 +151,7 @@ pub fn report_record_upsert_fight(state_dir: str, rec: ReportRecord, fight: Repo
         edit_key: rec.edit_key.clone(),
         site_url: rec.site_url.clone(),
         loot_hash: rec.loot_hash.clone(),
+        map_id: rec.map_id,
         fights,
     }
     report_record_save(state_dir, out)?
@@ -177,17 +182,19 @@ pub fn report_record_set_loot_hash(state_dir: str, raid_id: str, hash: str) need
         edit_key: rec.edit_key.clone(),
         site_url: rec.site_url.clone(),
         loot_hash: hash.clone(),
+        map_id: rec.map_id,
         fights,
     }
     report_record_save(state_dir, out)?
 }
 
-pub fn report_record_new(raid_id: str, edit_key: str, site_url: str) -> ReportRecord {
+pub fn report_record_new(raid_id: str, edit_key: str, site_url: str, map_id: u64) -> ReportRecord {
     ReportRecord {
         raid_id: raid_id.clone(),
         edit_key: edit_key.clone(),
         site_url: site_url.clone(),
         loot_hash: "",
+        map_id,
         fights: Vec.new(),
     }
 }

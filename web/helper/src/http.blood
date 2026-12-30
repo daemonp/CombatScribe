@@ -8,6 +8,7 @@ pub struct UploadMeta {
     pub boss: str,
     pub start_ms: u64,
     pub end_ms: u64,
+    pub map_id: u64,
 }
 
 pub enum CurlOutcome {
@@ -32,6 +33,7 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
     let meta_boss_hex = ""
     let meta_start_ms = ""
     let meta_end_ms = ""
+    let meta_map_id = ""
     for mline in text.split("\n") {
         if mline.len() == 0 {
             continue
@@ -55,6 +57,8 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
             meta_start_ms = mval.clone()
         } else if mkey == "end_ms" {
             meta_end_ms = mval.clone()
+        } else if mkey == "map_id" {
+            meta_map_id = mval.clone()
         }
     }
     let result_ok = meta_result == "kill" || meta_result == "wipe"
@@ -72,6 +76,7 @@ pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
             boss,
             start_ms: parse_u64_text(meta_start_ms) ?? 0,
             end_ms: parse_u64_text(meta_end_ms) ?? 0,
+            map_id: parse_u64_text(meta_map_id) ?? 0,
         })
     }
     .None

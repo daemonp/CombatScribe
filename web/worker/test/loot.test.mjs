@@ -403,3 +403,58 @@ test("loot: same roll from another source with ~1s time difference stays one ite
   stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
   assert.equal(stored.items.length, 2);
 });
+
+test("loot: own-name variants merge only a bare first name with exactly one matching full name and agreeing fields", async () => {
+  const raidId = await seedPull();
+  const t = 1700000600000;
+  const base = item({
+    id: 96, name: "Own Name Ring", rollAt: t, rollId: 18, pull: 1, winner: "Tester Main",
+    players: [
+      { name: "Tester", class: "mage", choice: "need", roll: 90 },
+      { name: "Other", class: "warrior", choice: "greed", roll: 20 },
+    ],
+  });
+  await putLoot(raidId, { v: 1, items: [base] });
+  const full = item({
+    id: 96, name: "Own Name Ring", rollAt: t, rollId: 18, pull: 1, winner: "Tester Main",
+    players: [
+      { name: "Tester Main", class: "mage", choice: "need", roll: 90 },
+      { name: "Other", class: "warrior", choice: "greed", roll: 20 },
+    ],
+  });
+  await putLoot(raidId, { v: 1, items: [full] });
+  let stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  let own = stored.items[0].players.filter((p) => p.name === "Tester" || p.name.startsWith("Tester "));
+  assert.equal(own.length, 1);
+  assert.equal(own[0].name, "Tester Main");
+  assert.equal(own[0].roll, 90);
+
+  // A namesake (two full names with the same first word) prevents merging.
+  const t2 = t + 10000;
+  const withBare = item({
+    id: 97, name: "Namesake Ring", rollAt: t2, rollId: 19, pull: 1, winner: "Tester Main",
+    players: [
+      { name: "Tester", class: "mage", choice: "need", roll: 90 },
+      { name: "Tester Main", class: "mage", choice: "need", roll: 90 },
+      { name: "Tester Other", class: "warrior", choice: "greed", roll: 20 },
+    ],
+  });
+  await putLoot(raidId, { v: 1, items: [withBare] });
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  const namesake = stored.items.find((x) => x.id === 97);
+  assert.equal(namesake.players.length, 3, "two full namesakes block the merge");
+
+  // Conflicting choice or roll prevents merging.
+  const t3 = t + 20000;
+  const conflict = item({
+    id: 98, name: "Conflict Ring", rollAt: t3, rollId: 20, pull: 1, winner: "Tester Main",
+    players: [
+      { name: "Tester", class: "mage", choice: "greed", roll: 90 },
+      { name: "Tester Main", class: "mage", choice: "need", roll: 90 },
+    ],
+  });
+  await putLoot(raidId, { v: 1, items: [conflict] });
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  const conflictItem = stored.items.find((x) => x.id === 98);
+  assert.equal(conflictItem.players.length, 2, "conflicting choice keeps both");
+});

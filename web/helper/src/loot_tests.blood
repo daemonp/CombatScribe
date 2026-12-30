@@ -61,6 +61,7 @@ fn test_report(raid_id: str, move fights: Vec<ReportFight>) -> ReportRecord {
         edit_key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         site_url: "http://127.0.0.1:8787",
         loot_hash: "",
+        map_id: 0,
         fights,
     }
 }
@@ -323,7 +324,7 @@ test "loot matching names an unrecorded addon kill as source, defers only pendin
     let runs2: Vec<LootRun> = Vec.new()
     runs2.push(test_run("dungeon", t, t + 1000, 59000, "Boss One", move rolls2))
     let pending: Vec<PendingKill> = Vec.new()
-    pending.push(PendingKill { boss: "Boss Three", end_ms: t + 180000, raid_id: "66666666666666666666666666666666" })
+    pending.push(PendingKill { boss: "Boss Three", end_ms: t + 180000, raid_id: "66666666666666666666666666666666", map_id: 0 })
     let with_pending = match_loot_with_pending(reports.clone(), runs2.clone(), pending)
     assert !with_pending[0].json.contains("Queued Drop")
     let without_pending: Vec<PendingKill> = Vec.new()

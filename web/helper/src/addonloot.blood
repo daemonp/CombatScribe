@@ -3,9 +3,9 @@ namespace helper
 const MAX_ADDON_SV_BYTES: u64 = 4 * 1024 * 1024
 const MAX_ADDON_LOG_READ: u64 = 16 * 1024 * 1024
 const MAX_ADDON_LINE_BYTES: u64 = 128 * 1024
-const MAX_ADDON_PART_HEX: u64 = 8192
+const MAX_ADDON_PART_HEX: u64 = 256
 const MAX_ADDON_PAYLOAD: u64 = 256 * 1024
-const MAX_ADDON_PARTS: u64 = 64
+const MAX_ADDON_PARTS: u64 = 512
 const MAX_ADDON_ACTIVE_MSGS: u64 = 64
 const MAX_ADDON_RECORDS: u64 = 4000
 
@@ -104,6 +104,8 @@ fn clone_addon_record(r: AddonRecord) -> AddonRecord {
         sid: r.sid.clone(),
         key: r.key.clone(),
         unrolled: r.unrolled,
+        map_id: r.map_id,
+        visit_id: r.visit_id,
         item: clone_loot_item(r.item),
     }
 }
@@ -262,7 +264,8 @@ pub fn parse_addon_record(line: str) -> Option<AddonRecord> {
         return .None
     }
     let f = split_char(line, '|')
-    if f.len() != 11 {
+    let new_format = f.len() == 13
+    if f.len() != 11 && !new_format {
         return .None
     }
     if f[0] != "R" || !valid_session_id(f[1]) || !valid_record_key(f[2]) {
@@ -302,13 +305,24 @@ pub fn parse_addon_record(line: str) -> Option<AddonRecord> {
     if unrolled && roll_id != 0 {
         return .None
     }
-    let mut_winner = ""
-    let mut_has_winner = false
-    if f[9].len() > 0 {
-        if !is_hex_any(f[9]) {
+    let mut_map_id: u64 = 0
+    let mut_visit_id: u64 = 0
+    if new_format {
+        mut_map_id = parse_u64_text(f[9]) ?? return .None
+        mut_visit_id = parse_u64_text(f[10]) ?? return .None
+        if mut_map_id < 1 || mut_map_id > 1000000000 || mut_visit_id < 1 || mut_visit_id > 1000000000 {
             return .None
         }
-        let w = hex_decode_str(f[9]) ?? return .None
+    }
+    let winner_idx: u64 = if new_format { 11 } else { 9 }
+    let players_idx: u64 = if new_format { 12 } else { 10 }
+    let mut_winner = ""
+    let mut_has_winner = false
+    if f[winner_idx].len() > 0 {
+        if !is_hex_any(f[winner_idx]) {
+            return .None
+        }
+        let w = hex_decode_str(f[winner_idx]) ?? return .None
         if !is_valid_loot_name(w) {
             return .None
         }
@@ -319,11 +333,11 @@ pub fn parse_addon_record(line: str) -> Option<AddonRecord> {
         return .None
     }
     let ps: Vec<LootPlayer> = Vec.new()
-    if f[10].len() > 0 {
+    if f[players_idx].len() > 0 {
         if unrolled {
             return .None
         }
-        let tokens = split_char(f[10], ';')
+        let tokens = split_char(f[players_idx], ';')
         if tokens.len() > 40 {
             return .None
         }
@@ -416,6 +430,8 @@ pub fn parse_addon_record(line: str) -> Option<AddonRecord> {
         sid: f[1].clone(),
         key: f[2].clone(),
         unrolled,
+        map_id: mut_map_id,
+        visit_id: mut_visit_id,
         item: LootItem {
             id,
             name: name.clone(),
@@ -444,7 +460,7 @@ fn record_sig(r: AddonRecord) -> str {
     names.sort_by { a, b =>
         if a < b { .Less } else if a > b { .Greater } else { .Equal }
     }
-    let out = "${r.sid}|${r.key}|${r.unrolled}|${r.item.id}|${r.item.name}|${r.item.quality}|${r.item.roll_at_ms}|${r.item.roll_id}|${r.item.has_winner}|${r.item.winner}|"
+    let out = "${r.sid}|${r.key}|${r.unrolled}|${r.map_id}|${r.visit_id}|${r.item.id}|${r.item.name}|${r.item.quality}|${r.item.roll_at_ms}|${r.item.roll_id}|${r.item.has_winner}|${r.item.winner}|"
     let pi: u64 = 0
     while pi < names.len() {
         let name = names[pi]
@@ -473,6 +489,8 @@ fn merge_addon_records(mut records: Vec<AddonRecord>, incoming: AddonRecord) -> 
                 sid: records[i].sid.clone(),
                 key: records[i].key.clone(),
                 unrolled: records[i].unrolled && incoming.unrolled,
+                map_id: if records[i].map_id > 0 { records[i].map_id } else { incoming.map_id },
+                visit_id: if records[i].visit_id > 0 { records[i].visit_id } else { incoming.visit_id },
                 item: merged_item,
             }
             let new_sig = record_sig(merged)

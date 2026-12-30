@@ -336,6 +336,7 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host, std
                 boss: info.boss.clone(),
                 start_ms: true_start,
                 end_ms: true_end,
+                map_id: info.map_id,
             }
             let outcome = upload_pull(base_url, cfg_path, data_path, raid_id, n, edit_key, meta)?
             remove_quiet(data_path)
@@ -355,6 +356,7 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host, std
                             end_ms: true_end,
                             result: info.result.clone(),
                         },
+                        info.map_id,
                     )
                     pi += 1
                 },

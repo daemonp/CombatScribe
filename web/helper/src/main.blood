@@ -824,7 +824,7 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
     let meta_path = pending_meta_path(s.state_dir, s.raid_id, n)
     let true_start = wall_ms_to_epoch_ms(cut_start_ms)
     let true_end = wall_ms_to_epoch_ms(if cut_end_ms > 0 { cut_end_ms } else { cut_start_ms + duration_ms })
-    let meta = "result=${result}\nduration_ms=${duration_ms}\nend=1\nfingerprint=${fingerprint}\nboss_hex=${hex_encode_str(boss.clone())}\nstart_ms=${true_start}\nend_ms=${true_end}\n"
+    let meta = "result=${result}\nduration_ms=${duration_ms}\nend=1\nfingerprint=${fingerprint}\nboss_hex=${hex_encode_str(boss.clone())}\nstart_ms=${true_start}\nend_ms=${true_end}\nmap_id=${cut_map_id}\n"
     if roster.len() > 0 {
         meta.push("roster=${roster}\n")
     }
@@ -1317,6 +1317,7 @@ priv fn upload_pending(
                                     end_ms: meta.end_ms,
                                     result: meta.result.clone(),
                                 },
+                                meta.map_id,
                             )
                         }
                         if item.raid == s.raid_id && !s.claimed {
@@ -1769,6 +1770,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             loot_root_arg,
             s.raid_id.clone(),
             s.edit_key.clone(),
+            s.run_map_id,
             mut loot_watcher,
             force_loot,
         )
@@ -1836,6 +1838,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         loot_root_arg,
         s.raid_id.clone(),
         s.edit_key.clone(),
+        s.run_map_id,
         mut loot_watcher,
         true,
     )

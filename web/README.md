@@ -102,12 +102,14 @@ helper/            Blood live-log tailer and uploader (plus loot sync)
    `Interface/AddOns/CombatScribeLive/CombatScribeLive.toc` exists).
 2. Restart the game client.
 3. No configuration or slash-command setup is needed. In dungeons and raids
-   the addon turns on combat logging (including advanced logging when needed)
-   and records group rolls and unrolled uncommon-or-better loot. `/cslive`
-   prints logging status, the number of items recorded and the last write
-   time. The helper reads the addon's `Logs/General.log` live and its
-   `SavedVariables/CombatScribeLive.lua` backup; OneForAll SavedVariables are
-   still read as a fallback.
+   the addon turns on combat logging (including advanced logging when needed),
+   checks logging again after about 30 s and at encounter starts, and records
+   group rolls and unrolled uncommon-or-better loot only inside instances
+   with the instance map id and a visit id. `/cslive` prints logging status,
+   the number of items recorded and the last write time; `/cslive off` stops
+   automatic logging changes for that visit. The helper reads the addon's
+   `Logs/General.log` live and its `SavedVariables/CombatScribeLive.lua`
+   backup; OneForAll SavedVariables are still read as a fallback.
 
 
 ## Build the parser and hashed assets
@@ -400,21 +402,32 @@ the page fetches `GET /api/raids/:raidId/loot` only when `lootVersion` changes.
   filler lines are ignored. The log line timestamp needs no year because
   records carry their own Unix time. Stream reads existing lines at startup;
   `upload` and `loot` read the SavedVariables backup and existing log.
-- Each addon run is matched to uploaded reports by boss name and run kill time
-  (`run.ts` or old non-`clk` `run.t0` plus the kill duration), within five
+- Each OneForAll run is matched to uploaded reports by boss name and run kill
+  time (`run.ts` or old non-`clk` `run.t0` plus the kill duration), within five
   minutes. Boss drops are rolls starting from 1 s before to 15 s after a
   killer's `ENCOUNTER_END` (`roll.t * 1000` Unix ms against the local log
   timestamp converted through the machine timezone/DST); other rolls in a
   matched run are Trash and other for that report. In the full real data 54
   boss drops fell within 15 s (53 at 0-3.6 s and one late drop at 10.9 s) and
   the next closest roll was at 27.0 s (see the helper README for the measured
-  distribution). An addon run that matches no
-  uploaded report is dropped. If one addon run merged two reports we split,
-  boss drops go to the report whose kill they follow and other rolls split at
-  the midpoint between the two reports' matched kills. Duplicate rolls seen in
-  several characters' files are merged by item/time/pull with players and
-  classes unioned. `t` is Unix time while combat logs are local wall clock;
-  conversion uses the local zone and DST, tested under a non-UTC `TZ`.
+  distribution). An addon run that matches no uploaded report is dropped. If
+  one addon run merged two reports we split, boss drops go to the report whose
+  kill they follow and other rolls split at the midpoint between the two
+  reports' matched kills. Duplicate rolls seen in several characters' files
+  are merged by item/time/pull with players and classes unioned. `t` is Unix
+  time while combat logs are local wall clock; conversion uses the local zone
+  and DST, tested under a non-UTC `TZ`.
+- CombatScribeLive records carry evidence of only one server/session visit:
+  map id, visit id and Unix ms. The helper stores the instance map id on each
+  report record. Addon records match a report only when map id is known and
+  equal; kills use the same -1..+15 s window, pending kills attach with source
+  right away, other records of a visit whose kill/pending matched follow that
+  report, otherwise time must fit from first fight start -15 min to last
+  fight end +15 min, split between two same-map reports at the midpoint
+  between the previous report's last kill end and the next report's first
+  kill end. Records fitting no report are dropped. Unrolled items have a
+  receiver in `winner`, no players and `rollId: null`; the page shows
+  "Received, no roll" when expanded.
 - Stored JSON: `{"v":1,"items":[{"id","name","quality","rollAt","rollId","source","pull","winner","players":[{"name","class","choice","roll"}]}]}`
   where `quality` is 0-6, `rollAt` is Unix milliseconds, `rollId` is the
   addon roll ID or `null` for unrolled items or old rolls without one,
@@ -445,15 +458,18 @@ the page fetches `GET /api/raids/:raidId/loot` only when `lootVersion` changes.
   stored once on its real pull. OneForAll rolls after an addon kill that
   Forever never logged as an encounter (or whose pull is unknown) get that
   boss name in `source` with `pull: null`; a later real pull replaces the null
-  pull and clears the source. CombatScribeLive records match by kill window
-  (-1..+15 s): recorded kills get their pull, a kill still in the pending
-  queue is sent immediately with the pending boss name as `source` and
-  `pull: null` so live loot reaches the report before the kill upload is
-  recorded, and other drops go to the nearest recent report. When both the
-  addon and OneForAll have the same drop, within 3 s and with the same roll
-  ID, they merge once keeping the OneForAll identity/time. Roll IDs are unique
-  within a run but repeat between game sessions, so they are only used
-  together with item id and roll time.
+  pull and clears the source. CombatScribeLive records require a known map id
+  equal to the report's map id; kills use the -1..+15 s window, pending kills
+  attach immediately with the pending boss name as `source` and `pull: null`,
+  other records of a visit whose kill/pending matched follow that report, and
+  otherwise time must fit first fight start -15 min to last fight end +15 min
+  (same-map reports split at the midpoint between kill ends); records fitting
+  none are dropped. When both the addon and OneForAll have the same drop,
+  within 3 s and with the same roll ID, they merge once keeping the OneForAll
+  identity/time. Inside an item a bare first player name merges with exactly
+  one matching full name when choice and roll agree or are missing. Roll IDs
+  are unique within a run but repeat between game sessions, so they are only
+  used together with item id and roll time.
   `GET /api/raids/:raidId/loot` is public, `no-store`, and 404 when no loot
   exists. The page lists loot by boss pull in kill order, places source groups
   (addon bosses not in the combat log) by roll time among the bosses with a
@@ -666,15 +682,18 @@ Other routes:
 - Loot matching is heuristic: OneForAll keeps at most 100 runs/60 rolls per
   run; its rolls that match no uploaded report are dropped, and a roll that a
   player opened much later than 15 s after a kill is treated as Trash and
-  other. CombatScribeLive records have no run kill list, so their non-kill
-  drops go to the nearest recent report within 4 hours. The helper keeps at
-  most 64 recent report records for late loot; older keys are pruned. Roll IDs
-  come from the game's `START_LOOT_ROLL`; the addon stores them verbatim, they
-  are unique within a run and reset or repeat between play sessions. The addon
-  keeps the newest 200 completed records in SavedVariables; `General.log` is
-  read up to 16 MiB from the end on first look and lines longer than 128 KiB
-  are dropped. Real-client language strings, event ordering, logging rate
-  limits and SavedVariables write timing still need verification in the game.
+  other. CombatScribeLive records have no run kill list, so non-kill drops use
+  the stored map id plus visit/time rule (15 minute margins around the
+  report's fights) and drop when none fits; old report records without a map
+  id do not accept addon records. The helper keeps at most 64 recent report
+  records for late loot; older keys are pruned. Roll IDs come from the game's
+  `START_LOOT_ROLL`; the addon stores them verbatim, they are unique within a
+  run and reset or repeat between play sessions. The addon keeps the newest
+  200 completed records in SavedVariables; `General.log` is read up to 16 MiB
+  from the end on first look and lines longer than 128 KiB are dropped.
+  Real-client language strings, event ordering, logging rate limits,
+  loot-history link id meaning and SavedVariables write timing still need
+  verification in the game.
 
 ## Licences
 

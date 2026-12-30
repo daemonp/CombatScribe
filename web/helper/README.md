@@ -189,12 +189,36 @@ version, session, sequence, part numbering, hex encoding and checksum are
 validated before records are parsed, bounded, validated and merged by
 session/key. Split parts are reassembled; filler `CSLPAD` lines are ignored.
 Records carry Unix milliseconds, so the log timestamp has no year requirement.
-CombatScribeLive records match reports by the -1..+15 s kill window; a kill
-still pending in the helper queue gets the pending boss name in `source` and
-`pull: null` immediately (live loot does not wait for the kill upload), then
-moves to its real pull when recorded. Non-kill drops go to the nearest report
-within 4 hours (or the active stream report). Unrolled items have a receiver
-in `winner`, no `players`, and `rollId: null`.
+New records contain `mapId` (instance map id) and `visitId`.
+Unrolled items have a receiver in `winner`, no `players`, and `rollId: null`.
+
+Exact addon-to-report rule:
+
+1. The addon record must have `mapId > 0` and equal the report record's stored
+   `map_id` (captured from the pull's `ENCOUNTER_START`/`ZONE_CHANGE` map in
+   `upload`, `stream` pending metadata, and active report records). Reports
+   without a stored map id (older records) do not accept addon records;
+   OneForAll matching is unchanged.
+2. A recorded kill on that map within -1 s to +15 s of the record time
+   attaches its pull (nearest kill, deterministic tie break).
+3. A pending kill on that map in the same report attaches immediately with
+   the pending boss name in `source` and `pull: null`; its later real pull
+   replaces the null pull and clears `source`.
+4. Any other record with the same addon `session|visitId` as a kill/pending
+   match on the same map follows that report when the visit maps
+   unambiguously to one report.
+5. Otherwise it must fit a report of the same map by time: from its first
+   fight start minus 15 minutes to its last fight end plus 15 minutes. Two
+   reports of the same map split at the midpoint between the previous
+   report's last kill end and the next report's first kill end (all fight
+   ends for a report with no kill). If no report fits, the record is not
+   uploaded.
+
+When both CombatScribeLive and OneForAll have the same drop (item id and
+non-null roll id within 3 s), players merge by name; a bare first name merges
+with exactly one full name starting with it only when choice and roll agree
+or are missing (same rule in the Worker), so own-name variants do not double
+and a namesake or conflicting data stays separate.
 
 The fallback reader parses `OneForAllCharDB.runs` from every character's
 `SavedVariables/OneForAll.lua` under the game `WTF/Account` tree. Each run is
@@ -258,12 +282,13 @@ The directory is created mode 0700 and is used by stream, upload and loot.
   state without edit keys. The helper reports the path and keeps reading.
 - `reports/<raid_id>` (0600, directory `reports/` 0700): bounded recent-report
   records (64 newest by last fight) with raid id, edit key, site URL, fight
-  pulls with kill times/boss/result and the last loot hash. Pending kills in
-  `pending/*.meta` are used to defer OneForAll rolls that follow them and to
-  name pending kill drops from CombatScribeLive. Stream also keeps an active
-  report record before its first fight upload so live addon loot can be sent.
-  Used by `stream`, `upload` and `loot` to send late loot after a run ends or
-  the helper stops.
+  pulls with kill times/boss/result, the instance map id and the last loot
+  hash. Pending kills in `pending/*.meta` (including `map_id`) are used to
+  defer OneForAll rolls that follow them and to name pending kill drops from
+  CombatScribeLive. Stream also keeps an active report record with its map id
+  before its first fight upload so live addon loot can be sent. Used by
+  `stream`, `upload` and `loot` to send late loot after a run ends or the
+  helper stops.
 - `curl.config` and `heartbeat.config` (0600): transient configs holding
   `X-Edit-Key` for fight uploads, loot uploads and heartbeats, removed after
   each request.

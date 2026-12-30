@@ -187,6 +187,57 @@ function indexDocument(doc: LootDocument): KeyedItem[] {
   return out;
 }
 
+function startsWithFullName(full: string, bare: string): boolean {
+  return full.length > bare.length + 1 && full.startsWith(bare) && full[bare.length] === " ";
+}
+
+function variantCompatible(a: LootPlayer, b: LootPlayer): boolean {
+  if (a.choice !== null && b.choice !== null && a.choice !== b.choice) return false;
+  if (a.roll !== null && b.roll !== null && a.roll !== b.roll) return false;
+  return true;
+}
+
+// Merge own-name variants inside one roll: a bare first name and exactly one
+// full name starting with it, when choice and roll agree or are missing.
+function normalizeVariantPlayers(players: LootPlayer[]): LootPlayer[] {
+  const skip = new Set<number>();
+  const mergeBare = new Map<number, number>();
+  for (let i = 0; i < players.length; i++) {
+    const bare = players[i];
+    if (bare.name.includes(" ")) continue;
+    let fullIdx = -1;
+    let count = 0;
+    for (let j = 0; j < players.length; j++) {
+      if (j !== i && startsWithFullName(players[j].name, bare.name)) {
+        count++;
+        fullIdx = j;
+      }
+    }
+    if (count === 1 && variantCompatible(bare, players[fullIdx]) && !mergeBare.has(fullIdx)) {
+      skip.add(i);
+      mergeBare.set(fullIdx, i);
+    }
+  }
+  const out: LootPlayer[] = [];
+  for (let i = 0; i < players.length; i++) {
+    if (skip.has(i)) continue;
+    const bareIdx = mergeBare.get(i);
+    if (bareIdx === undefined) {
+      out.push({ ...players[i] });
+    } else {
+      const full = players[i];
+      const bare = players[bareIdx];
+      out.push({
+        name: full.name,
+        class: full.class !== null ? full.class : bare.class,
+        choice: full.choice !== null ? full.choice : bare.choice,
+        roll: full.roll !== null ? full.roll : bare.roll,
+      });
+    }
+  }
+  return out;
+}
+
 function combineChoice(a: LootChoice | null, b: LootChoice | null): LootChoice | null {
   if (a === null) return b;
   if (b === null) return a;
@@ -304,7 +355,10 @@ function canonicalFromKeyed(entries: KeyedItem[]): LootDocument {
     prev.item = merged;
   }
   list.sort(compareKeyed);
-  return { v: LOOT_VERSION, items: list.map((x) => x.item) };
+  return {
+    v: LOOT_VERSION,
+    items: list.map((x) => ({ ...x.item, players: normalizeVariantPlayers(x.item.players) })),
+  };
 }
 
 function normalizeDocument(items: LootItem[]): LootDocument {

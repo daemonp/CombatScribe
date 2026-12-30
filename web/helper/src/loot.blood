@@ -74,6 +74,7 @@ pub struct ReportRecord {
     pub edit_key: str,
     pub site_url: str,
     pub loot_hash: str,
+    pub map_id: u64,
     pub fights: Vec<ReportFight>,
 }
 
@@ -97,12 +98,15 @@ pub struct PendingKill {
     pub boss: str,
     pub end_ms: u64,
     pub raid_id: str,
+    pub map_id: u64,
 }
 
 pub struct AddonRecord {
     pub sid: str,
     pub key: str,
     pub unrolled: bool,
+    pub map_id: u64,
+    pub visit_id: u64,
     pub item: LootItem,
 }
 
@@ -111,6 +115,8 @@ pub fn clone_addon_record_public(r: AddonRecord) -> AddonRecord {
         sid: r.sid.clone(),
         key: r.key.clone(),
         unrolled: r.unrolled,
+        map_id: r.map_id,
+        visit_id: r.visit_id,
         item: clone_loot_item(r.item),
     }
 }
@@ -1974,7 +1980,8 @@ pub fn match_loot_with_pending(
 }
 
 pub const ADDON_CROSS_SOURCE_SLACK_MS: u64 = 3000;
-const ADDON_ORPHAN_WINDOW_MS: u64 = 4 * 60 * 60 * 1000;
+const ADDON_RUN_MARGIN_BEFORE_MS: u64 = 15 * 60 * 1000;
+const ADDON_RUN_MARGIN_AFTER_MS: u64 = 15 * 60 * 1000;
 
 fn addon_item_sanitized(rec: AddonRecord) -> Option<LootItem> {
     let it = rec.item
@@ -1982,9 +1989,6 @@ fn addon_item_sanitized(rec: AddonRecord) -> Option<LootItem> {
         return .None
     }
     if !is_valid_loot_name(it.name) {
-        return .None
-    }
-    if it.roll_id == 0 && !rec.unrolled && it.id == 0 {
         return .None
     }
     let mut_winner = ""
@@ -2085,18 +2089,25 @@ fn add_addon_item(
     add_item(mut all_items[target], clone_loot_item(item))
 }
 
-fn addon_target_by_kills(item: LootItem, reports: Vec<ReportRecord>) -> Option<(u64, u64)> {
+fn addon_target_by_kills(map_id: u64, roll_at_ms: u64, reports: Vec<ReportRecord>) -> Option<(u64, u64)> {
+    if map_id == 0 || roll_at_ms == 0 {
+        return .None
+    }
     let mut_report: u64 = 999999
     let mut_pull: u64 = 0
     let mut_dist: u64 = 0
     let ri: u64 = 0
     while ri < reports.len() {
+        if reports[ri].map_id != map_id {
+            ri += 1
+            continue
+        }
         let kills = report_kills(reports[ri])
         let ki: u64 = 0
         while ki < kills.len() {
             let rk = kills[ki]
-            if item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= rk.end_ms && item.roll_at_ms <= rk.end_ms + LOOT_MATCH_WINDOW_MS {
-                let dist = abs_diff(item.roll_at_ms, rk.end_ms)
+            if roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= rk.end_ms && roll_at_ms <= rk.end_ms + LOOT_MATCH_WINDOW_MS {
+                let dist = abs_diff(roll_at_ms, rk.end_ms)
                 if mut_report == 999999 || dist < mut_dist || (dist == mut_dist && (ri < mut_report || (ri == mut_report && rk.pull < mut_pull))) {
                     mut_report = ri
                     mut_pull = rk.pull
@@ -2110,33 +2121,204 @@ fn addon_target_by_kills(item: LootItem, reports: Vec<ReportRecord>) -> Option<(
     if mut_report == 999999 { .None } else { .Some((mut_report, mut_pull)) }
 }
 
-fn addon_target_nearest_report(item: LootItem, reports: Vec<ReportRecord>) -> Option<u64> {
-    let mut_idx: u64 = 999999
+fn addon_target_pending(
+    map_id: u64,
+    roll_at_ms: u64,
+    pending: Vec<PendingKill>,
+    reports: Vec<ReportRecord>,
+) -> Option<(u64, u64)> {
+    if map_id == 0 || roll_at_ms == 0 {
+        return .None
+    }
+    let mut_report: u64 = 999999
+    let mut_pending: u64 = 999999
     let mut_dist: u64 = 0
+    let pi: u64 = 0
+    while pi < pending.len() {
+        let pk = pending[pi]
+        if pk.end_ms == 0 {
+            pi += 1
+            continue
+        }
+        if pk.map_id > 0 && pk.map_id != map_id {
+            pi += 1
+            continue
+        }
+        if roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= pk.end_ms && roll_at_ms <= pk.end_ms + LOOT_MATCH_WINDOW_MS {
+            let ri_opt = report_index_by_raid(reports.clone(), pk.raid_id.clone())
+            if ri_opt is .Some(ri) {
+                if reports[ri].map_id == map_id {
+                    let dist = abs_diff(roll_at_ms, pk.end_ms)
+                    if mut_report == 999999 || dist < mut_dist || (dist == mut_dist && (ri < mut_report || (ri == mut_report && pi < mut_pending))) {
+                        mut_report = ri
+                        mut_pending = pi
+                        mut_dist = dist
+                    }
+                }
+            }
+        }
+        pi += 1
+    }
+    if mut_report == 999999 { .None } else { .Some((mut_report, mut_pending)) }
+}
+
+struct ReportRunInfo {
+    idx: u64,
+    first_start: u64,
+    last_end: u64,
+    min_bound: u64,
+    max_bound: u64,
+}
+
+fn report_run_info(reports: Vec<ReportRecord>, idx: u64) -> Option<ReportRunInfo> {
+    let rec = reports[idx]
+    if rec.fights.len() == 0 {
+        return .None
+    }
+    let mut_first: u64 = 0
+    let mut_last: u64 = 0
+    let mut_min_kill: u64 = 0
+    let mut_max_kill: u64 = 0
+    let mut_min_end: u64 = 0
+    let mut_max_end: u64 = 0
+    let has_span = false
+    let has_kill = false
+    let i: u64 = 0
+    while i < rec.fights.len() {
+        let f = rec.fights[i]
+        let lo = if f.start_ms > 0 { f.start_ms } else { f.end_ms }
+        let hi = if f.end_ms > 0 { f.end_ms } else { f.start_ms }
+        if lo > 0 || hi > 0 {
+            mut_first = if mut_first == 0 || lo < mut_first { lo } else { mut_first }
+            mut_last = max_u64(mut_last, hi)
+            let end = if hi > 0 { hi } else { lo }
+            mut_min_end = if mut_min_end == 0 || end < mut_min_end { end } else { mut_min_end }
+            mut_max_end = max_u64(mut_max_end, end)
+            if f.result == "kill" {
+                if !has_kill || end < mut_min_kill {
+                    mut_min_kill = end
+                }
+                has_kill = true
+                mut_max_kill = max_u64(mut_max_kill, end)
+            }
+            has_span = true
+        }
+        i += 1
+    }
+    if !has_span {
+        return .None
+    }
+    let min_bound = if has_kill { mut_min_kill } else { mut_min_end }
+    let max_bound = if has_kill { mut_max_kill } else { mut_max_end }
+    .Some(ReportRunInfo {
+        idx,
+        first_start: mut_first,
+        last_end: mut_last,
+        min_bound,
+        max_bound,
+    })
+}
+
+fn addon_target_by_time(map_id: u64, roll_at_ms: u64, reports: Vec<ReportRecord>) -> Option<u64> {
+    if map_id == 0 || roll_at_ms == 0 {
+        return .None
+    }
+    let cands: Vec<ReportRunInfo> = Vec.new()
     let ri: u64 = 0
     while ri < reports.len() {
-        let fights = reports[ri].fights
-        let fi: u64 = 0
-        while fi < fights.len() {
-            let f = fights[fi]
-            let lo = min_u64(f.start_ms, f.end_ms)
-            let hi = max_u64(f.start_ms, f.end_ms)
-            let dist = if item.roll_at_ms >= lo && item.roll_at_ms <= hi {
-                0
-            } else if item.roll_at_ms < lo {
-                lo - item.roll_at_ms
-            } else {
-                item.roll_at_ms - hi
+        if reports[ri].map_id == map_id {
+            match report_run_info(reports.clone(), ri) {
+                .Some(info) => cands.push(info),
+                .None => {},
             }
-            if dist <= ADDON_ORPHAN_WINDOW_MS && (mut_idx == 999999 || dist < mut_dist || (dist == mut_dist && ri < mut_idx)) {
-                mut_idx = ri
-                mut_dist = dist
-            }
-            fi += 1
         }
         ri += 1
     }
-    if mut_idx == 999999 { .None } else { .Some(mut_idx) }
+    if cands.len() == 0 {
+        return .None
+    }
+    cands.sort_by { a, b =>
+        if a.first_start != b.first_start {
+            if a.first_start < b.first_start { .Less } else { .Greater }
+        } else if a.idx != b.idx {
+            if a.idx < b.idx { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    let i: u64 = 0
+    while i < cands.len() {
+        let c = cands[i]
+        let lo = if c.first_start > ADDON_RUN_MARGIN_BEFORE_MS { c.first_start - ADDON_RUN_MARGIN_BEFORE_MS } else { 0 }
+        let hi = c.last_end + ADDON_RUN_MARGIN_AFTER_MS
+        if roll_at_ms >= lo && roll_at_ms <= hi {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let prev = cands[i - 1]
+                let boundary = (prev.max_bound + c.min_bound) / 2
+                roll_at_ms >= boundary
+            }
+            let next_ok = if i + 1 >= cands.len() {
+                true
+            } else {
+                let next_c = cands[i + 1]
+                let boundary = (c.max_bound + next_c.min_bound) / 2
+                roll_at_ms < boundary
+            }
+            if prev_ok && next_ok {
+                return .Some(c.idx)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+struct VisitTarget {
+    key: str,
+    report_idx: u64,
+    ambiguous: bool,
+}
+
+fn remember_visit(mut visits: Vec<VisitTarget>, key: str, report_idx: u64) {
+    if key.len() == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i < visits.len() {
+        if visits[i].key == key {
+            if visits[i].report_idx != report_idx {
+                visits[i].ambiguous = true
+            }
+            return
+        }
+        i += 1
+    }
+    visits.push(VisitTarget { key: key.clone(), report_idx, ambiguous: false })
+}
+
+fn lookup_visit(visits: Vec<VisitTarget>, key: str) -> Option<u64> {
+    if key.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < visits.len() {
+        if visits[i].key == key {
+            if visits[i].ambiguous {
+                return .None
+            }
+            return .Some(visits[i].report_idx)
+        }
+        i += 1
+    }
+    .None
+}
+
+enum AddonMatch {
+    None,
+    Kill { report_idx: u64, pull: u64 },
+    Pending { report_idx: u64, pending_idx: u64 },
 }
 
 fn report_index_by_raid(reports: Vec<ReportRecord>, raid_id: str) -> Option<u64> {
@@ -2153,6 +2335,17 @@ fn report_index_by_raid(reports: Vec<ReportRecord>, raid_id: str) -> Option<u64>
     .None
 }
 
+/// Addon matching rule:
+/// - Map id must be known (> 0) and equal the report's stored instance map id.
+/// - A recorded kill within -1..+15 s on that map attaches the pull.
+/// - A pending kill on that map and in the same report attaches at once with
+///   the pending boss name as source and no pull.
+/// - Other records of the same addon session + visit (visit id) follow the
+///   report of that visit's kill/pending match when unambiguous.
+/// - Otherwise time must fit a report of the same map: first fight start -15
+///   min to last fight end +15 min; two same-map reports split at the midpoint
+///   between the previous report's last and the next report's first kill end
+///   (all fight ends when a report has no kill). Records fitting none are dropped.
 pub fn match_loot_with_addon(
     reports: Vec<ReportRecord>,
     runs: Vec<LootRun>,
@@ -2160,21 +2353,59 @@ pub fn match_loot_with_addon(
     pending: Vec<PendingKill>,
     active_raid: str,
 ) -> Vec<ReportLoot> {
+    let _active = active_raid.clone()
     let all_items = match_ofa_items(reports.clone(), runs, pending.clone())
+    let addon_items: Vec<LootItem> = Vec.new()
+    let addon_maps: Vec<u64> = Vec.new()
+    let addon_visits: Vec<str> = Vec.new()
     let ai: u64 = 0
     while ai < addon.len() {
         let rec = clone_addon_record_public(addon[ai])
         ai += 1
-        let item_opt = addon_item_sanitized(rec)
+        let item_opt = addon_item_sanitized(rec.clone())
         if item_opt is .Some(base) {
             if base.id == 0 {
                 continue
             }
-            // 1. A real recorded kill in a report.
-            let kill_target_opt = addon_target_by_kills(base.clone(), reports.clone())
-            if kill_target_opt is .Some(kt) {
-                let target_idx = kt.0
-                let pull = kt.1
+            addon_items.push(base)
+            addon_maps.push(rec.map_id)
+            let vk = if rec.visit_id > 0 { "${rec.sid}|${rec.visit_id}" } else { "" }
+            addon_visits.push(vk)
+        }
+    }
+    let visits: Vec<VisitTarget> = Vec.new()
+    let matches: Vec<AddonMatch> = Vec.new()
+    let mi: u64 = 0
+    while mi < addon_items.len() {
+        let item = addon_items[mi]
+        let map_id = addon_maps[mi]
+        let visit_key = addon_visits[mi].clone()
+        let kill_m = addon_target_by_kills(map_id, item.roll_at_ms, reports.clone())
+        if kill_m is .Some(kt) {
+            let target_idx = kt.0
+            remember_visit(mut visits, visit_key, target_idx)
+            matches.push(AddonMatch.Kill { report_idx: target_idx, pull: kt.1 })
+            mi += 1
+            continue
+        }
+        let pend_m = addon_target_pending(map_id, item.roll_at_ms, pending.clone(), reports.clone())
+        if pend_m is .Some(pt) {
+            let target_idx = pt.0
+            remember_visit(mut visits, visit_key, target_idx)
+            matches.push(AddonMatch.Pending { report_idx: target_idx, pending_idx: pt.1 })
+            mi += 1
+            continue
+        }
+        matches.push(AddonMatch.None)
+        mi += 1
+    }
+    let mut_visits = visits
+    let i: u64 = 0
+    while i < addon_items.len() {
+        let base = addon_items[i]
+        let map_id = addon_maps[i]
+        match matches[i] {
+            .Kill { report_idx, pull } => {
                 let item = LootItem {
                     id: base.id,
                     name: base.name.clone(),
@@ -2190,57 +2421,10 @@ pub fn match_loot_with_addon(
                     has_source: false,
                     players: base.players,
                 }
-                add_addon_item(mut all_items, target_idx, item)
-                continue
-            }
-            // 2. A kill still waiting in the pending queue: send to its report
-            // right away with the boss name as source; a later real pull wins.
-            let mut_pend_idx: u64 = 999999
-            let mut_pend_dist: u64 = 0
-            let pi: u64 = 0
-            while pi < pending.len() {
-                let pk = pending[pi]
-                if pk.end_ms > 0 && base.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= pk.end_ms && base.roll_at_ms <= pk.end_ms + LOOT_MATCH_WINDOW_MS {
-                    let dist = abs_diff(base.roll_at_ms, pk.end_ms)
-                    if mut_pend_idx == 999999 || dist < mut_pend_dist {
-                        mut_pend_idx = pi
-                        mut_pend_dist = dist
-                    }
-                }
-                pi += 1
-            }
-            if mut_pend_idx != 999999 {
-                let pk = pending[mut_pend_idx]
-                let target_opt: Option<u64> = match report_index_by_raid(reports.clone(), pk.raid_id.clone()) {
-                    .Some(idx) => .Some(idx),
-                    .None => addon_target_nearest_report(base.clone(), reports.clone()),
-                }
-                if target_opt is .Some(target_idx) {
-                    let item = LootItem {
-                        id: base.id,
-                        name: base.name.clone(),
-                        quality: base.quality,
-                        roll_at_ms: base.roll_at_ms,
-                        pull: 0,
-                        has_pull: false,
-                        winner: base.winner.clone(),
-                        has_winner: base.has_winner,
-                        roll_id: base.roll_id,
-                        roll_ord: 0,
-                        source: pk.boss.clone(),
-                        has_source: pk.boss.len() > 0,
-                        players: base.players,
-                    }
-                    add_addon_item(mut all_items, target_idx, item)
-                }
-                continue
-            }
-            // 3. Trash/other: nearest report by fight span, or the live report.
-            let mut_target_opt = addon_target_nearest_report(base.clone(), reports.clone())
-            if mut_target_opt is .None {
-                mut_target_opt = report_index_by_raid(reports.clone(), active_raid.clone())
-            }
-            if mut_target_opt is .Some(target_idx) {
+                add_addon_item(mut all_items, report_idx, item)
+            },
+            .Pending { report_idx, pending_idx } => {
+                let pk = pending[pending_idx]
                 let item = LootItem {
                     id: base.id,
                     name: base.name.clone(),
@@ -2252,13 +2436,44 @@ pub fn match_loot_with_addon(
                     has_winner: base.has_winner,
                     roll_id: base.roll_id,
                     roll_ord: 0,
-                    source: "",
-                    has_source: false,
+                    source: pk.boss.clone(),
+                    has_source: pk.boss.len() > 0,
                     players: base.players,
                 }
-                add_addon_item(mut all_items, target_idx, item)
-            }
+                add_addon_item(mut all_items, report_idx, item)
+            },
+            .None => {
+                let mut_target: Option<u64> = .None
+                let visit_target = lookup_visit(mut_visits.clone(), addon_visits[i].clone())
+                if visit_target is .Some(vt) {
+                    if reports[vt].map_id == map_id {
+                        mut_target = .Some(vt)
+                    }
+                }
+                if mut_target is .None {
+                    mut_target = addon_target_by_time(map_id, base.roll_at_ms, reports.clone())
+                }
+                if mut_target is .Some(target_idx) {
+                    let item = LootItem {
+                        id: base.id,
+                        name: base.name.clone(),
+                        quality: base.quality,
+                        roll_at_ms: base.roll_at_ms,
+                        pull: 0,
+                        has_pull: false,
+                        winner: base.winner.clone(),
+                        has_winner: base.has_winner,
+                        roll_id: base.roll_id,
+                        roll_ord: 0,
+                        source: "",
+                        has_source: false,
+                        players: base.players,
+                    }
+                    add_addon_item(mut all_items, target_idx, item)
+                }
+            },
         }
+        i += 1
     }
     serialize_matched(reports, all_items)
 }
@@ -2337,6 +2552,94 @@ fn player_before(a: LootPlayer, b: LootPlayer) -> bool {
     a.name < b.name
 }
 
+fn variant_full_starts_bare(full: str, bare: str) -> bool {
+    if full.len() <= bare.len() + 1 {
+        return false
+    }
+    if !full.starts_with(bare) {
+        return false
+    }
+    full.byte(bare.len()) == ' '
+}
+
+fn variant_compatible(a: LootPlayer, b: LootPlayer) -> bool {
+    if a.has_choice && b.has_choice && a.choice != b.choice {
+        return false
+    }
+    if a.has_roll && b.has_roll && a.roll != b.roll {
+        return false
+    }
+    true
+}
+
+fn merge_variant_player(full: LootPlayer, bare: LootPlayer) -> LootPlayer {
+    let cls = if full.has_class { full.cls.clone() } else { bare.cls.clone() }
+    let has_class = cls.len() > 0
+    let choice = if full.has_choice { full.choice.clone() } else { bare.choice.clone() }
+    let has_choice = choice.len() > 0
+    let roll = if full.has_roll { full.roll } else { bare.roll }
+    let has_roll = full.has_roll || bare.has_roll
+    LootPlayer {
+        name: full.name.clone(),
+        cls,
+        has_class,
+        choice,
+        has_choice,
+        roll,
+        has_roll,
+    }
+}
+
+/// Merges own-name variants in one roll: a bare first name plus exactly one
+/// full name starting with it, when choice and roll agree or are missing.
+pub fn normalize_variant_players(players: Vec<LootPlayer>) -> Vec<LootPlayer> {
+    let n = players.len()
+    let skip: Vec<bool> = Vec.new()
+    let merge_bare: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        skip.push(false)
+        merge_bare.push(999999)
+        i += 1
+    }
+    let bi: u64 = 0
+    while bi < n {
+        let bare = players[bi]
+        if bare.name.contains(" ") {
+            bi += 1
+            continue
+        }
+        let full_idx: u64 = 999999
+        let mut_count: u64 = 0
+        let j: u64 = 0
+        while j < n {
+            if j != bi && variant_full_starts_bare(players[j].name, bare.name) {
+                mut_count += 1
+                full_idx = j
+            }
+            j += 1
+        }
+        if mut_count == 1 && variant_compatible(bare, players[full_idx]) && merge_bare[full_idx] == 999999 {
+            skip[bi] = true
+            merge_bare[full_idx] = bi
+        }
+        bi += 1
+    }
+    let out: Vec<LootPlayer> = Vec.new()
+    let k: u64 = 0
+    while k < n {
+        if !skip[k] {
+            if merge_bare[k] != 999999 {
+                out.push(merge_variant_player(players[k], players[merge_bare[k]]))
+            } else {
+                out.push(clone_player(players[k]))
+            }
+        }
+        k += 1
+    }
+    out
+}
+
 pub fn loot_json(items: Vec<LootItem>) -> str {
     let sorted = items.clone()
     sorted.sort_by { a, b =>
@@ -2382,7 +2685,7 @@ pub fn loot_json(items: Vec<LootItem>) -> str {
             out.push("null")
         }
         out.push(",\"players\":[")
-        let ps = it.players.clone()
+        let ps = normalize_variant_players(it.players.clone())
         ps.sort_by { a, b =>
             if player_before(a, b) { .Less } else if player_before(b, a) { .Greater } else { .Equal }
         }

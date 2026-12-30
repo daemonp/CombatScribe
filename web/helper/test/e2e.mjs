@@ -2787,19 +2787,19 @@ function addonChecksum(s) {
   return h.toString(16).padStart(8, "0");
 }
 
-function addonRecord({ sid, key, unrolled = false, id, name, quality = 3, rollAt, rollId = 0, winner = "", players = [] }) {
+function addonRecord({ sid, key, unrolled = false, id, name, quality = 3, rollAt, rollId = 0, winner = "", players = [], mapId = 101, visitId = 1 }) {
   const playerText = players.map((p) => `${addonHex(p.name)}:${p.cls || ""}:${p.choice || ""}:${p.roll ? p.roll : ""}`).join(";");
-  return ["R", sid, key, unrolled ? "l" : "r", id, addonHex(name), quality, rollAt, rollId, winner ? addonHex(winner) : "", playerText].join("|");
+  return ["R", sid, key, unrolled ? "l" : "r", id, addonHex(name), quality, rollAt, rollId, mapId, visitId, winner ? addonHex(winner) : "", playerText].join("|");
 }
 
 function addonTaggedLines(sid, seq, payloadLines) {
   const payload = payloadLines.join("\n");
   const bytes = Buffer.from(payload, "utf8");
   const chk = addonChecksum(payload);
-  const total = Math.max(1, Math.ceil(bytes.length / 512));
+  const total = Math.max(1, Math.ceil(bytes.length / 80));
   const out = [];
   for (let part = 1; part <= total; part++) {
-    const chunk = bytes.subarray((part - 1) * 512, Math.min(part * 512, bytes.length));
+    const chunk = bytes.subarray((part - 1) * 80, Math.min(part * 80, bytes.length));
     out.push(`CSL1|${sid}|${seq}|${part}/${total}|${chk}|${chunk.toString("hex")}`);
   }
   return out;
@@ -2811,8 +2811,8 @@ function generalLogPrefix() {
 
 function addonFillerLines() {
   const pre = generalLogPrefix();
-  const line = pre + "CSLPAD " + ".".repeat(4089) + "\n";
-  return line.repeat(16);
+  const line = pre + "CSLPAD " + ".".repeat(93) + "\n";
+  return line.repeat(657);
 }
 
 function addonGeneralBlock(taggedLines) {
@@ -3318,13 +3318,13 @@ async function scenarioAddonLiveLogBlocksAndRestart() {
       players: [{ name: "Bob", cls: "warrior", choice: "need", roll: 88 }],
     });
     const lines2 = addonTaggedLines(sid2, 1, [rec2]);
-    const fullLine2 = generalLogPrefix() + lines2[0] + "\n";
-    const half = Math.floor(fullLine2.length / 2);
-    fs.appendFileSync(general, fullLine2.slice(0, half));
+    const fullLines2 = lines2.map((line) => generalLogPrefix() + line + "\n").join("");
+    const half = Math.floor(fullLines2.length / 2);
+    fs.appendFileSync(general, fullLines2.slice(0, half));
     await sleep(1600);
     assert.equal((await getLoot(raid)).items.length, 1, "half-written line must not be applied");
     h.assertRunning();
-    appendInBlocks(general, fullLine2.slice(half) + addonFillerLines(), 65536);
+    appendInBlocks(general, fullLines2.slice(half) + addonFillerLines(), 65536);
     const loot2 = await waitLoot(raid, (d) => d.items.some((x) => x.name === "Half Written Cloak"), "completed addon line", 15000);
     assert.equal(loot2.items.length, 2);
 
@@ -3510,6 +3510,83 @@ async function scenarioAddonSavedVariablesAndCrossSourceDedupe() {
   assert.match(r.stdout, /loot for .*: (up to date|sent) /);
 }
 
+
+async function scenarioAddonMapVisitMatching() {
+  console.log("scenario: addon map/visit matching for back-to-back same-dungeon runs, another dungeon between and strays");
+  const g = makeGame("addon-mapvisit");
+  const env = { XDG_STATE_HOME: g.stateRoot };
+  const t0 = Date.UTC(2026, 11, 23, 20, 0, 0);
+  const sid = "8899aabbccddeeff";
+  const mkLog = (label, mapId, uid, startMs) => {
+    const file = path.join(g.logsDir, `WoWCombatLog-${label}.txt`);
+    fs.writeFileSync(file, inventedLog({ zone: `Map ${mapId} Zone`, mapId, server: 7001, uid, boss: `Boss ${label}`, startMs, durationMs: 60000, success: 1, id: uid }));
+    return file;
+  };
+  const log1 = mkLog("run1", 101, 5001, t0);
+  const log2 = mkLog("run2", 101, 5002, t0 + 5 * 60000);
+  const log3 = mkLog("other", 202, 7001, t0 + 10 * 60000);
+  const log4 = mkLog("run4", 101, 5004, t0 + 15 * 60000);
+  const killAt = (offsetMin) => t0 + offsetMin * 60000 + 60000;
+  const rec = (key, id, name, mapId, visitId, offsetMin) => addonRecord({
+    sid, key, id, name, quality: 3, rollAt: killAt(offsetMin) + 2000, rollId: Number(key.replace(/\D/g, "")) || 1,
+    winner: "Alice", players: [{ name: "Alice", cls: "mage", choice: "need", roll: 80 }], mapId, visitId,
+  });
+  const rec1 = rec("r1", 9401, "Back To Back Run One", 101, 1, 0);
+  const rec2 = rec("r2", 9402, "Back To Back Run Two", 101, 2, 5);
+  const rec3 = rec("r3", 9403, "Different Dungeon Drop", 202, 3, 10);
+  const rec4 = rec("r4", 9404, "Same Dungeon After Other", 101, 4, 15);
+  const stray = addonRecord({
+    sid, key: "r9", id: 9409, name: "Open World Stray", quality: 3, rollAt: t0 + 2 * 3600000, rollId: 9,
+    winner: "Alice", players: [{ name: "Alice", cls: "mage", choice: "need", roll: 80 }], mapId: 101, visitId: 6,
+  });
+  const wrongMap = addonRecord({
+    sid, key: "r8", id: 9408, name: "Other Map Between", quality: 3, rollAt: killAt(5) + 2000, rollId: 8,
+    winner: "Alice", players: [{ name: "Alice", cls: "mage", choice: "need", roll: 80 }], mapId: 999, visitId: 2,
+  });
+
+  writeAddonSV(g, [rec1]);
+  let r = await runOnce(["upload", log1, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const raid1 = reportFromOutput(r.stdout);
+  let loot = await getLoot(raid1);
+  assert.equal(loot.items.length, 1);
+  assert.equal(loot.items[0].name, "Back To Back Run One");
+
+  writeAddonSV(g, [rec1, wrongMap, stray, rec2]);
+  r = await runOnce(["upload", log2, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const raid2 = reportFromOutput(r.stdout);
+  loot = await getLoot(raid2);
+  assert.equal(loot.items.length, 1, JSON.stringify(loot));
+  assert.equal(loot.items[0].name, "Back To Back Run Two");
+  // Re-checking earlier report with all records does not move strays or other-map loot there.
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  assert.equal((await getLoot(raid1)).items.length, 1);
+  assert.equal((await getLoot(raid2)).items.length, 1);
+
+  writeAddonSV(g, [rec1, rec2, rec3, wrongMap, stray]);
+  r = await runOnce(["upload", log3, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const raid3 = reportFromOutput(r.stdout);
+  loot = await getLoot(raid3);
+  assert.equal(loot.items.length, 1);
+  assert.equal(loot.items[0].name, "Different Dungeon Drop");
+
+  writeAddonSV(g, [rec1, rec2, rec3, rec4, wrongMap, stray]);
+  r = await runOnce(["upload", log4, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const raid4 = reportFromOutput(r.stdout);
+  loot = await getLoot(raid4);
+  assert.equal(loot.items.length, 1, JSON.stringify(loot));
+  assert.equal(loot.items[0].name, "Same Dungeon After Other");
+  for (const raid of [raid1, raid2, raid3, raid4]) {
+    const doc = await getLoot(raid);
+    assert.ok(!doc.items.some((x) => x.name === "Open World Stray"), `${raid} has stray`);
+    assert.ok(!doc.items.some((x) => x.name === "Other Map Between"), `${raid} has wrong-map item`);
+  }
+}
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -3566,6 +3643,7 @@ async function main() {
     scenarioAddonLiveLogBlocksAndRestart,
     scenarioAddonPendingKillBeforeUpload,
     scenarioAddonSavedVariablesAndCrossSourceDedupe,
+    scenarioAddonMapVisitMatching,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,

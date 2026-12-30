@@ -413,6 +413,7 @@ fn report_record_for_site(rec: ReportRecord, site_url: str) -> Option<ReportReco
         edit_key: rec.edit_key.clone(),
         site_url: rec.site_url.clone(),
         loot_hash: rec.loot_hash.clone(),
+        map_id: rec.map_id,
         fights,
     })
 }
@@ -452,7 +453,7 @@ pub fn collect_pending_kills(state_dir: str) -> Vec<PendingKill> needs { std.sys
             .Some(text) => match parse_pending_meta(text) {
                 .Some(meta) => {
                     if meta.result == "kill" && meta.end_ms > 0 {
-                        out.push(PendingKill { boss: meta.boss.clone(), end_ms: meta.end_ms, raid_id: item.raid.clone() })
+                        out.push(PendingKill { boss: meta.boss.clone(), end_ms: meta.end_ms, raid_id: item.raid.clone(), map_id: meta.map_id })
                     }
                 },
                 .None => {},
@@ -477,12 +478,14 @@ pub fn sync_loot_changed(
     let records: Vec<ReportRecord> = Vec.new()
     let all = list_report_records(state_dir)
     let i: u64 = 0
+    let selected: u64 = 0
     while i < all.len() {
         let rec = all[i]
-        if only_ids.len() == 0 || raid_in_list(only_ids, rec.raid_id) {
-            if report_record_for_site(rec, site_url) is .Some(r) {
-                records.push(r)
+        if report_record_for_site(rec, site_url) is .Some(r) {
+            if only_ids.len() == 0 || raid_in_list(only_ids, r.raid_id.clone()) {
+                selected += 1
             }
+            records.push(r)
         }
         i += 1
     }
@@ -491,7 +494,6 @@ pub fn sync_loot_changed(
     }
     let pending = collect_pending_kills(state_dir.clone())
     let matched = match_loot_with_addon(records.clone(), runs, addon, pending, active_raid)
-    let mut_reports: u64 = records.len()
     let mut_uploaded: u64 = 0
     let mut_failed: u64 = 0
     let mut_items: u64 = 0
@@ -499,6 +501,10 @@ pub fn sync_loot_changed(
     while mi < matched.len() {
         let ml = matched[mi]
         let rec = records[mi]
+        if only_ids.len() > 0 && !raid_in_list(only_ids, rec.raid_id.clone()) {
+            mi += 1
+            continue
+        }
         if ml.item_count > 0 {
             mut_items += ml.item_count
             let hash = sha256_hex(std.bytes.of_str(ml.json.clone()).view_of())
@@ -520,7 +526,7 @@ pub fn sync_loot_changed(
         }
         mi += 1
     }
-    LootSyncResult { reports: mut_reports, uploaded: mut_uploaded, failed: mut_failed, items: mut_items }
+    LootSyncResult { reports: selected, uploaded: mut_uploaded, failed: mut_failed, items: mut_items }
 }
 
 fn ensure_active_report_record(
@@ -528,6 +534,7 @@ fn ensure_active_report_record(
     raid_id: str,
     edit_key: str,
     site_url: str,
+    map_id: u64,
 ) needs { std.sys.Fs } {
     if !validate_raid_id(raid_id) || !validate_raid_id(edit_key) || site_url.len() == 0 {
         return
@@ -539,9 +546,24 @@ fn ensure_active_report_record(
         std.sys.IoError { .. } => .None,
     }
     match loaded {
-        .Some(_) => {},
+        .Some(rec) => {
+            if map_id > 0 && rec.map_id != map_id {
+                let updated = ReportRecord {
+                    raid_id: rec.raid_id.clone(),
+                    edit_key: rec.edit_key.clone(),
+                    site_url: rec.site_url.clone(),
+                    loot_hash: rec.loot_hash.clone(),
+                    map_id,
+                    fights: rec.fights,
+                }
+                let _ = report_record_save(state_dir.clone(), updated) catch {
+                    AppError { .. } => (),
+                    std.sys.IoError { .. } => (),
+                }
+            }
+        },
         .None => {
-            let rec = report_record_new(raid_id.clone(), edit_key.clone(), site_url.clone())
+            let rec = report_record_new(raid_id.clone(), edit_key.clone(), site_url.clone(), map_id)
             let _ = report_record_save(state_dir.clone(), rec) catch {
                 AppError { .. } => (),
                 std.sys.IoError { .. } => (),
@@ -633,14 +655,27 @@ pub fn remember_report_fight(
     edit_key: str,
     site_url: str,
     fight: ReportFight,
+    map_id: u64,
 ) needs { std.sys.Fs, std.sys.Stdio } {
     let saved = try {
         let loaded = report_record_load(state_dir.clone(), raid_id.clone())?
         let base = match loaded {
             .Some(r) => r,
-            .None => report_record_new(raid_id.clone(), edit_key.clone(), site_url.clone()),
+            .None => report_record_new(raid_id.clone(), edit_key.clone(), site_url.clone(), map_id),
         }
-        let _ = report_record_upsert_fight(state_dir.clone(), base, fight)?
+        let base_with_map = if map_id > 0 && base.map_id != map_id {
+            ReportRecord {
+                raid_id: base.raid_id.clone(),
+                edit_key: base.edit_key.clone(),
+                site_url: base.site_url.clone(),
+                loot_hash: base.loot_hash.clone(),
+                map_id,
+                fights: base.fights,
+            }
+        } else {
+            base
+        }
+        let _ = report_record_upsert_fight(state_dir.clone(), base_with_map, fight)?
         true
     } catch {
         AppError { .. } => false,
@@ -681,6 +716,7 @@ pub fn stream_loot_tick(
     game_root: Option<str>,
     active_raid: str,
     active_edit_key: str,
+    active_map_id: u64,
     mut w: LootWatcher,
     force: bool,
 ) needs { std.sys.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -695,7 +731,7 @@ pub fn stream_loot_tick(
         say("no OneForAll saved data found; loot skipped")
     }
     if addon_records.len() > 0 {
-        ensure_active_report_record(state_dir.clone(), active_raid.clone(), active_edit_key.clone(), site_url.clone())
+        ensure_active_report_record(state_dir.clone(), active_raid.clone(), active_edit_key.clone(), site_url.clone(), active_map_id)
     }
     let now = now_secs()
     let sig = reports_signature(state_dir.clone(), site_url.clone())
