@@ -937,6 +937,389 @@ priv fn build_loadout_extras(data: LogData, loadouts: Map<str, LoadoutSnapshot>)
     LoadoutExtras { players }
 }
 
+
+pub const PRIEST_SPEC_ID: u32 = 1487
+
+priv fn find_guid_for_player(units: Units, player: str) -> Option<str> {
+    let keys = units.names.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let guid = keys[i]
+        match units.names.get_view_str(guid) {
+            .Some(name) => {
+                if name == player {
+                    return .Some(guid.clone())
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn player_is_priest(
+    data: LogData,
+    units: Units,
+    loadouts: Map<str, LoadoutSnapshot>,
+    player: str,
+) -> bool {
+    match data.all_combatants.get_view_str(player) {
+        .Some(c) => {
+            if std.text.eq_ignore_ascii_case(c.class, "PRIEST") {
+                return true
+            }
+        }
+        .None => {}
+    }
+    match find_guid_for_player(units, player) {
+        .Some(guid) => {
+            match loadouts.get_view_str(guid) {
+                .Some(snap) => {
+                    match snap.spec_id {
+                        .Some(id) => if id == PRIEST_SPEC_ID { return true },
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn has_resurrection_between(data: LogData, player: str, start: f64, end: f64) -> bool {
+    let i: u64 = 0
+    while i < data.resurrects.len() {
+        let r = data.resurrects[i]
+        if r.target == player && r.timestamp > start && r.timestamp <= end {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_death_between(
+    deaths: [DeathEvent],
+    player: str,
+    start: f64,
+    end: f64,
+    exclude: u64,
+) -> bool {
+    let i: u64 = 0
+    while i < deaths.len() {
+        if i != exclude {
+            let d = deaths[i]
+            if d.player == player && d.timestamp >= start && d.timestamp <= end {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn find_mass_aura_burst(
+    removals: Map<str, Vec<(f64, u32)>>,
+    player: str,
+    lo: f64,
+    hi: f64,
+) -> Option<f64> {
+    let events: Vec<(f64, u32)> = Vec.new()
+    match removals.get_view_str(player) {
+        .Some(list) => {
+            let i: u64 = 0
+            while i < list.len() {
+                let e = list[i]
+                if e.0 >= lo - 1.0 && e.0 <= hi + 1.0 {
+                    events.push((e.0, e.1))
+                }
+                i += 1
+            }
+        }
+        .None => return .None
+    }
+    if events.len() < 3 {
+        return .None
+    }
+    events.sort_by({ a, b => compare_f64_total(a.0, b.0) })
+    let start: u64 = 0
+    while start < events.len() {
+        let mut_end: u64 = start + 1
+        while mut_end < events.len() && events[mut_end].0 - events[mut_end - 1].0 <= 0.5 {
+            mut_end += 1
+        }
+        if mut_end - start >= 3 {
+            let ids: Vec<u32> = Vec.new()
+            let mut_i = start
+            while mut_i < mut_end {
+                let sid = events[mut_i].1
+                let found = false
+                let u: u64 = 0
+                while u < ids.len() {
+                    if ids[u] == sid {
+                        found = true
+                        break
+                    }
+                    u += 1
+                }
+                if !found {
+                    ids.push(sid)
+                }
+                mut_i += 1
+            }
+            if ids.len() >= 3 {
+                let best_ts = events[start].0
+                let best_count: u64 = 0
+                let mut_k = start
+                while mut_k < mut_end {
+                    let ts = events[mut_k].0
+                    let cnt: u64 = 0
+                    let q = start
+                    while q < mut_end {
+                        if events[q].0 == ts {
+                            cnt += 1
+                        }
+                        q += 1
+                    }
+                    if cnt > best_count {
+                        best_count = cnt
+                        best_ts = ts
+                    }
+                    mut_k += 1
+                }
+                if best_ts >= lo && best_ts <= hi {
+                    return .Some(best_ts)
+                }
+            }
+        }
+        start = mut_end
+    }
+    .None
+}
+
+priv fn record_aura_removal(
+    mut removals: Map<str, Vec<(f64, u32)>>,
+    player: str,
+    ts: f64,
+    spell_id: u32,
+) {
+    if spell_id == 0 {
+        return
+    }
+    let idx = removals.ensure_str(player, Vec.new())
+    let outer = removals.values_view_mut()
+    outer[idx].push((ts, spell_id))
+}
+
+priv fn last_damage_before(
+    entries: [LogEntry],
+    player: str,
+    ts: f64,
+) -> (Option<str>, Option<str>, Option<u64>) {
+    let killer: Option<str> = .None
+    let blow: Option<str> = .None
+    let amount: Option<u64> = .None
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i] {
+            .Damage { timestamp, target, source, spell, amount: amt, .. } => {
+                if target == player && timestamp <= ts {
+                    killer = .Some(source.clone())
+                    blow = .Some(spell.clone())
+                    amount = .Some(amt)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    (killer, blow, amount)
+}
+
+priv fn loadout_mark_death_at(
+    mut loadouts: Map<str, LoadoutSnapshot>,
+    player: str,
+    units: Units,
+    ts: f64,
+) {
+    let guid = match find_guid_for_player(units, player) {
+        .Some(g) => g,
+        .None => return,
+    }
+    match loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = loadouts.values_view_mut()
+            let n = vs[li].losses.len()
+            let i: u64 = 0
+            while i < n {
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_reason == 0 && ts - loss_ts <= 2.0 && loss_ts - ts <= 0.5 {
+                    vs[li].losses[i].reason = 1
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn correct_deaths(
+    mut data: LogData,
+    units: Units,
+    mut loadouts: Map<str, LoadoutSnapshot>,
+    removals: Map<str, Vec<(f64, u32)>>,
+) {
+    let old_deaths = std.mem.take(mut data.deaths)
+    if old_deaths.len() == 0 {
+        return
+    }
+    let entries = std.mem.take(mut data.entries)
+    let actions: Vec<u8> = Vec.with_capacity<u8>(old_deaths.len())
+    let new_times: Vec<f64> = Vec.with_capacity<f64>(old_deaths.len())
+    let i: u64 = 0
+    while i < old_deaths.len() {
+        let d = old_deaths[i]
+        let ts = d.timestamp
+        let player = d.player
+        let action: u8 = 0
+        let new_ts = ts
+        if player_is_priest(data, units, loadouts, player) {
+            let prev_i: Option<u64> = .None
+            let j = i
+            while j > 0 {
+                j -= 1
+                if old_deaths[j].player == player {
+                    prev_i = .Some(j)
+                    break
+                }
+            }
+            let handled = false
+            match prev_i {
+                .Some(pi) => {
+                    let prev = old_deaths[pi]
+                    let gap = ts - prev.timestamp
+                    if gap >= 14.0 && gap <= 16.5 && actions[pi] == 0
+                        && !has_resurrection_between(data, player, prev.timestamp, ts)
+                    {
+                        match find_mass_aura_burst(removals, player, prev.timestamp - 1.0, prev.timestamp + 1.0) {
+                            .Some(_) => {
+                                action = 1
+                                handled = true
+                                loadout_mark_death_at(mut loadouts, player, units, prev.timestamp)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if !handled {
+                match find_mass_aura_burst(removals, player, ts - 16.5, ts - 14.0) {
+                    .Some(burst_ts) => {
+                        if !has_resurrection_between(data, player, burst_ts, ts)
+                            && !has_death_between(old_deaths, player, burst_ts - 1.0, ts, i)
+                        {
+                            action = 2
+                            new_ts = burst_ts
+                            loadout_mark_death_at(mut loadouts, player, units, burst_ts)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        actions.push(action)
+        new_times.push(new_ts)
+        i += 1
+    }
+
+    let deaths_out: Vec<DeathEvent> = Vec.with_capacity<DeathEvent>(old_deaths.len())
+    let di: u64 = 0
+    while di < old_deaths.len() {
+        let a = actions[di]
+        let d = old_deaths[di]
+        if a == 0 {
+            deaths_out.push(DeathEvent {
+                timestamp: d.timestamp,
+                player: d.player.clone(),
+                killer: match d.killer {
+                    .Some(k) => .Some(k.clone()),
+                    .None => .None
+                },
+                killing_blow: match d.killing_blow {
+                    .Some(k) => .Some(k.clone()),
+                    .None => .None
+                },
+                damage_amount: d.damage_amount,
+            })
+        } else if a == 2 {
+            let nt = new_times[di]
+            let (killer, blow, amount) = last_damage_before(entries, d.player, nt)
+            deaths_out.push(DeathEvent {
+                timestamp: nt,
+                player: d.player.clone(),
+                killer,
+                killing_blow: blow,
+                damage_amount: amount,
+            })
+        }
+        di += 1
+    }
+    deaths_out.sort_by({ a, b => compare_f64_total(a.timestamp, b.timestamp) })
+    data.deaths = deaths_out
+
+    let base_entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(entries.len())
+    let moved: Vec<LogEntry> = Vec.new()
+    let death_idx: u64 = 0
+    let ei: u64 = 0
+    while ei < entries.len() {
+        match entries[ei] {
+            .Death { timestamp, player } => {
+                if death_idx < actions.len() {
+                    let a = actions[death_idx]
+                    let nt = new_times[death_idx]
+                    if a == 0 {
+                        base_entries.push(LogEntry.Death { timestamp, player: player.clone() })
+                    } else if a == 2 {
+                        moved.push(LogEntry.Death { timestamp: nt, player: player.clone() })
+                    }
+                    death_idx += 1
+                } else {
+                    base_entries.push(LogEntry.Death { timestamp, player: player.clone() })
+                }
+            }
+            _ => {
+                base_entries.push(entries[ei].clone())
+            }
+        }
+        ei += 1
+    }
+    if moved.len() == 0 {
+        data.entries = base_entries
+    } else {
+        moved.sort_by({ a, b => compare_f64_total(a.timestamp(), b.timestamp()) })
+        let merged: Vec<LogEntry> = Vec.with_capacity<LogEntry>(base_entries.len() + moved.len())
+        let bi: u64 = 0
+        let mi: u64 = 0
+        while bi < base_entries.len() || mi < moved.len() {
+            if mi >= moved.len()
+                || (bi < base_entries.len() && base_entries[bi].timestamp() <= moved[mi].timestamp())
+            {
+                merged.push(base_entries[bi].clone())
+                bi += 1
+            } else {
+                merged.push(moved[mi].clone())
+                mi += 1
+            }
+        }
+        data.entries = merged
+    }
+}
+
 pub struct ParseCursor {
     data: LogData
     state: ParseState
@@ -945,6 +1328,7 @@ pub struct ParseCursor {
     open_encounters: u32
     gear_by_guid: Map<str, (Vec<Option<GearSlot>>, Option<u32>)>
     loadouts: Map<str, LoadoutSnapshot>
+    aura_removals: Map<str, Vec<(f64, u32)>>
     modern_checked: bool
 }
 
@@ -957,6 +1341,7 @@ pub fn parse_begin() -> ParseCursor {
         open_encounters: 0,
         gear_by_guid: Map.new(),
         loadouts: Map.new(),
+        aura_removals: Map.new(),
         modern_checked: false,
     }
 }
@@ -1079,7 +1464,7 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
         if is_player && !is_feign {
             loadout_wb_death(mut cursor, dst, ts)
         }
-        if dfl & T_PET_OR_GUARDIAN == 0 && (!is_player || is_affiliated(dfl)) {
+        if !is_feign && dfl & T_PET_OR_GUARDIAN == 0 && (!is_player || is_affiliated(dfl)) {
             handle_unit_died(
                 display_name_view(dst, dname),
                 is_player,
@@ -1303,6 +1688,15 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
             }
         }
         "AURA_APPLIED" | "AURA_APPLIED_DOSE" | "AURA_REMOVED" => {
+            if suffix == "AURA_REMOVED" && dst.starts_with("Player-") && f.len() > 9 {
+                let removal_spell_id: u32 = parse_u32_opt(f[9]) ?? 0
+                record_aura_removal(
+                    mut cursor.aura_removals,
+                    display_name_view(dst, dname),
+                    ts,
+                    removal_spell_id,
+                )
+            }
             let player = cursor.units.actor(dst, dname).0
             if dfl & T_PLAYER == 0 || !cursor.data.all_combatants.contains_str(player) {
                 return
@@ -1573,6 +1967,7 @@ pub fn ParseCursor.finish_with_loadouts(move cursor: ParseCursor) -> (LogData, L
             .None => {}
         }
     }
+    correct_deaths(mut cursor.data, cursor.units, mut cursor.loadouts, cursor.aura_removals)
     post_process(mut cursor.data)
     let bounds = build_timestamp_bounds(cursor.data.entries)
     cursor.data.prefix_max_ts = bounds.0
