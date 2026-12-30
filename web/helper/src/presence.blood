@@ -1,17 +1,25 @@
 namespace helper
 
-pub const PRESENCE_STALE_ACCEPT_MS: u64 = 10 * 60 * 1000
+pub const PRESENCE_STALE_ACCEPT_MS: u64 = 4 * 60 * 60 * 1000
 pub const PRESENCE_KEEPALIVE_SEC: u64 = 60
 pub const PRESENCE_EXPIRE_MS: u64 = 3 * 60 * 1000
+pub const PRESENCE_DELETE_DROP_SEC: u64 = 3 * 60
+pub const PRESENCE_LIFE_SEC: u64 = 10 * 60
+pub const PRESENCE_LIFE_FIGHTING_SEC: u64 = 20 * 60
 const PRESENCE_MAX_FIGHT_MS: u64 = 24 * 60 * 60 * 1000
 
 pub struct PresenceDelete {
     pub id: str,
     pub key: str,
+    pub attempts: u64,
+    pub next_try_sec: u64,
+    pub first_fail_sec: u64,
 }
 
 pub struct PresenceTracker {
     pub active: bool,
+    pub known_inside: bool,
+    pub presence_known: bool,
     pub addon_seen: bool,
     pub source: str,
     pub presence_id: str,
@@ -34,15 +42,21 @@ pub struct PresenceTracker {
     pub last_ok_sec: u64,
     pub last_try_sec: u64,
     pub retry_after_sec: u64,
+    pub retry_attempts: u64,
+    pub blocked_sig: str,
     pub child_kind: str,
     pub child_sig: str,
     pub child_del_id: str,
     pub child_del_key: str,
+    pub child_del_attempts: u64,
+    pub child_del_first_fail_sec: u64,
 }
 
 pub fn presence_new(now_ms: u64) -> PresenceTracker {
     PresenceTracker {
         active: false,
+        known_inside: false,
+        presence_known: false,
         addon_seen: false,
         source: "",
         presence_id: "",
@@ -65,10 +79,14 @@ pub fn presence_new(now_ms: u64) -> PresenceTracker {
         last_ok_sec: 0,
         last_try_sec: 0,
         retry_after_sec: 0,
+        retry_attempts: 0,
+        blocked_sig: "",
         child_kind: "",
         child_sig: "",
         child_del_id: "",
         child_del_key: "",
+        child_del_attempts: 0,
+        child_del_first_fail_sec: 0,
     }
 }
 
@@ -86,16 +104,16 @@ fn queue_presence_delete(mut p: PresenceTracker, id: str, key: str) {
     if id.len() == 0 || key.len() == 0 {
         return
     }
-    p.deletes.push(PresenceDelete { id: id.clone(), key: key.clone() })
+    p.deletes.push(PresenceDelete {
+        id: id.clone(),
+        key: key.clone(),
+        attempts: 0,
+        next_try_sec: 0,
+        first_fail_sec: 0,
+    })
 }
 
-fn clear_active_presence(mut p: PresenceTracker) {
-    if p.active && p.presence_id.len() > 0 {
-        queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
-    }
-    p.active = false
-    p.presence_id = ""
-    p.auth_key = ""
+fn reset_snapshot(mut p: PresenceTracker) {
     p.map_id = 0
     p.visit_id = 0
     p.zone = ""
@@ -105,6 +123,28 @@ fn clear_active_presence(mut p: PresenceTracker) {
     p.fight_start_ms = 0
     p.roster = Vec.new()
     p.uploaded = false
+    p.sent_sig = ""
+    p.presence_id = ""
+    p.auth_key = ""
+}
+
+fn clear_active_to_outside(mut p: PresenceTracker) {
+    if p.active && p.presence_id.len() > 0 {
+        queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+    }
+    p.active = false
+    p.known_inside = false
+    p.presence_known = true
+    reset_snapshot(mut p)
+}
+
+fn idle_clear(mut p: PresenceTracker) {
+    if p.active && p.presence_id.len() > 0 {
+        queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+    }
+    p.active = false
+    p.presence_id = ""
+    p.auth_key = ""
     p.sent_sig = ""
 }
 
@@ -118,59 +158,65 @@ fn state_from_code(code: str) -> str {
     "waiting"
 }
 
-pub fn presence_should_accept(rec: AddonPresence, now_ms: u64, stream_started_ms: u64) -> bool {
+pub fn presence_latest_growth(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Sign of life: combat log or General.log grew within 10 min (20 while
+/// fighting). No growth means a crashed/powered-off client, so the row must go.
+pub fn presence_sign_of_life(latest_growth_sec: u64, now_sec: u64, fighting: bool) -> bool {
+    if latest_growth_sec == 0 {
+        return false
+    }
+    let window = if fighting { PRESENCE_LIFE_FIGHTING_SEC } else { PRESENCE_LIFE_SEC }
+    if latest_growth_sec > now_sec {
+        return latest_growth_sec - now_sec <= 60
+    }
+    now_sec - latest_growth_sec <= window
+}
+
+pub fn presence_should_accept(rec: AddonPresence, now_ms: u64) -> bool {
     if rec.at_ms > now_ms + 120000 {
         return false
     }
     let age = if now_ms > rec.at_ms { now_ms - rec.at_ms } else { 0 }
-    if rec.at_ms < stream_started_ms {
-        if rec.state == "o" {
-            return false
-        }
-        return age <= PRESENCE_STALE_ACCEPT_MS
-    }
-    age <= 4 * 60 * 60 * 1000
+    age <= PRESENCE_STALE_ACCEPT_MS
 }
 
 pub fn presence_accept_addon(
     mut p: PresenceTracker,
     rec: AddonPresence,
     now_ms: u64,
+    alive: bool,
     current_raid: str,
     current_edit_key: str,
 ) -> bool needs { std.sys.Random } fails { AppError } {
-    if !presence_should_accept(rec, now_ms, p.stream_started_ms) {
+    if !presence_should_accept(rec, now_ms) {
         return false
+    }
+    p.presence_known = true
+    if rec.state == "o" {
+        let was = p.active || p.known_inside
+        clear_active_to_outside(mut p)
+        return was
     }
     p.addon_seen = true
-    if rec.state == "o" {
-        if p.active {
-            clear_active_presence(mut p)
-            return true
-        }
-        return false
-    }
+    p.known_inside = true
     let switching_from_log = p.active && p.source == "log" && p.map_id == rec.map_id
-    let new_visit = !p.active || p.map_id != rec.map_id || p.visit_id != rec.visit_id || p.source != "addon"
-    if !p.active || (new_visit && !switching_from_log) {
-        if p.active {
+    let same_addon_visit = p.source == "addon" && p.map_id == rec.map_id && p.visit_id == rec.visit_id
+    if !same_addon_visit && !switching_from_log {
+        if p.active && p.presence_id.len() > 0 {
             queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
         }
-        p.presence_id = new_raid_id()?
-        p.auth_key = current_edit_key.clone()
-        p.report_raid = current_raid.clone()
-        p.active = true
         p.uploaded = false
         p.sent_sig = ""
+        p.presence_id = ""
+        p.auth_key = ""
         p.last_ok_sec = 0
         p.last_try_sec = 0
         p.retry_after_sec = 0
-    } else if p.report_raid.len() == 0 {
-        p.report_raid = current_raid.clone()
-    }
-    if switching_from_log {
-        p.presence_id = p.presence_id.clone()
-        p.auth_key = p.auth_key.clone()
+        p.retry_attempts = 0
+        p.blocked_sig = ""
     }
     p.source = "addon"
     p.map_id = rec.map_id
@@ -194,84 +240,144 @@ pub fn presence_accept_addon(
     if rec.roster.len() > 0 || p.state != "fighting" {
         p.roster = clone_presence_roster(rec.roster)
     }
+    if alive {
+        if !p.active {
+            if p.presence_id.len() == 0 {
+                p.presence_id = new_raid_id()?
+                p.auth_key = current_edit_key.clone()
+            }
+            if p.report_raid.len() == 0 || switching_from_log || !same_addon_visit {
+                p.report_raid = current_raid.clone()
+            }
+            p.active = true
+            p.sent_sig = ""
+        }
+    } else if p.active {
+        idle_clear(mut p)
+    }
     true
 }
 
 pub fn presence_apply_fallback(
     mut p: PresenceTracker,
-    fb_seq: u64,
+    _fb_seq: u64,
     inside: bool,
     map_id: u64,
     zone: str,
+    alive: bool,
     current_raid: str,
     current_edit_key: str,
 ) -> bool needs { std.sys.Random } fails { AppError } {
     if p.addon_seen {
         return false
     }
+    let old_known = p.presence_known
+    p.presence_known = true
     if !inside {
-        if p.active && p.source == "log" {
-            clear_active_presence(mut p)
-            return true
-        }
-        return false
+        let was = p.active || p.known_inside || !old_known
+        clear_active_to_outside(mut p)
+        return was
     }
-    if p.active && p.source == "log" && p.map_id == map_id {
+    let same_log = p.known_inside && p.source == "log" && p.map_id == map_id
+    if !same_log {
+        if p.active && p.presence_id.len() > 0 {
+            queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+        }
+        p.fb_visit_seq += 1
+        p.source = "log"
+        p.map_id = map_id
+        p.visit_id = p.fb_visit_seq
+        p.zone = zone.clone()
+        p.state = "waiting"
+        p.boss = ""
+        p.encounter_id = 0
+        p.fight_start_ms = 0
+        p.roster = Vec.new()
+        p.uploaded = false
+        p.sent_sig = ""
+        p.presence_id = ""
+        p.auth_key = ""
+        p.last_ok_sec = 0
+        p.last_try_sec = 0
+        p.retry_after_sec = 0
+        p.retry_attempts = 0
+        p.blocked_sig = ""
+    } else {
+        p.source = "log"
         if zone.len() > 0 && zone != p.zone {
             p.zone = zone.clone()
-            return true
         }
-        return false
     }
-    if p.active {
-        queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+    p.known_inside = true
+    if alive {
+        if !p.active {
+            if p.presence_id.len() == 0 {
+                p.presence_id = new_raid_id()?
+                p.auth_key = current_edit_key.clone()
+            }
+            if p.report_raid.len() == 0 || !same_log {
+                p.report_raid = current_raid.clone()
+            }
+            p.active = true
+            p.sent_sig = ""
+        }
+    } else if p.active {
+        idle_clear(mut p)
     }
-    p.fb_visit_seq += 1
-    p.active = true
-    p.source = "log"
-    p.presence_id = new_raid_id()?
-    p.auth_key = current_edit_key.clone()
-    p.report_raid = current_raid.clone()
-    p.map_id = map_id
-    p.visit_id = p.fb_visit_seq
-    p.zone = zone.clone()
-    p.state = "waiting"
-    p.boss = ""
-    p.encounter_id = 0
-    p.fight_start_ms = 0
-    p.roster = Vec.new()
-    p.uploaded = false
-    p.sent_sig = ""
-    p.last_ok_sec = 0
-    p.last_try_sec = 0
-    p.retry_after_sec = 0
     true
 }
 
+pub fn presence_life_action(known_inside: bool, active: bool, alive: bool) -> u64 {
+    if !known_inside {
+        return 0
+    }
+    if !alive {
+        if active {
+            return 1
+        }
+        return 0
+    }
+    if !active {
+        return 2
+    }
+    0
+}
+
+pub fn presence_tick_life(
+    mut p: PresenceTracker,
+    alive: bool,
+    current_raid: str,
+    current_edit_key: str,
+) -> bool needs { std.sys.Random } fails { AppError } {
+    let action = presence_life_action(p.known_inside, p.active, alive)
+    if action == 1 {
+        idle_clear(mut p)
+        return true
+    }
+    if action == 2 {
+        p.presence_id = new_raid_id()?
+        p.auth_key = current_edit_key.clone()
+        p.report_raid = current_raid.clone()
+        p.active = true
+        p.sent_sig = ""
+        return true
+    }
+    false
+}
+
 pub fn presence_sync_report(mut p: PresenceTracker, current_raid: str) {
-    if p.active && p.report_raid != current_raid {
+    if (p.active || p.known_inside) && p.report_raid != current_raid {
         p.report_raid = current_raid.clone()
     }
 }
 
 pub fn presence_note_upload(mut p: PresenceTracker, raid_id: str, current_edit_key: str) {
-    if p.active && p.report_raid == raid_id {
+    if p.known_inside && p.report_raid == raid_id {
         p.uploaded = true
         p.auth_key = current_edit_key.clone()
         p.sent_sig = ""
-        p.retry_after_sec = 0
+        p.blocked_sig = ""
     }
-}
-
-pub fn parse_zone_change(line: str) -> Option<str> {
-    let ev = event_name(line) ?? return .None
-    if ev != "ZONE_CHANGE" {
-        return .None
-    }
-    let _map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? return .None
-    let _diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? return .None
-    let raw_zone = unquote_csv(nth_field(line, 2) ?? "")
-    .Some(raw_zone)
 }
 
 pub fn zone_change_inside(line: str) -> Option<(bool, u64, str)> {
@@ -308,33 +414,41 @@ pub fn zone_change_inside(line: str) -> Option<(bool, u64, str)> {
 }
 
 fn presence_json_escape(s: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
     let i: u64 = 0
     while i < s.len() {
         let b = s.byte(i)
         if b == '"' {
-            out.push("\\\"")
+            out.push_byte('\\')
+            out.push_byte('"')
         } else if b == '\\' {
-            out.push("\\\\")
+            out.push_byte('\\')
+            out.push_byte('\\')
         } else if b == '\n' {
-            out.push("\\n")
+            out.push_byte('\\')
+            out.push_byte('n')
         } else if b == '\r' {
-            out.push("\\r")
+            out.push_byte('\\')
+            out.push_byte('r')
         } else if b == '\t' {
-            out.push("\\t")
+            out.push_byte('\\')
+            out.push_byte('t')
         } else if b < 0x20 || b == 0x7f {
             let hi = (b >> 4) & 15
             let lo = b & 15
             let digits = "0123456789abcdef"
-            out.push("\\u00")
-            out.push(digits[hi..hi + 1])
-            out.push(digits[lo..lo + 1])
+            out.push_byte('\\')
+            out.push_byte('u')
+            out.push_byte('0')
+            out.push_byte('0')
+            out.push_byte(digits.byte(hi.to_u64()))
+            out.push_byte(digits.byte(lo.to_u64()))
         } else {
-            out.push(s[i..i + 1])
+            out.push_byte(b)
         }
         i += 1
     }
-    out
+    out.to_str() ?? ""
 }
 
 pub fn presence_body_json(p: PresenceTracker, now_ms: u64) -> str {
@@ -392,21 +506,53 @@ pub fn presence_visible_sig(p: PresenceTracker) -> str {
     "${p.report_raid}|${p.map_id}|${p.zone}|${p.visit_id}|${p.state}|${p.boss}|${p.encounter_id}|${fstart}|${p.uploaded}|${roster_sig_for(p.roster)}"
 }
 
+pub fn presence_status_ok(code: u64) -> bool {
+    code >= 200 && code < 300
+}
+
+pub fn presence_status_blocked(code: u64) -> bool {
+    code == 400 || code == 403
+}
+
+pub fn presence_backoff_sec(attempt: u64, retry_after: Option<u64>) -> u64 {
+    let base: u64 = if attempt <= 1 {
+        5
+    } else if attempt == 2 {
+        10
+    } else if attempt == 3 {
+        20
+    } else if attempt == 4 {
+        40
+    } else {
+        60
+    }
+    match retry_after {
+        .Some(sec) => {
+            if sec > base { sec } else { base }
+        },
+        .None => base,
+    }
+}
+
 pub fn presence_should_send(p: PresenceTracker, now_sec: u64) -> bool {
     if !p.active {
         return false
     }
     let sig = presence_visible_sig(p)
+    if p.blocked_sig.len() > 0 && p.blocked_sig == sig {
+        return false
+    }
+    if p.retry_after_sec > now_sec {
+        return false
+    }
     if sig != p.sent_sig {
         return true
     }
     if p.last_ok_sec == 0 {
         return true
     }
-    if now_sec >= p.retry_after_sec && now_sec >= p.last_try_sec {
-        if now_sec >= p.last_ok_sec + PRESENCE_KEEPALIVE_SEC {
-            return true
-        }
+    if now_sec >= p.last_ok_sec + PRESENCE_KEEPALIVE_SEC {
+        return true
     }
     false
 }
@@ -416,19 +562,115 @@ pub fn presence_mark_sent_ok(mut p: PresenceTracker, sig: str, now_sec: u64) {
     p.last_ok_sec = now_sec
     p.last_try_sec = now_sec
     p.retry_after_sec = 0
+    p.retry_attempts = 0
+    p.blocked_sig = ""
 }
 
-pub fn presence_mark_sent_failed(mut p: PresenceTracker, now_sec: u64) {
+pub fn presence_mark_sent_blocked(mut p: PresenceTracker, sig: str) {
+    p.blocked_sig = sig.clone()
+    p.retry_after_sec = 0
+    p.last_try_sec = 0
+}
+
+pub fn presence_mark_sent_failed(mut p: PresenceTracker, now_sec: u64, retry_after: Option<u64>) {
+    p.retry_attempts += 1
+    let delay = presence_backoff_sec(p.retry_attempts, retry_after)
     p.last_try_sec = now_sec
-    p.retry_after_sec = now_sec + 5
+    p.retry_after_sec = now_sec + delay
+    p.blocked_sig = ""
+}
+
+pub fn presence_delete_retry(
+    mut p: PresenceTracker,
+    id: str,
+    key: str,
+    attempts: u64,
+    first_fail_sec: u64,
+    now_sec: u64,
+    retry_after: Option<u64>,
+) {
+    if id.len() == 0 || key.len() == 0 {
+        return
+    }
+    let first = if first_fail_sec == 0 { now_sec } else { first_fail_sec }
+    if now_sec >= first && now_sec - first >= PRESENCE_DELETE_DROP_SEC {
+        return
+    }
+    let next_attempt = attempts + 1
+    let delay = presence_backoff_sec(next_attempt, retry_after)
+    p.deletes.push(PresenceDelete {
+        id: id.clone(),
+        key: key.clone(),
+        attempts: next_attempt,
+        next_try_sec: now_sec + delay,
+        first_fail_sec: first,
+    })
+}
+
+pub fn presence_delete_failed(mut p: PresenceTracker, now_sec: u64, retry_after: Option<u64>) {
+    let id = p.child_del_id.clone()
+    let key = p.child_del_key.clone()
+    let attempts = p.child_del_attempts
+    let first = p.child_del_first_fail_sec
+    presence_delete_retry(mut p, id, key, attempts, first, now_sec, retry_after)
 }
 
 pub fn presence_queue_clear(mut p: PresenceTracker) {
-    clear_active_presence(mut p)
+    if p.active && p.presence_id.len() > 0 {
+        queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+    }
+    p.active = false
+    p.presence_id = ""
+    p.auth_key = ""
+    p.sent_sig = ""
 }
 
 pub fn presence_add_delete(mut p: PresenceTracker, id: str, key: str) {
     queue_presence_delete(mut p, id, key)
+}
+
+fn take_due_delete(mut p: PresenceTracker, now_sec: u64) -> Option<PresenceDelete> {
+    let kept: Vec<PresenceDelete> = Vec.new()
+    let have = false
+    let chosen_id = ""
+    let chosen_key = ""
+    let chosen_attempts: u64 = 0
+    let chosen_first: u64 = 0
+    let i: u64 = 0
+    while i < p.deletes.len() {
+        let d = p.deletes[i]
+        let expired = d.first_fail_sec > 0 && now_sec >= d.first_fail_sec && now_sec - d.first_fail_sec >= PRESENCE_DELETE_DROP_SEC
+        if !expired {
+            if !have && d.next_try_sec <= now_sec {
+                chosen_id = d.id.clone()
+                chosen_key = d.key.clone()
+                chosen_attempts = d.attempts
+                chosen_first = d.first_fail_sec
+                have = true
+            } else {
+                kept.push(PresenceDelete {
+                    id: d.id.clone(),
+                    key: d.key.clone(),
+                    attempts: d.attempts,
+                    next_try_sec: d.next_try_sec,
+                    first_fail_sec: d.first_fail_sec,
+                })
+            }
+        }
+        i += 1
+    }
+    p.deletes = kept
+    if have {
+        .Some(PresenceDelete {
+            id: chosen_id,
+            key: chosen_key,
+            attempts: chosen_attempts,
+            next_try_sec: 0,
+            first_fail_sec: chosen_first,
+        })
+    } else {
+        .None
+    }
 }
 
 pub fn presence_pop_delete(mut p: PresenceTracker) -> Option<PresenceDelete> {
@@ -437,14 +679,30 @@ pub fn presence_pop_delete(mut p: PresenceTracker) -> Option<PresenceDelete> {
     }
     let first_id = p.deletes[0].id.clone()
     let first_key = p.deletes[0].key.clone()
+    let first_attempts = p.deletes[0].attempts
+    let first_next = p.deletes[0].next_try_sec
+    let first_fail = p.deletes[0].first_fail_sec
     let kept: Vec<PresenceDelete> = Vec.new()
     let i: u64 = 1
     while i < p.deletes.len() {
-        kept.push(PresenceDelete { id: p.deletes[i].id.clone(), key: p.deletes[i].key.clone() })
+        let d = p.deletes[i]
+        kept.push(PresenceDelete {
+            id: d.id.clone(),
+            key: d.key.clone(),
+            attempts: d.attempts,
+            next_try_sec: d.next_try_sec,
+            first_fail_sec: d.first_fail_sec,
+        })
         i += 1
     }
     p.deletes = kept
-    .Some(PresenceDelete { id: first_id, key: first_key })
+    .Some(PresenceDelete {
+        id: first_id,
+        key: first_key,
+        attempts: first_attempts,
+        next_try_sec: first_next,
+        first_fail_sec: first_fail,
+    })
 }
 
 pub fn presence_spawn_next(
@@ -454,32 +712,39 @@ pub fn presence_spawn_next(
     now_ms: u64,
     now_sec: u64,
 ) -> Option<std.sys.IoChild> needs { std.sys.Host, std.sys.Process } {
-    if p.deletes.len() > 0 {
-        let del_opt = presence_pop_delete(mut p)
-        match del_opt {
-            .Some(del) => {
-                let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
-                    .Ok(spawn_presence_delete(base_url.clone(), cfg_path.clone(), del.id.clone(), del.key.clone())?)
-                } catch {
-                    std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
-                }
-                match spawned {
-                    .Ok(c) => {
-                        p.child_kind = "delete"
-                        p.child_sig = ""
-                        p.child_del_id = del.id.clone()
-                        p.child_del_key = del.key.clone()
-                        return .Some(c)
-                    },
-                    .Err(_) => {
-                        remove_quiet(cfg_path.clone())
-                        presence_add_delete(mut p, del.id.clone(), del.key.clone())
-                        return .None
-                    },
-                }
-            },
-            .None => {},
-        }
+    let del_opt = take_due_delete(mut p, now_sec)
+    match del_opt {
+        .Some(del) => {
+            let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+                .Ok(spawn_presence_delete(base_url.clone(), cfg_path.clone(), del.id.clone(), del.key.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+            }
+            match spawned {
+                .Ok(c) => {
+                    p.child_kind = "delete"
+                    p.child_sig = ""
+                    p.child_del_id = del.id.clone()
+                    p.child_del_key = del.key.clone()
+                    p.child_del_attempts = del.attempts
+                    p.child_del_first_fail_sec = del.first_fail_sec
+                    return .Some(c)
+                },
+                .Err(_) => {
+                    remove_quiet(cfg_path.clone())
+                    presence_delete_retry(
+                        mut p,
+                        del.id.clone(),
+                        del.key.clone(),
+                        del.attempts,
+                        del.first_fail_sec,
+                        now_sec,
+                        .None,
+                    )
+                },
+            }
+        },
+        .None => {},
     }
     if p.active && presence_should_send(p, now_sec) {
         let body = presence_body_json(p, now_ms)
@@ -495,12 +760,14 @@ pub fn presence_spawn_next(
                 p.child_sig = sig.clone()
                 p.child_del_id = ""
                 p.child_del_key = ""
+                p.child_del_attempts = 0
+                p.child_del_first_fail_sec = 0
                 p.last_try_sec = now_sec
                 return .Some(c)
             },
             .Err(_) => {
                 remove_quiet(cfg_path.clone())
-                presence_mark_sent_failed(mut p, now_sec)
+                presence_mark_sent_failed(mut p, now_sec, .None)
             },
         }
     }

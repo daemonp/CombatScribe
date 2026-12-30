@@ -1519,31 +1519,33 @@ priv fn reap_presence_child(
                     } catch {
                         std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
                     }
-                    let ok = match closed {
-                        .Ok(out) => out.status is .Code { code: 0 },
-                        .Err(_) => false,
+                    let http = match closed {
+                        .Ok(out) => presence_http_result(out),
+                        .Err(_) => PresenceHttpResult { ok: false, code: 0, retry_after_sec: .None },
                     }
                     remove_quiet(cfg_path)
                     let kind = p.child_kind.clone()
                     let sig = p.child_sig.clone()
-                    let del_id = p.child_del_id.clone()
-                    let del_key = p.child_del_key.clone()
+                    let now = now_secs()
                     if kind == "put" {
-                        let now = now_secs()
-                        if ok {
+                        if presence_status_ok(http.code) {
                             presence_mark_sent_ok(mut p, sig.clone(), now)
+                        } else if presence_status_blocked(http.code) {
+                            presence_mark_sent_blocked(mut p, sig.clone())
                         } else {
-                            presence_mark_sent_failed(mut p, now)
+                            presence_mark_sent_failed(mut p, now, http.retry_after_sec)
                         }
                     } else if kind == "delete" {
-                        if !ok {
-                            presence_add_delete(mut p, del_id.clone(), del_key.clone())
+                        if !presence_status_ok(http.code) {
+                            presence_delete_failed(mut p, now, http.retry_after_sec)
                         }
                     }
                     p.child_kind = ""
                     p.child_sig = ""
                     p.child_del_id = ""
                     p.child_del_key = ""
+                    p.child_del_attempts = 0
+                    p.child_del_first_fail_sec = 0
                     .None
                 },
                 .None => .Some(cc),
@@ -1881,6 +1883,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
     let presence_child: Option<std.sys.IoChild> = .None
     let presence = presence_new(now_ms())
     let fb_seen: u64 = 0
+    let hb_allowed_prev = true
     while true {
         let rc = poll_watcher(mut run, w)
         if rc == 2 {
@@ -1955,10 +1958,13 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         let presence_events = addon_take_presences(mut loot_watcher.addon)
         let pnow_ms = now_ms()
         let pnow_sec = now_secs()
+        let latest_growth = presence_latest_growth(s.last_growth_sec, loot_watcher.addon.last_growth_sec)
         let pi: u64 = 0
         while pi < presence_events.len() {
+            let ev_fighting = presence_events[pi].state == "f"
+            let ev_alive = presence_sign_of_life(latest_growth, pnow_sec, ev_fighting)
             let _res: Result<bool, AppError> = try {
-                .Ok(presence_accept_addon(mut presence, presence_events[pi], pnow_ms, s.raid_id.clone(), s.edit_key.clone())?)
+                .Ok(presence_accept_addon(mut presence, presence_events[pi], pnow_ms, ev_alive, s.raid_id.clone(), s.edit_key.clone())?)
             } catch {
                 AppError { msg } => .Err(AppError { msg }),
             }
@@ -1968,18 +1974,21 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             fb_seen = s.fb_seq
             let event_epoch = if s.fb_at_ms > 0 { wall_ms_to_epoch_ms(s.fb_at_ms) } else { 0 }
             let age = if event_epoch > 0 && pnow_ms > event_epoch { pnow_ms - event_epoch } else if event_epoch > 0 { 0 } else { 999999999 }
-            let fb_apply = if s.fb_inside {
-                age <= PRESENCE_STALE_ACCEPT_MS
-            } else {
-                event_epoch > 0 && age <= 60000
-            }
+            let fb_apply = event_epoch > 0 && event_epoch <= pnow_ms + 120000 && age <= PRESENCE_STALE_ACCEPT_MS
             if fb_apply {
+                let fb_alive = presence_sign_of_life(latest_growth, pnow_sec, false)
                 let _res: Result<bool, AppError> = try {
-                    .Ok(presence_apply_fallback(mut presence, s.fb_seq, s.fb_inside, s.fb_map_id, s.fb_zone.clone(), s.raid_id.clone(), s.edit_key.clone())?)
+                    .Ok(presence_apply_fallback(mut presence, s.fb_seq, s.fb_inside, s.fb_map_id, s.fb_zone.clone(), fb_alive, s.raid_id.clone(), s.edit_key.clone())?)
                 } catch {
                     AppError { msg } => .Err(AppError { msg }),
                 }
             }
+        }
+        let alive_now = presence_sign_of_life(latest_growth, pnow_sec, presence.state == "fighting")
+        let _life: Result<bool, AppError> = try {
+            .Ok(presence_tick_life(mut presence, alive_now, s.raid_id.clone(), s.edit_key.clone())?)
+        } catch {
+            AppError { msg } => .Err(AppError { msg }),
         }
         presence_sync_report(mut presence, s.raid_id.clone())
         if run.stopping {
@@ -1991,13 +2000,21 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             .Some(c) => .Some(c),
             .None => presence_spawn_next(mut presence, s.base_url.clone(), presence_cfg.clone(), pnow_ms, pnow_sec),
         }
+        let hb_allowed = !presence.presence_known || presence.known_inside
+        if hb_allowed_prev && !hb_allowed {
+            if s.claimed {
+                send_ended_heartbeat_for(s, s.raid_id.clone(), s.edit_key.clone())
+                s.last_heartbeat_sec = 0
+            }
+        }
+        hb_allowed_prev = hb_allowed
         hb_child = reap_heartbeat(move hb_child, hb_cfg, mut s)
         hb_child = match move hb_child {
             .Some(c) => .Some(c),
             .None => {
                 let now_hb = now_secs()
                 let growing = s.claimed && s.last_growth_sec > 0 && now_hb >= s.last_growth_sec && now_hb - s.last_growth_sec <= 600
-                if growing && (s.last_heartbeat_sec == 0 || now_hb >= s.last_heartbeat_sec + 60) {
+                if hb_allowed && growing && (s.last_heartbeat_sec == 0 || now_hb >= s.last_heartbeat_sec + 60) {
                     let started = start_heartbeat(s, hb_cfg, false)
                     if started is .Some(_) {
                         s.last_heartbeat_sec = now_hb

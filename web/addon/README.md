@@ -61,6 +61,9 @@ P|<session>|<key>|<state>|<mapId>|<visitId>|namehex|atMs|encId|encNamehex|fightS
 ```
 
 `state` is `w` waiting, `n` waiting next, `f` fighting, or `o` outside.
+Normal leaving sends `o`; logout/power loss does not emit a special outside
+record (the helper's 10/20 minute sign-of-life window clears it), avoiding a
+`/reload` flicker.
 `players` is `;`-separated `namehex:class`. Names noted before entering are
 kept when unit names are secret inside instances; secret zone/encounter values
 become empty/`Unknown boss` without errors. Reload inside an instance restores

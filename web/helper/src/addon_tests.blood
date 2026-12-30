@@ -538,22 +538,102 @@ test "legacy loot payload path ignores P presence lines while new helper reads t
     assert w2.presences.len() == 1
 }
 
-test "presence stale rule ignores old pre-start lines but accepts a recent inside state" {
+test "presence age rule accepts newest inside under 4h and rejects older or future lines" {
     let roster: Vec<PresenceMember> = Vec.new()
     let now: u64 = 2000000000000
-    let started: u64 = now - 1000
-    let old_inside = test_presence("w", 51, 1, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
-    assert !presence_should_accept(old_inside, now, started)
-    let old_outside = test_presence("o", 0, 0, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
-    assert !presence_should_accept(old_outside, now, started)
-    let recent_inside = test_presence("w", 51, 1, now - PRESENCE_STALE_ACCEPT_MS + 1000, clone_presence_roster(roster.clone()))
-    assert presence_should_accept(recent_inside, now, started)
-    let recent_outside = test_presence("o", 0, 0, now - 5000, clone_presence_roster(roster.clone()))
-    assert !presence_should_accept(recent_outside, now, started)
-    let live = test_presence("w", 51, 1, now - 100, clone_presence_roster(roster.clone()))
-    assert presence_should_accept(live, now, started)
+    let too_old = test_presence("w", 51, 1, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(too_old, now)
+    let too_old_outside = test_presence("o", 0, 0, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(too_old_outside, now)
+    let inside_3h = test_presence("w", 51, 1, now - 3 * 60 * 60 * 1000, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(inside_3h, now)
+    let inside_20m = test_presence("w", 51, 1, now - 20 * 60 * 1000, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(inside_20m, now)
+    let outside_recent = test_presence("o", 0, 0, now - 5000, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(outside_recent, now)
     let future = test_presence("w", 51, 1, now + 200000, clone_presence_roster(roster.clone()))
-    assert !presence_should_accept(future, now, started)
+    assert !presence_should_accept(future, now)
+}
+
+test "presence sign of life uses 10 minutes and 20 while fighting" {
+    let now: u64 = 100000
+    assert !presence_sign_of_life(0, now, false)
+    assert presence_sign_of_life(now - PRESENCE_LIFE_SEC, now, false)
+    assert !presence_sign_of_life(now - PRESENCE_LIFE_SEC - 1, now, false)
+    assert presence_sign_of_life(now - PRESENCE_LIFE_FIGHTING_SEC, now, true)
+    assert !presence_sign_of_life(now - PRESENCE_LIFE_FIGHTING_SEC - 1, now, true)
+    assert presence_latest_growth(100, 200) == 200
+    assert presence_latest_growth(300, 200) == 300
+}
+
+test "presence retry respects backoff, Retry-After, 400/403 block and delete drop" {
+    assert presence_status_ok(200)
+    assert presence_status_ok(204)
+    assert !presence_status_ok(400)
+    assert !presence_status_ok(403)
+    assert !presence_status_ok(429)
+    assert !presence_status_ok(503)
+    assert presence_status_blocked(400)
+    assert presence_status_blocked(403)
+    assert !presence_status_blocked(429)
+    assert !presence_status_blocked(503)
+    assert presence_backoff_sec(1, .None) == 5
+    assert presence_backoff_sec(2, .None) == 10
+    assert presence_backoff_sec(3, .None) == 20
+    assert presence_backoff_sec(4, .None) == 40
+    assert presence_backoff_sec(5, .None) == 60
+    assert presence_backoff_sec(7, .None) == 60
+    assert presence_backoff_sec(1, .Some(17)) == 17
+    assert presence_backoff_sec(1, .Some(2)) == 5
+    let p = presence_new(1000)
+    p.active = true
+    p.presence_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    p.auth_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    p.report_raid = "cccccccccccccccccccccccccccccccc"
+    p.map_id = 51
+    p.visit_id = 1
+    let sig0 = presence_visible_sig(p)
+    assert presence_should_send(p, 100)
+    presence_mark_sent_failed(mut p, 100, .None)
+    assert p.retry_after_sec == 105
+    // Visible state changes must still wait for retry time.
+    p.zone = "Changed Zone"
+    assert !presence_should_send(p, 104)
+    assert presence_should_send(p, 105)
+    presence_mark_sent_failed(mut p, 105, .None)
+    assert p.retry_after_sec == 115
+    presence_mark_sent_failed(mut p, 115, .None)
+    assert p.retry_after_sec == 135
+    presence_mark_sent_failed(mut p, 135, .None)
+    assert p.retry_after_sec == 175
+    presence_mark_sent_failed(mut p, 175, .None)
+    assert p.retry_after_sec == 235
+    presence_mark_sent_failed(mut p, 235, .Some(300))
+    assert p.retry_after_sec == 535
+    // 400/403 stop until the visible state changes, then try once.
+    let sig1 = presence_visible_sig(p)
+    presence_mark_sent_blocked(mut p, sig1.clone())
+    p.retry_after_sec = 0
+    assert !presence_should_send(p, 9999)
+    p.zone = "Another Zone"
+    assert presence_should_send(p, 9999)
+    let sig2 = presence_visible_sig(p)
+    presence_mark_sent_ok(mut p, sig2.clone(), 9999)
+    assert p.retry_attempts == 0
+    assert p.blocked_sig.len() == 0
+    // Failed deletes retry with backoff and are dropped after 3 minutes.
+    let d = presence_new(1000)
+    presence_delete_retry(mut d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 0, 0, 100, .None)
+    assert d.deletes.len() == 1
+    assert d.deletes[0].attempts == 1
+    assert d.deletes[0].next_try_sec == 105
+    assert d.deletes[0].first_fail_sec == 100
+    presence_delete_retry(mut d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1, 100, 105, .Some(17))
+    assert d.deletes.len() == 2
+    assert d.deletes[1].attempts == 2
+    assert d.deletes[1].next_try_sec == 122
+    presence_delete_retry(mut d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2, 100, 280, .None)
+    assert d.deletes.len() == 2
 }
 
 test "presence JSON body has only allowed fields, escapes names and keeps the 60s keepalive" {
@@ -603,4 +683,38 @@ test "presence fallback parses ZONE_CHANGE map, name and difficulty id" {
     assert map3 == 33
     assert zone3 == ""
     assert zone_change_inside("11/20/2026 20:00:01.000  SWING_DAMAGE,1,2,3").is_none()
+}
+
+test "presence JSON body keeps accents, Cyrillic, Korean and Chinese intact" {
+    let roster: Vec<PresenceMember> = Vec.new()
+    roster.push(PresenceMember { name: "Élara".clone(), cls: "mage" })
+    roster.push(PresenceMember { name: "Иван".clone(), cls: "warrior" })
+    roster.push(PresenceMember { name: "김철".clone(), cls: "priest" })
+    roster.push(PresenceMember { name: "张三".clone(), cls: "rogue" })
+    let p = presence_new(1000)
+    p.active = true
+    p.report_raid = "cccccccccccccccccccccccccccccccc"
+    p.map_id = 51
+    p.visit_id = 1
+    p.zone = "Élan Зачарованный 魔法 森林 달빛".clone()
+    p.state = "fighting"
+    p.boss = "Boss Élan Иван 김철 张三".clone()
+    p.encounter_id = 7
+    p.fight_start_ms = 1000
+    p.roster = clone_presence_roster(roster.clone())
+    let body = presence_body_json(p, 2000)
+    assert body.contains("Élan Зачарованный 魔法 森林 달빛")
+    assert body.contains("Boss Élan Иван 김철 张三")
+    assert body.contains("\"Élara\"")
+    assert body.contains("\"Иван\"")
+    assert body.contains("\"김철\"")
+    assert body.contains("\"张三\"")
+}
+
+test "presence life action timeline idles when logs stop and revives on growth" {
+    assert presence_life_action(false, false, true) == 0
+    assert presence_life_action(true, true, true) == 0
+    assert presence_life_action(true, true, false) == 1
+    assert presence_life_action(true, false, false) == 0
+    assert presence_life_action(true, false, true) == 2
 }

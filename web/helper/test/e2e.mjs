@@ -3865,30 +3865,62 @@ async function scenarioPresenceTwoPlayersFallbackStaleAndKilled() {
     await hf.stop();
   }
 
-  // Stale pre-start presence: old inside line ignored, recent inside line accepted.
+  // Point 4: newest inside message under 4h accepted when logs show sign of life;
+  // older than 4h is ignored; without sign of life it stays hidden until growth.
   const gs = makeGame("presence-stale");
   const gsGeneral = path.join(gs.logsDir, "General.log");
-  const oldAt = Date.now() - 20 * 60 * 1000;
+  const tooOldAt = Date.now() - 5 * 60 * 60 * 1000;
   const oldSid = "99990000aaaa2222";
   emitPresence(gsGeneral, oldSid, 1, presenceRecord({
-    sid: oldSid, key: "p1", state: "w", mapId: 401, visitId: 1, zone: "Stale Dungeon",
-    at: oldAt, roster: [{ name: "Old", cls: "warrior" }],
+    sid: oldSid, key: "p1", state: "w", mapId: 401, visitId: 1, zone: "Too Old Dungeon",
+    at: tooOldAt, roster: [{ name: "Old", cls: "warrior" }],
   }));
   const hs = startHelper({ logsDir: gs.logsDir, stateRoot: gs.stateRoot, url: server.base });
-  const recentSid = "8888777766665555";
   try {
     await hs.raidId();
-    await sleep(3500);
-    let page = await apiSessionsFresh();
-    assert.ok(!page.placeholders.some((p) => p.zone === "Stale Dungeon"), "old pre-start presence ignored");
-    emitPresence(gsGeneral, recentSid, 1, presenceRecord({
-      sid: recentSid, key: "p1", state: "w", mapId: 401, visitId: 2, zone: "Recent Dungeon",
-      at: Date.now() - 2 * 60 * 1000, roster: [{ name: "Recent", cls: "priest" }],
-    }));
-    const ph = await waitPlaceholder((p) => p.zone === "Recent Dungeon", "recent pre-start inside presence accepted");
-    assert.equal(ph.state, "waiting");
+    await sleep(2500);
+    const page = await apiSessionsFresh();
+    assert.ok(!page.placeholders.some((p) => p.zone === "Too Old Dungeon"), "older than 4h ignored");
   } finally {
     await hs.stop();
+  }
+  const gz = makeGame("presence-zoned-earlier");
+  const gzGeneral = path.join(gz.logsDir, "General.log");
+  const earlierSid = "8888777766665555";
+  emitPresence(gzGeneral, earlierSid, 1, presenceRecord({
+    sid: earlierSid, key: "p1", state: "w", mapId: 401, visitId: 2, zone: "Zoned Earlier",
+    at: Date.now() - 45 * 60 * 1000, roster: [{ name: "Recent", cls: "priest" }],
+  }));
+  const hz = startHelper({ logsDir: gz.logsDir, stateRoot: gz.stateRoot, url: server.base });
+  try {
+    await hz.raidId();
+    const ph = await waitPlaceholder((p) => p.zone === "Zoned Earlier", "under-4h inside accepted with sign of life");
+    assert.equal(ph.state, "waiting");
+  } finally {
+    await hz.stop();
+  }
+  // No sign of life: the same old inside message is hidden; a log growth revives it.
+  const gl = makeGame("presence-life");
+  const glGeneral = path.join(gl.logsDir, "General.log");
+  const lifeSid = "7777666655554444";
+  emitPresence(glGeneral, lifeSid, 1, presenceRecord({
+    sid: lifeSid, key: "p1", state: "w", mapId: 402, visitId: 1, zone: "Earlier Zoned",
+    at: Date.now() - 30 * 60 * 1000, roster: [{ name: "Life", cls: "rogue" }],
+  }));
+  const hourAgo = new Date(Date.now() - 60 * 60 * 1000);
+  fs.utimesSync(glGeneral, hourAgo, hourAgo);
+  const hl = startHelper({ logsDir: gl.logsDir, stateRoot: gl.stateRoot, url: server.base });
+  try {
+    await hl.raidId();
+    await sleep(2500);
+    let page = await apiSessionsFresh();
+    assert.ok(!page.placeholders.some((p) => p.zone === "Earlier Zoned"), "hidden while logs have no sign of life");
+    // Growing General.log is the sign of life; last known inside state comes back.
+    writeChunk(glGeneral, "\n");
+    const ph = await waitPlaceholder((p) => p.zone === "Earlier Zoned", "revived after General.log growth");
+    assert.equal(ph.state, "waiting");
+  } finally {
+    await hl.stop();
   }
 
   // Helper killed: no clean stop, so the placeholder is left for timestamp expiry.
@@ -3916,6 +3948,259 @@ async function scenarioPresenceTwoPlayersFallbackStaleAndKilled() {
     assert.equal(del.status, 200);
   } finally {
     await hk.stop();
+  }
+}
+
+
+async function scenarioPresenceUnicodeRoundTrip() {
+  console.log("scenario: accents, Cyrillic, Korean and Chinese survive General.log to /api/sessions");
+  const g = makeGame("presence-unicode");
+  const general = path.join(g.logsDir, "General.log");
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  const sid = "cafebabe01234567";
+  const zone = "Élan Зачарованный 魔法森林 달빛 동굴";
+  const boss = "Boss Élan Иван 김철 张三";
+  const roster = [
+    { name: "Élara", cls: "mage" },
+    { name: "Иван", cls: "warrior" },
+    { name: "김철", cls: "priest" },
+    { name: "张三", cls: "rogue" },
+  ];
+  try {
+    await h.raidId();
+    emitPresence(general, sid, 1, presenceRecord({
+      sid, key: "p1", state: "f", mapId: 51, visitId: 1, zone,
+      at: Date.now(), encId: 9, encName: boss, fightStart: Date.now(), roster,
+    }));
+    const ph = await waitPlaceholder((p) => p.zone === zone, "unicode placeholder");
+    assert.equal(ph.boss, boss);
+    const got = Object.fromEntries(ph.roster.map((x) => [x.name, x.class]));
+    for (const m of roster) assert.equal(got[m.name], m.cls, `roster ${m.name}`);
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioPresenceOldZoneChange() {
+  console.log("scenario: no addon old ZONE_CHANGE inside under 4h needs log growth then revives");
+  const g = makeGame("presence-old-zone");
+  const logPath = path.join(g.logsDir, "WoWCombatLog-oldzone.txt");
+  const oldTs = fmtLocalLogTs(Date.now() - 45 * 60 * 1000);
+  writeChunk(logPath, `${oldTs}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n${oldTs}  ZONE_CHANGE,777,"Old Zoned Keep",1\n`, "w");
+  const hourAgo = new Date(Date.now() - 60 * 60 * 1000);
+  fs.utimesSync(logPath, hourAgo, hourAgo);
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  try {
+    await h.raidId();
+    await sleep(2500);
+    let page = await apiSessionsFresh();
+    assert.ok(!page.placeholders.some((p) => p.zone === "Old Zoned Keep"), "old ZONE_CHANGE hidden without sign of life");
+    writeChunk(logPath, `${fmtLocalLogTs(Date.now())}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,Creature-1,"Target",0xa48,0x80,1,2,3\n`);
+    const ph = await waitPlaceholder((p) => p.zone === "Old Zoned Keep", "old ZONE_CHANGE revived after log growth");
+    assert.equal(ph.state, "waiting");
+    assert.equal(ph.mapId, 777);
+  } finally {
+    await h.stop();
+  }
+}
+
+async function scenarioPresenceRetryPolicy() {
+  console.log("scenario: presence HTTP status, backoff request counts, Retry-After, 400/403 and failed delete retry");
+  // 503 outage: requests at ~0, +5, +15 seconds; not one per loop.
+  const g1 = makeGame("presence-retry-503");
+  const general1 = path.join(g1.logsDir, "General.log");
+  emitPresence(general1, "111122223333aaaa", 1, presenceRecord({
+    sid: "111122223333aaaa", key: "p1", state: "w", mapId: 101, visitId: 1, zone: "Outage Keep",
+    at: Date.now(), roster: [{ name: "Alice", cls: "warrior" }],
+  }));
+  const req503 = [];
+  const fake503 = await startFakeServer(async (info) => {
+    if (info.url.includes("/api/presence/")) {
+      req503.push(Date.now());
+      return { status: 503, body: { error: "down" } };
+    }
+    return { status: 200, body: { ok: true } };
+  });
+  const h1 = startHelper({ logsDir: g1.logsDir, stateRoot: g1.stateRoot, url: fake503.base });
+  try {
+    await waitFor(() => req503.length >= 1, 5000, "first 503 request");
+    const t0 = req503[0];
+    await waitFor(() => req503.length >= 3, 18000, "third request after 5s and 10s backoff");
+    await sleep(1700);
+    assert.equal(req503.length, 3, `request count during 503 outage: ${req503.length} at ${req503.map((t) => t - t0).join(",")}`);
+    assert.ok(req503[1] - req503[0] >= 4500, `first backoff ${req503[1] - req503[0]}ms`);
+    assert.ok(req503[2] - req503[1] >= 9500, `second backoff ${req503[2] - req503[1]}ms`);
+    console.log(`  presence 503 request offsets(ms): ${req503.map((t) => t - t0).join(",")} count=${req503.length}`);
+    h1.assertRunning();
+  } finally {
+    await h1.stop();
+    await fake503.close();
+  }
+
+  // 429 uses Retry-After (8 s > first backoff 5 s).
+  const g2 = makeGame("presence-retry-429");
+  const general2 = path.join(g2.logsDir, "General.log");
+  emitPresence(general2, "222233334444bbbb", 1, presenceRecord({
+    sid: "222233334444bbbb", key: "p1", state: "w", mapId: 101, visitId: 1, zone: "Busy Keep",
+    at: Date.now(), roster: [],
+  }));
+  const req429 = [];
+  const fake429 = await startFakeServer(async (info) => {
+    if (info.url.includes("/api/presence/")) {
+      req429.push(Date.now());
+      return { status: 429, body: { error: "slow" }, headers: { "Retry-After": "8" } };
+    }
+    return { status: 200, body: { ok: true } };
+  });
+  const h2 = startHelper({ logsDir: g2.logsDir, stateRoot: g2.stateRoot, url: fake429.base });
+  try {
+    await waitFor(() => req429.length >= 1, 5000, "first 429 request");
+    await sleep(6500);
+    assert.equal(req429.length, 1, "429 waited for Retry-After instead of 5s backoff");
+    await waitFor(() => req429.length >= 2, 5000, "second 429 request after Retry-After");
+    assert.ok(req429[1] - req429[0] >= 7500, `Retry-After gap ${req429[1] - req429[0]}ms`);
+    console.log(`  presence 429 Retry-After offsets(ms): ${req429.map((t) => t - req429[0]).join(",")}`);
+  } finally {
+    await h2.stop();
+    await fake429.close();
+  }
+
+  // 400 and 403 stop until visible state changes, then try once; delete 503 backs off.
+  const g3 = makeGame("presence-retry-403");
+  const general3 = path.join(g3.logsDir, "General.log");
+  const sid3 = "333344445555cccc";
+  emitPresence(general3, sid3, 1, presenceRecord({
+    sid: sid3, key: "p1", state: "w", mapId: 101, visitId: 1, zone: "Blocked Keep",
+    at: Date.now(), roster: [],
+  }));
+  const putStatuses = [400, 403, 200];
+  const deleteStatuses = [503, 200];
+  const putReqs = [];
+  const delReqs = [];
+  const fake3 = await startFakeServer(async (info) => {
+    if (info.url.includes("/api/presence/")) {
+      if (info.method === "DELETE") {
+        delReqs.push({ at: Date.now(), body: info.body.toString("utf8") });
+        const st = deleteStatuses.length > 0 ? deleteStatuses.shift() : 200;
+        return { status: st, body: { ok: st === 200, cleared: st === 200 } };
+      }
+      const st = putStatuses.length > 0 ? putStatuses.shift() : 200;
+      putReqs.push({ at: Date.now(), body: JSON.parse(info.body.toString("utf8")), status: st });
+      return { status: st, body: st === 200 ? { ok: true } : { error: "rejected" } };
+    }
+    return { status: 200, body: { ok: true } };
+  });
+  const h3 = startHelper({ logsDir: g3.logsDir, stateRoot: g3.stateRoot, url: fake3.base });
+  try {
+    await waitFor(() => putReqs.length >= 1, 5000, "first 400 request");
+    assert.equal(putReqs[0].status, 400);
+    assert.equal(putReqs[0].body.state, "waiting");
+    await sleep(2000);
+    assert.equal(putReqs.length, 1, "400 stopped retries until state change");
+    emitPresence(general3, sid3, 2, presenceRecord({
+      sid: sid3, key: "p2", state: "n", mapId: 101, visitId: 1, zone: "Blocked Keep",
+      at: Date.now(), roster: [],
+    }));
+    await waitFor(() => putReqs.length >= 2, 5000, "retry once after state change");
+    assert.equal(putReqs[1].status, 403);
+    assert.equal(putReqs[1].body.state, "waiting_next");
+    await sleep(2000);
+    assert.equal(putReqs.length, 2, "403 stopped retries until next state change");
+    emitPresence(general3, sid3, 3, presenceRecord({
+      sid: sid3, key: "p3", state: "f", mapId: 101, visitId: 1, zone: "Blocked Keep",
+      at: Date.now(), encId: 3, encName: "Blocked Boss", fightStart: Date.now(), roster: [],
+    }));
+    await waitFor(() => putReqs.length >= 3, 5000, "retry once after next state change");
+    assert.equal(putReqs[2].status, 200);
+    assert.equal(putReqs[2].body.state, "fighting");
+    await sleep(1500);
+    assert.equal(putReqs.length, 3, "200 recorded as sent");
+    emitPresence(general3, sid3, 4, presenceRecord({
+      sid: sid3, key: "p4", state: "o", mapId: 0, visitId: 0, zone: "", at: Date.now(),
+    }));
+    await waitFor(() => delReqs.length >= 1, 5000, "first delete request");
+    await sleep(2000);
+    assert.equal(delReqs.length, 1, "failed delete not retried immediately");
+    await waitFor(() => delReqs.length >= 2, 6000, "delete retried after 5s backoff");
+    assert.ok(delReqs[1].at - delReqs[0].at >= 4500, `delete backoff ${delReqs[1].at - delReqs[0].at}ms`);
+    console.log(`  presence 400/403 PUT count=${putReqs.length}, DELETE count=${delReqs.length}, delete offsets(ms)=${delReqs.map((r) => r.at - delReqs[0].at).join(",")}`);
+  } finally {
+    await h3.stop();
+    await fake3.close();
+  }
+}
+
+async function scenarioReportLiveStopsAfterLeavingInstance() {
+  console.log("scenario: report live heartbeat stops when the helper knows the player left, even while logs grow open-world");
+  const g = makeGame("presence-report-live");
+  const logPath = path.join(g.logsDir, "WoWCombatLog-live.txt");
+  const general = path.join(g.logsDir, "General.log");
+  const sid = "aaaabbbbccccdddd";
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  try {
+    const raid = await h.raidId();
+    emitPresence(general, sid, 1, presenceRecord({
+      sid, key: "p1", state: "w", mapId: 101, visitId: 1, zone: "Live Stop Keep",
+      at: Date.now(), roster: [{ name: "Alice", cls: "warrior" }],
+    }));
+    await waitPlaceholder((p) => p.zone === "Live Stop Keep", "inside placeholder before pull");
+    writeChunk(logPath, inventedLog({
+      zone: "Live Stop Keep", mapId: 101, server: 7001, uid: 5001, boss: "Live Stop Boss",
+      startMs: Date.now() - 60000, durationMs: 60000, success: 1, id: 1,
+    }), "w");
+    await waitPulls(raid, 1);
+    await waitFor(async () => {
+      const page = await apiSessionsFresh();
+      const row = page.sessions.find((s) => s.raidId === raid);
+      return row && row.live === true;
+    }, 12000, "report live while inside with growing log");
+    // Leave the instance via addon P outside; keep writing open-world combat log.
+    emitPresence(general, sid, 2, presenceRecord({
+      sid, key: "p2", state: "o", mapId: 0, visitId: 0, zone: "", at: Date.now(),
+    }));
+    writeChunk(logPath, `${fmtLocalLogTs(Date.now())}  ZONE_CHANGE,0,"Outside",0\n`);
+    const leftAt = Date.now();
+    await waitFor(async () => {
+      const page = await apiSessionsFresh();
+      const row = page.sessions.find((s) => s.raidId === raid);
+      return row && row.live === false && !row.presence;
+    }, 8000, "report not live after leaving");
+    const stoppedIn = Date.now() - leftAt;
+    assert.ok(stoppedIn < 5000, `report live did not stop promptly: ${stoppedIn} ms`);
+    // Grow the combat log again in the open world; it must stay non-live.
+    for (let i = 0; i < 3; i++) {
+      writeChunk(logPath, `${fmtLocalLogTs(Date.now())}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,Creature-1,"Target",0xa48,0x80,1,2,3\n`);
+      await sleep(700);
+    }
+    const page = await apiSessionsFresh();
+    const row = page.sessions.find((s) => s.raidId === raid);
+    assert.equal(row.live, false, "open-world log growth does not keep old report live");
+    assert.equal(page.placeholders.some((p) => p.zone === "Live Stop Keep"), false);
+  } finally {
+    await h.stop();
+  }
+
+  // A helper without any presence information keeps the old heartbeat rule.
+  const g2 = makeGame("presence-no-info");
+  const log2 = path.join(g2.logsDir, "WoWCombatLog-noinfo.txt");
+  const h2 = startHelper({ logsDir: g2.logsDir, stateRoot: g2.stateRoot, url: server.base });
+  try {
+    const raid2 = await h2.raidId();
+    const noZone = inventedLog({
+      zone: "No Info Zone", mapId: 101, server: 7002, uid: 5002, boss: "No Info Boss",
+      startMs: Date.now() - 60000, durationMs: 60000, success: 1, id: 1,
+    }).toString("utf8").split("\n").filter((line) => !line.includes("ZONE_CHANGE")).join("\n");
+    writeChunk(log2, noZone, "w");
+    await waitPulls(raid2, 1);
+    writeChunk(log2, `${fmtLocalLogTs(Date.now())}  SWING_DAMAGE,Player-1,"Tester",0x511,0x80000000,Creature-1,"Target",0xa48,0x80,1,2,3\n`);
+    await waitFor(async () => {
+      const page = await apiSessionsFresh();
+      const row = page.sessions.find((s) => s.raidId === raid2);
+      return row && row.live === true;
+    }, 12000, "old heartbeat behavior without presence information");
+    assert.equal((await apiSessionsFresh()).placeholders.some((p) => p.zone === "No Info Zone"), false);
+  } finally {
+    await h2.stop();
   }
 }
 
@@ -3990,6 +4275,10 @@ async function main() {
     scenarioPresenceDeadServerSilent,
     scenarioPresenceAddonLifecycle,
     scenarioPresenceTwoPlayersFallbackStaleAndKilled,
+    scenarioPresenceUnicodeRoundTrip,
+    scenarioPresenceOldZoneChange,
+    scenarioPresenceRetryPolicy,
+    scenarioReportLiveStopsAfterLeavingInstance,
   ];
   const only = process.env.E2E_ONLY ? process.env.E2E_ONLY.split(",").map((x) => x.trim()).filter(Boolean) : null;
   for (const fn of scenarios) {

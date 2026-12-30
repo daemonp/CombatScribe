@@ -125,15 +125,29 @@ or verbose output.
 Stream presence reads the addon's `P` records from the same live `General.log`
 and falls back to combat-log `ZONE_CHANGE` lines when no addon records are
 present (`mapId`, quoted name, last field difficulty id; 0 is outside; an empty
-or unusable name becomes an empty zone). Messages older than 10 minutes from
-before the stream started are ignored, except a recent inside-instance state,
-which is accepted so a stream started mid-dungeon still shows the placeholder.
-While inside, stream keeps a `presence/<presenceId>.json` alive about every
-60 seconds with an asynchronous curl (never blocking fight/loot uploads) and
-deletes it on normal stop; failed requests retry after 5 seconds. Uploads pass
-`X-Presence-Id` so the Worker attaches the visit to the report in the same
-upload request; the helper does not change its run-splitting decision. State
-files are unchanged and remain compatible with older versions.
+or unusable name becomes an empty zone). The newest inside-instance state is
+accepted when it is under 4 hours old and the logs show a sign of life; a
+pre-start stream started long after zoning in therefore still shows the row.
+While inside, presence is only kept alive while the combat log or `General.log`
+grew in the last 10 minutes (20 minutes while fighting). When logs stop growing
+(game crash, logout or power loss), the row is cleared and kept as the last
+known inside state; a later log growth revives it unless a newer outside state
+arrived. Normal stop/leave deletes immediately. The addon does not send outside
+on `PLAYER_LOGOUT` to avoid a `/reload` flicker; the sign-of-life timeout covers
+that case.
+
+Presence HTTP responses are judged by status, not curl exit code: 2xx succeeds;
+400 and 403 stop until the visible state changes and then try once; 429 uses
+`Retry-After`; other failures back off 5, 10, 20, 40, then 60 seconds. Failed
+deletes retry with the same backoff and are dropped after 3 minutes (the Worker
+has expired them by then). All presence requests are asynchronous and never
+block or fail fight/loot uploads. Uploads pass `X-Presence-Id` and
+`X-Presence-Key` so the Worker attaches the visit to the report in the same
+upload request; the helper does not change its run-splitting decision. When the
+helper has presence information and knows the player left the instance, it
+stops live heartbeats and sends one ended heartbeat; helpers without presence
+information keep the existing log-growth heartbeat rule. State files are
+unchanged and remain compatible with older versions.
 
 After a raid is claimed by its first successful upload, stream mode sends a
 heartbeat about every 60 seconds while the combat log has grown in the last

@@ -337,6 +337,7 @@ pub fn spawn_presence_put(
     std.sys.arg(mut cmd, "3")
     std.sys.arg(mut cmd, "--proto")
     std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
     let url = "${base_url}/api/presence/${presence_id}"
     std.sys.arg(mut cmd, "--url")
     std.sys.arg(mut cmd, url)
@@ -366,12 +367,46 @@ pub fn spawn_presence_delete(
     std.sys.arg(mut cmd, "3")
     std.sys.arg(mut cmd, "--proto")
     std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
     let url = "${base_url}/api/presence/${presence_id}"
     std.sys.arg(mut cmd, "--url")
     std.sys.arg(mut cmd, url)
     let opts = std.sys.SpawnOptions.piped()
     opts.own_group = true
     std.sys.spawn_io(cmd, opts)?
+}
+
+pub struct PresenceHttpResult {
+    pub ok: bool,
+    pub code: u64,
+    pub retry_after_sec: Option<u64>,
+}
+
+/// Classifies a presence curl response by its HTTP status line, not curl exit
+/// code, so 403/429/503 are never mistaken for a successful send.
+pub fn presence_http_result(out: std.sys.Output) -> PresenceHttpResult {
+    let exit_ok = false
+    match out.status {
+        .Code { code } => {
+            if code == 0 { exit_ok = true }
+        },
+        .Signal { .. } => {},
+        .Unknown => {},
+    }
+    if !exit_ok {
+        return PresenceHttpResult { ok: false, code: 0, retry_after_sec: .None }
+    }
+    let parsed = parse_response(out.stdout)
+    match parsed {
+        .Some(p) => {
+            if p.code >= 200 && p.code < 300 {
+                PresenceHttpResult { ok: true, code: p.code, retry_after_sec: p.retry_after_sec }
+            } else {
+                PresenceHttpResult { ok: false, code: p.code, retry_after_sec: p.retry_after_sec }
+            }
+        },
+        .None => PresenceHttpResult { ok: false, code: 0, retry_after_sec: .None },
+    }
 }
 
 fn find_substr(haystack: str, needle: str) -> Option<u64> {
