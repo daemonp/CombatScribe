@@ -387,8 +387,31 @@ local loot_rules = {
   { "LOOT_ITEM_MULTIPLE", "other", name = 1, item = 2, count = 3 },
 }
 
+-- Received-item lines are not loot rolls or boss drops; ignore them first.
+local ignore_rules = {
+  { "LOOT_ITEM_PUSHED_SELF", "self", item = 1 },
+  { "LOOT_ITEM_PUSHED_SELF_MULTIPLE", "self", item = 1, count = 2 },
+}
+
 local compiled_rolls = nil
 local compiled_loot = nil
+local compiled_ignore = nil
+
+local function strip_outer_quotes(s)
+  if type(s) == "string" and #s >= 2 and s:sub(1, 1) == '"' and s:sub(#s, #s) == '"' then
+    return s:sub(2, #s - 1)
+  end
+  return s
+end
+
+local function is_item_link_arg(s)
+  if type(s) ~= "string" then return false end
+  return s:match("|Hitem:[^|]*|h%[[^%]]*%]|h") ~= nil
+end
+
+local function is_player_arg(s)
+  return type(s) == "string" and s ~= "" and not s:find("|", 1, true)
+end
 
 local function count_specs(s)
   local n = 0
@@ -419,9 +442,9 @@ local function count_specs(s)
   return n
 end
 
-local function compile_format(raw)
+local function compile_format(raw, rule)
   if type(raw) ~= "string" or raw == "" then return nil end
-  local fmt = raw
+  local fmt = strip_outer_quotes(raw)
   local shift = 0
   local ps, pe = fmt:find("^|HlootHistory:.-|h.-|h:?%s*")
   if ps then
@@ -462,8 +485,12 @@ local function compile_format(raw)
         order[#order + 1] = idx
         if conv == "d" then
           out[#out + 1] = "(%d+)"
+        elseif rule and rule.item and idx == rule.item then
+          out[#out + 1] = "(.-|Hitem:.-|h%[[^%]]*%]|h|r?)"
+        elseif rule and rule.name and idx == rule.name then
+          out[#out + 1] = "([^|]+)"
         else
-          out[#out + 1] = "(.+)"
+          out[#out + 1] = "(.-)"
         end
       end
     else
@@ -481,6 +508,7 @@ end
 
 local function clean_text(text)
   if type(text) ~= "string" then return "" end
+  text = strip_outer_quotes(text)
   text = text:gsub("|HlootHistory:[^|]*|h.-|h:?%s*", "")
   text = text:gsub("^%[[^%]|]*%]:%s*", "")
   text = text:gsub("|Hplayer:[^|]*|h%[?([^%]|]*)]?|h", "%1")
@@ -504,7 +532,7 @@ local function ensure_patterns()
   for i = 1, #roll_rules do
     local r = roll_rules[i]
     local fmt = plain(_G[r[1]])
-    local comp = compile_format(fmt)
+    local comp = compile_format(fmt, r)
     if comp then
       compiled_rolls[#compiled_rolls + 1] = { rule = r, comp = comp, flen = #fmt }
     end
@@ -517,7 +545,7 @@ local function ensure_patterns()
   for i = 1, #loot_rules do
     local r = loot_rules[i]
     local fmt = plain(_G[r[1]])
-    local comp = compile_format(fmt)
+    local comp = compile_format(fmt, r)
     if comp then
       compiled_loot[#compiled_loot + 1] = { rule = r, comp = comp, flen = #fmt }
     end
@@ -526,6 +554,15 @@ local function ensure_patterns()
     if a.flen ~= b.flen then return a.flen > b.flen end
     return tostring(a.rule[1]) < tostring(b.rule[1])
   end)
+  compiled_ignore = {}
+  for i = 1, #ignore_rules do
+    local r = ignore_rules[i]
+    local fmt = plain(_G[r[1]])
+    local comp = compile_format(fmt, r)
+    if comp then
+      compiled_ignore[#compiled_ignore + 1] = { rule = r, comp = comp }
+    end
+  end
 end
 
 local function parse_roll_text(text)
@@ -535,7 +572,11 @@ local function parse_roll_text(text)
     if args then
       local r = item.rule
       local link = r.item and args[r.item] or nil
-      local id = parse_link(link)
+      local valid = is_item_link_arg(link)
+      if valid and r.name and not is_player_arg(args[r.name]) then
+        valid = false
+      end
+      local id = valid and parse_link(link) or nil
       if id then
         local roll = r.roll and tonumber(args[r.roll]) or nil
         if roll and (roll < 1 or roll > 100) then roll = nil end
@@ -553,13 +594,30 @@ local function parse_roll_text(text)
 end
 
 local function parse_loot_text(text)
+  for i = 1, #compiled_ignore do
+    local item = compiled_ignore[i]
+    local args = match_compiled(item.comp, text)
+    if args then
+      local r = item.rule
+      local valid = is_item_link_arg(args[r.item])
+      if valid and r.name and not is_player_arg(args[r.name]) then
+        valid = false
+      end
+      if valid then return nil end
+    end
+  end
   for i = 1, #compiled_loot do
     local item = compiled_loot[i]
     local args = match_compiled(item.comp, text)
     if args then
       local r = item.rule
       local link = args[r.item]
-      local id, name, quality = parse_link(link)
+      local valid = is_item_link_arg(link)
+      if valid and r.name and not is_player_arg(args[r.name]) then
+        valid = false
+      end
+      local id, name, quality = nil, nil, nil
+      if valid then id, name, quality = parse_link(link) end
       if id then
         local receiver
         if r[2] == "self" then

@@ -1051,6 +1051,280 @@ test("loot history link id picks the right one of two simultaneous identical rol
   assert(r202.players["Bob"] == nil, "unlinked line did not go to the finished roll")
 end)
 
+local LOCALE_LOOT_STRINGS = {
+  enUS = {
+    YOU = "You",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Loot]|h: You have selected Need for: %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[Loot]|h: %s has selected Greed for: %s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Loot]|h: %s passed on: %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[Loot]|h: Need Roll - %d for %s by %s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[Loot]|h: Greed Roll - %d for %s by %s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Loot]|h: You won: %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Loot]|h: %s won: %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Loot]|h: Everyone passed on: %s",
+    LOOT_ITEM = "%s receives loot: %s.",
+    LOOT_ITEM_SELF = "You receive loot: %s",
+    LOOT_ITEM_MULTIPLE = "%s receives loot: %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "You receive item: %s",
+  },
+  deDE = {
+    YOU = "Ihr",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Beute]|h: Ihr habt \"Bedarf\" ausgewählt für: %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[Beute]|h: %s hat für %s Gier ausgewählt",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Beute]|h: Weitergegeben von %s: %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[Beute]|h: Wurf für eigenen Bedarf: %d für %s von %s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[Beute]|h: Wurf für Gold: %d für %s von %s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Beute]|h: Gewonnen von Euch: %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Beute]|h: Gewonnen von %s: %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Beute]|h: Alle haben gepasst auf: %s",
+    LOOT_ITEM = "%s bekommt Beute: %s.",
+    LOOT_ITEM_SELF = "Ihr erhaltet Beute: %s",
+    LOOT_ITEM_MULTIPLE = "%s erhält Beute: %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "Ihr erhaltet einen Gegenstand: %s",
+  },
+  esES = {
+    YOU = "Tú",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Botín]|h: Has seleccionado necesidad para: %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[Botín]|h: %s ha seleccionado Codicia para: %s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Botín]|h: %s ha dejado pasar: %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[Botín]|h: Tirada de necesidad: %d para %s por %s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[Botín]|h: Tirada de codicia: %d para %s por %s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Botín]|h: Has ganado: %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Botín]|h: %s ha ganado: %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Botín]|h: Todos han pasado de: %s",
+    LOOT_ITEM = "%s recibe el botín: %s.",
+    LOOT_ITEM_SELF = "Recibes botín: %s",
+    LOOT_ITEM_MULTIPLE = "%s recibe el botín: %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "Recibes: %s",
+  },
+  esMX = {
+    YOU = "Tú",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Botín]|h: Has seleccionado Necesidad para: %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[Botín]|h: %s ha seleccionado codicia para: %s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Botín]|h: %s ha dejado pasar: %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[Botín]|h: Tiro por necesidad - %d para %s por %s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[Botín]|h: Tiro por codicia - %d para %s por %s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Botín]|h: Has ganado: %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Botín]|h: %s ha ganado: %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Botín]|h: Todos han dejado pasar: %s",
+    LOOT_ITEM = "%s recibe el botín: %s.",
+    LOOT_ITEM_SELF = "Recibes botín: %s",
+    LOOT_ITEM_MULTIPLE = "%s recibe el botín: %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "Recibes: %s",
+  },
+  frFR = {
+    YOU = "Votre personnage",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Butin]|h : Vous avez choisi Besoin pour : %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[Butin]|h : %s a choisi Cupidité pour : %s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Butin]|h : %s a passé pour : %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[Butin]|h : Jet de Besoin - %d pour %s par %s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[Butin]|h : Jet de Cupidité - %d pour %s par %s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Butin]|h : Vous avez gagné : %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Butin]|h : %s a gagné : %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Butin]|h : Tout le monde a passé : %s",
+    LOOT_ITEM = "%s reçoit le butin : %s.",
+    LOOT_ITEM_SELF = "Vous recevez le butin : %s",
+    LOOT_ITEM_MULTIPLE = "%s reçoit le butin : %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "Vous recevez l’objet : %s",
+  },
+  itIT = {
+    YOU = "You",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Loot]|h: You have selected Need for: %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[Loot]|h: %s has selected Greed for: %s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Loot]|h: %s passed on: %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[Loot]|h: Need Roll - %d for %s by %s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[Loot]|h: Greed Roll - %d for %s by %s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Loot]|h: You won: %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Loot]|h: %s won: %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Loot]|h: Everyone passed on: %s",
+    LOOT_ITEM = "%s receives loot: %s.",
+    LOOT_ITEM_SELF = "You receive loot: %s",
+    LOOT_ITEM_MULTIPLE = "%s receives loot: %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "You receive item: %s",
+  },
+  koKR = {
+    YOU = "당신",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[전리품]|h: 입찰을 선택했습니다: %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[전리품]|h: %s 님이 차비를 선택했습니다: %s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[전리품]|h: %s 님이 주사위 굴리기를 포기했습니다: %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%1$d|h[전리품]|h: %4$s 님이 입찰 아이템에 주사위를 굴려 %2$d|1이;가; 나왔습니다: %3$s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%1$d|h[전리품]|h: %4$s 님이 차비 아이템에 주사위를 굴려 %2$d|1이;가; 나왔습니다: %3$s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[전리품]|h: 아이템을 차지했습니다: %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[전리품]|h: %s 님이 아이템을 차지했습니다: %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[전리품]|h: 모두 포기: %s",
+    LOOT_ITEM = "%s님이 아이템을 획득했습니다: %s",
+    LOOT_ITEM_SELF = "아이템을 획득했습니다: %s",
+    LOOT_ITEM_MULTIPLE = "%s님이 아이템을 획득했습니다: %sx%d",
+    LOOT_ITEM_PUSHED_SELF = "아이템을 획득했습니다: %s",
+  },
+  ptBR = {
+    YOU = "Você",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Saque]|h: Você selecionou Necessidade para: %s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[Saque]|h: %s selecionou Ganância para: %s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Saque]|h: %s passou: %s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[Saque]|h: Rolagem de Necessidade - %d para %s por %s",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[Saque]|h: Rolagem de Ganância - %d para %s por %s",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Saque]|h: Você ganhou: %s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Saque]|h: %s ganhou: %s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Saque]|h: Todos dispensaram: %s",
+    LOOT_ITEM = "%s recebe o saque: %s.",
+    LOOT_ITEM_SELF = "Você recebe o saque: %s",
+    LOOT_ITEM_MULTIPLE = "%s recebe o saque: %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "Você recebe o item: %s",
+  },
+  ruRU = {
+    YOU = "Вы",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[Добыча]|h: Разыгрывается: %s. Вы сказали: \"Мне это нужно\".",
+    LOOT_ROLL_GREED = "\"|HlootHistory:%d|h[Разыгрывается]|h: %s. %s: \"Не откажусь\".\"",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[Добыча]|h: %s отказывается от предмета \"%s\".",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%1$d|h[Добыча]|h: разыгрывается предмет \"%3$s\". Результат броска \"Мне это нужно\" у игрока %4$s: %2$d.",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%1$d|h[Добыча]|h: разыгрывается предмет \"%3$s\". Результат броска \"Не откажусь\" у игрока %4$s: %2$d.",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[Добыча]|h: вы выиграли предмет \"%s\".",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[Добыча]|h: %s выигрывает предмет \"%s\".",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[Добыча]|h: все отказываются от: %s",
+    LOOT_ITEM = "%s получает добычу: %s.",
+    LOOT_ITEM_SELF = "Ваша добыча: %s.",
+    LOOT_ITEM_MULTIPLE = "%s получает добычу: %sx%d.",
+    LOOT_ITEM_PUSHED_SELF = "Вы получили предмет: %s.",
+  },
+  zhCN = {
+    YOU = "你",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[战利品]|h：你选择了需求取向：%s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[战利品]|h：%s为%s选择了贪婪取向",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[战利品]|h：%s放弃了：%s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%d|h[战利品]|h：（需求）%d点：%s（%s）",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%d|h[战利品]|h：（贪婪）%d点：%s（%s）",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[战利品]|h：你赢得了：%s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[战利品]|h：%s赢得了：%s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[战利品]|h：所有人都放弃了：%s",
+    LOOT_ITEM = "%s获得了物品：%s。",
+    LOOT_ITEM_SELF = "你获得了战利品：%s",
+    LOOT_ITEM_MULTIPLE = "%s获得了物品：%sx%d。",
+    LOOT_ITEM_PUSHED_SELF = "你获得了物品：%s",
+  },
+  zhTW = {
+    YOU = "你",
+    LOOT_ROLL_NEED_SELF = "|HlootHistory:%d|h[戰利品]|h：你選擇了需求：%s",
+    LOOT_ROLL_GREED = "|HlootHistory:%d|h[戰利品]|h：%s選擇了貪婪：%s",
+    LOOT_ROLL_PASSED = "|HlootHistory:%d|h[戰利品]|h：%s放棄了：%s",
+    LOOT_ROLL_ROLLED_NEED = "|HlootHistory:%1$d|h[戰利品]|h：需求 - %3$s由%4$s擲出%2$d",
+    LOOT_ROLL_ROLLED_GREED = "|HlootHistory:%1$d|h[戰利品]|h：貪婪 - %3$s由%4$s擲出%2$d",
+    LOOT_ROLL_YOU_WON = "|HlootHistory:%d|h[戰利品]|h：你贏得了：%s",
+    LOOT_ROLL_WON = "|HlootHistory:%d|h[戰利品]|h：%s贏得了：%s",
+    LOOT_ROLL_ALL_PASSED = "|HlootHistory:%d|h[戰利品]|h：所有人都放棄了：%s",
+    LOOT_ITEM = "%s 拾取了物品: %s。",
+    LOOT_ITEM_SELF = "你拾取了物品：%s",
+    LOOT_ITEM_MULTIPLE = "%s獲得拾取：%sx%d。",
+    LOOT_ITEM_PUSHED_SELF = "你獲得了物品：%s",
+  },
+}
+
+
+local function script_link(id, quality, name)
+  return "|cnIQ" .. tostring(quality) .. ":|Hitem:" .. tostring(id) .. "::::::::60:::::|h[" .. name .. "]|h|r"
+end
+
+local function format_global(key, ...)
+  local fmt = S.strings[key] or _G[key]
+  assert(type(fmt) == "string", "missing global string " .. key)
+  local args = { ... }
+  local seq = 0
+  return (fmt:gsub("%%(%d*)(%$?)([sd])", function(n, d, c)
+    if d == "$" then return tostring(args[tonumber(n)]) end
+    seq = seq + 1
+    return tostring(args[seq])
+  end))
+end
+
+local function locale_loot_signature(locale)
+  reset({
+    map_id = 229,
+    player_name = "Alex",
+    player_surname = "Stone",
+    player_class = "MAGE",
+    party = {
+      party1 = { name = "Bryn", surname = "Vale", class = "PRIEST" },
+      party2 = { name = "Alex", surname = "Moor", class = "ROGUE" },
+      party3 = { name = "Cade", surname = "Holt", class = "WARRIOR" },
+    },
+    strings = LOCALE_LOOT_STRINGS[locale],
+  })
+  advance(0.6)
+  local A = script_link(1001, 3, "Blade of: Test (won)")
+  local B = script_link(1002, 4, "Twin Ring")
+  start_roll(31, A, 3)
+  start_roll(32, B, 4)
+  start_roll(33, B, 4)
+  advance(3)
+  local function say(key, ...)
+    chat(format_global(key, ...))
+  end
+  local rolls = { { 31, A }, { 32, B }, { 33, B } }
+  for i = 1, #rolls do
+    local r, link = rolls[i][1], rolls[i][2]
+    say("LOOT_ROLL_NEED_SELF", r, link)
+    say("LOOT_ROLL_GREED", r, "Bryn Vale", link)
+    say("LOOT_ROLL_PASSED", r, "Alex Moor", link)
+    say("LOOT_ROLL_GREED", r, "Cade Holt", link)
+  end
+  advance(5)
+  say("LOOT_ROLL_ROLLED_NEED", 31, 77, A, "Alex Stone")
+  say("LOOT_ROLL_ROLLED_GREED", 31, 12, A, "Bryn Vale")
+  say("LOOT_ROLL_ROLLED_GREED", 31, 99, A, "Cade Holt")
+  say("LOOT_ROLL_YOU_WON", 31, A)
+  say("LOOT_ITEM_SELF", A)
+  say("LOOT_ROLL_ROLLED_NEED", 33, 5, B, "Alex Stone")
+  say("LOOT_ROLL_ROLLED_GREED", 33, 60, B, "Bryn Vale")
+  say("LOOT_ROLL_WON", 33, "Bryn Vale", B)
+  say("LOOT_ITEM", "Bryn Vale", B)
+  say("LOOT_ROLL_ALL_PASSED", 32, B)
+  say("LOOT_ITEM", "Alex Moor", script_link(1003, 3, "Master Cloak"))
+  say("LOOT_ITEM", "Bryn Vale", script_link(1004, 1, "Linen"))
+  say("LOOT_ITEM_MULTIPLE", "Cade Holt", script_link(1005, 2, "Green Shard"), 2)
+  say("LOOT_ITEM_PUSHED_SELF", script_link(1006, 3, "Quest Thing"))
+  advance(10)
+  local _, batches = decode_messages()
+  local last = {}
+  for i = 1, #batches do
+    local batch = batches[i]
+    for j = 1, #batch.records do
+      local rec = batch.records[j]
+      last[rec.sid .. ":" .. rec.key] = rec
+    end
+  end
+  local out = {}
+  for _, rec in pairs(last) do
+    local players = {}
+    for name, p in pairs(rec.players) do
+      players[#players + 1] = name .. "/" .. (p.class or "") .. "/" .. (p.choice or "") .. "/" .. (p.roll and tostring(p.roll) or "")
+    end
+    table.sort(players)
+    out[#out + 1] = string.format("%s #%s id%s q%s map%s win=%s [%s]",
+      rec.kind, tostring(rec.rollId), tostring(rec.id), tostring(rec.quality),
+      tostring(rec.mapId), rec.winner or "", table.concat(players, ", "))
+  end
+  table.sort(out)
+  return table.concat(out, "\n")
+end
+
+test("the full loot message set produces the same records in every locale", function()
+  local expected = table.concat({
+    "l #0 id1003 q3 map229 win=Alex Moor []",
+    "l #0 id1005 q2 map229 win=Cade Holt []",
+    "r #31 id1001 q3 map229 win=Alex Stone [Alex Moor/rogue/pass/, Alex Stone/mage/need/77, Bryn Vale/priest/greed/12, Cade Holt/warrior/greed/99]",
+    "r #32 id1002 q4 map229 win= [Alex Moor/rogue/pass/, Alex Stone/mage/need/, Bryn Vale/priest/greed/, Cade Holt/warrior/greed/]",
+    "r #33 id1002 q4 map229 win=Bryn Vale [Alex Moor/rogue/pass/, Alex Stone/mage/need/5, Bryn Vale/priest/greed/60, Cade Holt/warrior/greed/]",
+  }, "\n")
+  local locales = { "enUS", "deDE", "esES", "esMX", "frFR", "itIT", "koKR", "ptBR", "ruRU", "zhCN", "zhTW" }
+  for i = 1, #locales do
+    local loc = locales[i]
+    local got = locale_loot_signature(loc)
+    if got ~= expected then
+      error(loc .. " records differ:\n" .. got .. "\n--- expected ---\n" .. expected, 2)
+    end
+  end
+end)
+
 -- ---------------------------------------------------------------------------
 
 local failed = 0
