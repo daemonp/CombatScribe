@@ -40,12 +40,13 @@ test("counted and information-only slots cover all 19 slots exactly once", () =>
   assert.deepEqual(all, [...GEAR_SLOT_NAMES].sort());
   assert.equal(new Set(all).size, 19);
   assert.ok(COUNTED_ENCHANT_SLOTS.includes("neck"));
-  assert.ok(COUNTED_ENCHANT_SLOTS.includes("ranged"));
+  assert.ok(INFO_ONLY_ENCHANT_SLOTS.includes("ranged"));
+  assert.ok(!COUNTED_ENCHANT_SLOTS.includes("ranged"));
   assert.ok(INFO_ONLY_ENCHANT_SLOTS.includes("head"));
   assert.ok(INFO_ONLY_ENCHANT_SLOTS.includes("shoulder"));
 });
 
-test("missingEnchantSlots respects enchantable items and never flags info-only, unknown, empty, fishing or wands", () => {
+test("missingEnchantSlots respects enchantable items and never flags info-only, unknown, empty, ranged, fishing or wands", () => {
   const gear = [
     g(0, 100, 0), // head: info only, never flagged even if enchantable bit set
     null, // neck empty
@@ -56,10 +57,10 @@ test("missingEnchantSlots respects enchantable items and never flags info-only, 
     g(16, 102, 0), // shield: enchantable, flagged
     g(17, 103, 0), // wand: not flagged
     g(15, 107, 0), // fishing pole: never flagged
-    g(17, 106, 0), // bow: flagged
+    g(17, 106, 0), // bow: ranged is information only, never flagged
     g(15, 101, 1900, 0), // enchanted weapon: not flagged
   ];
-  assert.deepEqual(missingEnchantSlots(gear, lookup), [9, 15, 16, 17]);
+  assert.deepEqual(missingEnchantSlots(gear, lookup), [9, 15, 16]);
 });
 
 test("averageItemLevel excludes shirt and tabard and empty/zero ilvl slots and rounds down", () => {

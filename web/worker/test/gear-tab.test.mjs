@@ -384,8 +384,63 @@ test("Gear tab: lazy split lookup, boss rows, expanded gear/talents, detail link
     assert.match(expanded.text, /2\/2/);
     assert.match(expanded.text, /Talent #9999/);
     assert.match(expanded.text, /rank 1/);
-    // Missing list excludes head/shoulder/rings/fishing pole and includes counted slots.
+    // Missing list excludes head/shoulder/ranged/rings/fishing pole and includes counted slots.
     assert.match(expanded.text, /Missing enchants: Chest, Legs, Feet, Wrist, Back, Main hand/);
+    const slotRows = await cdp.evaluate(`(function () {
+      return Array.from(document.querySelectorAll("#gear-body .gear-detail .gear-slot-row")).map(function (r) {
+        var meta = r.querySelector(".gear-slot-meta");
+        var first = meta && meta.querySelector("span");
+        return { slot: r.querySelector(".gear-slot-name").textContent, meta: meta ? meta.textContent : "", cls: first ? first.className : "" };
+      });
+    })()`);
+    const bySlot = Object.fromEntries(slotRows.map((r) => [r.slot, r]));
+    assert.equal(bySlot["Head"].meta, "", "head empty enchant column");
+    assert.equal(bySlot["Shoulder"].meta, "", "shoulder empty enchant column");
+    assert.equal(bySlot["Ranged"].meta, "", "ranged/fishing pole empty enchant column");
+    assert.equal(bySlot["Shirt"].meta, "", "shirt empty enchant column");
+    assert.equal(bySlot["Waist"].meta, "", "waist empty enchant column");
+    assert.equal(bySlot["Ring 1"].meta, "", "ring empty enchant column");
+    assert.equal(bySlot["Trinket 1"].meta, "", "trinket empty enchant column");
+    assert.equal(bySlot["Tabard"].meta, "", "tabard empty enchant column");
+    assert.equal(bySlot["Chest"].meta, "Not enchanted");
+    assert.match(bySlot["Chest"].cls, /gear-enchant-missing/);
+    assert.match(bySlot["Neck"].meta, /^Enchant: Test Enchant/);
+    assert.equal(bySlot["Main hand"].meta, "Not enchanted · Temp: Test Oil & Stone");
+    assert.ok(!slotRows.some((r) => /No permanent enchant|not counted/.test(r.meta)), "old enchant wording remains");
+
+    // One-line explanation with a small "How this is counted" toggle.
+    const how = await cdp.evaluate(`(function () {
+      var note = document.querySelector("#gear-body .gear-note");
+      var line = note.querySelector(".gear-note-line");
+      var how = note.querySelector("details.gear-how");
+      var summary = how.querySelector("summary");
+      var before = how.open;
+      summary.click();
+      return { line: line.textContent, summary: summary.textContent, before: before, after: how.open, body: how.textContent };
+    })()`);
+    assert.match(how.line, /Average item level excludes shirt and tabard; missing enchants counts/);
+    assert.equal(how.summary, "How this is counted");
+    assert.equal(how.before, false);
+    assert.equal(how.after, true);
+    assert.match(how.body, /Information only: head, shoulder and ranged/);
+    assert.match(how.body, /wands, relics and fishing poles/);
+
+    // Carol's bow is ranged (information only) and her only missing counted slot is main hand.
+    await cdp.evaluate(`(function () {
+      var btn = Array.from(document.querySelectorAll('#gear-body button.gear-row')).find(function (b) { return b.getAttribute('data-gear-player') === 'Carol-Realm'; });
+      btn.click();
+      return true;
+    })()`);
+    await cdp.waitFor('document.querySelector(\'#gear-body button[data-gear-player="Carol-Realm"]\').getAttribute("aria-expanded") === "true"');
+    const carol = await cdp.evaluate(`(function () {
+      var wrap = Array.from(document.querySelectorAll("#gear-body .gear-player")).find(function (x) { return x.textContent.indexOf("Carol-Realm") !== -1; });
+      var rows = Array.from(wrap.querySelectorAll(".gear-slot-row")).map(function (r) { return { slot: r.querySelector(".gear-slot-name").textContent, meta: r.querySelector(".gear-slot-meta").textContent }; });
+      return { text: wrap.querySelector("button.gear-row").innerText, ranged: rows.find(function (r) { return r.slot === "Ranged"; }).meta, main: rows.find(function (r) { return r.slot === "Main hand"; }).meta };
+    })()`);
+    assert.match(carol.text, /1 missing enchant\b/);
+    assert.ok(!/2 missing/.test(carol.text));
+    assert.equal(carol.ranged, "");
+    assert.equal(carol.main, "Not enchanted");
     assert.ok(lookup.requests.some((r) => r.includes("gear-enchants.")));
     assert.ok(lookup.requests.some((r) => r.includes("gear-talents.")));
 
@@ -531,6 +586,18 @@ test("Gear overview: latest gear, changed slots, world buff grid, live update an
     assert.ok(overviewLayout.grid <= overviewLayout.client + 1, `overview grid overflows ${overviewLayout.grid}`);
     for (const tab of overviewLayout.tabRects) {
       assert.ok(tab.w > 0 && tab.h > 0 && tab.l >= -1 && tab.r <= overviewLayout.client + 1, `tab ${tab.t} outside viewport`);
+    }
+    const align = await cdp.evaluate(`(function () {
+      var wrap = Array.from(document.querySelectorAll("#gear-body .gear-player")).find(function (x) { return x.textContent.indexOf("Alice-Realm") !== -1; });
+      var name = wrap.querySelector(".gear-player-name").getBoundingClientRect();
+      var miss = wrap.querySelector(".gear-missing").getBoundingClientRect();
+      var top = wrap.querySelector(".gear-row-top");
+      return { nameLeft: name.left, nameTop: name.top, missLeft: miss.left, missTop: miss.top, pad: parseFloat(getComputedStyle(top).paddingLeft) };
+    })()`);
+    assert.ok(align.pad > 0, "row top should reserve caret space");
+    assert.ok(align.missLeft >= align.nameLeft - 1, `missing text starts left of name (${align.missLeft} < ${align.nameLeft})`);
+    if (align.missTop > align.nameTop + 1) {
+      assert.ok(Math.abs(align.missLeft - align.nameLeft) <= 1, `wrapped missing text not aligned to name (${align.missLeft} vs ${align.nameLeft})`);
     }
     // One tap reaches boss page gear details at 390 px too.
     await cdp.evaluate('document.querySelector(\'.rail-pull[data-pull="1"]\').click(); true');

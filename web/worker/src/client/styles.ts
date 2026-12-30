@@ -1514,6 +1514,17 @@ code { font-family: var(--font-reg); font-size: 0.92em; color: var(--text); }
 .gear-panel, .gear-grid-panel { padding: 14px 18px 16px; }
 .gear-panel .panel-head, .gear-grid-panel .panel-head { margin-bottom: 4px; }
 .gear-note { font-size: 12px; line-height: 1.45; color: var(--text-secondary); margin: 2px 0 10px; overflow-wrap: anywhere; }
+.gear-note-line { margin-bottom: 3px; }
+.gear-how { font-size: 11.5px; color: var(--text-dim); }
+.gear-how summary {
+  display: inline-block;
+  cursor: pointer;
+  color: var(--accent-text);
+  user-select: none;
+}
+.gear-how[open] summary { margin-bottom: 3px; }
+.gear-how-body { color: var(--text-secondary); max-width: 78ch; }
+.gear-how-body p { margin: 3px 0; }
 .gear-list { display: flex; flex-direction: column; border-top: 1px solid var(--border-soft); }
 .gear-player { border-bottom: 1px solid var(--border-soft); min-width: 0; }
 .gear-row {
@@ -1533,8 +1544,9 @@ code { font-family: var(--font-reg); font-size: 0.92em; color: var(--text); }
 .gear-row[aria-expanded="true"] { background: var(--surface-raised); }
 .gear-row-empty { cursor: default; }
 .gear-row-empty:hover { background: transparent; }
-.gear-row-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; min-width: 0; }
-.gear-caret { color: var(--text-secondary); font-size: 12px; width: 10px; flex: none; }
+.gear-row-top { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; min-width: 0; padding-left: 22px; }
+.gear-row-empty .gear-row-top { padding-left: 0; }
+.gear-caret { position: absolute; left: 0; top: 0; color: var(--text-secondary); font-size: 12px; width: 10px; }
 .gear-player-name { font-size: 14px; overflow-wrap: anywhere; min-width: 0; }
 .gear-avg, .gear-missing, .gear-row-extra { font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
 .gear-missing.has-missing { color: #ffb86c; }
@@ -1581,7 +1593,7 @@ code { font-family: var(--font-reg); font-size: 0.92em; color: var(--text); }
   min-width: 0;
 }
 .gear-slot-row:last-child { border-bottom: 0; }
-.gear-slot-name { color: var(--text-secondary); }
+.gear-slot-name { color: var(--text-secondary); white-space: nowrap; }
 .gear-slot-main { min-width: 0; overflow-wrap: anywhere; }
 .gear-item-name { overflow-wrap: anywhere; }
 .gear-item-ilvl { color: var(--text-dim); font-size: 11.5px; white-space: nowrap; margin-left: 6px; }
@@ -1607,7 +1619,7 @@ code { font-family: var(--font-reg); font-size: 0.92em; color: var(--text); }
 .gear-talent-row:last-child { border-bottom: 0; }
 .gear-talent-name { overflow-wrap: anywhere; min-width: 0; }
 .gear-talent-rank { color: var(--text-secondary); white-space: nowrap; }
-.gear-info-tag { color: var(--text-dim); font-size: 11px; }
+.gear-enchant-missing { color: #ffb86c; }
 .gear-changes { margin-bottom: 4px; }
 .gear-change-row { font-size: 12px; color: var(--text); overflow-wrap: anywhere; padding: 2px 0; }
 .gear-credit {
@@ -1685,8 +1697,10 @@ table.gear-grid tr:last-child td { border-bottom: 0; }
 }
 @media (max-width: 480px) {
   .gear-row { padding: 8px 2px; }
+  .gear-row-top { padding-left: 16px; }
+  .gear-row-empty .gear-row-top { padding-left: 0; }
   .gear-row-buffs { padding-left: 16px; }
   .gear-player-name { font-size: 13.5px; }
-  .gear-slot-row { grid-template-columns: 64px minmax(0, 1fr); }
+  .gear-slot-row { grid-template-columns: 74px minmax(0, 1fr); }
 }
 `;

@@ -206,9 +206,16 @@ rebuilt and redeployed against the new build; update
 id map as needed. `build-lookup` fails if the three EverlookDB files disagree on
 the build string or if `--build` does not match.
 
-`npm run build-lookup` is the extra deploy-time step. Run it before
-`npx wrangler deploy` after `npm run sync-assets`; it writes directly into
-`public/` so `sync-assets` does not remove the gear assets.
+The extra deploy-time step is `npm run deploy` (from `web/worker`): it builds
+the lookup from the EverlookDB downloads and then runs `wrangler deploy`. If
+the download or lookup build fails, it keeps the last built table in `public/`
+if one exists, prints a warning, and deploys with that table. If no previous
+lookup table exists, it stops before deploying rather than shipping without
+item names. The plain `npx wrangler deploy` command still works when you
+intentionally want the `Item #id` fallback (and `npm run build-lookup` still
+only rebuilds the local table). Run `npm run sync-assets` first if parser or
+client assets changed; it writes directly into `public/` so `sync-assets` does
+not remove the gear assets.
 
 ## Run locally
 
@@ -302,13 +309,14 @@ The example file (and your local `wrangler.jsonc`) needs:
   read-only.
 - `"observability": {"enabled": false, "logs": {"enabled": false}}`.
 
-Then build the deploy-time lookup (optional; see above) and deploy, and build
-the helper:
+Then deploy with the deploy-time lookup (recommended; see above) and build the
+helper:
 
 ```sh
 cd web/worker
-npm run build-lookup    # extra deploy step for Gear item/enchant/talent names; skip to show Item #id
-npx wrangler deploy
+npm run deploy          # builds the EverlookDB lookup, then wrangler deploy; keeps last table with a warning if the download fails
+# or plain deploy (only when you intentionally want the Item #id fallback):
+# npx wrangler deploy
 
 cd web/helper
 BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./build.sh
@@ -420,12 +428,15 @@ helper binary out of git.
   `#overview/gear/player=<name>` from combined views); gear tab links encode
   the open row in the hash, and live updates keep open rows, focus and scroll.
   Missing enchants are counted only for neck, chest, legs, feet, wrist, hands,
-  back, main hand, off hand and enchantable ranged items (bows, guns,
-  crossbows); head and shoulder enchants need quest/rare items and are
-  information only, as are slots with no permanent enchant in real logs
-  (waist, shirt, rings, trinkets, tabard). Fishing poles and non-enchantable
-  items are never flagged. Temporary oils/stones do not satisfy the permanent
-  enchant check.
+  back, main hand and off hand; counted slots without a permanent enchant say
+  "Not enchanted" in amber. Head, shoulder and ranged are information only:
+  they show an enchant when present and say nothing when empty (head/shoulder
+  need quest/rare items; only 2.4% of worn ranged items have one). Shirt,
+  waist, rings, trinkets, tabard, wands, relics and fishing poles can never
+  carry a counted permanent enchant and show nothing in the enchant column.
+  Temporary oils/stones do not satisfy the permanent enchant check. The top
+  explanation is one line with a small "How this is counted" toggle for the
+  detail.
 - Report tabs are view-specific. Run overview shows Summary (default, the
   existing whole-run timeline, pull table, combined meters and deaths by
   player), Loot, Consumes, Gear, Deaths and Utility. All Combat shows Damage &

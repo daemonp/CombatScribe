@@ -4316,7 +4316,7 @@ export const REPORT_SCRIPT = String.raw`
     "Main hand", "Off hand", "Ranged", "Tabard"
   ];
   // Keep in step with COUNTED_ENCHANT_SLOTS in src/gear.ts.
-  var GEAR_COUNTED_SLOT_INDEX = { 1: true, 4: true, 6: true, 7: true, 8: true, 9: true, 14: true, 15: true, 16: true, 17: true };
+  var GEAR_COUNTED_SLOT_INDEX = { 1: true, 4: true, 6: true, 7: true, 8: true, 9: true, 14: true, 15: true, 16: true };
   var GEAR_BUFF_NAMES = {
     22888: "Rallying Cry of the Dragonslayer",
     460939: "Might of Stormwind",
@@ -4756,6 +4756,24 @@ export const REPORT_SCRIPT = String.raw`
     host.appendChild(foot);
   }
 
+  function buildGearNote() {
+    var note = el("div", "", "gear-note");
+    note.appendChild(el("div", "Average item level excludes shirt and tabard; missing enchants counts neck, chest, legs, feet, wrist, hands, back, main hand and off hand.", "gear-note-line"));
+    var how = document.createElement("details");
+    how.className = "gear-how";
+    var summary = document.createElement("summary");
+    summary.textContent = "How this is counted";
+    how.appendChild(summary);
+    var body = el("div", "", "gear-how-body");
+    body.appendChild(el("p", "Average item level is the mean item level of equipped slots, excluding shirt and tabard, rounded down."));
+    body.appendChild(el("p", "Counted slots: neck, chest, legs, feet, wrist, hands, back, main hand and off hand. A counted slot with an enchantable item and no permanent enchant says Not enchanted in amber. Temporary weapon oils and stones do not count as a permanent enchant."));
+    body.appendChild(el("p", "Information only: head, shoulder and ranged show the enchant when there is one and say nothing when empty. Shirt, waist, rings, trinkets, tabard, wands, relics and fishing poles can never carry a counted permanent enchant and show nothing."));
+    body.appendChild(el("p", "Items missing from the lookup are never counted as missing enchants. Without the item lookup table, missing enchants are shown as unavailable."));
+    how.appendChild(body);
+    note.appendChild(how);
+    return note;
+  }
+
   function buildGearDetail(p, opts) {
     var detail = el("div", "", "gear-detail");
     var lk = state.gearLookup;
@@ -4802,18 +4820,21 @@ export const REPORT_SCRIPT = String.raw`
       main.appendChild(el("span", "ilvl " + fmt(g.ilvl), "gear-item-ilvl"));
       row.appendChild(main);
       var meta = el("div", "", "gear-slot-meta");
+      var metaParts = [];
       if (g.enchant > 0) {
-        meta.appendChild(el("span", "Enchant: " + gearEnchantInfo(g.enchant).name, "gear-enchant"));
-      } else {
-        meta.appendChild(el("span", "No permanent enchant", "gear-muted"));
+        metaParts.push({ text: "Enchant: " + gearEnchantInfo(g.enchant).name, cls: "gear-enchant" });
+      } else if (GEAR_COUNTED_SLOT_INDEX[i] && state.gearLookup.items) {
+        var itemRow = state.gearLookup.items.get(String(g.itemId));
+        if (itemRow && itemRow[2] === 1) {
+          metaParts.push({ text: "Not enchanted", cls: "gear-enchant-missing" });
+        }
       }
       if (g.tempEnchant > 0) {
-        meta.appendChild(document.createTextNode(" · "));
-        meta.appendChild(el("span", "Temp: " + gearEnchantInfo(g.tempEnchant).name, "gear-temp"));
+        metaParts.push({ text: "Temp: " + gearEnchantInfo(g.tempEnchant).name, cls: "gear-temp" });
       }
-      if (!GEAR_COUNTED_SLOT_INDEX[i]) {
-        meta.appendChild(document.createTextNode(" · "));
-        meta.appendChild(el("span", "not counted", "gear-info-tag"));
+      for (var mp = 0; mp < metaParts.length; mp++) {
+        if (mp > 0) meta.appendChild(document.createTextNode(" · "));
+        meta.appendChild(el("span", metaParts[mp].text, metaParts[mp].cls));
       }
       row.appendChild(meta);
       list.appendChild(row);
@@ -4954,7 +4975,7 @@ export const REPORT_SCRIPT = String.raw`
     var players = safeGearView(lazy.gear);
     players.sort(function (a, b) { return compareText(a.name, b.name); });
     htext.appendChild(el("span", players.length + (players.length === 1 ? " player" : " players"), "panel-sub"));
-    panel.appendChild(el("div", "Average item level is the mean of equipped slots, excluding shirt and tabard, rounded down. Missing enchants counts neck, chest, legs, feet, wrist, hands, back, main hand, off hand and enchantable ranged items; head, shoulder and unenchantable slots are information only.", "gear-note"));
+    panel.appendChild(buildGearNote());
     var list = el("div", "", "gear-list");
     var anyOpen = false;
     for (var i = 0; i < players.length; i++) {
@@ -5067,7 +5088,7 @@ export const REPORT_SCRIPT = String.raw`
     htext.appendChild(el("span", aggregates.length + (aggregates.length === 1 ? " player" : " players"), "panel-sub"));
     head.appendChild(htext);
     panel.appendChild(head);
-    panel.appendChild(el("div", "Latest known gear for each player, slots that changed between bosses, and world buffs at each boss. Average item level is the mean of equipped slots, excluding shirt and tabard, rounded down. Missing enchants counts neck, chest, legs, feet, wrist, hands, back, main hand, off hand and enchantable ranged items; head, shoulder and unenchantable slots are information only.", "gear-note"));
+    panel.appendChild(buildGearNote());
     var anyOpen = false;
     var list = el("div", "", "gear-list");
     var profiles = new Map();

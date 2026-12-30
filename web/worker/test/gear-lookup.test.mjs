@@ -59,17 +59,17 @@ test("lookup build writes split hashed assets and a manifest with only page-need
   assert.equal(items.build, "1.60.1.71619");
   assert.equal(items.items["90001"][0], "Test Helm <script>alert(1)</script>");
   assert.equal(items.items["90001"][1], 3); // rare
-  assert.equal(items.items["90001"][2], 0); // head: info only
+  assert.equal(items.items["90001"][2], 1); // head: capable, information only
   assert.equal(items.items["90002"][2], 1); // chest
   assert.equal(items.items["90003"][2], 1); // sword
   assert.equal(items.items["90004"][2], 1); // shield
   assert.equal(items.items["90005"][2], 0); // fishing pole
-  assert.equal(items.items["90006"][2], 1); // bow
-  assert.equal(items.items["90007"][2], 0); // wand
+  assert.equal(items.items["90006"][2], 1); // bow capable, ranged information only
+  assert.equal(items.items["90007"][2], 0); // wand never enchantable
   assert.equal(items.items["90008"][2], 1); // gun (Everlook lists slot wand)
   assert.equal(items.items["90009"][2], 1); // holdable offhand
   assert.equal(items.items["90010"][2], 1); // back
-  assert.equal(items.items["90011"][2], 0); // shoulder info only
+  assert.equal(items.items["90011"][2], 1); // shoulder capable, information only
   assert.equal(items.items["90013"][2], 0); // ring
   assert.equal(items.items["90012"], undefined); // non-equipment item excluded
   assert.equal(Object.keys(items.items).length, 22);
@@ -163,6 +163,10 @@ test("strict validation rejects malformed enchants, spells, traits and build mis
   assert.equal(cleanName(" x ", "test"), "x");
   assert.throws(() => cleanName("   ", "test"), /name length/);
   assert.equal(itemEnchantable("ranged", "Bows"), 1);
+  assert.equal(itemEnchantable("head", "Plate"), 1);
+  assert.equal(itemEnchantable("shoulder", "Leather"), 1);
+  assert.equal(itemEnchantable("waist", "Plate"), 0);
+  assert.equal(itemEnchantable("relic", "Idols"), 0);
   assert.equal(itemEnchantable("ranged", "Wands"), 0);
   assert.equal(itemEnchantable("twohand", "Fishing Pole"), 0);
   assert.equal(itemEnchantable("holdable", "Miscellaneous"), 1);

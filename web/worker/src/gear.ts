@@ -28,18 +28,19 @@ export const WORLD_BUFF_SHORT_NAMES: Record<number, string> = {
   24426: "Spirit of Zandalar",
 };
 
-// Slots where a normal permanent enchant exists and real logs show players
-// using it. Missing enchants are only counted in these slots. Head and
-// shoulder enchants need quest/rare items and are shown for information only;
-// waist, shirt, rings, trinkets and tabard have no permanent enchant in the
-// logs (0% coverage) and are also information only. Fishing poles are never
-// flagged (the lookup marks them non-enchantable).
+// Slots where a normal permanent enchant exists, real logs show players using
+// it, and a missing enchant is counted. Head, shoulder and ranged are
+// information only: head/shoulder enchants need quest/rare items and only
+// 2.4% of worn ranged items have an enchant (mostly bows/guns/crossbows).
+// Shirt, waist, rings, trinkets and tabard have no permanent enchant in the
+// logs (0% coverage) and are information only. Fishing poles, wands and relics
+// are never flagged (the lookup marks them non-enchantable).
 export const COUNTED_ENCHANT_SLOTS = [
   "neck", "chest", "legs", "feet", "wrist", "hands", "back",
-  "mainhand", "offhand", "ranged",
+  "mainhand", "offhand",
 ] as const;
 export const INFO_ONLY_ENCHANT_SLOTS = [
-  "head", "shoulder", "shirt", "waist", "finger1", "finger2",
+  "head", "shoulder", "ranged", "shirt", "waist", "finger1", "finger2",
   "trinket1", "trinket2", "tabard",
 ] as const;
 
@@ -74,8 +75,9 @@ export function averageItemLevel(gear: readonly (GearEntry | null)[]): number | 
 // Slots whose equipped item can take a counted permanent enchant but has no
 // permanent enchant (enchant === 0). Temporary weapon oils/stones do not
 // count as permanent. Items absent from the lookup are never flagged, so an
-// unknown item cannot produce a false "missing enchant"; fishing poles and
-// information-only slots are non-enchantable in the lookup and never flagged.
+// unknown item cannot produce a false "missing enchant"; fishing poles, wands,
+// relics and information-only slots are non-enchantable/non-counted and never
+// flagged.
 export function missingEnchantSlots(
   gear: readonly (GearEntry | null)[],
   lookup: (itemId: number) => LookupItem | undefined,

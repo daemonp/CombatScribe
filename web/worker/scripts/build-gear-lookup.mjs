@@ -43,13 +43,15 @@ const GEAR_SLOTS = new Set([
   "twohand", "offhand", "shield", "holdable", "ranged", "wand", "thrown",
   "relic", "tabard", "robe",
 ]);
-// Slots where a permanent enchant counts toward "missing enchants" (see
-// src/gear.ts). Head/shoulder need rare/quest items and remain information
-// only; waist/shirt/rings/trinkets/tabard have no permanent enchant in logs.
-const COUNTED_ENCHANT_SLOTS = new Set([
-  "neck", "chest", "robe", "legs", "feet", "wrist", "hands", "back",
-  "mainhand", "onehand", "twohand", "shield", "offhand", "holdable",
-  "ranged", "wand",
+// Item slots that can carry a permanent enchant. `enchantable` means the item
+// can take one for display ("Enchant: ..." vs "Not enchanted" in counted
+// slots). Whether a missing enchant is counted is decided by slot in
+// src/gear.ts: head/shoulder/ranged are information only; shirt/waist/rings/
+// trinkets/tabard have no permanent enchant; wands/relics/fishing poles never.
+const ENCHANTABLE_SLOTS = new Set([
+  "head", "shoulder", "neck", "chest", "robe", "legs", "feet", "wrist",
+  "hands", "back", "mainhand", "onehand", "twohand", "shield", "offhand",
+  "holdable", "ranged", "wand",
 ]);
 
 export function cleanName(raw, where) {
@@ -84,7 +86,7 @@ function checkRows(raw, label, maxRows) {
 
 export function itemEnchantable(slot, type) {
   if (type === "Fishing Pole") return 0;
-  if (!COUNTED_ENCHANT_SLOTS.has(slot)) return 0;
+  if (!ENCHANTABLE_SLOTS.has(slot)) return 0;
   if (slot === "ranged" || slot === "wand") {
     return type === "Bows" || type === "Guns" || type === "Crossbows" ? 1 : 0;
   }
@@ -280,19 +282,19 @@ export async function buildLookup({
   };
   const assetsDir = path.join(outDir, "assets");
   fs.mkdirSync(assetsDir, { recursive: true });
-  for (const name of fs.readdirSync(assetsDir)) {
-    if (/^gear-(items|enchants|talents)\.[0-9a-f]+\.json$/.test(name)) {
-      fs.rmSync(path.join(assetsDir, name));
-    }
-  }
   const manifest = { v: 1, build };
   const summary = {};
+  const newAssetNames = new Set();
+  // Write the new content-addressed files first. The previous manifest keeps
+  // pointing at the last built table until the new manifest is written, so a
+  // failed build or download leaves the old table intact.
   for (const kind of ["items", "enchants", "talents"]) {
     const bytes = Buffer.from(files[kind] + "\n", "utf8");
     const hash = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 16);
     const fileName = `gear-${kind}.${hash}.json`;
     const filePath = path.join(assetsDir, fileName);
     fs.writeFileSync(filePath, bytes);
+    newAssetNames.add(fileName);
     manifest[kind] = `/assets/${fileName}`;
     summary[kind] = {
       file: fileName,
@@ -305,7 +307,15 @@ export async function buildLookup({
     log(`${kind}: ${fileName} ${summary[kind].rawBytes} B raw, ${summary[kind].gzipBytes} B gzip, ${summary[kind].rows} rows`);
   }
   const manifestBytes = Buffer.from(safeJson(manifest) + "\n", "utf8");
-  fs.writeFileSync(path.join(outDir, "gear-lookup.json"), manifestBytes);
+  const manifestPath = path.join(outDir, "gear-lookup.json");
+  const tempManifest = manifestPath + ".tmp";
+  fs.writeFileSync(tempManifest, manifestBytes);
+  fs.renameSync(tempManifest, manifestPath);
+  for (const name of fs.readdirSync(assetsDir)) {
+    if (/^gear-(items|enchants|talents)\.[0-9a-f]+\.json$/.test(name) && !newAssetNames.has(name)) {
+      fs.rmSync(path.join(assetsDir, name), { force: true });
+    }
+  }
   log(`manifest: gear-lookup.json ${manifestBytes.length} B (build ${build})`);
   return { build, manifest, summary };
 }
