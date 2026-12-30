@@ -19,10 +19,18 @@
   `scribe_stream_finish` / `scribe_stream_free`. It also adds the lazily
   consumed live exports `scribe_stream_finish_detail`,
   `scribe_stream_finish_timeline`, `scribe_stream_finish_auras`,
-  `scribe_stream_prepare_events` and `scribe_events_next`.
-  `scribe_parse_json` delegates to the streaming path and keeps byte-identical
-  output with `scribe_stream_finish`. `scribe_root` stays as the package entry
-  anchor.
+  `scribe_stream_finish_gear_buffs`, `scribe_stream_prepare_events` and
+  `scribe_events_next`.
+  `scribe_stream_finish_gear_buffs` is a separate call so the main/detail/
+  timeline/aura/event JSON stays byte-identical and does not grow. It returns
+  per-player equipment slots, permanent/temporary enchant ids, bonus ids,
+  talent `(node, entry, rank)` triples, aura ids at pull, canonical world buff
+  ids and world buff losses (`death`/`dispelled`/`unknown`; `unknown` when the
+  log proves neither) from `COMBATANT_INFO` and aura/death/dispel events.
+  Players with no valid `COMBATANT_INFO` are `status: "unknown"` with null
+  fields. `scribe_parse_json` delegates to the streaming path and keeps
+  byte-identical output with `scribe_stream_finish`. `scribe_root` stays as
+  the package entry anchor.
 - `src/live_ext.blood` is a new web-only module. It computes the extra report
   data that CombatScribe's desktop UI extension adds only in its `ui_*` files,
   against the staged parser types:

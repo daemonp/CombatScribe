@@ -440,6 +440,499 @@ priv fn update_buff_stats(
     }
 }
 
+
+pub const WORLD_BUFF_COUNT: u32 = 8
+
+// World buff aura ids seen in Forever logs (plus sourced variants not seen in
+// the sample logs): each group maps to its canonical id and one bit.
+pub fn world_buff_group(spell_id: u32) -> Option<u32> {
+    match spell_id {
+        22888 | 1304452 => .Some(0),
+        460939 | 460940 | 1304678 => .Some(1),
+        16609 | 1304594 => .Some(2),
+        15366 => .Some(3),
+        22817 | 1304759 => .Some(4),
+        22818 | 1304753 => .Some(5),
+        22820 | 1304751 => .Some(6),
+        24426 => .Some(7),
+        _ => .None,
+    }
+}
+
+pub fn world_buff_id(group: u32) -> u32 {
+    match group {
+        0 => 22888,
+        1 => 460939,
+        2 => 16609,
+        3 => 15366,
+        4 => 22817,
+        5 => 22818,
+        6 => 22820,
+        7 => 24426,
+        _ => 0,
+    }
+}
+
+pub fn world_buff_bit_for_group(group: u32) -> u32 {
+    let b: u32 = 1
+    let i: u32 = 0
+    while i < group {
+        b = b * 2
+        i += 1
+    }
+    b
+}
+
+pub fn world_buff_bit(spell_id: u32) -> u32 {
+    match world_buff_group(spell_id) {
+        .Some(g) => world_buff_bit_for_group(g),
+        .None => 0,
+    }
+}
+
+pub fn world_buff_ids_from_mask(mask: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let g: u32 = 0
+    while g < WORLD_BUFF_COUNT {
+        if mask & world_buff_bit_for_group(g) != 0 {
+            out.push(world_buff_id(g))
+        }
+        g += 1
+    }
+    out
+}
+
+pub struct LoadoutGearSlot {
+    pub item_id: u32
+    pub item_level: u32
+    pub enchant_id: u32
+    pub temp_enchant_id: u32
+    pub bonus_ids: Vec<u32>
+}
+
+pub struct LoadoutTalent {
+    pub node_id: u32
+    pub entry_id: u32
+    pub rank: u32
+}
+
+pub struct LoadoutLoss {
+    pub buff_id: u32
+    pub timestamp: f64
+    pub reason: u8
+}
+
+@derive(Default)
+pub struct LoadoutSnapshot {
+    pub spec_id: Option<u32>
+    pub gear: Vec<Option<LoadoutGearSlot>>
+    pub talents: Vec<LoadoutTalent>
+    pub aura_ids: Vec<u32>
+    pub wb_mask: u32
+    pub wb_initial_mask: u32
+    pub losses: Vec<LoadoutLoss>
+}
+
+pub struct PlayerLoadout {
+    pub name: str
+    pub class: str
+    pub known: bool
+    pub spec_id: Option<u32>
+    pub gear: Vec<Option<LoadoutGearSlot>>
+    pub talents: Vec<LoadoutTalent>
+    pub aura_ids: Vec<u32>
+    pub world_buffs: Vec<u32>
+    pub losses: Vec<LoadoutLoss>
+}
+
+pub struct LoadoutExtras {
+    pub players: Vec<PlayerLoadout>
+}
+
+priv fn vec_has_u32(v: Vec<u32>, x: u32) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == x {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn bracket_inner_owned(raw: view str) -> Option<str> {
+    if raw.len() < 2 || !raw.starts_with("[") || !raw.ends_with("]") {
+        return .None
+    }
+    let inner: view str = raw[1..raw.len() - 1]
+    .Some(inner.to_owned())
+}
+
+priv fn parse_paren_numbers(raw: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if raw.len() < 2 || !raw.starts_with("(") || !raw.ends_with(")") {
+        return out
+    }
+    let inner: view str = raw[1..raw.len() - 1]
+    if inner.len() == 0 {
+        return out
+    }
+    let parts = split_csv(inner)
+    let i: u64 = 0
+    while i < parts.len() {
+        match parse_u32_opt(parts[i]) {
+            .Some(v) => out.push(v),
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_gear_entry(entry: str) -> Option<LoadoutGearSlot> {
+    if entry.len() < 2 || !entry.starts_with("(") || !entry.ends_with(")") {
+        return .None
+    }
+    let fields = split_csv(entry[1..entry.len() - 1])
+    if fields.len() < 3 {
+        return .None
+    }
+    let item_id: u32 = parse_u32_opt(fields[0]) ?? 0
+    if item_id == 0 {
+        return .None
+    }
+    let item_level: u32 = parse_u32_opt(fields[1]) ?? 0
+    let ench = parse_paren_numbers(fields[2])
+    let enchant_id: u32 = 0
+    let temp_enchant_id: u32 = 0
+    if ench.len() > 0 {
+        enchant_id = ench[0]
+    }
+    if ench.len() > 1 {
+        temp_enchant_id = ench[1]
+    }
+    let bonus_ids: Vec<u32> = Vec.new()
+    if fields.len() > 3 {
+        let bonus_raw = parse_paren_numbers(fields[3])
+        let j: u64 = 0
+        while j < bonus_raw.len() {
+            if bonus_raw[j] != 0 {
+                bonus_ids.push(bonus_raw[j])
+            }
+            j += 1
+        }
+    }
+    .Some(LoadoutGearSlot {
+        item_id,
+        item_level,
+        enchant_id,
+        temp_enchant_id,
+        bonus_ids,
+    })
+}
+
+priv fn parse_gear_bracket_snapshot(raw: view str) -> Option<Vec<Option<LoadoutGearSlot>>> {
+    let inner = match bracket_inner_owned(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out: Vec<Option<LoadoutGearSlot>> = Vec.new()
+    if inner.len() == 0 {
+        return .Some(out)
+    }
+    let entries = split_csv(inner)
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(parse_gear_entry(entries[i]))
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_talent_bracket_snapshot(raw: view str) -> Option<Vec<LoadoutTalent>> {
+    let inner = match bracket_inner_owned(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out: Vec<LoadoutTalent> = Vec.new()
+    if inner.len() == 0 {
+        return .Some(out)
+    }
+    let entries = split_csv(inner)
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if entry.len() >= 2 && entry.starts_with("(") && entry.ends_with(")") {
+            let parts = split_csv(entry[1..entry.len() - 1])
+            if parts.len() == 3 {
+                match (parse_u32_opt(parts[0]), parse_u32_opt(parts[1]), parse_u32_opt(parts[2])) {
+                    (.Some(node_id), .Some(entry_id), .Some(rank)) => {
+                        out.push(LoadoutTalent { node_id, entry_id, rank })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_aura_bracket_snapshot(raw: view str) -> Option<Vec<u32>> {
+    let inner = match bracket_inner_owned(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out: Vec<u32> = Vec.new()
+    if inner.len() == 0 {
+        return .Some(out)
+    }
+    let parts = split_csv(inner)
+    if parts.len() < 3 {
+        return .Some(out)
+    }
+    let i: u64 = 0
+    while i + 2 < parts.len() {
+        match parse_u32_opt(parts[i + 1]) {
+            .Some(v) => {
+                if v > 0 && !vec_has_u32(out, v) {
+                    out.push(v)
+                }
+            }
+            .None => {}
+        }
+        i += 3
+    }
+    .Some(out)
+}
+
+priv fn parse_loadout_snapshot(f: [view str]) -> Option<LoadoutSnapshot> {
+    let upper = std.u64.saturating_sub(f.len(), 2)
+    let t_opt: Option<u64> = .None
+    if upper > 22 {
+        let k: u64 = 22
+        while k < upper {
+            if f[k].starts_with("[") && f[k + 1].starts_with("(") && f[k + 2].starts_with("[") {
+                t_opt = .Some(k)
+                break
+            }
+            k += 1
+        }
+    }
+    let t = match t_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if t < 1 || f.len() <= t + 3 {
+        return .None
+    }
+    let spec_id = parse_u32_opt(f[t - 1])
+    let talents = match parse_talent_bracket_snapshot(f[t]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let gear = match parse_gear_bracket_snapshot(f[t + 2]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let aura_ids = match parse_aura_bracket_snapshot(f[t + 3]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let wb_mask: u32 = 0
+    let ai: u64 = 0
+    while ai < aura_ids.len() {
+        wb_mask = wb_mask | world_buff_bit(aura_ids[ai])
+        ai += 1
+    }
+    .Some(LoadoutSnapshot {
+        spec_id,
+        gear,
+        talents,
+        aura_ids,
+        wb_mask,
+        wb_initial_mask: wb_mask,
+        losses: Vec.new(),
+    })
+}
+
+priv fn loadout_wb_apply(mut cursor: ParseCursor, guid: str, spell_id: u32, ts: f64) {
+    let bit = world_buff_bit(spell_id)
+    if bit == 0 {
+        return
+    }
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let bid = world_buff_id(world_buff_group(spell_id) ?? 0)
+            let vs = cursor.loadouts.values_view_mut()
+            vs[li].wb_mask = vs[li].wb_mask | bit
+            let n = vs[li].losses.len()
+            let i: u64 = 0
+            while i < n {
+                let loss_bid = vs[li].losses[i].buff_id
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_bid == bid && loss_reason < 9 && ts - loss_ts <= 0.05 && loss_ts - ts <= 0.05 {
+                    vs[li].losses[i].reason = 9
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn loadout_wb_remove(mut cursor: ParseCursor, guid: str, spell_id: u32, ts: f64) {
+    let bit = world_buff_bit(spell_id)
+    if bit == 0 {
+        return
+    }
+    let bid = world_buff_id(world_buff_group(spell_id) ?? 0)
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = cursor.loadouts.values_view_mut()
+            if vs[li].wb_mask & bit != 0 {
+                vs[li].wb_mask = vs[li].wb_mask - bit
+                vs[li].losses.push(LoadoutLoss { buff_id: bid, timestamp: ts, reason: 0 })
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn loadout_wb_dispel(mut cursor: ParseCursor, guid: str, aura_spell_id: u32, ts: f64) {
+    let bit = world_buff_bit(aura_spell_id)
+    if bit == 0 {
+        return
+    }
+    let bid = world_buff_id(world_buff_group(aura_spell_id) ?? 0)
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = cursor.loadouts.values_view_mut()
+            let n = vs[li].losses.len()
+            let found = false
+            let i: u64 = 0
+            while i < n {
+                let loss_bid = vs[li].losses[i].buff_id
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_bid == bid && loss_reason == 0 && ts - loss_ts <= 2.0 && loss_ts - ts <= 2.0 {
+                    vs[li].losses[i].reason = 3
+                    found = true
+                }
+                i += 1
+            }
+            if vs[li].wb_mask & bit != 0 {
+                vs[li].wb_mask = vs[li].wb_mask - bit
+                if !found {
+                    vs[li].losses.push(LoadoutLoss { buff_id: bid, timestamp: ts, reason: 3 })
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn loadout_wb_death(mut cursor: ParseCursor, guid: str, ts: f64) {
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = cursor.loadouts.values_view_mut()
+            let n = vs[li].losses.len()
+            let i: u64 = 0
+            while i < n {
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_reason == 0 && ts - loss_ts <= 2.0 && loss_ts - ts <= 0.5 {
+                    vs[li].losses[i].reason = 1
+                }
+                i += 1
+            }
+            let g: u32 = 0
+            while g < WORLD_BUFF_COUNT {
+                let bit = world_buff_bit_for_group(g)
+                if vs[li].wb_mask & bit != 0 {
+                    vs[li].wb_mask = vs[li].wb_mask - bit
+                    vs[li].losses.push(LoadoutLoss {
+                        buff_id: world_buff_id(g),
+                        timestamp: ts,
+                        reason: 1,
+                    })
+                }
+                g += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn build_loadout_extras(data: LogData, loadouts: Map<str, LoadoutSnapshot>) -> LoadoutExtras {
+    let players: Vec<PlayerLoadout> = Vec.new()
+    let keys = data.combatants.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i]
+        let class = match data.combatants.get_view_str(name) {
+            .Some(c) => c.class.clone(),
+            .None => ""
+        }
+        let known = false
+        let spec_id: Option<u32> = .None
+        let gear: Vec<Option<LoadoutGearSlot>> = Vec.new()
+        let talents: Vec<LoadoutTalent> = Vec.new()
+        let aura_ids: Vec<u32> = Vec.new()
+        let world_buffs: Vec<u32> = Vec.new()
+        let losses: Vec<LoadoutLoss> = Vec.new()
+        match data.combatants.get_view_str(name) {
+            .Some(c) => {
+                match c.guid {
+                    .Some(guid) => {
+                        match loadouts.get_view_str(guid) {
+                            .Some(s) => {
+                                known = true
+                                spec_id = s.spec_id
+                                let owned = s.to_owned()
+                                let _ = std.mem.replace(mut gear, owned.gear)
+                                let _ = std.mem.replace(mut talents, owned.talents)
+                                let _ = std.mem.replace(mut aura_ids, owned.aura_ids)
+                                let wbs = world_buff_ids_from_mask(owned.wb_initial_mask)
+                                let _ = std.mem.replace(mut world_buffs, wbs)
+                                let li: u64 = 0
+                                while li < owned.losses.len() {
+                                    let loss = owned.losses[li]
+                                    if loss.reason != 9 {
+                                        losses.push(LoadoutLoss {
+                                            buff_id: loss.buff_id,
+                                            timestamp: loss.timestamp,
+                                            reason: loss.reason,
+                                        })
+                                    }
+                                    li += 1
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        players.push(PlayerLoadout {
+            name: name.clone(),
+            class,
+            known,
+            spec_id,
+            gear,
+            talents,
+            aura_ids,
+            world_buffs,
+            losses,
+        })
+        i += 1
+    }
+    LoadoutExtras { players }
+}
+
 pub struct ParseCursor {
     data: LogData
     state: ParseState
@@ -447,6 +940,7 @@ pub struct ParseCursor {
     last_combat: Option<f64>
     open_encounters: u32
     gear_by_guid: Map<str, (Vec<Option<GearSlot>>, Option<u32>)>
+    loadouts: Map<str, LoadoutSnapshot>
     modern_checked: bool
 }
 
@@ -458,6 +952,7 @@ pub fn parse_begin() -> ParseCursor {
         last_combat: .None,
         open_encounters: 0,
         gear_by_guid: Map.new(),
+        loadouts: Map.new(),
         modern_checked: false,
     }
 }
@@ -530,6 +1025,12 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
                 }
                 .None => {}
             }
+            match parse_loadout_snapshot(f) {
+                .Some(snap) => {
+                    cursor.loadouts.insert(f[1].to_owned(), snap)
+                }
+                .None => {}
+            }
             return
         }
         "ENCOUNTER_END" if f.len() >= 6 => {
@@ -569,6 +1070,9 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
     let ev: view str = f[0]
     if ev == "UNIT_DIED" {
         let is_player = dfl & T_PLAYER != 0
+        if is_player {
+            loadout_wb_death(mut cursor, dst, ts)
+        }
         if dfl & T_PET_OR_GUARDIAN == 0 && (!is_player || is_affiliated(dfl)) {
             handle_unit_died(
                 display_name_view(dst, dname),
@@ -816,6 +1320,12 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
                     .None => {}
                 }
             }
+            let loadout_spell_id: u32 = parse_u32_opt(f[9]) ?? 0
+            if suffix == "AURA_REMOVED" {
+                loadout_wb_remove(mut cursor, dst, loadout_spell_id, ts)
+            } else {
+                loadout_wb_apply(mut cursor, dst, loadout_spell_id, ts)
+            }
             if suffix == "AURA_REMOVED" {
                 update_buff_stats(mut cursor.data, player, spell_name, true, ts)
                 cursor.data.entries.push(LogEntry.AuraFade {
@@ -916,6 +1426,10 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
             })
         }
         "DISPEL" | "STOLEN" | "INTERRUPT" if rest.len() >= 2 => {
+            if suffix != "INTERRUPT" && f.len() > 12 {
+                let aura_id: u32 = parse_u32_opt(f[12]) ?? 0
+                loadout_wb_dispel(mut cursor, dst, aura_id, ts)
+            }
             let caster = cursor.units.actor(src, sname).0
             let target = cursor.units.actor(dst, dname).0
             let spell = rest[1].to_owned()
@@ -1030,7 +1544,7 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
     }
 }
 
-pub fn ParseCursor.finish(move cursor: ParseCursor) -> LogData {
+pub fn ParseCursor.finish_with_loadouts(move cursor: ParseCursor) -> (LogData, LoadoutExtras) {
     if cursor.state.in_combat {
         let lc = cursor.last_combat ?? 0.0
         end_combat(lc, mut cursor.data, mut cursor.state)
@@ -1058,7 +1572,13 @@ pub fn ParseCursor.finish(move cursor: ParseCursor) -> LogData {
     cursor.data.prefix_max_ts = bounds.0
     cursor.data.suffix_min_ts = bounds.1
     cursor.data.aura_start_states = build_aura_start_states(cursor.data)
-    cursor.data
+    let extras = build_loadout_extras(cursor.data, cursor.loadouts)
+    (cursor.data, extras)
+}
+
+pub fn ParseCursor.finish(move cursor: ParseCursor) -> LogData {
+    let pair = cursor.finish_with_loadouts()
+    pair.0
 }
 
 pub fn parse_log(lines: [str]) -> LogData {

@@ -2147,3 +2147,140 @@ pub fn live_push_event_record_json(
         .Avoidance { .. } => false
     }
 }
+
+// Gear, talents, auras and world buffs at a pull. Separate export so the
+// existing pull/detail/timeline/aura/event outputs stay byte-for-byte the
+// same; callers that do not need gear/buffs (and older cached outputs) keep
+// their shape and size.
+pub fn live_build_gear_buffs_json(
+    data: LogData,
+    extras: LoadoutExtras,
+    enc_idx: u64,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let enc = data.encounters[enc_idx]
+    out.push_str("{\"players\":[")
+    let pi: u64 = 0
+    while pi < extras.players.len() {
+        let p = extras.players[pi]
+        if pi > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"name\":")
+        live_push_json_string(mut out, p.name)
+        out.push_str(",\"class\":")
+        live_push_json_string(mut out, p.class)
+        out.push_str(",\"status\":")
+        if p.known {
+            out.push_str("\"known\"")
+        } else {
+            out.push_str("\"unknown\"")
+        }
+        out.push_byte(',')
+        if p.known {
+            out.push_str("\"specId\":")
+            match p.spec_id {
+                .Some(v) => out.push_u64(v.to_u64()),
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"gear\":[")
+            let gi: u64 = 0
+            while gi < p.gear.len() {
+                if gi > 0 {
+                    out.push_byte(',')
+                }
+                match p.gear[gi] {
+                    .Some(slot) => {
+                        out.push_str("{\"slot\":")
+                        out.push_u64(gi)
+                        out.push_str(",\"itemId\":")
+                        out.push_u64(slot.item_id.to_u64())
+                        out.push_str(",\"ilvl\":")
+                        out.push_u64(slot.item_level.to_u64())
+                        out.push_str(",\"enchant\":")
+                        out.push_u64(slot.enchant_id.to_u64())
+                        out.push_str(",\"tempEnchant\":")
+                        out.push_u64(slot.temp_enchant_id.to_u64())
+                        out.push_str(",\"bonusIds\":[")
+                        let bi: u64 = 0
+                        while bi < slot.bonus_ids.len() {
+                            if bi > 0 {
+                                out.push_byte(',')
+                            }
+                            out.push_u64(slot.bonus_ids[bi].to_u64())
+                            bi += 1
+                        }
+                        out.push_str("]}")
+                    }
+                    .None => out.push_str("null")
+                }
+                gi += 1
+            }
+            out.push_str("],\"talents\":[")
+            let ti: u64 = 0
+            while ti < p.talents.len() {
+                if ti > 0 {
+                    out.push_byte(',')
+                }
+                out.push_byte('[')
+                out.push_u64(p.talents[ti].node_id.to_u64())
+                out.push_byte(',')
+                out.push_u64(p.talents[ti].entry_id.to_u64())
+                out.push_byte(',')
+                out.push_u64(p.talents[ti].rank.to_u64())
+                out.push_byte(']')
+                ti += 1
+            }
+            out.push_str("],\"auras\":[")
+            let ai: u64 = 0
+            while ai < p.aura_ids.len() {
+                if ai > 0 {
+                    out.push_byte(',')
+                }
+                out.push_u64(p.aura_ids[ai].to_u64())
+                ai += 1
+            }
+            out.push_str("],\"worldBuffs\":[")
+            let wi: u64 = 0
+            while wi < p.world_buffs.len() {
+                if wi > 0 {
+                    out.push_byte(',')
+                }
+                out.push_u64(p.world_buffs[wi].to_u64())
+                wi += 1
+            }
+            out.push_str("],\"worldBuffLosses\":[")
+            let li: u64 = 0
+            let first_loss = true
+            while li < p.losses.len() {
+                let loss = p.losses[li]
+                if loss.reason != 9 {
+                    if !first_loss {
+                        out.push_byte(',')
+                    }
+                    first_loss = false
+                    let rel = std.f64.round((loss.timestamp - enc.start) * 100.0) / 100.0
+                    out.push_str("{\"id\":")
+                    out.push_u64(loss.buff_id.to_u64())
+                    out.push_str(",\"t\":")
+                    out.push_str("${rel}")
+                    out.push_str(",\"reason\":")
+                    match loss.reason {
+                        1 => out.push_str("\"death\""),
+                        2 => out.push_str("\"expired\""),
+                        3 => out.push_str("\"dispelled\""),
+                        _ => out.push_str("\"unknown\"")
+                    }
+                    out.push_byte('}')
+                }
+                li += 1
+            }
+            out.push_str("]}")
+        } else {
+            out.push_str("\"specId\":null,\"gear\":null,\"talents\":null,\"auras\":null,\"worldBuffs\":null,\"worldBuffLosses\":null}")
+        }
+        pi += 1
+    }
+    out.push_str("]}")
+    out
+}

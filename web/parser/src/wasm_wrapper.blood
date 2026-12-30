@@ -793,6 +793,7 @@ struct StreamState {
     built: Option<str>
     built_key: str
     data: Option<LogData>
+    extras: Option<LoadoutExtras>
     event_index: u64
     event_enc_start: f64
     event_enc_end: f64
@@ -808,6 +809,7 @@ priv fn new_stream_state() -> StreamState {
         built: .None,
         built_key: "",
         data: .None,
+        extras: .None,
         event_index: 0,
         event_enc_start: 0.0,
         event_enc_end: 0.0,
@@ -914,12 +916,14 @@ priv fn ensure_data(mut st: StreamState) -> i32 {
                 return -2
             }
         }
-        let data = parser.finish()
+        let pair = parser.finish_with_loadouts()
+        let data = pair.0
         if data.encounters.is_empty() {
             st.error = -2
             return -2
         }
         st.data = .Some(data)
+        st.extras = .Some(pair.1)
     }
     0
 }
@@ -961,6 +965,44 @@ priv fn finish_detail_impl(mut st: StreamState, player_bytes: [u8], mut out: [u8
                 st.built_key = key
             }
             .None => {
+                st.error = -2
+                return -2
+            }
+        }
+    }
+    match st.built {
+        .Some(text) => write_text_out(text, mut out)
+        .None => -4
+    }
+}
+
+priv fn finish_gear_buffs_impl(mut st: StreamState, mut out: [u8]) -> i32 {
+    let rc0 = ensure_data(mut st)
+    if rc0 != 0 {
+        return rc0
+    }
+    let key = "gear_buffs"
+    if st.built.is_none() || st.built_key != key {
+        let data_opt: Option<LogData> = st.data.take()
+        let extras_opt: Option<LoadoutExtras> = st.extras.take()
+        match (data_opt, extras_opt) {
+            (.Some(data), .Some(extras)) => {
+                let enc_idx = live_selected_encounter_index(data)
+                let built = live_build_gear_buffs_json(data, extras, enc_idx)
+                st.data = .Some(data)
+                st.extras = .Some(extras)
+                let json: str = try {
+                    built.into_str()?
+                } catch {
+                    std.Malformed { .. } => {
+                        st.error = -4
+                        return -4
+                    },
+                }
+                st.built = .Some(json)
+                st.built_key = key
+            }
+            _ => {
                 st.error = -2
                 return -2
             }
@@ -1256,6 +1298,16 @@ pub fn scribe_stream_finish_timeline(handle: u64, mut out: [u8]) -> i32 {
 pub fn scribe_stream_finish_auras(handle: u64, mut out: [u8]) -> i32 {
     let st = std.hot.box_take<StreamState>(handle)
     let rc = finish_auras_impl(mut st, mut out)
+    std.hot.box_put<StreamState>(handle, st)
+    rc
+}
+
+/// Writes the gear, talents, auras and world buffs JSON. Same return codes as
+/// scribe_stream_finish.
+@export("scribe_stream_finish_gear_buffs")
+pub fn scribe_stream_finish_gear_buffs(handle: u64, mut out: [u8]) -> i32 {
+    let st = std.hot.box_take<StreamState>(handle)
+    let rc = finish_gear_buffs_impl(mut st, mut out)
     std.hot.box_put<StreamState>(handle, st)
     rc
 }
