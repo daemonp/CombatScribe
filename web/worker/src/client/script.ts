@@ -1173,7 +1173,8 @@ export const REPORT_SCRIPT = String.raw`
     if (open) {
       var ps = lootSortedPlayers(item);
       if (ps.length === 0) {
-        detail.appendChild(el("div", "No rolls recorded.", "loot-note"));
+        var receivedOnly = typeof item.winner === "string" && item.winner.length > 0;
+        detail.appendChild(el("div", receivedOnly ? "Received, no roll" : "No rolls recorded.", "loot-note"));
       } else {
         var list = el("div", "", "loot-players");
         list.setAttribute("role", "list");

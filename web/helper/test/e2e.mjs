@@ -2777,6 +2777,131 @@ function writeOFA(game, runs) {
   fs.writeFileSync(game.oneforall, ofaLua(runs));
 }
 
+function addonHex(s) {
+  return Buffer.from(s, "utf8").toString("hex");
+}
+
+function addonChecksum(s) {
+  let h = 5381;
+  for (const b of Buffer.from(s, "utf8")) h = (h * 33 + b) % 4294967296;
+  return h.toString(16).padStart(8, "0");
+}
+
+function addonRecord({ sid, key, unrolled = false, id, name, quality = 3, rollAt, rollId = 0, winner = "", players = [] }) {
+  const playerText = players.map((p) => `${addonHex(p.name)}:${p.cls || ""}:${p.choice || ""}:${p.roll ? p.roll : ""}`).join(";");
+  return ["R", sid, key, unrolled ? "l" : "r", id, addonHex(name), quality, rollAt, rollId, winner ? addonHex(winner) : "", playerText].join("|");
+}
+
+function addonTaggedLines(sid, seq, payloadLines) {
+  const payload = payloadLines.join("\n");
+  const bytes = Buffer.from(payload, "utf8");
+  const chk = addonChecksum(payload);
+  const total = Math.max(1, Math.ceil(bytes.length / 512));
+  const out = [];
+  for (let part = 1; part <= total; part++) {
+    const chunk = bytes.subarray((part - 1) * 512, Math.min(part * 512, bytes.length));
+    out.push(`CSL1|${sid}|${seq}|${part}/${total}|${chk}|${chunk.toString("hex")}`);
+  }
+  return out;
+}
+
+function generalLogPrefix() {
+  return "12/30 11:01:21.230  [N][Lua] ";
+}
+
+function addonFillerLines() {
+  const pre = generalLogPrefix();
+  const line = pre + "CSLPAD " + ".".repeat(4089) + "\n";
+  return line.repeat(16);
+}
+
+function addonGeneralBlock(taggedLines) {
+  const pre = generalLogPrefix();
+  let text = taggedLines.map((line) => pre + line + "\n").join("");
+  text += addonFillerLines();
+  while (Buffer.byteLength(text, "utf8") < 65536) text += addonFillerLines();
+  return text;
+}
+
+function appendInBlocks(filePath, text, blockSize = 65536) {
+  const bytes = Buffer.from(text, "utf8");
+  const fd = fs.openSync(filePath, "a");
+  try {
+    for (let off = 0; off < bytes.length; off += blockSize) {
+      fs.writeSync(fd, bytes, off, Math.min(blockSize, bytes.length - off));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function luaString(s) {
+  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r/g, "\\r").replace(/\n/g, "\\n") + '"';
+}
+
+function writeAddonSV(game, recordLines) {
+  const dir = path.dirname(game.oneforall);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "CombatScribeLive.lua"),
+    "CombatScribeLiveDB = {\n[\"format\"] = 1,\n[\"recent\"] = {\n" +
+      recordLines.map((line) => luaString(line)).join(",\n") +
+      "\n},\n}\n",
+  );
+}
+
+function startForwardProxy(targetBase, shouldFail) {
+  const target = new URL(targetBase);
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      if (shouldFail(req.method, req.url)) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "temporary test failure" }));
+        return;
+      }
+      const headers = { ...req.headers };
+      delete headers.host;
+      delete headers["content-length"];
+      headers["content-length"] = String(body.length);
+      const up = http.request({
+        hostname: target.hostname,
+        port: target.port,
+        path: req.url,
+        method: req.method,
+        headers,
+      }, (ur) => {
+        res.writeHead(ur.statusCode || 502, ur.headers);
+        ur.pipe(res);
+      });
+      up.on("error", (err) => {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(err && err.message ? err.message : err) }));
+      });
+      if (body.length) up.write(body);
+      up.end();
+    });
+  });
+  return new Promise((resolve, reject) => {
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      const proxy = {
+        base: `http://127.0.0.1:${port}`,
+        close: async () => {
+          fakeServers.delete(proxy);
+          try { srv.closeAllConnections?.(); } catch {}
+          await new Promise((r) => srv.close(() => r()));
+        },
+      };
+      fakeServers.add(proxy);
+      resolve(proxy);
+    });
+  });
+}
+
 function reportFromOutput(stdout, index = 0) {
   return uniqueLinks(stdout)[index].split("/r/")[1];
 }
@@ -3144,6 +3269,247 @@ async function scenarioLootMergedAddonRunSplit() {
   assert.ok(!lb.items.some((x) => x.name === "Merge Boss Drop A" || x.name === "Merge Trash One"), JSON.stringify(lb));
 }
 
+
+let addonLiveDelayMs = null;
+
+async function scenarioAddonLiveLogBlocksAndRestart() {
+  console.log("scenario: addon General.log live blocks, half line, empty file, missing year and helper after loot");
+  const g = makeGame("addon-live");
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  const logPath = path.join(g.logsDir, "WoWCombatLog-addonlive.txt");
+  const general = path.join(g.logsDir, "General.log");
+  const t0 = Date.UTC(2026, 11, 20, 20, 0, 0);
+  try {
+    const raid = await h.raidId();
+    await waitFor(() => h.stdout.includes("no OneForAll saved data found"), 6000, "missing source notice");
+    writeChunk(logPath, inventedLog({ zone: "Addon Live Zone", mapId: 101, server: 7001, uid: 5001, boss: "Addon Live Boss", startMs: t0, durationMs: 60000, success: 1, id: 1 }), "w");
+    await waitPulls(raid, 1);
+    const killMs = t0 + 60000;
+    const sid = "1122334455667788";
+    const rec1 = addonRecord({
+      sid, key: "r1", id: 7101, name: "Live Addon Ring", quality: 3, rollAt: killMs + 2000, rollId: 1, winner: "Alice",
+      players: [
+        { name: "Alice", cls: "mage", choice: "need", roll: 91 },
+        { name: "Bob", cls: "warrior", choice: "greed", roll: 42 },
+      ],
+    });
+    const block1 = addonGeneralBlock(addonTaggedLines(sid, 1, [rec1]));
+    assert.ok(Buffer.byteLength(block1, "utf8") >= 65536);
+    const writtenAt = Date.now();
+    appendInBlocks(general, block1, 65536);
+    const loot1 = await waitLoot(raid, (d) => d.items.some((x) => x.name === "Live Addon Ring"), "addon live loot", 15000);
+    const delay = Date.now() - writtenAt;
+    addonLiveDelayMs = delay;
+    console.log(`  addon live roll-to-report delay: ${delay} ms`);
+    assert.ok(delay < 10000, `addon live roll-to-report delay was ${delay} ms`);
+    const it1 = loot1.items.find((x) => x.name === "Live Addon Ring");
+    assert.equal(it1.pull, 1);
+    assert.equal(it1.rollId, 1);
+    assert.equal(it1.winner, "Alice");
+    assert.equal(it1.players.length, 2);
+    assert.equal(it1.players.find((p) => p.name === "Alice").class, "mage");
+    assert.equal(loot1.items.length, 1);
+    assert.match(h.stdout, /loot uploaded: 1 item\(s\) for/);
+
+    // Half-written line is not applied until its newline and the rest arrive.
+    const sid2 = "2233445566778899";
+    const rec2 = addonRecord({
+      sid: sid2, key: "r2", id: 7102, name: "Half Written Cloak", quality: 4, rollAt: killMs + 2500, rollId: 2, winner: "Bob",
+      players: [{ name: "Bob", cls: "warrior", choice: "need", roll: 88 }],
+    });
+    const lines2 = addonTaggedLines(sid2, 1, [rec2]);
+    const fullLine2 = generalLogPrefix() + lines2[0] + "\n";
+    const half = Math.floor(fullLine2.length / 2);
+    fs.appendFileSync(general, fullLine2.slice(0, half));
+    await sleep(1600);
+    assert.equal((await getLoot(raid)).items.length, 1, "half-written line must not be applied");
+    h.assertRunning();
+    appendInBlocks(general, fullLine2.slice(half) + addonFillerLines(), 65536);
+    const loot2 = await waitLoot(raid, (d) => d.items.some((x) => x.name === "Half Written Cloak"), "completed addon line", 15000);
+    assert.equal(loot2.items.length, 2);
+
+    // Client restart empties General.log: the tailer must start from offset 0.
+    fs.writeFileSync(general, "");
+    await sleep(1300);
+    const sid3 = "33445566778899aa";
+    const rec3 = addonRecord({
+      sid: sid3, key: "u3", unrolled: true, id: 7103, name: "After Empty Gloves", quality: 2,
+      rollAt: killMs + 3500, rollId: 0, winner: "Tester", players: [],
+    });
+    appendInBlocks(general, addonGeneralBlock(addonTaggedLines(sid3, 1, [rec3])), 65536);
+    const loot3 = await waitLoot(raid, (d) => d.items.some((x) => x.name === "After Empty Gloves"), "loot after empty General.log", 15000);
+    assert.equal(loot3.items.length, 3);
+    const it3 = loot3.items.find((x) => x.name === "After Empty Gloves");
+    assert.equal(it3.pull, 1);
+    assert.equal(it3.winner, "Tester");
+    assert.equal(it3.players.length, 0);
+    assert.equal(it3.rollId, null);
+  } finally {
+    await h.stop();
+  }
+
+  // Helper started after loot has already been written reads existing General.log lines.
+  const sid4 = "445566778899aabb";
+  const rec4 = addonRecord({
+    sid: sid4, key: "r4", id: 7104, name: "Before Helper Ring", quality: 3, rollAt: t0 + 60000 + 4000, rollId: 4, winner: "Alice",
+    players: [{ name: "Alice", cls: "mage", choice: "need", roll: 77 }],
+  });
+  appendInBlocks(general, addonGeneralBlock(addonTaggedLines(sid4, 1, [rec4])), 65536);
+  const env = { XDG_STATE_HOME: g.stateRoot };
+  const r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const reports = reportsInState(path.join(g.stateRoot, "combatscribe-live-helper"));
+  assert.ok(reports.length >= 1);
+  const raid = reports.find((id) => fs.existsSync(path.join(g.stateRoot, "combatscribe-live-helper", "reports", id)));
+  assert.ok(raid);
+  const stored = await getLoot(raid);
+  assert.ok(stored.items.some((x) => x.name === "Before Helper Ring"), JSON.stringify(stored));
+}
+
+async function scenarioAddonPendingKillBeforeUpload() {
+  console.log("scenario: addon loot reaches the report while its kill is still pending, then moves to the pull");
+  const g = makeGame("addon-pending");
+  let denyPull2 = true;
+  const proxy = await startForwardProxy(server.base, (method, url) => method === "PUT" && /\/pulls\/2$/.test(url) && denyPull2);
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: proxy.base });
+  const logPath = path.join(g.logsDir, "WoWCombatLog-addonpending.txt");
+  const general = path.join(g.logsDir, "General.log");
+  const t0 = Date.UTC(2026, 11, 21, 20, 0, 0);
+  try {
+    const raid = await h.raidId();
+    writeChunk(logPath, inventedLog({ zone: "Addon Pending Zone", mapId: 101, server: 7001, uid: 5001, boss: "Pending Addon Boss A", startMs: t0, durationMs: 60000, success: 1, id: 1 }), "w");
+    await waitPulls(raid, 1);
+    const t1 = t0 + 5 * 60000;
+    writeChunk(logPath, inventedLog({ zone: "Addon Pending Zone", mapId: 101, server: 7001, uid: 5001, boss: "Pending Addon Boss B", startMs: t1, durationMs: 60000, success: 1, id: 2 }));
+    const metaPath = path.join(h.stateDir, "pending", raid, "2.meta");
+    await waitFor(() => fs.existsSync(metaPath), 10000, "pending second pull metadata");
+    await sleep(1200);
+    const killMs = t1 + 60000;
+    const sid = "5566778899aabbcc";
+    const rec = addonRecord({
+      sid, key: "r1", id: 7201, name: "Pending Relic", quality: 3, rollAt: killMs + 2000, rollId: 9, winner: "Cara",
+      players: [{ name: "Cara", cls: "priest", choice: "need", roll: 95 }],
+    });
+    appendInBlocks(general, addonGeneralBlock(addonTaggedLines(sid, 1, [rec])), 65536);
+    const before = await waitLoot(
+      raid,
+      (d) => d.items.some((x) => x.name === "Pending Relic" && x.pull === null && x.source === "Pending Addon Boss B"),
+      "addon loot before kill upload",
+      15000,
+    );
+    assert.equal(before.items.length, 1);
+    assert.equal(before.items[0].rollId, 9);
+    assert.ok(fs.existsSync(metaPath), "kill upload is still pending");
+    // Let the pending pull upload; the same item moves to pull 2 and clears source.
+    denyPull2 = false;
+    await waitPulls(raid, 2, 20000);
+    const after = await waitLoot(raid, (d) => d.items.length === 1 && d.items[0].pull === 2 && d.items[0].source === null, "addon loot moved to pull 2", 15000);
+    assert.equal(after.items[0].name, "Pending Relic");
+    assert.equal(after.items[0].winner, "Cara");
+    await sleep(1200);
+    assert.equal((await getLoot(raid)).items.length, 1, "no duplicate after pull move");
+  } finally {
+    await h.stop();
+    await proxy.close();
+  }
+}
+
+async function scenarioAddonSavedVariablesAndCrossSourceDedupe() {
+  console.log("scenario: addon SavedVariables upload/loot fallback and no duplicate with stored OneForAll loot");
+  const g = makeGame("addon-sv");
+  const env = { XDG_STATE_HOME: g.stateRoot };
+  const t0 = Date.UTC(2026, 11, 22, 20, 0, 0);
+  const killMs = t0 + 60000;
+  const killSec = Math.floor(killMs / 1000);
+  const ofaRollAt = (killSec + 2) * 1000;
+  const log1 = path.join(g.logsDir, "WoWCombatLog-sv1.txt");
+  fs.writeFileSync(log1, inventedLog({ zone: "Saved Addon Zone", mapId: 101, server: 7001, uid: 5001, boss: "Saved Addon Boss", startMs: t0, durationMs: 60000, success: 1, id: 1 }));
+  const run1 = {
+    t0: killSec - 60, ts: killSec, last: killSec + 200, kills: [{ name: "Saved Addon Boss", duration: 0 }],
+    rolls: [{
+      t: killSec + 2, id: 8101, name: "Cross Source Ring", quality: 3, winner: "Alice", rollID: 7,
+      players: [
+        { name: "Alice", cls: "MAGE", choice: "need", roll: 90 },
+        { name: "Bob", cls: "WARRIOR", choice: "greed", roll: 42 },
+      ],
+    }],
+  };
+  writeOFA(g, [run1]);
+  let r = await runOnce(["upload", log1, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const raid1 = reportFromOutput(r.stdout);
+  let stored = await getLoot(raid1);
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].rollAt, ofaRollAt);
+
+  // Addon SavedVariables record has the same roll id and item, 1 s later, and
+  // one more player. Both sources present: canonical OneForAll identity stays.
+  const sid1 = "66778899aabbccdd";
+  const addonRec1 = addonRecord({
+    sid: sid1, key: "r7", id: 8101, name: "Cross Source Ring", quality: 3, rollAt: ofaRollAt + 1000, rollId: 7, winner: "Alice",
+    players: [
+      { name: "Alice", cls: "mage", choice: "need", roll: 90 },
+      { name: "Bob", cls: "warrior", choice: "greed", roll: 42 },
+      { name: "Cara", cls: "priest", choice: "pass", roll: 0 },
+    ],
+  });
+  writeAddonSV(g, [addonRec1]);
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stdout, /loot for /);
+  stored = await getLoot(raid1);
+  assert.equal(stored.items.length, 1, "no duplicate from addon plus OneForAll");
+  assert.equal(stored.items[0].rollAt, ofaRollAt, "OneForAll identity preserved");
+  assert.ok(stored.items[0].players.some((p) => p.name === "Cara"));
+  assert.equal(stored.items[0].players.length, 3);
+
+  // Previously stored OneForAll loot must also stay single when only the
+  // addon SavedVariables data arrives later (OneForAll file removed).
+  fs.rmSync(g.oneforall);
+  const addonRec1b = addonRecord({
+    sid: sid1, key: "r7", id: 8101, name: "Cross Source Ring", quality: 3, rollAt: ofaRollAt + 1000, rollId: 7, winner: "Alice",
+    players: [
+      { name: "Alice", cls: "mage", choice: "need", roll: 90 },
+      { name: "Bob", cls: "warrior", choice: "greed", roll: 42 },
+      { name: "Cara", cls: "priest", choice: "pass", roll: 0 },
+      { name: "Dan", cls: "rogue", choice: "greed", roll: 33 },
+    ],
+  });
+  writeAddonSV(g, [addonRec1b]);
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  stored = await getLoot(raid1);
+  assert.equal(stored.items.length, 1, "stored OneForAll loot not doubled by addon-only file");
+  assert.equal(stored.items[0].rollAt, ofaRollAt);
+  assert.ok(stored.items[0].players.some((p) => p.name === "Dan"));
+
+  // upload and loot read addon SavedVariables; the same roll id in a later
+  // session is a different drop in a different report.
+  const t2 = t0 + 3600000;
+  const kill2 = Math.floor((t2 + 60000) / 1000);
+  const log2 = path.join(g.logsDir, "WoWCombatLog-sv2.txt");
+  fs.writeFileSync(log2, inventedLog({ zone: "Saved Addon Zone", mapId: 101, server: 7001, uid: 5002, boss: "Second Session Boss", startMs: t2, durationMs: 60000, success: 1, id: 2 }));
+  const sid2 = "778899aabbccddee";
+  const addonRec2 = addonRecord({
+    sid: sid2, key: "r7", id: 8102, name: "Second Session Ring", quality: 4, rollAt: (kill2 + 2) * 1000, rollId: 7, winner: "Bob",
+    players: [{ name: "Bob", cls: "warrior", choice: "need", roll: 77 }],
+  });
+  writeAddonSV(g, [addonRec2]);
+  r = await runOnce(["upload", log2, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  const raid2 = reportFromOutput(r.stdout);
+  const loot2 = await waitLoot(raid2, (d) => d.items.some((x) => x.name === "Second Session Ring"), "upload addon saved variables loot", 12000);
+  assert.equal(loot2.items.length, 1);
+  assert.equal(loot2.items[0].pull, 1);
+  assert.equal(loot2.items[0].rollId, 7);
+  stored = await getLoot(raid1);
+  assert.equal(stored.items.length, 1, "earlier session loot unchanged");
+
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stdout, /loot for .*: (up to date|sent) /);
+}
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -3197,6 +3563,9 @@ async function main() {
     scenarioLootPullMovesFromNullToBoss,
     scenarioLootTimezoneDst,
     scenarioLootMergedAddonRunSplit,
+    scenarioAddonLiveLogBlocksAndRestart,
+    scenarioAddonPendingKillBeforeUpload,
+    scenarioAddonSavedVariablesAndCrossSourceDedupe,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,

@@ -96,6 +96,23 @@ pub struct LootItem {
 pub struct PendingKill {
     pub boss: str,
     pub end_ms: u64,
+    pub raid_id: str,
+}
+
+pub struct AddonRecord {
+    pub sid: str,
+    pub key: str,
+    pub unrolled: bool,
+    pub item: LootItem,
+}
+
+pub fn clone_addon_record_public(r: AddonRecord) -> AddonRecord {
+    AddonRecord {
+        sid: r.sid.clone(),
+        key: r.key.clone(),
+        unrolled: r.unrolled,
+        item: clone_loot_item(r.item),
+    }
 }
 
 pub struct ReportLoot {
@@ -1206,6 +1223,133 @@ priv fn parse_oneforall_fail(text: str) -> LootDb fails { LootParseError } {
     LootDb { runs }
 }
 
+priv fn parse_addon_recent(mut p: LuaParser) -> Vec<str> fails { LootParseError } {
+    let out: Vec<str> = Vec.new()
+    expect_byte(mut p, '{')?
+    p.depth += 1
+    if p.depth > MAX_LUA_DEPTH {
+        fail LootParseError { msg: "nesting too deep" }
+    }
+    loop {
+        skip_ws(mut p)
+        if p.i >= p.n {
+            fail LootParseError { msg: "unterminated recent table" }
+        }
+        if p.s.byte(p.i) == '}' {
+            p.i += 1
+            break
+        }
+        if p.s.byte(p.i) == '[' {
+            p.i += 1
+            skip_ws(mut p)
+            if peek(p) == '"' || peek(p) == '\'' {
+                let _ = parse_string(mut p)?
+            } else {
+                skip_value(mut p)?
+            }
+            skip_ws(mut p)
+            expect_byte(mut p, ']')?
+            expect_byte(mut p, '=')?
+            skip_ws(mut p)
+            if peek(p) == '"' || peek(p) == '\'' {
+                out.push(parse_string(mut p)?)
+            } else {
+                skip_value(mut p)?
+            }
+        } else if peek(p) == '"' || peek(p) == '\'' {
+            out.push(parse_string(mut p)?)
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+            p.i += 1
+        }
+    }
+    p.depth -= 1
+    out
+}
+
+priv fn parse_addon_saved_fail(text: str) -> Vec<str> fails { LootParseError } {
+    if text.len() > MAX_LOOT_FILE_BYTES {
+        fail LootParseError { msg: "saved variables file is too large" }
+    }
+    let p = LuaParser { s: text.clone(), i: 0, n: text.len(), depth: 0 }
+    if p.n >= 3 && p.s.byte(0) == 0xef && p.s.byte(1) == 0xbb && p.s.byte(2) == 0xbf {
+        p.i = 3
+    }
+    let out: Vec<str> = Vec.new()
+    loop {
+        skip_ws(mut p)
+        if at_end(p) {
+            break
+        }
+        let name_opt = parse_ident(mut p)?
+        let name = match name_opt {
+            .Some(v) => v,
+            .None => fail LootParseError { msg: "expected assignment" },
+        }
+        expect_byte(mut p, '=')?
+        skip_ws(mut p)
+        if name == "CombatScribeLiveDB" {
+            if peek(p) != '{' {
+                fail LootParseError { msg: "CombatScribeLiveDB is not a table" }
+            }
+            expect_byte(mut p, '{')?
+            p.depth += 1
+            if p.depth > MAX_LUA_DEPTH {
+                fail LootParseError { msg: "nesting too deep" }
+            }
+            loop {
+                skip_ws(mut p)
+                if p.i >= p.n {
+                    fail LootParseError { msg: "unterminated CombatScribeLiveDB" }
+                }
+                if p.s.byte(p.i) == '}' {
+                    p.i += 1
+                    break
+                }
+                let key = read_key_name(mut p)?
+                skip_ws(mut p)
+                let k = match key {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                if k == "recent" && peek(p) == '{' {
+                    let more = parse_addon_recent(mut p)?
+                    for v in move more {
+                        out.push(v)
+                    }
+                } else {
+                    skip_value(mut p)?
+                }
+                skip_ws(mut p)
+                if p.i < p.n && (p.s.byte(p.i) == ',' || p.s.byte(p.i) == ';') {
+                    p.i += 1
+                }
+            }
+            p.depth -= 1
+        } else {
+            skip_value(mut p)?
+        }
+        skip_ws(mut p)
+        if p.i < p.n && (p.s.byte(p.i) == ';' || p.s.byte(p.i) == ',') {
+            p.i += 1
+        }
+    }
+    out
+}
+
+/// Parses recent record strings from CombatScribeLive SavedVariables without executing Lua.
+pub fn parse_addon_saved(text: str) -> Option<Vec<str>> {
+    let res: Option<Vec<str>> = try {
+        .Some(parse_addon_saved_fail(text)?)
+    } catch {
+        LootParseError { .. } => .None,
+    }
+    res
+}
+
 /// Parses a OneForAll SavedVariables file without executing any Lua.
 pub fn parse_oneforall(text: str) -> Option<LootDb> {
     let db = try {
@@ -1453,7 +1597,7 @@ fn clone_player(p: LootPlayer) -> LootPlayer {
     }
 }
 
-fn clone_item(it: LootItem) -> LootItem {
+pub fn clone_loot_item(it: LootItem) -> LootItem {
     let ps: Vec<LootPlayer> = Vec.new()
     let i: u64 = 0
     while i < it.players.len() {
@@ -1477,7 +1621,7 @@ fn clone_item(it: LootItem) -> LootItem {
     }
 }
 
-priv fn merge_player(a: LootPlayer, b: LootPlayer) -> LootPlayer {
+pub fn merge_player(a: LootPlayer, b: LootPlayer) -> LootPlayer {
     let cls = if a.has_class { a.cls.clone() } else if b.has_class { b.cls.clone() } else { "" }
     let has_class = cls.len() > 0
     let choice = if !a.has_choice { b.choice.clone() } else if !b.has_choice { a.choice.clone() } else if a.choice <= b.choice { a.choice.clone() } else { b.choice.clone() }
@@ -1515,7 +1659,7 @@ fn add_player(mut list: Vec<LootPlayer>, move p: LootPlayer) {
     list.push(p)
 }
 
-fn merge_item(move target: LootItem, incoming: LootItem) -> LootItem {
+pub fn merge_loot_item(move target: LootItem, incoming: LootItem) -> LootItem {
     if incoming.has_winner && (!target.has_winner || incoming.winner < target.winner) {
         target.winner = incoming.winner.clone()
         target.has_winner = true
@@ -1611,8 +1755,8 @@ fn add_item(mut items: Vec<LootItem>, move item: LootItem) {
     let i: u64 = 0
     while i < items.len() {
         if item_key(items[i]) == k {
-            let cur = clone_item(items[i])
-            let merged = merge_item(cur, item)
+            let cur = clone_loot_item(items[i])
+            let merged = merge_loot_item(cur, item)
             items[i] = merged
             return
         }
@@ -1650,11 +1794,11 @@ fn kill_recorded(ak: RunKillTime, linked: Vec<LinkedReport>, reports: Vec<Report
     false
 }
 
-pub fn match_loot_with_pending(
+fn match_ofa_items(
     reports: Vec<ReportRecord>,
     runs: Vec<LootRun>,
     pending: Vec<PendingKill>,
-) -> Vec<ReportLoot> {
+) -> Vec<Vec<LootItem>> {
     let all_items: Vec<Vec<LootItem>> = Vec.new()
     let ri: u64 = 0
     while ri < reports.len() {
@@ -1801,6 +1945,10 @@ pub fn match_loot_with_pending(
         }
         run_idx += 1
     }
+    all_items
+}
+
+fn serialize_matched(reports: Vec<ReportRecord>, all_items: Vec<Vec<LootItem>>) -> Vec<ReportLoot> {
     let out: Vec<ReportLoot> = Vec.new()
     let i: u64 = 0
     while i < reports.len() {
@@ -1814,6 +1962,314 @@ pub fn match_loot_with_pending(
         i += 1
     }
     out
+}
+
+pub fn match_loot_with_pending(
+    reports: Vec<ReportRecord>,
+    runs: Vec<LootRun>,
+    pending: Vec<PendingKill>,
+) -> Vec<ReportLoot> {
+    let all_items = match_ofa_items(reports.clone(), runs, pending)
+    serialize_matched(reports, all_items)
+}
+
+pub const ADDON_CROSS_SOURCE_SLACK_MS: u64 = 3000;
+const ADDON_ORPHAN_WINDOW_MS: u64 = 4 * 60 * 60 * 1000;
+
+fn addon_item_sanitized(rec: AddonRecord) -> Option<LootItem> {
+    let it = rec.item
+    if it.id == 0 || it.id > 1000000000 || it.roll_at_ms == 0 || it.roll_at_ms > 4102444800000 || it.quality > 6 || it.roll_id > 1000000000 {
+        return .None
+    }
+    if !is_valid_loot_name(it.name) {
+        return .None
+    }
+    if it.roll_id == 0 && !rec.unrolled && it.id == 0 {
+        return .None
+    }
+    let mut_winner = ""
+    let mut_has_winner = false
+    if it.has_winner && is_valid_loot_name(it.winner) {
+        mut_winner = it.winner.clone()
+        mut_has_winner = true
+    }
+    if rec.unrolled && !mut_has_winner {
+        return .None
+    }
+    let ps: Vec<LootPlayer> = Vec.new()
+    let mut_pi: u64 = 0
+    while mut_pi < it.players.len() {
+        if mut_pi >= 40 {
+            break
+        }
+        let p = it.players[mut_pi]
+        if is_valid_loot_name(p.name) {
+            let low = class_lower(p.cls)
+            let has_class = low.len() > 0
+            let choice = if p.has_choice && valid_choice(p.choice) { p.choice.clone() } else { "" }
+            let has_choice = choice.len() > 0
+            let has_roll = p.has_roll && p.roll >= 1 && p.roll <= 100
+            add_player(mut ps, LootPlayer {
+                name: p.name.clone(),
+                cls: low,
+                has_class,
+                choice,
+                has_choice,
+                roll: if has_roll { p.roll } else { 0 },
+                has_roll,
+            })
+        }
+        mut_pi += 1
+    }
+    .Some(LootItem {
+        id: it.id,
+        name: it.name.clone(),
+        quality: it.quality,
+        roll_at_ms: it.roll_at_ms,
+        pull: 0,
+        has_pull: false,
+        winner: mut_winner,
+        has_winner: mut_has_winner,
+        roll_id: it.roll_id,
+        roll_ord: 0,
+        source: "",
+        has_source: false,
+        players: ps,
+    })
+}
+
+fn same_addon_drop(a: LootItem, b: LootItem) -> bool {
+    if a.id != b.id {
+        return false
+    }
+    if a.roll_id > 0 && b.roll_id > 0 {
+        if a.roll_id != b.roll_id {
+            return false
+        }
+        return abs_diff(a.roll_at_ms, b.roll_at_ms) <= ADDON_CROSS_SOURCE_SLACK_MS
+    }
+    if a.roll_id == 0 && b.roll_id == 0 {
+        if a.roll_at_ms != b.roll_at_ms {
+            return false
+        }
+        if a.has_winner && b.has_winner && a.winner == b.winner {
+            return true
+        }
+        return a.players.len() == 0 && b.players.len() == 0
+    }
+    return false
+}
+
+/// Adds an addon item to the chosen report, merging with an existing roll of
+/// the same drop from OneForAll or another source. The existing item's
+/// identity (rollAt/rollId) is kept so earlier stored loot is not duplicated.
+fn add_addon_item(
+    mut all_items: Vec<Vec<LootItem>>,
+    target: u64,
+    item: LootItem,
+) {
+    let ri: u64 = 0
+    while ri < all_items.len() {
+        let ii: u64 = 0
+        while ii < all_items[ri].len() {
+            if same_addon_drop(all_items[ri][ii], item) {
+                let cur = clone_loot_item(all_items[ri][ii])
+                let incoming = clone_loot_item(item)
+                all_items[ri][ii] = merge_loot_item(cur, incoming)
+                return
+            }
+            ii += 1
+        }
+        ri += 1
+    }
+    add_item(mut all_items[target], clone_loot_item(item))
+}
+
+fn addon_target_by_kills(item: LootItem, reports: Vec<ReportRecord>) -> Option<(u64, u64)> {
+    let mut_report: u64 = 999999
+    let mut_pull: u64 = 0
+    let mut_dist: u64 = 0
+    let ri: u64 = 0
+    while ri < reports.len() {
+        let kills = report_kills(reports[ri])
+        let ki: u64 = 0
+        while ki < kills.len() {
+            let rk = kills[ki]
+            if item.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= rk.end_ms && item.roll_at_ms <= rk.end_ms + LOOT_MATCH_WINDOW_MS {
+                let dist = abs_diff(item.roll_at_ms, rk.end_ms)
+                if mut_report == 999999 || dist < mut_dist || (dist == mut_dist && (ri < mut_report || (ri == mut_report && rk.pull < mut_pull))) {
+                    mut_report = ri
+                    mut_pull = rk.pull
+                    mut_dist = dist
+                }
+            }
+            ki += 1
+        }
+        ri += 1
+    }
+    if mut_report == 999999 { .None } else { .Some((mut_report, mut_pull)) }
+}
+
+fn addon_target_nearest_report(item: LootItem, reports: Vec<ReportRecord>) -> Option<u64> {
+    let mut_idx: u64 = 999999
+    let mut_dist: u64 = 0
+    let ri: u64 = 0
+    while ri < reports.len() {
+        let fights = reports[ri].fights
+        let fi: u64 = 0
+        while fi < fights.len() {
+            let f = fights[fi]
+            let lo = min_u64(f.start_ms, f.end_ms)
+            let hi = max_u64(f.start_ms, f.end_ms)
+            let dist = if item.roll_at_ms >= lo && item.roll_at_ms <= hi {
+                0
+            } else if item.roll_at_ms < lo {
+                lo - item.roll_at_ms
+            } else {
+                item.roll_at_ms - hi
+            }
+            if dist <= ADDON_ORPHAN_WINDOW_MS && (mut_idx == 999999 || dist < mut_dist || (dist == mut_dist && ri < mut_idx)) {
+                mut_idx = ri
+                mut_dist = dist
+            }
+            fi += 1
+        }
+        ri += 1
+    }
+    if mut_idx == 999999 { .None } else { .Some(mut_idx) }
+}
+
+fn report_index_by_raid(reports: Vec<ReportRecord>, raid_id: str) -> Option<u64> {
+    if raid_id.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < reports.len() {
+        if reports[i].raid_id == raid_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn match_loot_with_addon(
+    reports: Vec<ReportRecord>,
+    runs: Vec<LootRun>,
+    addon: Vec<AddonRecord>,
+    pending: Vec<PendingKill>,
+    active_raid: str,
+) -> Vec<ReportLoot> {
+    let all_items = match_ofa_items(reports.clone(), runs, pending.clone())
+    let ai: u64 = 0
+    while ai < addon.len() {
+        let rec = clone_addon_record_public(addon[ai])
+        ai += 1
+        let item_opt = addon_item_sanitized(rec)
+        if item_opt is .Some(base) {
+            if base.id == 0 {
+                continue
+            }
+            // 1. A real recorded kill in a report.
+            let kill_target_opt = addon_target_by_kills(base.clone(), reports.clone())
+            if kill_target_opt is .Some(kt) {
+                let target_idx = kt.0
+                let pull = kt.1
+                let item = LootItem {
+                    id: base.id,
+                    name: base.name.clone(),
+                    quality: base.quality,
+                    roll_at_ms: base.roll_at_ms,
+                    pull,
+                    has_pull: true,
+                    winner: base.winner.clone(),
+                    has_winner: base.has_winner,
+                    roll_id: base.roll_id,
+                    roll_ord: 0,
+                    source: "",
+                    has_source: false,
+                    players: base.players,
+                }
+                add_addon_item(mut all_items, target_idx, item)
+                continue
+            }
+            // 2. A kill still waiting in the pending queue: send to its report
+            // right away with the boss name as source; a later real pull wins.
+            let mut_pend_idx: u64 = 999999
+            let mut_pend_dist: u64 = 0
+            let pi: u64 = 0
+            while pi < pending.len() {
+                let pk = pending[pi]
+                if pk.end_ms > 0 && base.roll_at_ms + ROLL_BEFORE_KILL_SLACK_MS >= pk.end_ms && base.roll_at_ms <= pk.end_ms + LOOT_MATCH_WINDOW_MS {
+                    let dist = abs_diff(base.roll_at_ms, pk.end_ms)
+                    if mut_pend_idx == 999999 || dist < mut_pend_dist {
+                        mut_pend_idx = pi
+                        mut_pend_dist = dist
+                    }
+                }
+                pi += 1
+            }
+            if mut_pend_idx != 999999 {
+                let pk = pending[mut_pend_idx]
+                let target_opt: Option<u64> = match report_index_by_raid(reports.clone(), pk.raid_id.clone()) {
+                    .Some(idx) => .Some(idx),
+                    .None => addon_target_nearest_report(base.clone(), reports.clone()),
+                }
+                if target_opt is .Some(target_idx) {
+                    let item = LootItem {
+                        id: base.id,
+                        name: base.name.clone(),
+                        quality: base.quality,
+                        roll_at_ms: base.roll_at_ms,
+                        pull: 0,
+                        has_pull: false,
+                        winner: base.winner.clone(),
+                        has_winner: base.has_winner,
+                        roll_id: base.roll_id,
+                        roll_ord: 0,
+                        source: pk.boss.clone(),
+                        has_source: pk.boss.len() > 0,
+                        players: base.players,
+                    }
+                    add_addon_item(mut all_items, target_idx, item)
+                }
+                continue
+            }
+            // 3. Trash/other: nearest report by fight span, or the live report.
+            let mut_target_opt = addon_target_nearest_report(base.clone(), reports.clone())
+            if mut_target_opt is .None {
+                mut_target_opt = report_index_by_raid(reports.clone(), active_raid.clone())
+            }
+            if mut_target_opt is .Some(target_idx) {
+                let item = LootItem {
+                    id: base.id,
+                    name: base.name.clone(),
+                    quality: base.quality,
+                    roll_at_ms: base.roll_at_ms,
+                    pull: 0,
+                    has_pull: false,
+                    winner: base.winner.clone(),
+                    has_winner: base.has_winner,
+                    roll_id: base.roll_id,
+                    roll_ord: 0,
+                    source: "",
+                    has_source: false,
+                    players: base.players,
+                }
+                add_addon_item(mut all_items, target_idx, item)
+            }
+        }
+    }
+    serialize_matched(reports, all_items)
+}
+
+pub fn match_loot_with_addon_no_active(
+    reports: Vec<ReportRecord>,
+    runs: Vec<LootRun>,
+    addon: Vec<AddonRecord>,
+    pending: Vec<PendingKill>,
+) -> Vec<ReportLoot> {
+    match_loot_with_addon(reports, runs, addon, pending, "")
 }
 
 fn json_escape(s: str) -> str {

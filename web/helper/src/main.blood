@@ -106,20 +106,20 @@ priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
 }
 
 fn top_help() -> str {
-    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file and matching loot\n  loot <Logs directory> --url <site>\n      send new OneForAll loot for recent reports this helper holds keys for\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
+    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file and matching loot\n  loot <Logs directory> --url <site>\n      send new CombatScribeLive/OneForAll loot for recent reports\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
 }
 
 fn stream_help() -> str {
-    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report. OneForAll loot is sent for\nrecent reports without delaying fight uploads.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
+    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report. Live CombatScribeLive loot from\nGeneral.log and SavedVariables (OneForAll fallback) is sent for recent reports\nwithout delaying fight uploads.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
 }
 
 fn upload_help() -> str {
     "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each dungeon run\ngets its own report link (a new map or run copy, or a gap over 4 hours,\nstarts a new report); pulls already uploaded are skipped. When the log is in
-a game Logs folder, matching OneForAll loot is sent too.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+a game Logs folder, matching CombatScribeLive and OneForAll loot is sent too.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
 }
 
 fn loot_help() -> str {
-    "usage: helper loot <Logs directory> --url <site>\n\nLook for new OneForAll loot rolls for recent reports this helper holds the\nedit keys for and send them. Prints one plain line per report.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+    "usage: helper loot <Logs directory> --url <site>\n\nLook for new CombatScribeLive (SavedVariables/General.log) and OneForAll loot\nfor recent reports this helper holds the edit keys for and send it. Prints\none plain line per report.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
 }
 
 fn usage_line() -> str {
@@ -1765,7 +1765,10 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             s.state_dir.clone(),
             s.base_url.clone(),
             s.site_url.clone(),
+            s.logs_dir.clone(),
             loot_root_arg,
+            s.raid_id.clone(),
+            s.edit_key.clone(),
             mut loot_watcher,
             force_loot,
         )
@@ -1829,7 +1832,10 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         s.state_dir.clone(),
         s.base_url.clone(),
         s.site_url.clone(),
+        s.logs_dir.clone(),
         loot_root_arg,
+        s.raid_id.clone(),
+        s.edit_key.clone(),
         mut loot_watcher,
         true,
     )
@@ -1902,7 +1908,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 }
                 let game_root = game_root_from_logs_dir(logs_dir.clone()) ?? fail AppError { msg: "cannot find the game folder above $logs_dir" }
                 let state_dir = resolve_state_dir()?
-                loot_command(state_dir, url.clone(), url, game_root)
+                loot_command(state_dir, url.clone(), url, logs_dir.clone(), game_root)
             } catch {
                 AppError { msg } => {
                     std.sys.Stdio.eprintln("error: $msg")

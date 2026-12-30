@@ -4,9 +4,10 @@ A small Blood command-line uploader for World of Warcraft: Forever combat
 logs. It cuts boss pulls with the same context and prefix rules as the
 browser, sends the four upload summary headers (result, duration, end marker
 and raw-pull SHA-256 fingerprint) and uploads each finished pull as gzipped
-raw text to the combatscribe-live Worker. It also reads the OneForAll addon's
-SavedVariables (read-only, never executing Lua) and uploads loot rolls for
-recent reports. The browser parses pull logs; the Worker validates a small
+raw text to the combatscribe-live Worker. It reads the CombatScribeLive addon's
+live `General.log` records and SavedVariables backup and the OneForAll addon's
+SavedVariables as fallback (read-only, never executing Lua) and uploads loot
+for recent reports. The browser parses pull logs; the Worker validates a small
 prefix and trusts the summary headers.
 
 ## Build
@@ -83,11 +84,14 @@ While stream is running, a split sends an ended heartbeat for the old report,
 starts a new report with its own key and pull numbers from 1, mentions the new
 run in one line with the new link, and keeps old pending pulls uploading to
 the old report with its key. Shutdown lists every report from the session.
-Stream also stats the OneForAll files about once a second without re-reading
-unchanged files; when a file changes it matches and uploads loot for recent
-reports whose keys it holds, including old reports from earlier runs or after
-a split. It checks at startup and on Ctrl+C. Loot work runs after fight
-uploads, never blocks them, and failures only warn and retry later.
+Stream tails `General.log` in the same Logs folder live (handling appended
+blocks, half-written lines, an emptied/rotated file and existing lines at
+startup) and stats all characters' `SavedVariables/CombatScribeLive.lua` and
+`OneForAll.lua` files about once a second without re-reading unchanged files.
+When loot changes it matches and uploads for recent reports whose keys it
+holds, including old reports from earlier runs or after a split. It checks at
+startup and on Ctrl+C. Loot work runs after fight uploads, never blocks them,
+and failures only warn and retry later.
 The run identity (map, copy, killed bosses, last pull end) is stored in state;
 `--resume` behaves the same across splits and old state without an identity
 adopts the first resumed pull without splitting.
@@ -140,15 +144,16 @@ Two signals are watched:
 
 ### loot
 
-`loot <Logs directory> --url <site>` looks for the game's OneForAll files at
-`<Logs directory>/../WTF/Account/<account>/<realm>/<character>/SavedVariables/OneForAll.lua`
+`loot <Logs directory> --url <site>` reads `CombatScribeLive` SavedVariables
+(and existing lines of `<Logs directory>/General.log`) plus the game's
+OneForAll files under `<Logs directory>/../WTF/Account/<account>/<realm>/<character>/SavedVariables/`
 and sends any new loot for recent reports whose edit keys are in the private
 `reports/` records for that site. It prints one plain line per report
-(`loot for <link>: sent N item(s)` / `up to date (N item(s))` / `none`). A
-missing OneForAll file prints one plain message and exits 0; a truncated or
-oversized file is skipped with a plain message, and stored loot is never
-erased because the Worker unions uploads. A failed upload prints a plain line
-and exits 1; other reports are still attempted.
+(`loot for <link>: sent N item(s)` / `up to date (N item(s))` / `none`). If
+neither addon has data it prints one plain message and exits 0; a truncated or
+oversized OneForAll file with no addon data is skipped with a plain message,
+and stored loot is never erased because the Worker unions uploads. A failed
+upload prints a plain line and exits 1; other reports are still attempted.
 
 ### upload
 
@@ -165,8 +170,9 @@ nothing. It prints per-pull progress and each report line, then a short
 summary and one `report:` line per session. Exit 0 means every session was
 uploaded or already existed. When the log sits in a game `Logs` folder
 (`<game>/Logs/<file>.txt` with a sibling `WTF` folder), `upload` also matches
-the OneForAll rolls for the reports it uploaded or found as duplicates whose
-key is held in the recent-report records, and sends their loot. It prints one
+CombatScribeLive records (SavedVariables and existing `General.log`) and
+OneForAll rolls for the reports it uploaded or found as duplicates whose key
+is held in the recent-report records, and sends their loot. It prints one
 `loot uploaded:` line per changed report. Network errors, 429 and 5xx retry a
 bounded five times, honouring `Retry-After`; 403/quota/closed responses show
 the server reason and stop without endless retry; other failures give a
@@ -176,7 +182,21 @@ exit.
 
 ## Loot matching in the helper
 
-The reader parses `OneForAllCharDB.runs` from every character's
+The primary source is the CombatScribeLive addon: tagged `CSL1|<session>|<seq>|<part>/<total>|<checksum>|<hex payload>`
+lines in `General.log` and the same `R|...` record lines in
+`SavedVariables/CombatScribeLive.lua`. Lines are untrusted input: tag, format
+version, session, sequence, part numbering, hex encoding and checksum are
+validated before records are parsed, bounded, validated and merged by
+session/key. Split parts are reassembled; filler `CSLPAD` lines are ignored.
+Records carry Unix milliseconds, so the log timestamp has no year requirement.
+CombatScribeLive records match reports by the -1..+15 s kill window; a kill
+still pending in the helper queue gets the pending boss name in `source` and
+`pull: null` immediately (live loot does not wait for the kill upload), then
+moves to its real pull when recorded. Non-kill drops go to the nearest report
+within 4 hours (or the active stream report). Unrolled items have a receiver
+in `winner`, no `players`, and `rollId: null`.
+
+The fallback reader parses `OneForAllCharDB.runs` from every character's
 `SavedVariables/OneForAll.lua` under the game `WTF/Account` tree. Each run is
 matched to report records by boss name and kill time (within 5 minutes). A
 roll `t` is Unix seconds; combat-log timestamps are local wall clock, so the
@@ -200,7 +220,12 @@ name/class/choice/roll are uploaded. Roll IDs from the game's
 `START_LOOT_ROLL` are unique within a run, strictly increasing within a play
 session but reset and repeat between sessions (real data: 129 distinct IDs,
 816 cross-run repeats), so identity is item + time + roll ID; old rolls with
-no ID keep copies apart by their order in the same document.
+no ID keep copies apart by their order in the same document. When the same
+drop is present in both CombatScribeLive and OneForAll, their roll times may
+differ by about one second: helper matching merges them once keeping the
+OneForAll identity/time, and the Worker also merges same item id + roll id
+within a 3 s window so previously stored OneForAll loot is never doubled when
+addon data arrives later.
 
 ## State directory
 
@@ -234,8 +259,11 @@ The directory is created mode 0700 and is used by stream, upload and loot.
 - `reports/<raid_id>` (0600, directory `reports/` 0700): bounded recent-report
   records (64 newest by last fight) with raid id, edit key, site URL, fight
   pulls with kill times/boss/result and the last loot hash. Pending kills in
-  `pending/*.meta` are used to defer loot rolls that follow them. Used by `stream`,
-  `upload` and `loot` to send late loot after a run ends or the helper stops.
+  `pending/*.meta` are used to defer OneForAll rolls that follow them and to
+  name pending kill drops from CombatScribeLive. Stream also keeps an active
+  report record before its first fight upload so live addon loot can be sent.
+  Used by `stream`, `upload` and `loot` to send late loot after a run ends or
+  the helper stops.
 - `curl.config` and `heartbeat.config` (0600): transient configs holding
   `X-Edit-Key` for fight uploads, loot uploads and heartbeats, removed after
   each request.
@@ -313,7 +341,15 @@ contents change.
 ## Tests
 
 Blood unit tests cover pure helpers: event/field parsing, URL validation,
-context prefix order/dedupe/caps and state/edit-key (de)serialization.
+context prefix order/dedupe/caps, state/edit-key (de)serialization, addon
+record/frame parsing, checksum, SavedVariables parsing and cross-source
+matching. The addon has its own Lua 5.1 stub tests (invented data only):
+
+```sh
+lua5.1 web/addon/test/run.lua
+```
+
+Blood unit tests:
 
 ```sh
 cd web/helper

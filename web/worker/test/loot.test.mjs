@@ -365,3 +365,41 @@ test("loot: source is not identity, merges deterministically and clears on a rea
   assert.equal(stored.items[0].pull, 4);
   assert.equal(stored.items[0].source, null);
 });
+
+test("loot: same roll from another source with ~1s time difference stays one item; repeated ids far apart stay apart", async () => {
+  const raidId = await seedPull();
+  const t = 1700000500000;
+  const first = item({
+    id: 95, name: "Cross Source Ring", rollAt: t, rollId: 17, pull: 1, winner: "Alice",
+    players: [{ name: "Alice", class: "mage", choice: "need", roll: 91 }],
+  });
+  await putLoot(raidId, { v: 1, items: [first] });
+  const laterSource = item({
+    id: 95, name: "Cross Source Ring", rollAt: t + 1000, rollId: 17, pull: null, winner: "Alice",
+    players: [
+      { name: "Alice", class: "mage", choice: "need", roll: 91 },
+      { name: "Bob", class: "warrior", choice: "pass", roll: null },
+    ],
+  });
+  const res = await putLoot(raidId, { v: 1, items: [laterSource] });
+  assert.equal(res.status, 200, res.body);
+  let stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+  assert.equal(stored.items[0].rollAt, t, "earlier identity is kept");
+  assert.equal(stored.items[0].pull, 1);
+  assert.equal(stored.items[0].players.length, 2);
+  // Re-sending the later copy must not change or double anything.
+  const again = await putLoot(raidId, { v: 1, items: [laterSource] });
+  assert.equal(JSON.parse(again.body).changed, false);
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 1);
+
+  // A much later session reusing roll id 17 is a separate drop.
+  const laterSession = item({
+    id: 95, name: "Cross Source Ring", rollAt: t + 3600000, rollId: 17, pull: 1, winner: "Bob",
+    players: [{ name: "Bob", class: "warrior", choice: "need", roll: 77 }],
+  });
+  await putLoot(raidId, { v: 1, items: [laterSession] });
+  stored = await (await fetch(`${server.base}/api/raids/${raidId}/loot`)).json();
+  assert.equal(stored.items.length, 2);
+});

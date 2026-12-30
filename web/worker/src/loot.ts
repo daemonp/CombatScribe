@@ -266,21 +266,43 @@ function compareKeyed(a: KeyedItem, b: KeyedItem): number {
   return 0;
 }
 
+// Two entries describe the same drop when they share the item and the game's
+// roll id and their start times are within three seconds (the addon and
+// OneForAll can disagree by about one second). Roll ids repeat between play
+// sessions, so the time window keeps separate sessions apart.
+const SAME_DROP_SLACK_MS = 3000;
+
+function sameDropEntry(a: KeyedItem, b: KeyedItem): boolean {
+  if (a.item.rollId !== null && b.item.rollId !== null) {
+    return a.item.id === b.item.id && a.item.rollId === b.item.rollId &&
+      Math.abs(a.item.rollAt - b.item.rollAt) <= SAME_DROP_SLACK_MS;
+  }
+  return a.key === b.key;
+}
+
 function canonicalFromKeyed(entries: KeyedItem[]): LootDocument {
-  const map = new Map<string, KeyedItem>();
+  const list: KeyedItem[] = [];
   for (const entry of entries) {
-    const prev = map.get(entry.key);
+    const normalized = entry.item.pull !== null && entry.item.source !== null
+      ? { ...entry.item, source: null }
+      : entry.item;
+    let prev: KeyedItem | null = null;
+    for (const candidate of list) {
+      if (sameDropEntry(candidate, { ...entry, item: normalized })) {
+        prev = candidate;
+        break;
+      }
+    }
     if (!prev) {
-      const normalized = entry.item.pull !== null && entry.item.source !== null
-        ? { ...entry.item, source: null }
-        : entry.item;
-      map.set(entry.key, { item: normalized, key: entry.key, ordinal: entry.ordinal });
+      list.push({ item: normalized, key: entry.key, ordinal: entry.ordinal });
       continue;
     }
-    const merged = mergeItem(prev.item, entry.item);
-    map.set(entry.key, { item: merged, key: entry.key, ordinal: prev.ordinal });
+    const merged = mergeItem(prev.item, normalized);
+    if (normalized.rollId !== null && normalized.rollAt < prev.item.rollAt) {
+      merged.rollAt = normalized.rollAt;
+    }
+    prev.item = merged;
   }
-  const list = Array.from(map.values());
   list.sort(compareKeyed);
   return { v: LOOT_VERSION, items: list.map((x) => x.item) };
 }

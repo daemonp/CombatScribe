@@ -12,6 +12,9 @@ Forever combat logs. Three pieces:
 - `helper/`: a Blood command-line program that follows a live combat log,
   splits boss pulls, prepends the context lines the parser needs, sends the
   upload summary headers, and uploads each finished pull to the Worker.
+- `addon/CombatScribeLive/`: a small WoW: Forever addon that turns on combat
+  logging in dungeons and raids and writes loot records to `General.log`
+  (with a recent-loot SavedVariables backup) for the helper.
 
 ## Privacy and access
 
@@ -36,12 +39,13 @@ Forever combat logs. Three pieces:
   character names. Anyone with the report link or the session list can read
   them. There is no sign-in, and `noindex` headers are not access control.
 - **Loot is public too.** When the helper is given a game `Logs` folder with
-  OneForAll SavedVariables, or when `helper loot` runs, it uploads item drops
-  and rolls for recent reports: item id, name, quality, roll time, winner,
-  and each player's name, class, choice and roll. No gold, account or realm
-  folder names, trash counts or other addon data are sent. Reports with no
-  loot keep the Loot tab hidden; the tab and boss-drop lists render all text
-  with `textContent` and make no external requests.
+  the CombatScribeLive addon (`General.log` and/or `SavedVariables`) or
+  OneForAll SavedVariables as fallback, or when `helper loot` runs, it uploads
+  item drops and rolls for recent reports: item id, name, quality, roll time,
+  roll ID, receiver/winner, and each player's name, class, choice and roll. No
+  gold, account or realm folder names, trash counts or other addon data are
+  sent. Reports with no loot keep the Loot tab hidden; the tab and boss-drop
+  lists render all text with `textContent` and make no external requests.
 - Only logs from the selected boss pulls are kept in R2; the full log file is
   never uploaded. Uploads are rate-limited per Cloudflare location and capped
   per day/total. Each raid is claimed by the first upload's `X-Edit-Key`; the
@@ -81,12 +85,30 @@ worker/            TypeScript Worker (API, home page, report page, no framework)
   src/client/      report/home scripts, styles, markup, pull cutter
   src/browser/     browser parser Web Worker and main-thread parser/cache runtime
   test/            Worker HTTP, browser and unit tests
-helper/            Blood live-log tailer and uploader (plus OneForAll loot sync)
-  src/loot.blood   OneForAll SavedVariables reader and roll-to-report matching
+addon/CombatScribeLive/  WoW addon: combat logging and loot records for the helper
+addon/test/run.lua       Lua 5.1 addon tests with an API stub
+helper/            Blood live-log tailer and uploader (plus loot sync)
+  src/loot.blood   OneForAll reader, addon loot matching and report matching
+  src/addonloot.blood CombatScribeLive log/SavedVariables reader and line parser
   src/reports.blood private recent-report records for late loot and keys
   src/lootsync.blood file-change watcher and loot uploads
   stage-src.sh     stages helper/src plus blood/src parser modules for build
 ```
+
+## Install the loot addon
+
+1. Copy the `web/addon/CombatScribeLive` folder into
+   `World of Warcraft/_forever_/Interface/AddOns/` (so
+   `Interface/AddOns/CombatScribeLive/CombatScribeLive.toc` exists).
+2. Restart the game client.
+3. No configuration or slash-command setup is needed. In dungeons and raids
+   the addon turns on combat logging (including advanced logging when needed)
+   and records group rolls and unrolled uncommon-or-better loot. `/cslive`
+   prints logging status, the number of items recorded and the last write
+   time. The helper reads the addon's `Logs/General.log` live and its
+   `SavedVariables/CombatScribeLive.lua` backup; OneForAll SavedVariables are
+   still read as a fallback.
+
 
 ## Build the parser and hashed assets
 
@@ -180,6 +202,12 @@ Worker dependencies and `FIXTURES_DIR` pointing at the public `sylvanai/` and
 FIXTURES_DIR=/path/to/public-fixtures node web/helper/test/e2e.mjs
 ```
 
+The addon Lua tests run under Lua 5.1 with an invented-data API stub:
+
+```sh
+lua5.1 web/addon/test/run.lua
+```
+
 ## Configuration and deploy
 
 Copy the example config and edit it:
@@ -223,12 +251,13 @@ BLOOD=/path/to/blood BLOOD_CC=clang HOME=/some/writable/home ./build.sh
 ```
 
 The helper generates a random 128-bit edit key per raid and stores it only in
-the private 0600 report record/state. Both `stream` and `upload` also send
-matching OneForAll loot when they see a game `Logs` folder (a sibling `WTF`
-folder with `<account>/<realm>/<character>/SavedVariables/OneForAll.lua`);
-`loot` sends new loot for all recent reports whose keys the helper still
-holds, one plain line per report. No OneForAll file is reported once and
-skipped. Loot uploads are best-effort and never delay or break fight uploads.
+the private 0600 report record/state. `stream` tails `Logs/General.log` live
+and also watches `SavedVariables/CombatScribeLive.lua`; `upload` and `loot`
+read the addon's SavedVariables (and existing `General.log`). OneForAll
+`SavedVariables/OneForAll.lua` files remain the fallback. Matching loot is
+sent for recent reports without delaying fight uploads; `loot` sends and
+prints one plain line per report. No addon data is reported once and skipped.
+Loot uploads are best-effort and never delay or break fight uploads.
 `helper stream` starts a new report by
 default, skips fights already finished at startup and prints a one-line
 stderr hint with the previous link when the last report had a recent fight;
@@ -359,12 +388,18 @@ the page fetches `GET /api/raids/:raidId/loot` only when `lootVersion` changes.
 
 ## Loot matching and stored shape
 
-- Source: `<game>/WTF/Account/<account>/<realm>/<character>/SavedVariables/OneForAll.lua`
-  (`OneForAllCharDB.runs`, newest first). The helper reads every character
-  file on the PC and never executes Lua; a parse failure (including a
-  mid-write file), oversized file (> 8 MiB) or missing file keeps what was
-  already known and is retried later. Files are checked by a cheap
-  size/mtime stat and re-read only when they change.
+- Source: `Logs/General.log` (lines tagged by CombatScribeLive) and
+  `SavedVariables/CombatScribeLive.lua` (`CombatScribeLiveDB.recent`) are the
+  primary loot source; `SavedVariables/OneForAll.lua` (`OneForAllCharDB.runs`)
+  is the fallback. The helper reads every character file on the PC and never
+  executes Lua; parse failures (including mid-write files), oversized files or
+  missing files keep already-known records and retry later. `General.log`
+  lines are accepted only when the tag, version, session, sequence, part
+  numbering and checksum validate; split parts are reassembled, half-written
+  lines wait for a newline, an emptied/rotated file restarts at offset 0, and
+  filler lines are ignored. The log line timestamp needs no year because
+  records carry their own Unix time. Stream reads existing lines at startup;
+  `upload` and `loot` read the SavedVariables backup and existing log.
 - Each addon run is matched to uploaded reports by boss name and run kill time
   (`run.ts` or old non-`clk` `run.t0` plus the kill duration), within five
   minutes. Boss drops are rolls starting from 1 s before to 15 s after a
@@ -382,32 +417,43 @@ the page fetches `GET /api/raids/:raidId/loot` only when `lootVersion` changes.
   conversion uses the local zone and DST, tested under a non-UTC `TZ`.
 - Stored JSON: `{"v":1,"items":[{"id","name","quality","rollAt","rollId","source","pull","winner","players":[{"name","class","choice","roll"}]}]}`
   where `quality` is 0-6, `rollAt` is Unix milliseconds, `rollId` is the
-  addon roll ID or `null` for old rolls without one, `source` is an addon
-  boss name for a roll after a kill with no uploaded combat-log pull (or
-  `null`), `pull` is the kill pull number or `null` for Trash and other or
-  source groups, `winner` is a name or `null`, class is
-  the nine lowercase class names or `null`, choice is `need|greed|de|pass` or
-  `null`, and roll is 1-100 or `null`. The Worker rejects any extra field,
-  wrong type or value, over 256 KiB, over 200 items or over 40 players per
-  item with 400/413. `PUT /api/raids/:raidId/loot` requires an existing raid
-  record and its `X-Edit-Key`, uses the same upload rate limiter and anonymous
-  storage caps, and merges with the stored document using conditional R2
-  writes so concurrent writers cannot lose items. Identity is item id + roll
-  time + roll ID; `pull` and `source` are not identity and a real pull always
-  wins over `null` (and clears or ignores `source`). Items without a roll ID
-  are kept apart by their order among identical item/time entries in the same
-  document (stable when re-sent). `source` merges deterministically (non-null
-  wins; two names choose the lexicographically smaller) and is cleared once a
-  pull is known. It is idempotent (`changed:false` when the canonical union is
-  unchanged).
-- The helper defers only rolls that follow a kill still waiting in the
-  pending upload queue; after the pull is uploaded and recorded the next check
-  sends the roll once on the real pull. Every other roll in a matched addon
-  run is sent: if it falls in the same -1 to +15 s window after an addon kill
-  that Forever never logged as an encounter (or whose pull is unknown), its
-  `source` is that addon boss name, `pull` is null, and no boss-fight entry is
-  created. Roll IDs are unique within a run but repeat between game sessions,
-  so they are only used together with item id and roll time.
+  addon roll ID or `null` for unrolled items or old rolls without one,
+  `source` is a boss name for a drop after a kill with no uploaded
+  combat-log pull (or `null`), `pull` is the kill pull number or `null` for
+  Trash and other or source groups, `winner` is the receiver/winner name or
+  `null` (unrolled items have a receiver in `winner` and an empty `players`
+  list), class is the nine lowercase class names or `null`, choice is
+  `need|greed|de|pass` or `null`, and roll is 1-100 or `null`. The Worker
+  rejects any extra field, wrong type or value, over 256 KiB, over 200 items
+  or over 40 players per item with 400/413. `PUT /api/raids/:raidId/loot`
+  requires an existing raid record and its `X-Edit-Key`, uses the same upload
+  rate limiter and anonymous storage caps, and merges with the stored
+  document using conditional R2 writes so concurrent writers cannot lose
+  items. Identity is item id + roll time + roll ID; `pull` and `source` are
+  not identity and a real pull always wins over `null` (and clears or ignores
+  `source`). Two non-null items with the same item id, roll id and roll times
+  within 3 seconds are the same drop from different sources (addon vs
+  OneForAll), merged deterministically keeping the earliest time; repeated
+  roll IDs in later sessions are farther apart and stay separate. Items
+  without a roll ID are kept apart by their order among identical item/time
+  entries in the same document (stable when re-sent). `source` merges
+  deterministically (non-null wins; two names choose the lexicographically
+  smaller) and is cleared once a pull is known. It is idempotent
+  (`changed:false` when the canonical union is unchanged).
+- OneForAll rolls that follow a kill still waiting in the pending upload
+  queue are deferred until the next check after the pull uploads, so they are
+  stored once on its real pull. OneForAll rolls after an addon kill that
+  Forever never logged as an encounter (or whose pull is unknown) get that
+  boss name in `source` with `pull: null`; a later real pull replaces the null
+  pull and clears the source. CombatScribeLive records match by kill window
+  (-1..+15 s): recorded kills get their pull, a kill still in the pending
+  queue is sent immediately with the pending boss name as `source` and
+  `pull: null` so live loot reaches the report before the kill upload is
+  recorded, and other drops go to the nearest recent report. When both the
+  addon and OneForAll have the same drop, within 3 s and with the same roll
+  ID, they merge once keeping the OneForAll identity/time. Roll IDs are unique
+  within a run but repeat between game sessions, so they are only used
+  together with item id and roll time.
   `GET /api/raids/:raidId/loot` is public, `no-store`, and 404 when no loot
   exists. The page lists loot by boss pull in kill order, places source groups
   (addon bosses not in the combat log) by roll time among the bosses with a
@@ -576,7 +622,8 @@ Other routes:
 - `PUT /api/raids/:raidId/loot`: `X-Edit-Key` required, JSON body per the
   stored shape above, strict validation and caps (256 KiB, 200 items, 40
   players), existing raid record only, upload rate limiter and anonymous
-  storage caps, deterministic union merge with conditional R2 retries,
+  storage caps, deterministic union merge with conditional R2 retries (same
+  item id + non-null roll id within 3 s merges as one source drop),
   idempotent. `GET /api/raids/:raidId/loot` returns the stored document
   publicly (`no-store`) or 404. Loot writes invalidate the raid's shared list
   cache entry so `lootVersion` advances; session list reads ignore loot
@@ -617,12 +664,17 @@ Other routes:
 - IndexedDB cache is bounded (64 MiB, LRU) and fail-open; private windows or
   full storage simply disable persistent caching for that session.
 - Loot matching is heuristic: OneForAll keeps at most 100 runs/60 rolls per
-  run, reports without an addon kill match get no loot, and a roll that a
+  run; its rolls that match no uploaded report are dropped, and a roll that a
   player opened much later than 15 s after a kill is treated as Trash and
-  other. The helper keeps at most 64 recent report records for late loot;
-  older keys are pruned. Roll IDs come from the game's `START_LOOT_ROLL`;
-  the addon stores them verbatim, they are unique within a run and reset or
-  repeat between play sessions.
+  other. CombatScribeLive records have no run kill list, so their non-kill
+  drops go to the nearest recent report within 4 hours. The helper keeps at
+  most 64 recent report records for late loot; older keys are pruned. Roll IDs
+  come from the game's `START_LOOT_ROLL`; the addon stores them verbatim, they
+  are unique within a run and reset or repeat between play sessions. The addon
+  keeps the newest 200 completed records in SavedVariables; `General.log` is
+  read up to 16 MiB from the end on first look and lines longer than 128 KiB
+  are dropped. Real-client language strings, event ordering, logging rate
+  limits and SavedVariables write timing still need verification in the game.
 
 ## Licences
 

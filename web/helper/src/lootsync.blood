@@ -12,6 +12,7 @@ pub struct LootFileCache {
 
 pub struct LootWatcher {
     pub files: Vec<LootFileCache>,
+    pub addon: AddonWatcher,
     pub announced_missing: bool,
     pub retry_after_sec: u64,
     pub last_reports_sig: str,
@@ -21,6 +22,7 @@ pub struct LootWatcher {
 pub fn loot_watcher_new() -> LootWatcher {
     LootWatcher {
         files: Vec.new(),
+        addon: addon_watcher_new(),
         announced_missing: false,
         retry_after_sec: 0,
         last_reports_sig: "",
@@ -115,8 +117,8 @@ fn list_dir_quiet(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
     res
 }
 
-/// All character-level OneForAll SavedVariables files on this PC.
-pub fn list_oneforall_files(game_root: str) -> Vec<str> needs { std.sys.Fs } {
+/// All character-level SavedVariables files with one addon file name on this PC.
+pub fn list_saved_files(game_root: str, file_name: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = Vec.new()
     let account_root = std.path.join(std.path.join(game_root.clone(), "WTF"), "Account")
     if !dir_exists(account_root) {
@@ -137,7 +139,7 @@ pub fn list_oneforall_files(game_root: str) -> Vec<str> needs { std.sys.Fs } {
                     continue
                 }
                 let sv = std.path.join(std.path.join(realm_path.clone(), ch.name.clone()), "SavedVariables")
-                let file = std.path.join(sv.clone(), "OneForAll.lua")
+                let file = std.path.join(sv.clone(), file_name.clone())
                 if dir_exists(file.clone()) {
                     out.push(file)
                 }
@@ -145,6 +147,11 @@ pub fn list_oneforall_files(game_root: str) -> Vec<str> needs { std.sys.Fs } {
         }
     }
     out
+}
+
+/// All character-level OneForAll SavedVariables files on this PC.
+pub fn list_oneforall_files(game_root: str) -> Vec<str> needs { std.sys.Fs } {
+    list_saved_files(game_root, "OneForAll.lua")
 }
 
 pub struct OneForAllRead {
@@ -445,7 +452,7 @@ pub fn collect_pending_kills(state_dir: str) -> Vec<PendingKill> needs { std.sys
             .Some(text) => match parse_pending_meta(text) {
                 .Some(meta) => {
                     if meta.result == "kill" && meta.end_ms > 0 {
-                        out.push(PendingKill { boss: meta.boss.clone(), end_ms: meta.end_ms })
+                        out.push(PendingKill { boss: meta.boss.clone(), end_ms: meta.end_ms, raid_id: item.raid.clone() })
                     }
                 },
                 .None => {},
@@ -462,8 +469,10 @@ pub fn sync_loot_changed(
     base_url: str,
     site_url: str,
     runs: Vec<LootRun>,
+    addon: Vec<AddonRecord>,
     only_ids: Vec<str>,
     announce: bool,
+    active_raid: str,
 ) -> LootSyncResult needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
     let records: Vec<ReportRecord> = Vec.new()
     let all = list_report_records(state_dir)
@@ -481,7 +490,7 @@ pub fn sync_loot_changed(
         return LootSyncResult { reports: 0, uploaded: 0, failed: 0, items: 0 }
     }
     let pending = collect_pending_kills(state_dir.clone())
-    let matched = match_loot_with_pending(records.clone(), runs, pending)
+    let matched = match_loot_with_addon(records.clone(), runs, addon, pending, active_raid)
     let mut_reports: u64 = records.len()
     let mut_uploaded: u64 = 0
     let mut_failed: u64 = 0
@@ -514,14 +523,49 @@ pub fn sync_loot_changed(
     LootSyncResult { reports: mut_reports, uploaded: mut_uploaded, failed: mut_failed, items: mut_items }
 }
 
-pub fn loot_command(state_dir: str, base_url: str, site_url: str, game_root: str) -> u8 needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
-    let files = list_oneforall_files(game_root)
-    if files.len() == 0 {
+fn ensure_active_report_record(
+    state_dir: str,
+    raid_id: str,
+    edit_key: str,
+    site_url: str,
+) needs { std.sys.Fs } {
+    if !validate_raid_id(raid_id) || !validate_raid_id(edit_key) || site_url.len() == 0 {
+        return
+    }
+    let loaded: Option<ReportRecord> = try {
+        report_record_load(state_dir.clone(), raid_id.clone())?
+    } catch {
+        AppError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match loaded {
+        .Some(_) => {},
+        .None => {
+            let rec = report_record_new(raid_id.clone(), edit_key.clone(), site_url.clone())
+            let _ = report_record_save(state_dir.clone(), rec) catch {
+                AppError { .. } => (),
+                std.sys.IoError { .. } => (),
+            }
+        },
+    }
+}
+
+pub fn loot_command(
+    state_dir: str,
+    base_url: str,
+    site_url: str,
+    logs_dir: str,
+    game_root: str,
+) -> u8 needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
+    let files = list_oneforall_files(game_root.clone())
+    let data = read_oneforall_files(files.clone())
+    let addon = load_addon_records(game_root.clone(), logs_dir)
+    let has_addon = addon.len() > 0
+    if files.len() == 0 && !has_addon {
         say("no OneForAll saved data found; loot skipped")
         return 0
     }
-    let data = read_oneforall_files(files)
-    if data.parsed == 0 {
+    if files.len() > 0 && data.parsed == 0 && !has_addon {
         say("OneForAll saved data is not readable right now; loot skipped")
         return 0
     }
@@ -540,7 +584,7 @@ pub fn loot_command(state_dir: str, base_url: str, site_url: str, game_root: str
         return 0
     }
     let pending = collect_pending_kills(state_dir.clone())
-    let matched = match_loot_with_pending(records.clone(), data.runs, pending)
+    let matched = match_loot_with_addon(records.clone(), data.runs, addon, pending, "")
     let failures: u64 = 0
     let mi: u64 = 0
     while mi < matched.len() {
@@ -613,48 +657,71 @@ pub fn loot_after_upload(
     game_root: str,
     only_ids: Vec<str>,
 ) needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
-    let files = list_oneforall_files(game_root)
-    if files.len() == 0 {
+    let files = list_oneforall_files(game_root.clone())
+    let data = read_oneforall_files(files.clone())
+    let logs_dir = std.path.join(game_root.clone(), "Logs")
+    let addon = load_addon_records(game_root.clone(), logs_dir)
+    let has_addon = addon.len() > 0
+    if files.len() == 0 && !has_addon {
         say("no OneForAll saved data found; loot skipped")
         return
     }
-    let data = read_oneforall_files(files)
-    if data.parsed == 0 {
+    if files.len() > 0 && data.parsed == 0 && !has_addon {
         say("OneForAll saved data is not readable right now; loot skipped")
         return
     }
-    let _ = sync_loot_changed(state_dir.clone(), base_url.clone(), base_url.clone(), data.runs, only_ids, true);
+    let _ = sync_loot_changed(state_dir.clone(), base_url.clone(), base_url.clone(), data.runs, addon, only_ids, true, "");
 }
 
 pub fn stream_loot_tick(
     state_dir: str,
     base_url: str,
     site_url: str,
+    logs_dir: str,
     game_root: Option<str>,
+    active_raid: str,
+    active_edit_key: str,
     mut w: LootWatcher,
     force: bool,
 ) needs { std.sys.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(root) = game_root else { return }
-    let (changed, any_files) = refresh_loot_watcher(mut w, root.clone())
-    if !any_files && !w.announced_missing {
+    let (changed_ofa, any_files) = refresh_loot_watcher(mut w, root.clone())
+    let changed_addon = refresh_addon_watcher(mut w.addon, root.clone(), logs_dir.clone())
+    let changed = changed_ofa || changed_addon
+    let addon_records = addon_watcher_records(w.addon)
+    let any_addon = addon_records.len() > 0 || addon_watcher_has_sources(w.addon)
+    if !any_files && !any_addon && !w.announced_missing {
         w.announced_missing = true
         say("no OneForAll saved data found; loot skipped")
     }
+    if addon_records.len() > 0 {
+        ensure_active_report_record(state_dir.clone(), active_raid.clone(), active_edit_key.clone(), site_url.clone())
+    }
     let now = now_secs()
-    if !force && w.retry_after_sec > 0 && now < w.retry_after_sec {
-        return
-    }
     let sig = reports_signature(state_dir.clone(), site_url.clone())
-    if !(changed || force || sig != w.last_reports_sig) {
+    let reports_changed = sig != w.last_reports_sig
+    if !(changed || force || reports_changed) {
         return
     }
-    if w.files.len() == 0 {
+    if !force && !reports_changed && w.retry_after_sec > 0 && now < w.retry_after_sec {
+        return
+    }
+    if w.files.len() == 0 && addon_records.len() == 0 {
         w.last_reports_sig = sig
         return
     }
     w.last_reports_sig = sig
     let runs = watcher_runs(w)
-    let result = sync_loot_changed(state_dir.clone(), base_url.clone(), site_url.clone(), runs, Vec.new(), true)
+    let result = sync_loot_changed(
+        state_dir.clone(),
+        base_url.clone(),
+        site_url.clone(),
+        runs,
+        addon_records,
+        Vec.new(),
+        true,
+        active_raid,
+    )
     if result.failed > 0 {
         w.retry_after_sec = now + 30
     } else {

@@ -414,3 +414,23 @@ test("loot tab groups unlogged-kill sources by name and roll time with a note, k
   assert.ok(info.body.indexOf("Unlogged <b>Boss</b>") < info.body.indexOf("Twin Source Drop One"));
   assert.ok(info.body.indexOf("Second Test Boss") < info.body.indexOf("Trash and other"));
 });
+
+test("unrolled loot with a receiver and no players shows Received, no roll", { timeout: 90000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not available");
+  const raidId = await seedRaid([{ boss: "Unrolled Boss", start: "11/16/2026 21:00:00.000" }]);
+  await putLoot(raidId, [
+    item({ id: 21, name: "Unrolled Relic", quality: 3, rollAt: 5000, pull: 1, rollId: null, winner: "Alice", players: [] }),
+  ]);
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await openReport(raidId, "#pull=1");
+  await waitFor(() => cdp.evaluate("document.getElementById('pull-loot').innerText.includes('Unrolled Relic')"), "unrolled loot visible");
+  const collapsed = await cdp.evaluate("document.getElementById('pull-loot').innerText");
+  assert.ok(collapsed.includes("Alice"), collapsed);
+  assert.ok(!collapsed.includes("Still rolling"), collapsed);
+  await cdp.evaluate("document.querySelector('#pull-loot .loot-item').click()");
+  await waitFor(() => cdp.evaluate("!!document.querySelector('#pull-loot .loot-detail:not([hidden])')"), "unrolled detail expanded");
+  const detail = await cdp.evaluate("document.querySelector('#pull-loot .loot-detail:not([hidden])').innerText");
+  assert.ok(detail.includes("Received, no roll"), detail);
+  assert.ok(!detail.includes("No rolls recorded"), detail);
+  assert.ok(!detail.includes("Still rolling"), detail);
+});
