@@ -157,7 +157,7 @@ test("overview tabs reuse whole-run views, view tab sets, defaults and ALL LOOT"
   await waitAllLoaded(3);
 
   assert.equal(await cdp.evaluate("location.hash"), "#overview");
-  assert.deepEqual(await visibleTabs(), ["Summary", "Loot", "Consumes", "Deaths", "Utility"]);
+  assert.deepEqual(await visibleTabs(), ["Summary", "Loot", "Consumes", "Gear", "Deaths", "Utility"]);
   assert.equal(await cdp.evaluate('document.querySelector("#tab-btn-summary").getAttribute("aria-selected")'), "true");
   assert.equal(await cdp.evaluate('document.getElementById("tab-summary").hidden'), false);
   assert.match(await cdp.evaluate('document.getElementById("summary").textContent'), /Raid overview/);
@@ -219,7 +219,7 @@ test("overview tabs reuse whole-run views, view tab sets, defaults and ALL LOOT"
   await sleep(80);
   await cdp.evaluate('document.querySelector(\'.rail-pull[data-pull="2"]\').click(); true');
   await cdp.waitFor('location.hash === "#pull=2" && !!document.querySelector("#summary .fight-title")');
-  assert.deepEqual(await visibleTabs(), ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Loot", "Events"]);
+  assert.deepEqual(await visibleTabs(), ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Gear", "Loot", "Events"]);
   await clickTab("loot");
   assert.equal(await cdp.evaluate("location.hash"), "#pull=2/loot");
   await cdp.waitFor('document.getElementById("loot-body").innerText.includes("Second Boss Drop")');
@@ -256,7 +256,7 @@ test("overview tabs reuse whole-run views, view tab sets, defaults and ALL LOOT"
   await putPull(noLootRaid, 1, richContext());
   await openRaid(noLootRaid, "#overview/loot");
   await waitAllLoaded(1);
-  assert.deepEqual(await visibleTabs(), ["Summary", "Consumes", "Deaths", "Utility"]);
+  assert.deepEqual(await visibleTabs(), ["Summary", "Consumes", "Gear", "Deaths", "Utility"]);
   assert.equal(await cdp.evaluate("location.hash"), "#overview");
   assert.equal(await cdp.evaluate('document.querySelector("#tab-btn-summary").getAttribute("aria-selected")'), "true");
 });

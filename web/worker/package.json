@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "sync-assets": "node scripts/sync-parser-assets.mjs",
+    "build-lookup": "node scripts/build-gear-lookup.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test --test-concurrency=2 test/",
     "test:parser": "node --test ../parser/test/"

@@ -20,6 +20,7 @@ export const REPORT_BODY = String.raw`
       <button id="tab-btn-deathlog" class="tab-btn" type="button" role="tab" data-tab="deathlog" aria-selected="false" aria-controls="tab-deathlog">Death Log</button>
       <button id="tab-btn-timeline" class="tab-btn" type="button" role="tab" data-tab="timeline" aria-selected="false" aria-controls="tab-timeline">Timeline</button>
       <button id="tab-btn-consumes" class="tab-btn" type="button" role="tab" data-tab="consumes" aria-selected="false" aria-controls="tab-consumes">Consumes</button>
+      <button id="tab-btn-gear" class="tab-btn" type="button" role="tab" data-tab="gear" aria-selected="false" aria-controls="tab-gear" hidden>Gear</button>
       <button id="tab-btn-loot" class="tab-btn" type="button" role="tab" data-tab="loot" aria-selected="false" aria-controls="tab-loot" hidden>Loot</button>
       <button id="tab-btn-events" class="tab-btn" type="button" role="tab" data-tab="events" aria-selected="false" aria-controls="tab-events">Events</button>
     </nav>
@@ -228,6 +229,10 @@ export const REPORT_BODY = String.raw`
 
       <section id="tab-consumes" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-consumes" hidden>
         <div id="consumables-body"></div>
+      </section>
+
+      <section id="tab-gear" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-gear" hidden>
+        <div id="gear-body"></div>
       </section>
 
       <section id="tab-loot" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-loot" hidden>

@@ -38,6 +38,7 @@ A universal `.dmg` is available on the [releases page](https://github.com/daemon
 | **Damage/Healing** | Side-by-side meters for the full raid. Damage done, damage done + pets, damage taken, effective healing, raw healing, overhealing. Click any player to drill down. |
 | **Utility** | Dispels, interrupts, deaths, resurrections, absorbs, avoidance (dodge/parry/block), and buff uptime. |
 | **Consumes** | Consumable tracking with four views: Raid Overview, Player Breakdown, Encounter Matrix, and Timeline waterfall. Categorized by Flasks, Elixirs, Potions, Food, Weapon Buffs, Jujus, and more. Timeline shows buff uptime bars and instant-use tick marks with encounter boundary lines. |
+| **Gear** | Boss and run overview gear breakdown: item level, missing enchants, gear by slot with quality colours, enchants and temporary oils/stones, talents by name and rank, and world buffs at pull with plain-word losses. The web report loads names from a deploy-time EverlookDB lookup table (<https://everlookdb.com/data.html>); WoW: Forever game content, item, enchant and spell names belong to Blizzard Entertainment. |
 | **Timeline** | Encounter timeline charting raid DPS, DTPS, HPS, deaths, big hits, and alive count. Aura waterfall with world buff presets. Zoomable. Event log with death replay. |
 | **Loot** | Boss-grouped loot with WoW item quality colors. Search by item, player, or boss. Trade tracking included. |
 | **Events** | Raw combat log browser, color-coded by event type, filterable by player. |
@@ -50,7 +51,7 @@ Click any player on a meter to open a detailed breakdown:
 - **Opener sequence** — first 10 seconds of ability casts with timing gaps
 - **Ability table** — every ability ranked by total damage/healing with hit count, crit%, average, and percentage
 - **Damage taken** — grouped by attacker with full mitigation columns (absorb, resist, block, crush)
-- **Class, race, guild, talent spec, gear count** shown in the header
+- **Class, race, guild, talent spec, gear count** shown in the header (the web report gear count links to that player's Gear row)
 
 ### Encounter Detection
 
@@ -141,6 +142,10 @@ uploads, and a helper program follows a live log and uploads each pull. It is
 public by default: anyone who can open the site can see the session list,
 reports and character names. See [`web/README.md`](web/README.md) for layout, local dev, tests,
 privacy settings and deployment to your own Cloudflare account.
+
+## Data credits
+
+WoW: Forever game content, including item, enchant, spell and talent names, belongs to Blizzard Entertainment. The web Gear tab's deploy-time lookup table is built from [EverlookDB data downloads](https://everlookdb.com/data.html); see EverlookDB's [credits and licences](https://everlookdb.com/credits.html). The lookup table is not committed; the page falls back to `Item #id` without it.
 
 ## License
 

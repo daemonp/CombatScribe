@@ -17,9 +17,35 @@ export const WORLD_BUFF_NAMES: Record<number, string> = {
   24426: "Spirit of Zandalar",
 };
 
+export const WORLD_BUFF_SHORT_NAMES: Record<number, string> = {
+  22888: "Rallying Cry",
+  460939: "Might of Stormwind",
+  16609: "Warchief's Blessing",
+  15366: "Songflower",
+  22817: "Fengus' Ferocity",
+  22818: "Mol'dar's Moxie",
+  22820: "Slip'kik's Savvy",
+  24426: "Spirit of Zandalar",
+};
+
+// Slots where a normal permanent enchant exists and real logs show players
+// using it. Missing enchants are only counted in these slots. Head and
+// shoulder enchants need quest/rare items and are shown for information only;
+// waist, shirt, rings, trinkets and tabard have no permanent enchant in the
+// logs (0% coverage) and are also information only. Fishing poles are never
+// flagged (the lookup marks them non-enchantable).
+export const COUNTED_ENCHANT_SLOTS = [
+  "neck", "chest", "legs", "feet", "wrist", "hands", "back",
+  "mainhand", "offhand", "ranged",
+] as const;
+export const INFO_ONLY_ENCHANT_SLOTS = [
+  "head", "shoulder", "shirt", "waist", "finger1", "finger2",
+  "trinket1", "trinket2", "tabard",
+] as const;
+
 // Compact row from the generated lookup table:
-// [name, quality, slot, iconFileDataID, enchantable].
-export type LookupItem = readonly [string, number, string, number, number];
+// [name, quality, enchantable] where quality is 0 poor .. 7 heirloom.
+export type LookupItem = readonly [string, number, number];
 
 export interface GearEntry {
   slot: number;
@@ -30,10 +56,26 @@ export interface GearEntry {
   bonusIds: number[];
 }
 
-// Slots whose equipped item can take an enchant but has no permanent enchant
-// (enchant === 0). Temporary weapon oils/stones do not count as permanent.
-// Items absent from the lookup are never flagged, so an unknown item type
-// cannot produce a false "missing enchant".
+// Mean item level of equipped slots, excluding shirt (3) and tabard (18),
+// rounded down to match the parser's existing item level. Empty/zero-ilvl
+// slots are ignored. Returns null when no item level is known.
+export function averageItemLevel(gear: readonly (GearEntry | null)[]): number | null {
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < gear.length; i++) {
+    const g = gear[i];
+    if (!g || !(g.ilvl > 0) || g.slot === 3 || g.slot === 18) continue;
+    sum += g.ilvl;
+    count += 1;
+  }
+  return count > 0 ? Math.floor(sum / count) : null;
+}
+
+// Slots whose equipped item can take a counted permanent enchant but has no
+// permanent enchant (enchant === 0). Temporary weapon oils/stones do not
+// count as permanent. Items absent from the lookup are never flagged, so an
+// unknown item cannot produce a false "missing enchant"; fishing poles and
+// information-only slots are non-enchantable in the lookup and never flagged.
 export function missingEnchantSlots(
   gear: readonly (GearEntry | null)[],
   lookup: (itemId: number) => LookupItem | undefined,
@@ -42,8 +84,10 @@ export function missingEnchantSlots(
   for (let i = 0; i < gear.length; i++) {
     const g = gear[i];
     if (!g || g.enchant > 0) continue;
+    const slotName = GEAR_SLOT_NAMES[g.slot];
+    if (!slotName || !(COUNTED_ENCHANT_SLOTS as readonly string[]).includes(slotName)) continue;
     const row = lookup(g.itemId);
-    if (row && row[4] === 1) out.push(g.slot);
+    if (row && row[2] === 1) out.push(g.slot);
   }
   return out;
 }

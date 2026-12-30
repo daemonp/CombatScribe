@@ -403,7 +403,7 @@ test("PR4 tabs: utility, death log, timeline auras/zoom, consumes, events agains
   await cdp.waitFor('document.getElementById("summary").textContent.includes("The Ashen Warden")');
   assert.ok(await cdp.evaluate('!!document.querySelector("#fight-curve-chart svg")'), "fight curve drawn");
   const tabs = await cdp.evaluate('Array.from(document.querySelectorAll("#pull-tabs button")).filter(function (b) { return !b.hidden; }).map(function (b) { return b.textContent; })');
-  assert.deepEqual(tabs, ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Events"]);
+  assert.deepEqual(tabs, ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Gear", "Events"]);
 
   // Utility: panels, partial buffs note, legacy spell detail preserved.
   await clickTab("utility");

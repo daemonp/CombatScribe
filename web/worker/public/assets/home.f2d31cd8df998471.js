@@ -626,7 +626,7 @@ var CslPullCut = (function () {
 
 (function () {
   "use strict";
-  var LIMITS = {"maxSessionGapMs":14400000,"maxRawMib":32,"maxGzipMib":8,"parserWorkerUrl":"/assets/parse_worker.1fc10fa448339ad7.js","parserWasmUrl":"/assets/scribe_parser.42ffe4876eaced76.wasm"};
+  var LIMITS = {"maxSessionGapMs":14400000,"maxRawMib":32,"maxGzipMib":8,"parserWorkerUrl":"/assets/parse_worker.6920654d39a1a15a.js","parserWasmUrl":"/assets/scribe_parser.d78aecbe7defffbd.wasm"};
   var MAX_GZIP = CslPullCut.MAX_GZIP_BYTES;
   var MAX_RAW = CslPullCut.MAX_RAW_BYTES;
   var RETRY_BASE_MS = 500;

@@ -88,8 +88,10 @@ worker/            TypeScript Worker (API, home page, report page, no framework)
   wrangler.example.jsonc   template config with placeholder values
   scripts/dev.mjs  creates wrangler.jsonc from the example if missing, runs wrangler dev
   scripts/sync-parser-assets.mjs  builds hashed public/assets and src/parser-assets.ts
-  public/assets/   committed hashed wasm, parser worker, report/home scripts and styles
-  public/_headers  immutable cache headers for hashed assets
+  scripts/build-gear-lookup.mjs   deploy-time EverlookDB download -> compact split Gear lookup assets
+  data/gear-traits.json  committed talent entry id -> client spell id / max rank map (ids only)
+  public/assets/   committed hashed wasm, parser worker, report/home scripts and styles; generated gear-*.json lookup assets are git-ignored
+  public/_headers  immutable cache headers for hashed assets (and no-store for gear-lookup.json)
   src/index.ts     API routes, upload prefix check/streaming storage, raw GET, list
   src/loot.ts      loot document validation, deterministic union and serialization
   src/logmeta.ts   bounded gzip/UTF-8/Forever upload prefix scanner
@@ -154,6 +156,59 @@ After rebuilding the parser or editing files under `worker/src/client/` or
 cd web/worker
 npm run sync-assets   # writes public/assets/*, public/_headers, src/parser-assets.ts
 ```
+
+### Gear lookup table (deploy time only)
+
+The Gear tab resolves item, enchant, spell and talent names from a compact
+lookup table built at deploy time from the public EverlookDB data downloads
+(<https://everlookdb.com/data.html>): `items.json`, `enchants.json` and
+`spells.json`. Item, enchant and spell names and all game content belong to
+Blizzard Entertainment; EverlookDB is credited on the Gear tab with a link to
+its data downloads. The generated lookup files are not committed to git:
+
+```sh
+cd web/worker
+npm run build-lookup                  # downloads the three JSON files, validates them, writes public/gear-lookup.json and hashed public/assets/gear-*.json
+```
+
+`public/gear-lookup.json` and `public/assets/gear-items.*.json`,
+`gear-enchants.*.json` and `gear-talents.*.json` are git-ignored. The script
+uses Node's fetch against `https://everlookdb.com/downloads/` by default; use
+`--source-dir DIR` to read `items.json`, `enchants.json` and `spells.json` from
+local files, `--out-dir DIR` to write elsewhere, `--build VERSION` to require a
+specific game build, and `--traits FILE` for another talent id map. It checks
+the three files share the same `build`, validates every field type, id, name,
+quality, slot, enchant flag and talent entry, trims outer whitespace, rejects
+control characters or conflicting duplicates, caps row counts and download
+sizes, keeps only equipment-slot items the page can show, and escapes `<`,
+`>`, `&`, U+2028 and U+2029 in the JSON output. The page also re-validates the
+manifest and asset shapes and writes every name with `textContent`, never
+HTML. If the downloads are malformed the build fails without writing a
+partial manifest.
+
+The lookup is split into three hashed same-origin assets so opening the Gear
+tab does not fetch the old single ~550 KB combined file: `items` (about
+117 KB gzipped for build 1.60.1.71619) is fetched when the Gear tab opens;
+`enchants` and `talents` (about 5 KB and 6 KB gzipped) are fetched only when a
+player row is expanded. `public/gear-lookup.json` is the small unhashed
+manifest mapping those roles to the current hashed URLs.
+
+Without a lookup table (a clean clone, tests, local dev) the page, parser,
+worker build and tests all work: unknown items read `Item #id`, unknown
+enchants read `Enchant #id`, unknown talents read `Talent #entry`, and the
+missing-enchant count shows "item lookup unavailable" instead of a false 0.
+The lookup is tied to the game build it was built from (`1.60.1.71619` for the
+committed talent id map). Items, enchants, spells or talents added by a newer
+game build stay `Item #id` / `Enchant #id` / `Talent #entry` (and unknown
+items are never counted as missing enchants) until the deploy-time table is
+rebuilt and redeployed against the new build; update
+`web/worker/data/gear-traits.json` for new talent entries and commit that updated
+id map as needed. `build-lookup` fails if the three EverlookDB files disagree on
+the build string or if `--build` does not match.
+
+`npm run build-lookup` is the extra deploy-time step. Run it before
+`npx wrangler deploy` after `npm run sync-assets`; it writes directly into
+`public/` so `sync-assets` does not remove the gear assets.
 
 ## Run locally
 
@@ -247,10 +302,12 @@ The example file (and your local `wrangler.jsonc`) needs:
   read-only.
 - `"observability": {"enabled": false, "logs": {"enabled": false}}`.
 
-Then deploy and build the helper:
+Then build the deploy-time lookup (optional; see above) and deploy, and build
+the helper:
 
 ```sh
 cd web/worker
+npm run build-lookup    # extra deploy step for Gear item/enchant/talent names; skip to show Item #id
 npx wrangler deploy
 
 cd web/helper
@@ -347,12 +404,35 @@ helper binary out of git.
   `consumableUses` and lazy `auras` intervals/consumeCategories already
   supply everything these views need, so no parser JSON change or
   PARSER_VERSION bump was required.
+- The Gear tab (after Consumes on single-boss pages and the run overview, not
+  on All Combat, All Kills or All Wipes) lazily parses a `gear` view per pull
+  and loads the split lookup assets only when opened. A boss page lists one
+  row per player with class-coloured name, average item level (mean of
+  equipped slots excluding shirt and tabard, rounded down; same as the
+  existing parser item level), missing enchants, world buff chips at pull and
+  plain-word losses such as `lost Rallying Cry when they died at 1:12`.
+  Expanded rows show gear by slot with quality-coloured names, item level,
+  permanent enchant and temporary oil/stone, then talents by name and rank.
+  The overview shows each player's latest known gear, slots changed between
+  bosses, and a player-by-boss world-buff grid with losses; players with no
+  `COMBATANT_INFO` say "not recorded", never "no gear" or "0 missing". The
+  player detail gear count is a link to `#pull=N/gear/player=<name>` (or
+  `#overview/gear/player=<name>` from combined views); gear tab links encode
+  the open row in the hash, and live updates keep open rows, focus and scroll.
+  Missing enchants are counted only for neck, chest, legs, feet, wrist, hands,
+  back, main hand, off hand and enchantable ranged items (bows, guns,
+  crossbows); head and shoulder enchants need quest/rare items and are
+  information only, as are slots with no permanent enchant in real logs
+  (waist, shirt, rings, trinkets, tabard). Fishing poles and non-enchantable
+  items are never flagged. Temporary oils/stones do not satisfy the permanent
+  enchant check.
 - Report tabs are view-specific. Run overview shows Summary (default, the
   existing whole-run timeline, pull table, combined meters and deaths by
-  player), Loot, Consumes, Deaths and Utility. All Combat shows Damage &
+  player), Loot, Consumes, Gear, Deaths and Utility. All Combat shows Damage &
   Healing, Timeline and Events. All Kills and All Wipes show Damage & Healing,
   Utility, Death Log, Timeline, Consumes and Events. Single-boss pages keep
-  Damage & Healing, Utility, Death Log, Timeline, Consumes, Loot and Events.
+  Damage & Healing, Utility, Death Log, Timeline, Consumes, Gear, Loot and
+  Events.
   The whole-run Loot, Consumes, Deaths and Utility tabs reuse the same shared
   panels and renderers as the other views. Consumes, Deaths and Utility wait
   until every fight has resolved using the normal pull queue and progress
@@ -365,8 +445,9 @@ helper binary out of git.
 - Hash links encode the view and non-default tab: `#overview` (Summary),
   `#overview/<tab>`, `#pull=N` (Damage & Healing), `#pull=N/<tab>`, and
   `#all`, `#kills`, `#wipes`, `#<view>/<tab>`. Tab tokens are `summary`,
-  `meters`, `loot`, `consumes`, `utility`, `deathlog` (alias `deaths`),
-  `timeline` and `events`. Default tabs are omitted from the hash. Tab changes
+  `meters`, `loot`, `consumes`, `gear`, `utility`, `deathlog` (alias
+  `deaths`), `timeline` and `events`. Gear links may append `/player=<url-encoded name>`
+  to open that player's row, for example `#pull=2/gear/player=Thraxx-Nebula-US`. Default tabs are omitted from the hash. Tab changes
   push history entries so back and forward work, and old All Combat URLs for
   moved tabs (`#all/utility`, `#all/consumes`, `#all/deathlog`, `#all/loot`)
   open the matching overview tab.
@@ -783,4 +864,11 @@ Other routes:
   (`parser/third_party/wowdps-LICENSE-MIT`).
 - OpenMono font: SIL Open Font License
   (`worker/src/fonts/OpenMono-OFL`).
+- Gear lookup data at deploy time: EverlookDB data downloads
+  (<https://everlookdb.com/data.html>), built into git-ignored assets; see
+  EverlookDB's credits and licences page
+  (<https://everlookdb.com/credits.html>). WoW: Forever game content, item,
+  enchant and spell names belong to Blizzard Entertainment. The committed
+  `worker/data/gear-traits.json` only maps client talent entry ids to spell
+  ids and max ranks.
 - The rest of CombatScribe: MIT (root `LICENSE`).

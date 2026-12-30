@@ -56,6 +56,7 @@ export const REPORT_SCRIPT = String.raw`
   var utilityBodyEl = document.getElementById("utility-body");
   var buffsBodyEl = document.getElementById("buffs-body");
   var consumablesBodyEl = document.getElementById("consumables-body");
+  var gearBodyEl = document.getElementById("gear-body");
   var deathlogBodyEl = document.getElementById("deathlog-body");
   var eventsBodyEl = document.getElementById("events-body");
   var lootBodyEl = document.getElementById("loot-body");
@@ -85,6 +86,7 @@ export const REPORT_SCRIPT = String.raw`
     deathlog: document.getElementById("tab-deathlog"),
     timeline: document.getElementById("tab-timeline"),
     consumes: document.getElementById("tab-consumes"),
+    gear: document.getElementById("tab-gear"),
     loot: document.getElementById("tab-loot"),
     events: document.getElementById("tab-events"),
     buffs: document.getElementById("tab-buffs")
@@ -195,7 +197,23 @@ export const REPORT_SCRIPT = String.raw`
     },
     eventsUi: { mode: "all", types: { damage: true, healing: true, death: true, dispel: true, interrupt: true, resurrect: true }, player: "all", offset: 0, limit: 100, rows: [], total: 0, hasMore: false, signature: "" },
     deathsUi: { mode: "player", window: 10, player: "all", rows: [], total: 0, hasMore: false, data: null, expanded: null, signature: "" },
-    consumesUi: { mode: "overview", collapsed: {}, tracked: new Set(), viewMode: "bars" }
+    consumesUi: { mode: "overview", collapsed: {}, tracked: new Set(), viewMode: "bars" },
+    gearOpen: {},
+    gearPrimary: {},
+    gearOverviewReady: false,
+    gearLookup: {
+      manifest: undefined,
+      manifestPromise: null,
+      items: null,
+      itemsState: "idle",
+      itemsPromise: null,
+      itemsError: "",
+      enchants: null,
+      talents: null,
+      namesState: "idle",
+      namesPromise: null,
+      namesError: ""
+    }
   };
   var GROUPS = { all: "All Combat", kills: "All Kills", wipes: "All Wipes" };
   var TAB_LABELS = {
@@ -205,15 +223,16 @@ export const REPORT_SCRIPT = String.raw`
     deathlog: "Death Log",
     timeline: "Timeline",
     consumes: "Consumes",
+    gear: "Gear",
     loot: "Loot",
     events: "Events"
   };
   var VIEW_TABS = {
-    overview: ["summary", "loot", "consumes", "deathlog", "utility"],
+    overview: ["summary", "loot", "consumes", "gear", "deathlog", "utility"],
     all: ["meters", "timeline", "events"],
     kills: ["meters", "utility", "deathlog", "timeline", "consumes", "events"],
     wipes: ["meters", "utility", "deathlog", "timeline", "consumes", "events"],
-    pull: ["meters", "utility", "deathlog", "timeline", "consumes", "loot", "events"]
+    pull: ["meters", "utility", "deathlog", "timeline", "consumes", "gear", "loot", "events"]
   };
   var MOVED_FROM_ALL = { loot: true, consumes: true, deathlog: true, utility: true };
   var pullNodes = new Map();
@@ -227,7 +246,8 @@ export const REPORT_SCRIPT = String.raw`
   function isGroupView() { return typeof state.selected === "string"; }
   function selectedPullNumber() { return typeof state.selected === "number" ? state.selected : null; }
   function selectedGroupKey() { return typeof state.selected === "string" ? state.selected : null; }
-  function viewKey() { return state.selected === null ? "overview" : String(state.selected); }
+  function viewKeyFor(view) { return view === null ? "overview" : String(view); }
+  function viewKey() { return viewKeyFor(state.selected); }
 
   function el(tag, text, className) {
     var node = document.createElement(tag);
@@ -744,40 +764,63 @@ export const REPORT_SCRIPT = String.raw`
     return list.length > 0 ? list[0] : def;
   }
 
+  function decodeHashPlayer(raw) {
+    if (!raw) return null;
+    try {
+      var decoded = decodeURIComponent(raw);
+      return decoded.length > 0 ? decoded : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function encodeHashPlayer(player) {
+    return encodeURIComponent(String(player)).replace(/'/g, "%27");
+  }
+
   function parseHashState() {
     var h = location.hash || "";
     if (h.charAt(0) === "#") h = h.slice(1);
-    if (!h) return { view: null, tab: null, legacyMoved: false };
-    var m = /^pull=(\d+)(?:\/([A-Za-z0-9_-]+))?$/.exec(h);
+    if (!h) return { view: null, tab: null, player: null, legacyMoved: false };
+    var m = /^pull=(\d+)(?:\/([A-Za-z0-9_-]+))?(?:\/player=([^/]+))?$/.exec(h);
     if (m) {
       var n = Number(m[1]);
       if (n >= 1 && n <= 999) {
-        return { view: n, tab: normalizeTabKey(m[2] || null), legacyMoved: false };
+        return { view: n, tab: normalizeTabKey(m[2] || null), player: decodeHashPlayer(m[3]), legacyMoved: false };
       }
-      return { view: null, tab: null, legacyMoved: false };
+      return { view: null, tab: null, player: null, legacyMoved: false };
     }
-    m = /^(overview|all|kills|wipes)(?:\/([A-Za-z0-9_-]+))?$/.exec(h);
+    m = /^(overview|all|kills|wipes)(?:\/([A-Za-z0-9_-]+))?(?:\/player=([^/]+))?$/.exec(h);
     if (m) {
       var base = m[1] === "overview" ? null : m[1];
       var tab = normalizeTabKey(m[2] || null);
       if (base === "all" && tab && MOVED_FROM_ALL[tab]) {
-        return { view: null, tab: tab, legacyMoved: true };
+        return { view: null, tab: tab, player: null, legacyMoved: true };
       }
-      return { view: base, tab: tab, legacyMoved: false };
+      return { view: base, tab: tab, player: decodeHashPlayer(m[3]), legacyMoved: false };
     }
-    return { view: null, tab: null, legacyMoved: false };
+    return { view: null, tab: null, player: null, legacyMoved: false };
   }
 
-  function hashForState(view, tab) {
+  function hashForState(view, tab, player) {
     var kind = viewKindFor(view);
     var base = view === null ? "#overview" : (typeof view === "string" ? "#" + view : "#pull=" + view);
     var key = normalizeTabKey(tab);
-    if (!key || key === defaultTabForKind(kind)) return base;
-    return base + "/" + key;
+    var out = (!key || key === defaultTabForKind(kind)) ? base : base + "/" + key;
+    if (key === "gear" && player) out += "/player=" + encodeHashPlayer(player);
+    return out;
+  }
+
+  function currentHashPlayer() {
+    if (state.tab !== "gear") return null;
+    var vk = viewKeyFor(state.selected);
+    var name = state.gearPrimary[vk];
+    if (!name) return null;
+    return state.gearOpen[gearOpenKey(vk, name)] ? name : null;
   }
 
   function syncHash(replace) {
-    var target = hashForState(state.selected, state.tab);
+    var target = hashForState(state.selected, state.tab, currentHashPlayer());
     if (location.hash === target) return;
     var url = location.pathname + location.search + target;
     try {
@@ -813,8 +856,18 @@ export const REPORT_SCRIPT = String.raw`
     if (typeof view === "string" && !GROUPS[view]) view = null;
     var kind = viewKindFor(view);
     var tab = resolveTab(kind, hs.tab);
+    if (tab === "gear" && fromHistory) {
+      if (hs.player) setGearOpenFor(view, hs.player, true);
+      else clearGearOpenFor(view);
+    } else if (tab === "gear" && hs.player) {
+      setGearOpenFor(view, hs.player, true);
+    }
     if (state.selected === view && state.tab === tab) {
-      if (fromHistory && state.hashInitialized && location.hash !== hashForState(state.selected, state.tab)) syncHash(true);
+      if (fromHistory && state.hashInitialized) {
+        var sameTarget = hashForState(state.selected, state.tab, currentHashPlayer());
+        if (location.hash !== sameTarget) syncHash(true);
+        render();
+      }
       return;
     }
     state.selected = view;
@@ -823,7 +876,10 @@ export const REPORT_SCRIPT = String.raw`
     focusSelectedParse();
     closeDetail(true);
     setHoverIndex(-1);
-    if (fromHistory && state.hashInitialized && location.hash !== hashForState(state.selected, state.tab)) syncHash(true);
+    if (fromHistory && state.hashInitialized) {
+      var target = hashForState(state.selected, state.tab, currentHashPlayer());
+      if (location.hash !== target) syncHash(true);
+    }
     render();
     pump();
   }
@@ -4253,6 +4309,908 @@ export const REPORT_SCRIPT = String.raw`
     return promise;
   }
 
+  // ── Gear tab: lookup, parser view helpers and rendering ─────────────────
+  var GEAR_SLOT_LABELS = [
+    "Head", "Neck", "Shoulder", "Shirt", "Chest", "Waist", "Legs", "Feet",
+    "Wrist", "Hands", "Ring 1", "Ring 2", "Trinket 1", "Trinket 2", "Back",
+    "Main hand", "Off hand", "Ranged", "Tabard"
+  ];
+  // Keep in step with COUNTED_ENCHANT_SLOTS in src/gear.ts.
+  var GEAR_COUNTED_SLOT_INDEX = { 1: true, 4: true, 6: true, 7: true, 8: true, 9: true, 14: true, 15: true, 16: true, 17: true };
+  var GEAR_BUFF_NAMES = {
+    22888: "Rallying Cry of the Dragonslayer",
+    460939: "Might of Stormwind",
+    16609: "Warchief's Blessing",
+    15366: "Songflower Serenade",
+    22817: "Fengus' Ferocity",
+    22818: "Mol'dar's Moxie",
+    22820: "Slip'kik's Savvy",
+    24426: "Spirit of Zandalar"
+  };
+  var GEAR_BUFF_SHORT = {
+    22888: "Rallying Cry",
+    460939: "Might of Stormwind",
+    16609: "Warchief's Blessing",
+    15366: "Songflower",
+    22817: "Fengus' Ferocity",
+    22818: "Mol'dar's Moxie",
+    22820: "Slip'kik's Savvy",
+    24426: "Spirit of Zandalar"
+  };
+
+  function gearOpenKey(viewKeyValue, name) {
+    return viewKeyValue + "\u0000" + name;
+  }
+
+  function setGearOpenFor(view, name, open) {
+    var vk = viewKeyFor(view);
+    var key = gearOpenKey(vk, name);
+    if (open) {
+      state.gearOpen[key] = true;
+      state.gearPrimary[vk] = name;
+    } else {
+      delete state.gearOpen[key];
+      if (state.gearPrimary[vk] === name) {
+        var next = null;
+        var keys = Object.keys(state.gearOpen);
+        for (var i = 0; i < keys.length; i++) {
+          if (keys[i].indexOf(vk + "\u0000") === 0 && state.gearOpen[keys[i]]) {
+            next = keys[i].slice(vk.length + 1);
+            break;
+          }
+        }
+        if (next) state.gearPrimary[vk] = next;
+        else delete state.gearPrimary[vk];
+      }
+    }
+  }
+
+  function clearGearOpenFor(view) {
+    var vk = viewKeyFor(view);
+    var keys = Object.keys(state.gearOpen);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf(vk + "\u0000") === 0) delete state.gearOpen[keys[i]];
+    }
+    delete state.gearPrimary[vk];
+  }
+
+  function gearIsOpen(name) {
+    return !!state.gearOpen[gearOpenKey(viewKey(), name)];
+  }
+
+  function toggleGearRow(name) {
+    var vk = viewKey();
+    var key = gearOpenKey(vk, name);
+    var open = !state.gearOpen[key];
+    setGearOpenFor(state.selected, name, open);
+    if (open) ensureLookupNames();
+    syncHash(false);
+    render();
+  }
+
+  var gearRerenderTimer = null;
+  function scheduleGearRender() {
+    if (gearRerenderTimer !== null) return;
+    gearRerenderTimer = setTimeout(function () {
+      gearRerenderTimer = null;
+      if (state.tab === "gear") render();
+    }, 0);
+  }
+
+  function lookupPlainObject(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v);
+  }
+
+  function lookupNameOk(v) {
+    return typeof v === "string" && v.length > 0 && v.length <= 200 && !/[\u0000-\u001f\u007f\u2028\u2029]/.test(v);
+  }
+
+  function parseLookupItemsPayload(data, expectedBuild) {
+    if (!lookupPlainObject(data) || data.v !== 1 || data.build !== expectedBuild || !lookupPlainObject(data.items)) {
+      throw new Error("invalid items lookup");
+    }
+    var keys = Object.keys(data.items);
+    if (keys.length > 100000) throw new Error("too many items");
+    var map = new Map();
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!/^[1-9][0-9]*$/.test(key)) throw new Error("invalid item id");
+      var row = data.items[key];
+      if (!Array.isArray(row) || row.length !== 3) throw new Error("invalid item row");
+      if (!lookupNameOk(row[0])) throw new Error("invalid item name");
+      if (!Number.isInteger(row[1]) || row[1] < 0 || row[1] > 7) throw new Error("invalid item quality");
+      if (row[2] !== 0 && row[2] !== 1) throw new Error("invalid item enchantable flag");
+      map.set(key, [row[0], row[1], row[2]]);
+    }
+    return map;
+  }
+
+  function parseLookupEnchantsPayload(data, expectedBuild) {
+    if (!lookupPlainObject(data) || data.v !== 1 || data.build !== expectedBuild || !lookupPlainObject(data.enchants)) {
+      throw new Error("invalid enchants lookup");
+    }
+    var keys = Object.keys(data.enchants);
+    if (keys.length > 10000) throw new Error("too many enchants");
+    var map = new Map();
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!/^[1-9][0-9]*$/.test(key)) throw new Error("invalid enchant id");
+      var row = data.enchants[key];
+      if (!Array.isArray(row) || row.length !== 2) throw new Error("invalid enchant row");
+      if (!lookupNameOk(row[0])) throw new Error("invalid enchant name");
+      if (row[1] !== 0 && row[1] !== 1) throw new Error("invalid enchant temporary flag");
+      map.set(key, [row[0], row[1]]);
+    }
+    return map;
+  }
+
+  function parseLookupTalentsPayload(data, expectedBuild) {
+    if (!lookupPlainObject(data) || data.v !== 1 || data.build !== expectedBuild || !lookupPlainObject(data.talents)) {
+      throw new Error("invalid talents lookup");
+    }
+    var keys = Object.keys(data.talents);
+    if (keys.length > 5000) throw new Error("too many talents");
+    var map = new Map();
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!/^[1-9][0-9]*$/.test(key)) throw new Error("invalid talent entry id");
+      var row = data.talents[key];
+      if (!Array.isArray(row) || row.length !== 2) throw new Error("invalid talent row");
+      if (!lookupNameOk(row[0])) throw new Error("invalid talent name");
+      if (!Number.isInteger(row[1]) || row[1] < 0 || row[1] > 100) throw new Error("invalid talent max rank");
+      map.set(key, [row[0], row[1]]);
+    }
+    return map;
+  }
+
+  function ensureLookupManifest() {
+    var lk = state.gearLookup;
+    if (lk.manifest !== undefined) return Promise.resolve(lk.manifest);
+    if (lk.manifestPromise) return lk.manifestPromise;
+    lk.manifestPromise = fetch("/gear-lookup.json", { credentials: "same-origin", cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) return null;
+        return res.json().then(function (m) {
+          if (!lookupPlainObject(m) || m.v !== 1 || typeof m.build !== "string" || m.build.length < 1 || m.build.length > 40) return null;
+          var re = /^\/assets\/gear-(items|enchants|talents)\.[0-9a-f]{16}\.json$/;
+          if (typeof m.items !== "string" || !re.test(m.items)) return null;
+          if (typeof m.enchants !== "string" || !re.test(m.enchants)) return null;
+          if (typeof m.talents !== "string" || !re.test(m.talents)) return null;
+          return { build: m.build, items: m.items, enchants: m.enchants, talents: m.talents };
+        }, function () { return null; });
+      }, function () { return null; })
+      .then(function (m) {
+        lk.manifest = m;
+        lk.manifestPromise = null;
+        if (!m) {
+          if (lk.itemsState === "idle" || lk.itemsState === "loading") lk.itemsState = "unavailable";
+          if (lk.namesState === "idle" || lk.namesState === "loading") lk.namesState = "unavailable";
+          scheduleGearRender();
+        }
+        return m;
+      });
+    return lk.manifestPromise;
+  }
+
+  function fetchLookupJson(url) {
+    return fetch(url, { credentials: "same-origin" }).then(function (res) {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    });
+  }
+
+  function ensureLookupItems() {
+    var lk = state.gearLookup;
+    if (lk.itemsState === "ready" || lk.itemsState === "unavailable") return Promise.resolve(lk.items);
+    if (lk.itemsState === "loading") return lk.itemsPromise;
+    lk.itemsState = "loading";
+    lk.itemsError = "";
+    lk.itemsPromise = ensureLookupManifest().then(function (manifest) {
+      if (!manifest) {
+        lk.itemsState = "unavailable";
+        lk.itemsError = "lookup not built";
+        return null;
+      }
+      return fetchLookupJson(manifest.items).then(function (data) {
+        var map = parseLookupItemsPayload(data, manifest.build);
+        lk.items = map;
+        lk.itemsState = "ready";
+        return map;
+      });
+    }).catch(function (err) {
+      lk.itemsState = "unavailable";
+      lk.itemsError = err && err.message ? err.message : "lookup failed";
+      return null;
+    }).then(function (map) {
+      lk.itemsPromise = null;
+      scheduleGearRender();
+      return map;
+    });
+    return lk.itemsPromise;
+  }
+
+  function ensureLookupNames() {
+    var lk = state.gearLookup;
+    if (lk.namesState === "ready" || lk.namesState === "unavailable") return Promise.resolve(lk.namesState === "ready");
+    if (lk.namesState === "loading") return lk.namesPromise;
+    lk.namesState = "loading";
+    lk.namesError = "";
+    lk.namesPromise = ensureLookupManifest().then(function (manifest) {
+      if (!manifest) {
+        lk.namesState = "unavailable";
+        lk.namesError = "lookup not built";
+        return null;
+      }
+      return Promise.all([
+        fetchLookupJson(manifest.enchants),
+        fetchLookupJson(manifest.talents)
+      ]).then(function (pair) {
+        var enchants = parseLookupEnchantsPayload(pair[0], manifest.build);
+        var talents = parseLookupTalentsPayload(pair[1], manifest.build);
+        lk.enchants = enchants;
+        lk.talents = talents;
+        lk.namesState = "ready";
+        return true;
+      });
+    }).catch(function (err) {
+      lk.namesState = "unavailable";
+      lk.namesError = err && err.message ? err.message : "lookup failed";
+      return null;
+    }).then(function (ok) {
+      lk.namesPromise = null;
+      scheduleGearRender();
+      return ok;
+    });
+    return lk.namesPromise;
+  }
+
+  function gearItemInfo(itemId) {
+    var map = state.gearLookup.items;
+    if (map) {
+      var row = map.get(String(itemId));
+      if (row) return { name: row[0], quality: row[1], enchantable: row[2] };
+    }
+    return { name: "Item #" + itemId, quality: null, enchantable: null };
+  }
+
+  function gearEnchantInfo(enchantId) {
+    var map = state.gearLookup.enchants;
+    if (map) {
+      var row = map.get(String(enchantId));
+      if (row) return { name: row[0], temporary: row[1] };
+    }
+    return { name: "Enchant #" + enchantId, temporary: null };
+  }
+
+  function gearTalentInfo(entryId) {
+    var map = state.gearLookup.talents;
+    if (map) {
+      var row = map.get(String(entryId));
+      if (row) return { name: row[0], maxRanks: row[1] };
+    }
+    return null;
+  }
+
+  function gearBuffShort(id) {
+    return GEAR_BUFF_SHORT[id] || ("Buff #" + id);
+  }
+
+  function gearBuffFull(id) {
+    return GEAR_BUFF_NAMES[id] || ("Buff #" + id);
+  }
+
+  function gearBuffChip(id) {
+    var chip = el("span", gearBuffShort(id), "gear-buff-chip");
+    chip.title = gearBuffFull(id);
+    return chip;
+  }
+
+  function gearLossText(loss) {
+    var name = gearBuffShort(loss.id);
+    var at = fmtClock(loss.t);
+    if (loss.reason === "death") return "lost " + name + " when they died at " + at;
+    if (loss.reason === "dispelled") return "lost " + name + " when it was dispelled at " + at;
+    if (loss.reason === "expired") return "lost " + name + " when it expired at " + at;
+    return "lost " + name + " at " + at + ", cause not recorded";
+  }
+
+  function safeGearView(raw) {
+    var out = [];
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.players)) return out;
+    for (var i = 0; i < raw.players.length; i++) {
+      var p = raw.players[i];
+      if (!p || typeof p.name !== "string" || p.name.length === 0) continue;
+      var cls = typeof p.class === "string" ? p.class : "";
+      var known = p.status === "known" && Array.isArray(p.gear) && Array.isArray(p.talents);
+      var slots = new Array(19);
+      for (var z = 0; z < 19; z++) slots[z] = null;
+      var hasGear = false;
+      if (known) {
+        for (var gi = 0; gi < p.gear.length; gi++) {
+          var g = p.gear[gi];
+          if (!g || typeof g !== "object") continue;
+          var slot = typeof g.slot === "number" && Number.isInteger(g.slot) ? g.slot : gi;
+          if (slot < 0 || slot >= 19) continue;
+          var itemId = Number(g.itemId);
+          if (!Number.isFinite(itemId) || itemId <= 0 || Math.floor(itemId) !== itemId) continue;
+          slots[slot] = {
+            slot: slot,
+            itemId: itemId,
+            ilvl: nonNeg(g.ilvl),
+            enchant: nonNeg(g.enchant),
+            tempEnchant: nonNeg(g.tempEnchant)
+          };
+          hasGear = true;
+        }
+      }
+      var buffs = [];
+      if (known && Array.isArray(p.worldBuffs)) {
+        for (var bi = 0; bi < p.worldBuffs.length; bi++) {
+          var bid = Number(p.worldBuffs[bi]);
+          if (Number.isFinite(bid) && bid > 0 && Math.floor(bid) === bid) buffs.push(bid);
+        }
+      }
+      var losses = [];
+      if (known && Array.isArray(p.worldBuffLosses)) {
+        for (var li = 0; li < p.worldBuffLosses.length; li++) {
+          var loss = p.worldBuffLosses[li];
+          if (!loss || typeof loss !== "object") continue;
+          var lid = Number(loss.id);
+          if (!Number.isFinite(lid) || lid <= 0) continue;
+          var reason = loss.reason === "death" || loss.reason === "dispelled" || loss.reason === "expired" ? loss.reason : "unknown";
+          losses.push({ id: Math.floor(lid), t: Number(loss.t) || 0, reason: reason });
+        }
+      }
+      var talents = [];
+      if (known && Array.isArray(p.talents)) {
+        for (var ti = 0; ti < p.talents.length; ti++) {
+          var t = p.talents[ti];
+          if (!Array.isArray(t) || t.length < 3) continue;
+          var entryId = Number(t[1]);
+          var rank = Number(t[2]);
+          if (!Number.isFinite(entryId) || entryId <= 0) continue;
+          talents.push([Number(t[0]) || 0, Math.floor(entryId), Number.isFinite(rank) ? Math.floor(rank) : 0]);
+        }
+      }
+      losses.sort(function (a, b) { return (a.t - b.t) || (a.id - b.id); });
+      out.push({
+        name: p.name,
+        cls: cls,
+        known: known,
+        hasGear: hasGear,
+        gearSlots: slots,
+        worldBuffs: buffs,
+        losses: losses,
+        talents: talents
+      });
+    }
+    return out;
+  }
+
+  function gearAverageForPlayer(p) {
+    var sum = 0;
+    var count = 0;
+    for (var i = 0; i < 19; i++) {
+      var g = p.gearSlots[i];
+      if (!g || !(g.ilvl > 0) || i === 3 || i === 18) continue;
+      sum += g.ilvl;
+      count += 1;
+    }
+    return count > 0 ? Math.floor(sum / count) : null;
+  }
+
+  function gearMissingSlotsForPlayer(p) {
+    var map = state.gearLookup.items;
+    if (!map) return null;
+    var out = [];
+    for (var i = 0; i < 19; i++) {
+      var g = p.gearSlots[i];
+      if (!g || g.enchant > 0 || !GEAR_COUNTED_SLOT_INDEX[i]) continue;
+      var row = map.get(String(g.itemId));
+      if (row && row[2] === 1) out.push(i);
+    }
+    return out;
+  }
+
+  function gearMissingSummary(p) {
+    if (!p.known || !p.hasGear) return { text: "Missing enchants: not recorded", cls: "gear-missing gear-muted" };
+    var lk = state.gearLookup;
+    if (lk.itemsState === "ready") {
+      var missing = gearMissingSlotsForPlayer(p) || [];
+      var n = missing.length;
+      return {
+        text: n === 0 ? "0 missing enchants" : n + (n === 1 ? " missing enchant" : " missing enchants"),
+        cls: "gear-missing " + (n > 0 ? "has-missing" : "none")
+      };
+    }
+    if (lk.itemsState === "idle" || lk.itemsState === "loading") {
+      return { text: "Missing enchants: loading...", cls: "gear-missing gear-muted" };
+    }
+    return { text: "Missing enchants: item lookup unavailable", cls: "gear-missing gear-muted" };
+  }
+
+  function gearLoadingBox(title, sub) {
+    var box = el("div", "", "panel state-panel gear-loading");
+    box.setAttribute("role", "status");
+    box.appendChild(el("strong", title));
+    if (sub) box.appendChild(el("span", sub, "sub"));
+    return box;
+  }
+
+  function appendGearCredit(host) {
+    var foot = el("div", "", "gear-credit");
+    foot.appendChild(document.createTextNode("Item, enchant and spell names from "));
+    var a = document.createElement("a");
+    a.href = "https://everlookdb.com/data.html";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = "EverlookDB data downloads";
+    foot.appendChild(a);
+    foot.appendChild(document.createTextNode(". Game content belongs to Blizzard Entertainment."));
+    var lk = state.gearLookup;
+    if (lk.manifest === null) {
+      foot.appendChild(el("div", "Item lookup table not available; showing Item #id.", "gear-credit-note"));
+    } else if (lk.itemsState === "unavailable") {
+      foot.appendChild(el("div", "Item lookup table could not be loaded; showing Item #id.", "gear-credit-note"));
+    }
+    host.appendChild(foot);
+  }
+
+  function buildGearDetail(p, opts) {
+    var detail = el("div", "", "gear-detail");
+    var lk = state.gearLookup;
+    if (p.hasGear && lk.itemsState === "ready") {
+      var missing = gearMissingSlotsForPlayer(p) || [];
+      if (missing.length > 0) {
+        var names = missing.map(function (idx) { return GEAR_SLOT_LABELS[idx] || ("Slot " + idx); });
+        detail.appendChild(el("div", "Missing enchants: " + names.join(", "), "gear-missing-list has-missing"));
+      } else {
+        detail.appendChild(el("div", "No missing enchants in counted slots.", "gear-missing-list none"));
+      }
+    } else if (p.hasGear && lk.itemsState === "unavailable") {
+      detail.appendChild(el("div", "Item lookup unavailable; cannot check missing enchants.", "gear-missing-list gear-muted"));
+    }
+    if (opts && opts.showChanges) {
+      var cwrap = el("div", "", "gear-changes");
+      cwrap.appendChild(el("div", "Slots changed between bosses", "gear-section-label"));
+      if (opts.changes && opts.changes.length > 0) {
+        for (var ci = 0; ci < opts.changes.length; ci++) {
+          var c = opts.changes[ci];
+          var line = gearSlotLabel(c.slot) + ": " + (c.fromItemId ? gearItemInfo(c.fromItemId).name : "Empty") +
+            " (pull " + c.fromPull + ") to " + (c.toItemId ? gearItemInfo(c.toItemId).name : "Empty") +
+            " (pull " + c.toPull + ")";
+          cwrap.appendChild(el("div", line, "gear-change-row"));
+        }
+      } else {
+        cwrap.appendChild(el("div", "No slot changes recorded between bosses.", "gear-muted"));
+      }
+      detail.appendChild(cwrap);
+    }
+    detail.appendChild(el("div", "Gear", "gear-section-label"));
+    var list = el("div", "", "gear-slot-list");
+    var shown = 0;
+    for (var i = 0; i < 19; i++) {
+      var g = p.gearSlots[i];
+      if (!g) continue;
+      shown += 1;
+      var row = el("div", "", "gear-slot-row");
+      row.appendChild(el("div", gearSlotLabel(i), "gear-slot-name"));
+      var main = el("div", "", "gear-slot-main");
+      var info = gearItemInfo(g.itemId);
+      var qClass = info.quality === null ? "" : " gear-q-" + info.quality;
+      main.appendChild(el("span", info.name, "gear-item-name" + qClass));
+      main.appendChild(el("span", "ilvl " + fmt(g.ilvl), "gear-item-ilvl"));
+      row.appendChild(main);
+      var meta = el("div", "", "gear-slot-meta");
+      if (g.enchant > 0) {
+        meta.appendChild(el("span", "Enchant: " + gearEnchantInfo(g.enchant).name, "gear-enchant"));
+      } else {
+        meta.appendChild(el("span", "No permanent enchant", "gear-muted"));
+      }
+      if (g.tempEnchant > 0) {
+        meta.appendChild(document.createTextNode(" · "));
+        meta.appendChild(el("span", "Temp: " + gearEnchantInfo(g.tempEnchant).name, "gear-temp"));
+      }
+      if (!GEAR_COUNTED_SLOT_INDEX[i]) {
+        meta.appendChild(document.createTextNode(" · "));
+        meta.appendChild(el("span", "not counted", "gear-info-tag"));
+      }
+      row.appendChild(meta);
+      list.appendChild(row);
+    }
+    if (shown === 0) detail.appendChild(el("div", "Gear not recorded.", "gear-muted"));
+    else detail.appendChild(list);
+    detail.appendChild(el("div", "Talents", "gear-section-label"));
+    if (p.talents.length === 0) {
+      detail.appendChild(el("div", "Talents not recorded.", "gear-muted"));
+    } else {
+      var tlist = el("div", "", "gear-talent-list");
+      for (var ti = 0; ti < p.talents.length; ti++) {
+        var t = p.talents[ti];
+        var tinfo = gearTalentInfo(t[1]);
+        var name = tinfo ? tinfo.name : "Talent #" + t[1];
+        var rankText = tinfo && tinfo.maxRanks > 0 ? t[2] + "/" + tinfo.maxRanks : "rank " + t[2];
+        var trow = el("div", "", "gear-talent-row");
+        trow.appendChild(el("span", name, "gear-talent-name"));
+        trow.appendChild(el("span", rankText, "gear-talent-rank"));
+        tlist.appendChild(trow);
+      }
+      detail.appendChild(tlist);
+    }
+    return detail;
+  }
+
+  function gearSlotLabel(idx) {
+    return GEAR_SLOT_LABELS[idx] || ("Slot " + idx);
+  }
+
+  function buildGearPlayerRow(host, p, opts) {
+    opts = opts || {};
+    var open = p.known && gearIsOpen(p.name);
+    var wrap = el("div", "", "gear-player" + (open ? " open" : ""));
+    if (!p.known) {
+      var empty = el("div", "", "gear-row gear-row-empty");
+      var etop = el("div", "", "gear-row-top");
+      etop.appendChild(el("span", p.name, "who gear-player-name " + classCss(p.cls)));
+      etop.appendChild(el("span", "Gear not recorded", "gear-muted"));
+      etop.appendChild(el("span", "World buffs not recorded", "gear-muted"));
+      empty.appendChild(etop);
+      if (opts.summary && opts.summary.length > 0) {
+        var erow = el("div", "", "gear-row-buffs");
+        for (var si = 0; si < opts.summary.length; si++) erow.appendChild(el("span", opts.summary[si].text, opts.summary[si].cls || "gear-muted"));
+        empty.appendChild(erow);
+      }
+      wrap.appendChild(empty);
+      host.appendChild(wrap);
+      return;
+    }
+    var detailId = "gear-detail-" + (opts.idPrefix || "p") + "-" + (opts.idx || 0);
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "gear-row";
+    btn.setAttribute("data-gear-player", p.name);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+    btn.setAttribute("aria-controls", detailId);
+    var top = el("div", "", "gear-row-top");
+    var caret = el("span", open ? "▾" : "▸", "gear-caret");
+    caret.setAttribute("aria-hidden", "true");
+    top.appendChild(caret);
+    top.appendChild(el("span", p.name, "who gear-player-name " + classCss(p.cls)));
+    if (p.hasGear) {
+      var avg = gearAverageForPlayer(p);
+      if (avg !== null) {
+        var avgEl = el("span", "Avg item level " + fmt(avg), "gear-avg");
+        avgEl.title = "Mean item level of equipped slots, excluding shirt and tabard, rounded down";
+        top.appendChild(avgEl);
+      } else {
+        top.appendChild(el("span", "Avg item level not recorded", "gear-avg gear-muted"));
+      }
+    } else {
+      top.appendChild(el("span", "Gear not recorded", "gear-avg gear-muted"));
+    }
+    var miss = gearMissingSummary(p);
+    top.appendChild(el("span", miss.text, miss.cls));
+    if (opts.summary && opts.summary.length > 0) {
+      for (var s = 0; s < opts.summary.length; s++) {
+        top.appendChild(el("span", opts.summary[s].text, opts.summary[s].cls || "gear-row-extra"));
+      }
+    }
+    btn.appendChild(top);
+    var buffsRow = el("div", "", "gear-row-buffs");
+    if (p.worldBuffs.length > 0) {
+      for (var b = 0; b < p.worldBuffs.length; b++) buffsRow.appendChild(gearBuffChip(p.worldBuffs[b]));
+    } else {
+      buffsRow.appendChild(el("span", "No world buffs at pull", "gear-muted"));
+    }
+    for (var l = 0; l < p.losses.length; l++) {
+      buffsRow.appendChild(el("span", gearLossText(p.losses[l]), "gear-loss"));
+    }
+    btn.appendChild(buffsRow);
+    btn.addEventListener("click", function () { toggleGearRow(p.name); });
+    wrap.appendChild(btn);
+    if (open) {
+      var detail = buildGearDetail(p, opts);
+      detail.id = detailId;
+      detail.setAttribute("role", "region");
+      detail.setAttribute("aria-label", p.name + " gear and talents");
+      wrap.appendChild(detail);
+    }
+    host.appendChild(wrap);
+  }
+
+  function renderGearTab(data) {
+    if (!gearBodyEl) return;
+    if (isOverviewView() || isGroupView()) {
+      renderOverviewGear();
+      return;
+    }
+    var n = selectedPullNumber();
+    if (n === null) {
+      renderOverviewGear();
+      return;
+    }
+    gearBodyEl.textContent = "";
+    ensureLookupItems();
+    var panel = el("div", "", "panel gear-panel");
+    var head = el("div", "", "panel-head");
+    var htext = el("div", "", "panel-head-text");
+    htext.appendChild(el("h2", "GEAR & WORLD BUFFS"));
+    head.appendChild(htext);
+    panel.appendChild(head);
+    var lazy = state.lazy.get(n);
+    if (!lazy || !lazy.gearLoaded) {
+      loadPullGear(n).then(scheduleGearRender);
+      panel.appendChild(gearLoadingBox("Loading gear and world buffs...", "Parsing this pull for gear, talents and world buffs."));
+      gearBodyEl.appendChild(panel);
+      appendGearCredit(gearBodyEl);
+      return;
+    }
+    if (!lazy.gear) {
+      panel.appendChild(gearLoadingBox("Gear and world buffs unavailable", "This pull could not be parsed for gear and world buffs."));
+      gearBodyEl.appendChild(panel);
+      appendGearCredit(gearBodyEl);
+      return;
+    }
+    var players = safeGearView(lazy.gear);
+    players.sort(function (a, b) { return compareText(a.name, b.name); });
+    htext.appendChild(el("span", players.length + (players.length === 1 ? " player" : " players"), "panel-sub"));
+    panel.appendChild(el("div", "Average item level is the mean of equipped slots, excluding shirt and tabard, rounded down. Missing enchants counts neck, chest, legs, feet, wrist, hands, back, main hand, off hand and enchantable ranged items; head, shoulder and unenchantable slots are information only.", "gear-note"));
+    var list = el("div", "", "gear-list");
+    var anyOpen = false;
+    for (var i = 0; i < players.length; i++) {
+      if (players[i].known && gearIsOpen(players[i].name)) anyOpen = true;
+      buildGearPlayerRow(list, players[i], { idx: i, idPrefix: "pull" + n });
+    }
+    if (players.length === 0) panel.appendChild(el("div", "Gear not recorded for any player in this pull.", "empty"));
+    else panel.appendChild(list);
+    gearBodyEl.appendChild(panel);
+    if (anyOpen) ensureLookupNames();
+    appendGearCredit(gearBodyEl);
+  }
+
+  function pullLabelForGear(n) {
+    var data = state.parsed.get(n);
+    var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : {};
+    return cleanStr(enc.name) || pullDisplayLabel(n) || ("Pull " + n);
+  }
+
+  function buildGearChanges(snapshots) {
+    var changes = [];
+    for (var i = 1; i < snapshots.length; i++) {
+      var prev = snapshots[i - 1];
+      var cur = snapshots[i];
+      for (var slot = 0; slot < 19; slot++) {
+        var a = prev.player.gearSlots[slot];
+        var b = cur.player.gearSlots[slot];
+        var aId = a ? a.itemId : 0;
+        var bId = b ? b.itemId : 0;
+        if (aId !== bId) {
+          changes.push({
+            slot: slot, fromItemId: aId, toItemId: bId,
+            fromPull: prev.n, toPull: cur.n
+          });
+        }
+      }
+    }
+    return changes;
+  }
+
+  function renderOverviewGear() {
+    if (!gearBodyEl) return;
+    gearBodyEl.textContent = "";
+    ensureLookupItems();
+    if (state.pulls.length === 0) {
+      gearBodyEl.appendChild(gearLoadingBox("No pulls uploaded yet.", "Gear and world buffs will appear once pulls are available."));
+      appendGearCredit(gearBodyEl);
+      return;
+    }
+    var prog = overviewProgress();
+    if (!prog.complete && !state.tabShownComplete["overview:gear"]) {
+      gearBodyEl.appendChild(gearLoadingBox("Loading gear and world buffs...", prog.text));
+      appendGearCredit(gearBodyEl);
+      return;
+    }
+    var entries = [];
+    var allReady = true;
+    var gearLoadedCount = 0;
+    for (var i = 0; i < state.pulls.length; i++) {
+      var n = state.pulls[i];
+      var label = pullLabelForGear(n);
+      var data = state.parsed.get(n);
+      var lazy = state.lazy.get(n);
+      if (!data) {
+        if (state.failed.has(n) && state.failed.get(n).permanent) {
+          entries.push({ n: n, label: label, failed: true, loading: false, view: null, main: null });
+        } else {
+          entries.push({ n: n, label: label, failed: false, loading: true, view: null, main: null });
+          allReady = false;
+        }
+        continue;
+      }
+      if (!lazy || !lazy.gearLoaded) {
+        loadPullGear(n).then(scheduleGearRender);
+        entries.push({ n: n, label: label, failed: false, loading: true, view: null, main: data });
+        allReady = false;
+        continue;
+      }
+      gearLoadedCount += 1;
+      entries.push({ n: n, label: label, failed: !lazy.gear, loading: false, view: lazy.gear ? safeGearView(lazy.gear) : null, main: data });
+    }
+    if (allReady) state.gearOverviewReady = true;
+    if (!allReady && !state.gearOverviewReady) {
+      gearBodyEl.appendChild(gearLoadingBox("Loading gear and world buffs...", "Loaded gear for " + gearLoadedCount + " of " + state.pulls.length + " pulls."));
+      appendGearCredit(gearBodyEl);
+      return;
+    }
+    var byName = new Map();
+    for (var ei = 0; ei < entries.length; ei++) {
+      var entry = entries[ei];
+      var players = entry.view || [];
+      for (var pi = 0; pi < players.length; pi++) {
+        var p = players[pi];
+        var agg = byName.get(p.name);
+        if (!agg) {
+          agg = { name: p.name, cls: p.cls || state.classes.get(p.name) || "", snaps: [], byPull: new Map() };
+          byName.set(p.name, agg);
+        }
+        if (!agg.cls && p.cls) agg.cls = p.cls;
+        agg.byPull.set(entry.n, p);
+        if (p.known && p.hasGear) agg.snaps.push({ n: entry.n, label: entry.label, player: p });
+      }
+    }
+    var aggregates = Array.from(byName.values());
+    aggregates.sort(function (a, b) { return compareText(a.name, b.name); });
+    var panel = el("div", "", "panel gear-panel");
+    var head = el("div", "", "panel-head");
+    var htext = el("div", "", "panel-head-text");
+    htext.appendChild(el("h2", "GEAR & WORLD BUFFS"));
+    htext.appendChild(el("span", aggregates.length + (aggregates.length === 1 ? " player" : " players"), "panel-sub"));
+    head.appendChild(htext);
+    panel.appendChild(head);
+    panel.appendChild(el("div", "Latest known gear for each player, slots that changed between bosses, and world buffs at each boss. Average item level is the mean of equipped slots, excluding shirt and tabard, rounded down. Missing enchants counts neck, chest, legs, feet, wrist, hands, back, main hand, off hand and enchantable ranged items; head, shoulder and unenchantable slots are information only.", "gear-note"));
+    var anyOpen = false;
+    var list = el("div", "", "gear-list");
+    var profiles = new Map();
+    for (var ai = 0; ai < aggregates.length; ai++) {
+      var a = aggregates[ai];
+      var changes = buildGearChanges(a.snaps);
+      var latest = a.snaps.length > 0 ? a.snaps[a.snaps.length - 1] : null;
+      var profile;
+      if (latest) {
+        profile = latest.player;
+      } else {
+        profile = {
+          name: a.name, cls: a.cls, known: false, hasGear: false,
+          gearSlots: new Array(19), worldBuffs: [], losses: [], talents: []
+        };
+      }
+      profiles.set(a.name, { profile: profile, changes: changes, snaps: a.snaps, latest: latest });
+      var summary = [];
+      if (latest) {
+        summary.push({ text: "Latest from pull " + latest.n + " (" + latest.label + ")", cls: "gear-row-extra" });
+        if (changes.length > 0) {
+          var changedNames = [];
+          for (var ci = 0; ci < changes.length; ci++) {
+            var sname = gearSlotLabel(changes[ci].slot);
+            if (changedNames.indexOf(sname) === -1) changedNames.push(sname);
+          }
+          summary.push({ text: "Changed slots: " + changedNames.join(", "), cls: "gear-row-extra gear-changed" });
+        } else if (a.snaps.length > 1) {
+          summary.push({ text: "No slot changes between bosses", cls: "gear-row-extra gear-muted" });
+        }
+      } else {
+        summary.push({ text: "Gear not recorded", cls: "gear-row-extra gear-muted" });
+      }
+      if (profile.known && gearIsOpen(a.name)) anyOpen = true;
+      buildGearPlayerRow(list, profile, {
+        idx: ai, idPrefix: "overview", summary: summary,
+        changes: changes, showChanges: true
+      });
+    }
+    if (aggregates.length === 0) panel.appendChild(el("div", "Gear not recorded for any player in this run.", "empty"));
+    else panel.appendChild(list);
+    if (anyOpen) ensureLookupNames();
+    // Player by boss world buff grid.
+    var gridPanel = el("div", "", "panel gear-grid-panel");
+    var ghead = el("div", "", "panel-head");
+    var ghtext = el("div", "", "panel-head-text");
+    ghtext.appendChild(el("h2", "WORLD BUFFS BY BOSS"));
+    ghtext.appendChild(el("span", "Buff chips at pull and losses in plain words", "panel-sub"));
+    ghead.appendChild(ghtext);
+    gridPanel.appendChild(ghead);
+    var scroll = el("div", "", "gear-grid-scroll");
+    var table = el("table", "", "data gear-grid");
+    var thead = document.createElement("thead");
+    var hr = document.createElement("tr");
+    hr.appendChild(el("th", "Player"));
+    for (var ci2 = 0; ci2 < entries.length; ci2++) {
+      var th = document.createElement("th");
+      th.appendChild(el("span", entries[ci2].label, "gear-grid-boss"));
+      th.appendChild(el("span", "Pull " + entries[ci2].n, "gear-grid-pull"));
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    for (var ri = 0; ri < aggregates.length; ri++) {
+      var ag = aggregates[ri];
+      var tr = document.createElement("tr");
+      tr.className = "gear-grid-row";
+      var pcell = document.createElement("td");
+      pcell.className = "gear-grid-player-cell";
+      pcell.appendChild(el("span", ag.name, "who " + classCss(ag.cls)));
+      tr.appendChild(pcell);
+      for (var cj = 0; cj < entries.length; cj++) {
+        var e = entries[cj];
+        var cell = document.createElement("td");
+        cell.className = "gear-grid-cell";
+        cell.setAttribute("data-label", "Pull " + e.n + " · " + e.label);
+        if (e.loading) {
+          cell.appendChild(el("span", "Loading...", "gear-muted"));
+        } else if (e.failed || !e.view) {
+          cell.appendChild(el("span", "Not recorded", "gear-muted"));
+        } else {
+          var pl = ag.byPull.get(e.n);
+          if (!pl || !pl.known) {
+            cell.appendChild(el("span", "Not recorded", "gear-muted"));
+          } else if (pl.worldBuffs.length === 0 && pl.losses.length === 0) {
+            cell.appendChild(el("span", "No world buffs", "gear-muted"));
+          } else {
+            var cwrap = el("div", "", "gear-grid-cell-inner");
+            for (var bi2 = 0; bi2 < pl.worldBuffs.length; bi2++) cwrap.appendChild(gearBuffChip(pl.worldBuffs[bi2]));
+            for (var li2 = 0; li2 < pl.losses.length; li2++) cwrap.appendChild(el("span", gearLossText(pl.losses[li2]), "gear-loss"));
+            cell.appendChild(cwrap);
+          }
+        }
+        tr.appendChild(cell);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    gridPanel.appendChild(scroll);
+    gearBodyEl.appendChild(panel);
+    gearBodyEl.appendChild(gridPanel);
+    appendGearCredit(gearBodyEl);
+  }
+
+  function loadPullGear(n) {
+    var entry = lazyFor(n);
+    if (entry.gearLoaded) return Promise.resolve(entry.gear || null);
+    if (entry.gearPromise) return entry.gearPromise;
+    entry.gearPromise = parseLazyOrNull(n, "gear", "").then(function (data) {
+      entry.gearLoaded = true;
+      entry.gear = data;
+      entry.gearPromise = null;
+      return data;
+    }, function () {
+      entry.gearLoaded = true;
+      entry.gear = null;
+      entry.gearPromise = null;
+      return null;
+    });
+    return entry.gearPromise;
+  }
+
+  function gearPlayerHref(name) {
+    var view = (isOverviewView() || isGroupView()) ? null : selectedPullNumber();
+    return hashForState(view, "gear", name);
+  }
+
+  function navigateToGearPlayer(name) {
+    if (!name) return;
+    var view = (isOverviewView() || isGroupView()) ? null : selectedPullNumber();
+    state.selected = view;
+    state.tab = "gear";
+    state.following = false;
+    setGearOpenFor(view, name, true);
+    closeDetail(true);
+    setHoverIndex(-1);
+    syncHash(false);
+    render();
+    pump();
+  }
+
   // ── Detail view ─────────────────────────────────────────────────────────
 
   function findPlayer(players, name) {
@@ -4610,13 +5568,30 @@ export const REPORT_SCRIPT = String.raw`
 
   function buildInfoSection(info) {
     var parts = [];
-    if (info.itemLevel !== null && info.itemLevel !== undefined) parts.push("Item level " + fmt(info.itemLevel));
-    if (info.gearText) parts.push(info.gearText);
-    if (info.guild) parts.push("Guild " + info.guild);
-    if (info.race) parts.push(info.race);
-    if (info.spec) parts.push(info.spec);
+    if (info.itemLevel !== null && info.itemLevel !== undefined) parts.push({ text: "Item level " + fmt(info.itemLevel) });
+    if (info.gearText) parts.push({ text: info.gearText, gearLink: true });
+    if (info.guild) parts.push({ text: "Guild " + info.guild });
+    if (info.race) parts.push({ text: info.race });
+    if (info.spec) parts.push({ text: info.spec });
     if (parts.length === 0) return null;
-    var row = el("div", parts.join(" · "), "section-sub");
+    var row = el("div", "", "section-sub");
+    for (var i = 0; i < parts.length; i++) {
+      if (i > 0) row.appendChild(document.createTextNode(" · "));
+      if (parts[i].gearLink && state.detailName) {
+        var playerName = state.detailName;
+        var link = document.createElement("a");
+        link.href = gearPlayerHref(playerName);
+        link.className = "detail-gear-link";
+        link.textContent = parts[i].text;
+        link.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          navigateToGearPlayer(playerName);
+        });
+        row.appendChild(link);
+      } else {
+        row.appendChild(document.createTextNode(parts[i].text));
+      }
+    }
     return row;
   }
 
@@ -7101,7 +8076,7 @@ export const REPORT_SCRIPT = String.raw`
 
   function renderOverviewTabLoading(tab) {
     var prog = overviewProgress();
-    var body = tab === "utility" ? utilityBodyEl : (tab === "deathlog" ? deathlogBodyEl : consumablesBodyEl);
+    var body = tab === "utility" ? utilityBodyEl : (tab === "deathlog" ? deathlogBodyEl : (tab === "gear" ? gearBodyEl : consumablesBodyEl));
     if (!body) return;
     body.textContent = "";
     var box = el("div", "", "panel state-panel");
@@ -7127,6 +8102,7 @@ export const REPORT_SCRIPT = String.raw`
       if (tab === "utility") renderUtilityBody(null);
       else if (tab === "deathlog") renderDeathLogTab(null);
       else if (tab === "consumes") renderConsumablesTab(null);
+      else if (tab === "gear") renderGearTab(null);
       showLiveNote(tab, wholeRunStatusText("overview"));
       return;
     }
@@ -7156,12 +8132,14 @@ export const REPORT_SCRIPT = String.raw`
       }
     } else if (tab === "consumes") {
       renderConsumablesTab(data);
+    } else if (tab === "gear") {
+      renderGearTab(data);
     } else if (tab === "loot") {
       renderLootTab();
     } else if (tab === "events") {
       renderEventsTab(data);
     }
-    if (groupKind && (tab === "meters" || tab === "utility" || tab === "deathlog" || tab === "timeline" || tab === "consumes")) {
+    if (groupKind && (tab === "meters" || tab === "utility" || tab === "deathlog" || tab === "timeline" || tab === "consumes" || tab === "gear")) {
       showLiveNote(tab, wholeRunStatusText(groupKind));
     }
   }
@@ -7206,6 +8184,7 @@ export const REPORT_SCRIPT = String.raw`
     if (utilityBodyEl) utilityBodyEl.textContent = "";
     if (deathlogBodyEl) deathlogBodyEl.textContent = "";
     if (consumablesBodyEl) consumablesBodyEl.textContent = "";
+    if (gearBodyEl) gearBodyEl.textContent = "";
     if (eventsBodyEl) eventsBodyEl.textContent = "";
     clearHoverReadout();
     state.chartModel = null;
@@ -7304,7 +8283,7 @@ export const REPORT_SCRIPT = String.raw`
     var kind = viewKindFor(state.selected);
     state.tab = resolveTab(kind, state.tab);
     if (state.hashInitialized) {
-      var targetHash = hashForState(state.selected, state.tab);
+      var targetHash = hashForState(state.selected, state.tab, currentHashPlayer());
       if (location.hash !== targetHash) syncHash(true);
     }
     var isOverview = isOverviewView();
@@ -7320,6 +8299,7 @@ export const REPORT_SCRIPT = String.raw`
       renderOverview();
       if (overviewProgress().complete) {
         state.tabShownComplete["overview:consumes"] = true;
+        state.tabShownComplete["overview:gear"] = true;
         state.tabShownComplete["overview:deathlog"] = true;
         state.tabShownComplete["overview:utility"] = true;
       }
@@ -7391,7 +8371,7 @@ export const REPORT_SCRIPT = String.raw`
     var names = [
       "data-tab", "data-view", "data-player", "data-category", "data-pull",
       "data-heal-mode", "data-picker", "data-overview-series", "data-series",
-      "data-aura-picker", "data-item", "data-key", "data-buff-player", "aria-label"
+      "data-aura-picker", "data-item", "data-key", "data-buff-player", "data-gear-player", "aria-label"
     ];
     for (var i = 0; i < names.length; i++) {
       if (active.hasAttribute && active.hasAttribute(names[i])) {
@@ -7593,6 +8573,7 @@ export const REPORT_SCRIPT = String.raw`
     var valid = typeof view === "number" || typeof view === "string";
     state.selected = view;
     state.tab = resolveTab(viewKindFor(view), hs.tab);
+    if (state.tab === "gear" && hs.player) setGearOpenFor(view, hs.player, true);
     state.following = valid ? false : (explicit ? false : true);
     syncHash(true);
   }

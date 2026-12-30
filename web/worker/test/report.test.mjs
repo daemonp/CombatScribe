@@ -1131,7 +1131,7 @@ test("friendly damage, utility/buff/consumable tabs, teammate labels and death r
   assert.match(rowByName(dmgRows, "Thraxx").value, /^172,870/);
   assert.ok(!rowByName(dmgRows, "Thraxx").value.includes("190,370"));
   const tabs = await cdp.evaluate('Array.from(document.querySelectorAll("#pull-tabs button")).filter(function (b) { return !b.hidden; }).map(function (b) { return b.textContent; })');
-  assert.deepEqual(tabs, ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Events"]);
+  assert.deepEqual(tabs, ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Gear", "Events"]);
   await cdp.evaluate('document.querySelector("#pull-tabs button[data-tab=timeline]").click(); true');
   await cdp.waitFor('!document.getElementById("tab-timeline").hidden');
   await cdp.waitFor('document.getElementById("timeline-sub").textContent.includes("DPS avg")');
@@ -1216,7 +1216,7 @@ test("friendly damage, utility/buff/consumable tabs, teammate labels and death r
   await cdp.evaluate('document.querySelectorAll("#pulls button[data-pull]")[1].click()');
   await cdp.waitFor('document.getElementById("summary").textContent.includes("Razorclaw the Butcher")');
   const tabs2 = await cdp.evaluate('Array.from(document.querySelectorAll("#pull-tabs button")).filter(function (b) { return !b.hidden; }).map(function (b) { return b.textContent; })');
-  assert.deepEqual(tabs2, ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Events"]);
+  assert.deepEqual(tabs2, ["Damage & Healing", "Utility", "Death Log", "Timeline", "Consumes", "Gear", "Events"]);
   await cdp.evaluate('document.querySelector("#pull-tabs button[data-tab=utility]").click(); true');
   await cdp.waitFor('!document.getElementById("tab-utility").hidden');
   body = await cdp.evaluate('document.getElementById("utility-body").textContent');
