@@ -301,7 +301,11 @@ test("fight rail groups, combined meters and combined player detail across selec
   await clickTab("meters");
   await cdp.waitFor('!!document.querySelector("#fight-curve-chart svg")');
 
-  // Back returns to the previous group, and the overview combined meters are clickable too.
+  // Back walks the tab entries, then returns to the previous group; the overview combined meters are clickable too.
+  await cdp.evaluate('history.back(); true');
+  await cdp.waitFor('location.hash === "#kills/timeline"');
+  await cdp.evaluate('history.back(); true');
+  await cdp.waitFor('location.hash === "#kills"');
   await cdp.evaluate('history.back(); true');
   await cdp.waitFor('location.hash === "#wipes"');
   await cdp.evaluate('document.getElementById("overview-button").click(); true');
@@ -741,6 +745,9 @@ test("390px: no sideways page scrolling across home and all report views", { tim
   await check("timeline aura picker");
   await cdp.evaluate('document.getElementById("aura-picker-close").click(); true');
   await cdp.evaluate('document.querySelector(\'#pulls button[data-view="all"]\').click(); true');
+  await cdp.waitFor('location.hash === "#all/timeline"');
+  await check("group all combat timeline");
+  await clickTab("meters");
   await cdp.waitFor('location.hash === "#all"');
   await check("group all combat");
   await cdp.evaluate('document.querySelector("#damage .meter-row").click(); true');

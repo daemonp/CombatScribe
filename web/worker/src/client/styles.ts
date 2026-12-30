@@ -539,7 +539,7 @@ h1, h2, h3 { margin: 0; font-weight: 400; }
 .table-note { font-size: 12px; color: var(--text-dim); padding: 4px 0; }
 
 /* ── Overview ──────────────────────────────────────────────────────────── */
-#overview-view { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+#tab-summary { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
 .overview-timeline { padding-bottom: 4px; }
 .chart-wrap { width: 100%; min-width: 0; }
 .overview-chart-wrap { height: 250px; }

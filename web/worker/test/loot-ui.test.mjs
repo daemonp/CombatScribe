@@ -230,8 +230,9 @@ test("loot tab, boss drops, roll details, filters, escaping and phone layout", {
   assert.ok(iAlice < iBob && iBob < iEvil, detail.rows.join(" | "));
   assert.ok(detail.html.indexOf("Alice") < detail.html.indexOf("Bob"));
 
-  // Session-wide group view: all bosses in kill order, then Trash and other.
-  await cdp.evaluate("document.querySelector('.rail-group[data-view=\"all\"]').click()");
+  // Session-wide overview Loot tab: all bosses in kill order, then Trash and other.
+  await cdp.evaluate("document.getElementById('overview-button').click()");
+  await cdp.waitFor('location.hash === "#overview/loot"');
   await waitFor(() => cdp.evaluate("document.getElementById('tab-loot').hidden === false && document.getElementById('loot-body').innerText.includes('First Boss')"), "session loot");
   const sessionText = await cdp.evaluate("document.getElementById('loot-body').innerText");
   const iFirst = sessionText.indexOf("First Boss");
@@ -379,8 +380,9 @@ test("loot tab groups unlogged-kill sources by name and roll time with a note, k
   assert.ok(!filtered.includes("Unlogged Drop"));
   assert.ok(!filtered.includes("Twin Source Drop"));
 
-  // Session-wide view places source groups by roll time among bosses and Trash last.
-  await cdp.evaluate("document.querySelector('.rail-group[data-view=\"all\"]').click()");
+  // Session-wide overview Loot places source groups by roll time among bosses and Trash last.
+  await cdp.evaluate("document.getElementById('overview-button').click()");
+  await cdp.waitFor('location.hash === "#overview/loot"');
   await waitFor(() => cdp.evaluate("document.getElementById('tab-loot').hidden === false && document.getElementById('loot-body').innerText.includes('Plain Trash')"), "session loot");
   const info = await cdp.evaluate(`(function () {
     var groups = Array.from(document.querySelectorAll('#loot-body .loot-group')).map(function (g) {

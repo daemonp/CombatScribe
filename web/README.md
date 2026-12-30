@@ -334,6 +334,29 @@ helper binary out of git.
   `consumableUses` and lazy `auras` intervals/consumeCategories already
   supply everything these views need, so no parser JSON change or
   PARSER_VERSION bump was required.
+- Report tabs are view-specific. Run overview shows Summary (default, the
+  existing whole-run timeline, pull table, combined meters and deaths by
+  player), Loot, Consumes, Deaths and Utility. All Combat shows Damage &
+  Healing, Timeline and Events. All Kills and All Wipes show Damage & Healing,
+  Utility, Death Log, Timeline, Consumes and Events. Single-boss pages keep
+  Damage & Healing, Utility, Death Log, Timeline, Consumes, Loot and Events.
+  The whole-run Loot, Consumes, Deaths and Utility tabs reuse the same shared
+  panels and renderers as the other views. Consumes, Deaths and Utility wait
+  until every fight has resolved using the normal pull queue and progress
+  text; Summary still appears and updates while fights parse, and Loot renders
+  without waiting for parses. Loot stays hidden when there is no loot and a
+  live update adds it without changing the active tab. The tab strip follows
+  the usual tablist roles, arrow/Home/End keys and `aria-selected`/tabpanel
+  wiring. Live updates keep the active tab, scroll position, open items and
+  the selected Consumes view.
+- Hash links encode the view and non-default tab: `#overview` (Summary),
+  `#overview/<tab>`, `#pull=N` (Damage & Healing), `#pull=N/<tab>`, and
+  `#all`, `#kills`, `#wipes`, `#<view>/<tab>`. Tab tokens are `summary`,
+  `meters`, `loot`, `consumes`, `utility`, `deathlog` (alias `deaths`),
+  `timeline` and `events`. Default tabs are omitted from the hash. Tab changes
+  push history entries so back and forward work, and old All Combat URLs for
+  moved tabs (`#all/utility`, `#all/consumes`, `#all/deathlog`, `#all/loot`)
+  open the matching overview tab.
 - `GET /api/raids/:raidId` returns per-fight list metadata (`pull`, `size`,
   `etag`, `uploaded`, `boss`, `zone`, `result`, `startMs`, `durationMs`),
   each pull's `roster`, plus `now`, `heartbeatAt`, `heartbeatEnded` and

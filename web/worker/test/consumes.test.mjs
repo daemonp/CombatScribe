@@ -324,7 +324,7 @@ test("combined fights and class colours: matrix scroll/sticky at 390, boundaries
   await upload(raidId, raw1, 1);
   await upload(raidId, raw2, 2);
   await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
-  await openConsumes(raidId, "#all");
+  await openConsumes(raidId, "#kills");
 
   const head = await cdp.evaluate(`({
     sub: document.querySelector('#consumables-body .panel-sub').textContent,

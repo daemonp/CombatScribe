@@ -539,7 +539,7 @@
   var detailIcon = document.getElementById("detail-icon");
   var detailBody = document.getElementById("detail-body");
   var detailCloseBtn = document.getElementById("detail-close");
-  var overviewViewEl = document.getElementById("overview-view");
+  var overviewViewEl = document.getElementById("tab-summary");
   var pullViewEl = document.getElementById("pull-view");
   var overviewPullsEl = document.getElementById("overview-pulls");
   var overviewProgressEl = document.getElementById("overview-progress");
@@ -576,6 +576,7 @@
   var zoomResetBtn = document.getElementById("timeline-zoom-reset");
   var tabButtons = Array.from(pullTabsEl.querySelectorAll("button[data-tab]"));
   var tabPanels = {
+    summary: document.getElementById("tab-summary"),
     meters: document.getElementById("tab-meters"),
     utility: document.getElementById("tab-utility"),
     deathlog: document.getElementById("tab-deathlog"),
@@ -652,7 +653,8 @@
     lastDetailName: null,
     detailReturnFocus: null,
     pendingDetailBack: false,
-    pullTab: "meters",
+    tab: "summary",
+    utilityOpen: {},
     hashInitialized: false,
     lastUploadedMs: null,
     pollFailed: false,
@@ -692,6 +694,24 @@
     consumesUi: { mode: "overview", collapsed: {}, tracked: new Set(), viewMode: "bars" }
   };
   var GROUPS = { all: "All Combat", kills: "All Kills", wipes: "All Wipes" };
+  var TAB_LABELS = {
+    summary: "Summary",
+    meters: "Damage & Healing",
+    utility: "Utility",
+    deathlog: "Death Log",
+    timeline: "Timeline",
+    consumes: "Consumes",
+    loot: "Loot",
+    events: "Events"
+  };
+  var VIEW_TABS = {
+    overview: ["summary", "loot", "consumes", "deathlog", "utility"],
+    all: ["meters", "timeline", "events"],
+    kills: ["meters", "utility", "deathlog", "timeline", "consumes", "events"],
+    wipes: ["meters", "utility", "deathlog", "timeline", "consumes", "events"],
+    pull: ["meters", "utility", "deathlog", "timeline", "consumes", "loot", "events"]
+  };
+  var MOVED_FROM_ALL = { loot: true, consumes: true, deathlog: true, utility: true };
   var pullNodes = new Map();
 
   function setStatus(text, isError) {
@@ -1141,29 +1161,78 @@
 
   // ── Selection, URL hash and pull navigation ─────────────────────────────
 
-  function viewFromHash() {
-    var h = location.hash || "";
-    if (h === "#all" || h === "#kills" || h === "#wipes") return h.slice(1);
-    var m = /^#pull=(\d+)$/.exec(h);
-    if (m) {
-      var n = Number(m[1]);
-      return n >= 1 && n <= 999 ? n : null;
-    }
-    return null;
+  function viewKindFor(view) {
+    if (view === null) return "overview";
+    if (typeof view === "string") return GROUPS[view] ? view : "overview";
+    return "pull";
   }
 
-  function hashForView(view) {
-    if (view === null) return "#overview";
-    if (typeof view === "string") {
-      if (view === "all") return "#all";
-      if (view === "kills") return "#kills";
-      if (view === "wipes") return "#wipes";
+  function lootTabAvailable() {
+    if (state.loot !== null) return lootHasItems();
+    return state.lootVersion !== null || state.lootFetchVersion !== null;
+  }
+
+  function tabsForViewKind(kind) {
+    var list = (VIEW_TABS[kind] || VIEW_TABS.pull).slice();
+    if (!lootTabAvailable()) {
+      list = list.filter(function (key) { return key !== "loot"; });
     }
-    return "#pull=" + view;
+    return list;
+  }
+
+  function defaultTabForKind(kind) {
+    return kind === "overview" ? "summary" : "meters";
+  }
+
+  function normalizeTabKey(tab) {
+    if (typeof tab !== "string" || tab === "") return null;
+    if (tab === "deaths") return "deathlog";
+    return tab;
+  }
+
+  function resolveTab(kind, requested) {
+    var key = normalizeTabKey(requested);
+    var list = tabsForViewKind(kind);
+    if (key && list.indexOf(key) !== -1) return key;
+    var def = defaultTabForKind(kind);
+    if (list.indexOf(def) !== -1) return def;
+    return list.length > 0 ? list[0] : def;
+  }
+
+  function parseHashState() {
+    var h = location.hash || "";
+    if (h.charAt(0) === "#") h = h.slice(1);
+    if (!h) return { view: null, tab: null, legacyMoved: false };
+    var m = /^pull=(\d+)(?:\/([A-Za-z0-9_-]+))?$/.exec(h);
+    if (m) {
+      var n = Number(m[1]);
+      if (n >= 1 && n <= 999) {
+        return { view: n, tab: normalizeTabKey(m[2] || null), legacyMoved: false };
+      }
+      return { view: null, tab: null, legacyMoved: false };
+    }
+    m = /^(overview|all|kills|wipes)(?:\/([A-Za-z0-9_-]+))?$/.exec(h);
+    if (m) {
+      var base = m[1] === "overview" ? null : m[1];
+      var tab = normalizeTabKey(m[2] || null);
+      if (base === "all" && tab && MOVED_FROM_ALL[tab]) {
+        return { view: null, tab: tab, legacyMoved: true };
+      }
+      return { view: base, tab: tab, legacyMoved: false };
+    }
+    return { view: null, tab: null, legacyMoved: false };
+  }
+
+  function hashForState(view, tab) {
+    var kind = viewKindFor(view);
+    var base = view === null ? "#overview" : (typeof view === "string" ? "#" + view : "#pull=" + view);
+    var key = normalizeTabKey(tab);
+    if (!key || key === defaultTabForKind(kind)) return base;
+    return base + "/" + key;
   }
 
   function syncHash(replace) {
-    var target = hashForView(state.selected);
+    var target = hashForState(state.selected, state.tab);
     if (location.hash === target) return;
     var url = location.pathname + location.search + target;
     try {
@@ -1178,9 +1247,12 @@
     }
   }
 
-  function selectView(view, following, pushHistory) {
+  function selectView(view, following, pushHistory, explicitTab) {
+    var kind = viewKindFor(view);
+    var tab = explicitTab ? resolveTab(kind, explicitTab) : resolveTab(kind, state.tab);
     state.selected = view;
     state.following = following;
+    state.tab = tab;
     focusSelectedParse();
     closeDetail(true);
     setHoverIndex(-1);
@@ -1190,14 +1262,23 @@
     pump();
   }
 
-  function applyHashView(view) {
+  function applyHashState(hs, fromHistory) {
+    var view = hs.view;
     if (typeof view === "number" && state.pulls.indexOf(view) === -1) view = null;
-    if (state.selected === view) return;
+    if (typeof view === "string" && !GROUPS[view]) view = null;
+    var kind = viewKindFor(view);
+    var tab = resolveTab(kind, hs.tab);
+    if (state.selected === view && state.tab === tab) {
+      if (fromHistory && state.hashInitialized && location.hash !== hashForState(state.selected, state.tab)) syncHash(true);
+      return;
+    }
     state.selected = view;
+    state.tab = tab;
     state.following = false;
     focusSelectedParse();
     closeDetail(true);
     setHoverIndex(-1);
+    if (fromHistory && state.hashInitialized && location.hash !== hashForState(state.selected, state.tab)) syncHash(true);
     render();
     pump();
   }
@@ -1809,7 +1890,7 @@
       allBtn.type = "button";
       allBtn.className = "link-btn";
       allBtn.textContent = "ALL LOOT";
-      allBtn.addEventListener("click", function () { selectView("all", false, true); });
+      allBtn.addEventListener("click", function () { selectView(null, false, true, "loot"); });
       intro.appendChild(allBtn);
     }
     root.appendChild(intro);
@@ -1861,7 +1942,6 @@
         state.lootVersion = null;
         state.lootFetchVersion = null;
         state.loot = null;
-        if (state.pullTab === "loot") state.pullTab = "meters";
         return true;
       }
       return false;
@@ -5492,9 +5572,9 @@
     }
     if (state.detailName !== null || detailDialog.open) closeDetail(true);
     if (!state.hashInitialized) return;
-    var hv = viewFromHash();
-    if (typeof hv === "number" && state.pulls.indexOf(hv) === -1) return;
-    if (hv !== state.selected) applyHashView(hv);
+    var hs = parseHashState();
+    if (typeof hs.view === "number" && state.pulls.indexOf(hs.view) === -1) return;
+    applyHashState(hs, true);
   });
 
   // ── Overview, tabs and extra pull views ────────────────────────────────
@@ -6107,7 +6187,13 @@
         });
         var details = document.createElement("details");
         details.className = "buff-block";
-        if (pni === 0) details.open = true;
+        var buffWasOpen = state.utilityOpen[pname];
+        details.open = buffWasOpen === undefined ? pni === 0 : !!buffWasOpen;
+        (function (playerName, node) {
+          node.addEventListener("toggle", function () {
+            state.utilityOpen[playerName] = node.open;
+          });
+        })(pname, details);
         var summary = document.createElement("summary");
         summary.textContent = pname + " · " + fmt(list.length) + (list.length === 1 ? " aura" : " auras");
         details.appendChild(summary);
@@ -6651,7 +6737,7 @@
           var ent = lazyFor(pullNo);
           if (ent.aurasLoaded) return;
           loadPullAuras(pullNo).then(function () {
-            if (state.consumesUi.mode !== "timeline" || state.pullTab !== "consumes") return;
+            if (state.consumesUi.mode !== "timeline" || state.tab !== "consumes") return;
             if (!consumablesBodyEl || !consumablesBodyEl.isConnected) return;
             renderConsumablesTab(selectedPullNumber() !== null ? state.parsed.get(selectedPullNumber()) : null);
           });
@@ -7226,7 +7312,7 @@
       var cached = entry.eventsResultCache && entry.eventsResultCache.get(query);
       if (!cached) showLoading();
       loadEventsResult(n, query).then(function (result) {
-        if (state.pullTab !== "events" || selectedPullNumber() !== n) return;
+        if (state.tab !== "events" || selectedPullNumber() !== n) return;
         if (!result || result.error) {
           showError(result && result.error ? result.error : "request failed");
           return;
@@ -7335,24 +7421,85 @@
     renderHealingMeter(overviewHealingEl, overviewHealingSubEl, agg.players, agg.fightTime, true, prefix, "combined");
   }
 
-  function renderPullTabs(data) {
-    var hasLoot = lootHasItems();
-    if (state.pullTab === "loot" && !hasLoot) state.pullTab = "meters";
-    if (!tabPanels[state.pullTab]) state.pullTab = "meters";
+  function tabButtonByKey(key) {
+    for (var i = 0; i < tabButtons.length; i++) {
+      if (tabButtons[i].getAttribute("data-tab") === key) return tabButtons[i];
+    }
+    return null;
+  }
+
+  function reorderTabButtons(keys) {
+    var current = Array.from(pullTabsEl.querySelectorAll("button[data-tab]"));
+    var desired = [];
+    for (var i = 0; i < keys.length; i++) {
+      var btn = tabButtonByKey(keys[i]);
+      if (btn && desired.indexOf(btn) === -1) desired.push(btn);
+    }
+    for (var j = 0; j < current.length; j++) {
+      if (desired.indexOf(current[j]) === -1) desired.push(current[j]);
+    }
+    var same = current.length === desired.length;
+    for (var k = 0; same && k < current.length; k++) {
+      if (current[k] !== desired[k]) same = false;
+    }
+    if (same) return;
+    var focused = document.activeElement;
+    var refocus = focused && focused.getAttribute && focused.getAttribute("data-tab") && focused.parentNode === pullTabsEl;
+    for (var m = 0; m < desired.length; m++) pullTabsEl.appendChild(desired[m]);
+    if (refocus && document.activeElement !== focused) {
+      try { focused.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function tabLabel(key, kind) {
+    if (key === "deathlog" && kind === "overview") return "Deaths";
+    return TAB_LABELS[key] || key;
+  }
+
+  function renderTabs(data) {
+    var kind = viewKindFor(state.selected);
+    var available = tabsForViewKind(kind);
+    if (available.indexOf(state.tab) === -1) state.tab = resolveTab(kind, state.tab);
+    reorderTabButtons(available);
     for (var i = 0; i < tabButtons.length; i++) {
       var btn = tabButtons[i];
       var key = btn.getAttribute("data-tab");
-      btn.hidden = key === "loot" && !hasLoot;
-      btn.setAttribute("aria-selected", key === state.pullTab ? "true" : "false");
-      btn.tabIndex = key === state.pullTab ? 0 : -1;
-      if (tabPanels[key]) tabPanels[key].hidden = key !== state.pullTab;
+      var isAvail = available.indexOf(key) !== -1;
+      var selected = isAvail && key === state.tab;
+      btn.hidden = !isAvail;
+      btn.textContent = tabLabel(key, kind);
+      btn.setAttribute("aria-selected", selected ? "true" : "false");
+      btn.tabIndex = selected ? 0 : -1;
+      if (tabPanels[key]) tabPanels[key].hidden = !selected;
     }
+    if (tabPanels.buffs) tabPanels.buffs.hidden = true;
     renderActiveTab(data);
   }
 
+  function renderOverviewTabLoading(tab) {
+    var prog = overviewProgress();
+    var body = tab === "utility" ? utilityBodyEl : (tab === "deathlog" ? deathlogBodyEl : consumablesBodyEl);
+    if (!body) return;
+    body.textContent = "";
+    var box = el("div", "", "panel state-panel");
+    box.appendChild(el("strong", "Loading " + (TAB_LABELS[tab] || tab) + "…"));
+    box.appendChild(el("span", prog.total === 0 ? "No pulls uploaded yet." : prog.text, "sub"));
+    body.appendChild(box);
+  }
+
   function renderActiveTab(data) {
-    if (isOverviewView()) return;
-    if (state.pullTab === "meters") {
+    var tab = state.tab;
+    if (isOverviewView()) {
+      if (tab === "summary") return;
+      if (tab === "loot") { renderLootTab(); return; }
+      var prog = overviewProgress();
+      if (!prog.complete) { renderOverviewTabLoading(tab); return; }
+      if (tab === "utility") renderUtilityBody(null);
+      else if (tab === "deathlog") renderDeathLogTab(null);
+      else if (tab === "consumes") renderConsumablesTab(null);
+      return;
+    }
+    if (tab === "meters") {
       renderMetersForSelection();
       renderFightCurve(isGroupView() ? null : data);
       if (lowerPanelsEl) lowerPanelsEl.hidden = isGroupView();
@@ -7365,21 +7512,21 @@
         if (petsEl) petsEl.textContent = "";
         if (petsSubEl) petsSubEl.textContent = "";
       }
-    } else if (state.pullTab === "utility") {
+    } else if (tab === "utility") {
       renderUtilityBody(data);
-    } else if (state.pullTab === "deathlog") {
+    } else if (tab === "deathlog") {
       renderDeathLogTab(data);
-    } else if (state.pullTab === "timeline") {
+    } else if (tab === "timeline") {
       if (isGroupView()) {
         renderTimelineForGroup();
       } else {
         renderTimeline(data);
       }
-    } else if (state.pullTab === "consumes") {
+    } else if (tab === "consumes") {
       renderConsumablesTab(data);
-    } else if (state.pullTab === "loot") {
+    } else if (tab === "loot") {
       renderLootTab();
-    } else if (state.pullTab === "events") {
+    } else if (tab === "events") {
       renderEventsTab(data);
     }
   }
@@ -7519,16 +7666,24 @@
 
   function renderMain() {
     renderPulls();
+    var kind = viewKindFor(state.selected);
+    state.tab = resolveTab(kind, state.tab);
+    if (state.hashInitialized) {
+      var targetHash = hashForState(state.selected, state.tab);
+      if (location.hash !== targetHash) syncHash(true);
+    }
     var isOverview = isOverviewView();
-    overviewViewEl.hidden = !isOverview;
     pullViewEl.hidden = isOverview;
     if (!isOverview) clearOverviewTimelineHidden();
     updateLastUpdated();
     clearMeterTooltipIfHidden();
     if (isOverview) {
-      pullTabsEl.hidden = true;
+      summaryEl.hidden = state.tab !== "summary";
+      overviewViewEl.hidden = state.tab !== "summary";
+      pullTabsEl.hidden = false;
       if (pullLootEl) { pullLootEl.hidden = true; pullLootEl.textContent = ""; }
       renderOverview();
+      renderTabs(null);
       if (state.detailName !== null && detailDialog.open) {
         var overviewDetail = detailSource();
         if (overviewDetail && findPlayer(overviewDetail.players, state.detailName)) renderDetail();
@@ -7536,13 +7691,15 @@
       }
       return;
     }
+    summaryEl.hidden = false;
+    overviewViewEl.hidden = true;
     pullTabsEl.hidden = false;
     if (isGroupView()) {
       var key = selectedGroupKey();
       document.title = GROUPS[key] + " — CombatScribe";
       renderGroupSummary(selectedParsedForMeters(), key);
       renderPullLoot(null);
-      renderPullTabs(null);
+      renderTabs(null);
       return;
     }
     var n = selectedPullNumber();
@@ -7576,7 +7733,7 @@
     var players = safePlayers(data);
     renderSummary(data, n);
     renderPullLoot(n);
-    renderPullTabs(data);
+    renderTabs(data);
     if (state.detailName !== null) {
       if (findPlayer(players, state.detailName)) renderDetail();
       else closeDetail(true);
@@ -7588,7 +7745,12 @@
   }
 
   function render() {
+    var sx = window.scrollX || 0;
+    var sy = window.scrollY || 0;
     renderMain();
+    if ((window.scrollX || 0) !== sx || (window.scrollY || 0) !== sy) {
+      try { window.scrollTo(sx, sy); } catch (e) { /* ignore */ }
+    }
   }
 
 
@@ -7717,22 +7879,15 @@
   function applyInitialHash(newList) {
     state.hashInitialized = true;
     var explicit = location.hash !== "";
-    var hv = viewFromHash();
-    if (typeof hv === "number" && newList.indexOf(hv) !== -1) {
-      state.selected = hv;
-      state.following = false;
-      syncHash(true);
-      return;
-    }
-    if (typeof hv === "string" && GROUPS[hv]) {
-      state.selected = hv;
-      state.following = false;
-      syncHash(true);
-      return;
-    }
-    state.selected = null;
-    state.following = explicit ? false : true;
-    if (location.hash !== "#overview") syncHash(true);
+    var hs = parseHashState();
+    var view = hs.view;
+    if (typeof view === "number" && newList.indexOf(view) === -1) view = null;
+    if (typeof view === "string" && !GROUPS[view]) view = null;
+    var valid = typeof view === "number" || typeof view === "string";
+    state.selected = view;
+    state.tab = resolveTab(viewKindFor(view), hs.tab);
+    state.following = valid ? false : (explicit ? false : true);
+    syncHash(true);
   }
 
   function applyList(body) {
@@ -7814,6 +7969,7 @@
       }
     }
     if (state.selected !== prevSelected) {
+      state.tab = resolveTab(viewKindFor(state.selected), state.tab);
       setHoverIndex(-1);
       if (state.detailName !== null || detailDialog.open) closeDetail(true);
       syncHash(true);
@@ -7902,9 +8058,9 @@
       .then(function (body) {
         state.pollFailed = false;
         applyServerNow(body && body.now);
+        var lootChanged = applyLootVersion(body && body.lootVersion);
         var changed = applyList(body);
         var liveChanged = applyHeartbeat(body);
-        var lootChanged = applyLootVersion(body && body.lootVersion);
         if (changed || liveChanged || lootChanged || state.lastChangeAt === 0) state.lastChangeAt = Date.now();
         if (!state.live && state.lastChangeAt > 0 && Date.now() - state.lastChangeAt >= 30 * 60 * 1000) {
           state.refreshStopped = true;
@@ -8207,26 +8363,33 @@
     })(healButtons[hb]);
   }
 
+  function selectTab(tab) {
+    var kind = viewKindFor(state.selected);
+    var resolved = resolveTab(kind, tab);
+    if (resolved === state.tab) return;
+    state.tab = resolved;
+    syncHash(false);
+    render();
+    pump();
+  }
+
   for (var tb = 0; tb < tabButtons.length; tb++) {
     (function (btn) {
       btn.addEventListener("click", function () {
         var tab = btn.getAttribute("data-tab");
-        if (!tab || tab === state.pullTab) return;
-        state.pullTab = tab;
-        if (isOverviewView()) return;
-        if (isGroupView()) { renderPullTabs(null); return; }
-        var data = state.parsed.get(selectedPullNumber());
-        if (!data) return;
-        renderPullTabs(data);
+        if (tab) selectTab(tab);
       });
     })(tabButtons[tb]);
   }
   pullTabsEl.addEventListener("keydown", function (ev) {
-    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-    var visible = tabButtons.filter(function (b) { return !b.hidden; });
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight" && ev.key !== "Home" && ev.key !== "End") return;
+    var visible = Array.from(pullTabsEl.querySelectorAll("button[data-tab]")).filter(function (b) { return !b.hidden; });
     var idx = visible.indexOf(document.activeElement);
     if (idx === -1) return;
-    var next = ev.key === "ArrowRight" ? (idx + 1) % visible.length : (idx - 1 + visible.length) % visible.length;
+    var next;
+    if (ev.key === "Home") next = 0;
+    else if (ev.key === "End") next = visible.length - 1;
+    else next = ev.key === "ArrowRight" ? (idx + 1) % visible.length : (idx - 1 + visible.length) % visible.length;
     ev.preventDefault();
     visible[next].focus();
     visible[next].click();
@@ -8259,7 +8422,8 @@
     resizeTimer = setTimeout(function () {
       resizeTimer = null;
       if (isOverviewView()) {
-        renderOverviewTimeline();
+        if (state.tab === "summary") renderOverviewTimeline();
+        else renderActiveTab(null);
         return;
       }
       if (isGroupView()) {
@@ -8268,8 +8432,8 @@
       }
       var rdata = state.parsed.get(selectedPullNumber());
       if (rdata) {
-        if (state.pullTab === "meters") { renderFightCurve(rdata); renderAuraTrackers(); }
-        else if (state.pullTab === "timeline") renderTimeline(rdata);
+        if (state.tab === "meters") { renderFightCurve(rdata); renderAuraTrackers(); }
+        else if (state.tab === "timeline") renderTimeline(rdata);
       }
     }, 80);
   }

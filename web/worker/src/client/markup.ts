@@ -14,6 +14,7 @@ export const REPORT_BODY = String.raw`
   </header>
   <div class="tabs-row">
     <nav id="pull-tabs" class="tabs" role="tablist" aria-label="Report views" hidden>
+      <button id="tab-btn-summary" class="tab-btn" type="button" role="tab" data-tab="summary" aria-selected="false" aria-controls="tab-summary" hidden>Summary</button>
       <button id="tab-btn-meters" class="tab-btn" type="button" role="tab" data-tab="meters" aria-selected="true" aria-controls="tab-meters">Damage &amp; Healing</button>
       <button id="tab-btn-utility" class="tab-btn" type="button" role="tab" data-tab="utility" aria-selected="false" aria-controls="tab-utility">Utility</button>
       <button id="tab-btn-deathlog" class="tab-btn" type="button" role="tab" data-tab="deathlog" aria-selected="false" aria-controls="tab-deathlog">Death Log</button>
@@ -39,7 +40,7 @@ export const REPORT_BODY = String.raw`
       <div id="summary" aria-label="Encounter summary"></div>
       <div id="pull-loot" class="pull-loot" hidden></div>
 
-      <div id="overview-view" hidden>
+      <div id="tab-summary" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-summary" hidden>
         <section class="panel timeline-panel overview-timeline" aria-labelledby="overview-timeline-title">
           <div class="panel-head">
             <div class="panel-head-text">
@@ -167,13 +168,6 @@ export const REPORT_BODY = String.raw`
           </section>
         </section>
 
-        <section id="tab-utility" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-utility" hidden>
-          <div id="utility-body"></div>
-        </section>
-
-        <section id="tab-deathlog" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-deathlog" hidden>
-          <div id="deathlog-body"></div>
-        </section>
 
         <section id="tab-timeline" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-timeline" hidden>
           <div class="timeline-shell">
@@ -217,18 +211,28 @@ export const REPORT_BODY = String.raw`
           </div>
         </section>
 
-        <section id="tab-consumes" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-consumes" hidden>
-          <div id="consumables-body"></div>
-        </section>
-
-        <section id="tab-loot" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-loot" hidden>
-          <div id="loot-body"></div>
-        </section>
 
         <section id="tab-events" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-events" hidden>
           <div id="events-body"></div>
         </section>
       </div>
+
+
+      <section id="tab-utility" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-utility" hidden>
+        <div id="utility-body"></div>
+      </section>
+
+      <section id="tab-deathlog" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-deathlog" hidden>
+        <div id="deathlog-body"></div>
+      </section>
+
+      <section id="tab-consumes" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-consumes" hidden>
+        <div id="consumables-body"></div>
+      </section>
+
+      <section id="tab-loot" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-loot" hidden>
+        <div id="loot-body"></div>
+      </section>
 
       <div id="tab-buffs" hidden><div id="buffs-body"></div></div>
     </main>
