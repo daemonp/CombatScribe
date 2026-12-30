@@ -157,6 +157,7 @@ export const REPORT_SCRIPT = String.raw`
     detailReturnFocus: null,
     pendingDetailBack: false,
     tab: "summary",
+    tabShownComplete: {},
     utilityOpen: {},
     hashInitialized: false,
     lastUploadedMs: null,
@@ -589,6 +590,47 @@ export const REPORT_SCRIPT = String.raw`
       out.push([e[0], e[1], frac, nonNeg(e[3]), nonNeg(e[4])]);
     }
     return out;
+  }
+
+  function mergedBuffRows(parsed) {
+    var playerDuration = new Map();
+    for (var pi = 0; pi < parsed.length; pi++) {
+      var data = parsed[pi].data;
+      var dur = durationOf(data);
+      var seen = new Set();
+      var players = safePlayers(data);
+      for (var i = 0; i < players.length; i++) seen.add(players[i].name);
+      var rows = safeBuffs(data);
+      for (var j = 0; j < rows.length; j++) seen.add(rows[j][0]);
+      seen.forEach(function (name) {
+        playerDuration.set(name, (playerDuration.get(name) || 0) + dur);
+      });
+    }
+    var byKey = new Map();
+    for (var pj = 0; pj < parsed.length; pj++) {
+      var pullData = parsed[pj].data;
+      var pullDur = durationOf(pullData);
+      var pullRows = safeBuffs(pullData);
+      for (var k = 0; k < pullRows.length; k++) {
+        var row = pullRows[k];
+        var key = row[0] + "\u0000" + row[1];
+        var agg = byKey.get(key);
+        if (!agg) {
+          agg = { player: row[0], name: row[1], uptime: 0, gains: 0, fades: 0 };
+          byKey.set(key, agg);
+        }
+        agg.uptime += row[2] * pullDur;
+        agg.gains += row[3];
+        agg.fades += row[4];
+      }
+    }
+    var out = [];
+    byKey.forEach(function (agg) {
+      var total = playerDuration.get(agg.player) || 0;
+      var frac = total > 0 ? Math.min(1, agg.uptime / total) : 0;
+      out.push([agg.player, agg.name, frac, agg.gains, agg.fades, agg.uptime]);
+    });
+    return { rows: out, playerDuration: playerDuration };
   }
 
   function safeConsumables(data) {
@@ -5646,10 +5688,18 @@ export const REPORT_SCRIPT = String.raw`
     var bht = el("div", "", "panel-head-text");
     bht.appendChild(el("h2", "BUFF UPTIME"));
     var buffRowsAll = [];
-    for (var pp = 0; pp < parsed.length; pp++) {
-      var rowsB = safeBuffs(parsed[pp].data);
-      for (var x = 0; x < rowsB.length; x++) buffRowsAll.push(rowsB[x]);
+    var combinedBuffTime = null;
+    if (parsed.length > 1) {
+      var mergedBuffs = mergedBuffRows(parsed);
+      buffRowsAll = mergedBuffs.rows;
+      combinedBuffTime = mergedBuffs.playerDuration;
+    } else {
+      for (var pp = 0; pp < parsed.length; pp++) {
+        var rowsB = safeBuffs(parsed[pp].data);
+        for (var x = 0; x < rowsB.length; x++) buffRowsAll.push(rowsB[x]);
+      }
     }
+    var singleBuffDuration = parsed.length === 1 ? durationOf(parsed[0].data) : 0;
     bht.appendChild(el("span", fmt(u.buffs.size) + (u.buffs.size === 1 ? " player" : " players") + " · " + fmt(u.uniqueBuffs) + (u.uniqueBuffs === 1 ? " unique aura" : " unique auras"), "panel-sub"));
     bh.appendChild(bht);
     buffsWrap.appendChild(bh);
@@ -5686,10 +5736,16 @@ export const REPORT_SCRIPT = String.raw`
           { label: "Gains", cls: "num" }, { label: "Fades", cls: "num" }
         ];
         var brows = shown.map(function (b) {
-          return [b[1], fmtOne(b[2] * 100) + "%", b[2] > 0 ? fmtDuration(b[2] * durationOf(parsed[pp2] ? parsed[pp2].data : pd)) : "—", fmt(b[3]), fmt(b[4])];
+          var durationText = "—";
+          if (b[2] > 0) {
+            if (combinedBuffTime) durationText = fmtDuration(b[5]);
+            else durationText = fmtDuration(b[2] * singleBuffDuration);
+          }
+          return [b[1], fmtOne(b[2] * 100) + "%", durationText, fmt(b[3]), fmt(b[4])];
         });
         var details = document.createElement("details");
         details.className = "buff-block";
+        details.setAttribute("data-buff-player", pname);
         var buffWasOpen = state.utilityOpen[pname];
         details.open = buffWasOpen === undefined ? pni === 0 : !!buffWasOpen;
         (function (playerName, node) {
@@ -5698,6 +5754,7 @@ export const REPORT_SCRIPT = String.raw`
           });
         })(pname, details);
         var summary = document.createElement("summary");
+        summary.setAttribute("data-buff-player", pname);
         summary.textContent = pname + " · " + fmt(list.length) + (list.length === 1 ? " aura" : " auras");
         details.appendChild(summary);
         var block = el("div", "", "player-table-block");
@@ -6959,6 +7016,69 @@ export const REPORT_SCRIPT = String.raw`
     return TAB_LABELS[key] || key;
   }
 
+  function pullDisplayLabel(n) {
+    var data = state.parsed.get(n);
+    var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : null;
+    var name = enc ? cleanStr(enc.name) : "";
+    if (!name) {
+      var meta = state.meta.get(n);
+      if (meta && typeof meta.boss === "string") name = cleanStr(meta.boss);
+    }
+    return name || ("pull " + n);
+  }
+
+  function pullInGroupKind(n, kind) {
+    if (!kind || kind === "overview" || kind === "pull" || kind === "all") return true;
+    var data = state.parsed.get(n);
+    var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : null;
+    if (enc && typeof enc.kill === "boolean") return kind === "kills" ? enc.kill : !enc.kill;
+    var meta = state.meta.get(n);
+    if (meta) {
+      if (meta.result === "kill") return kind === "kills";
+      if (meta.result === "wipe") return kind === "wipes";
+    }
+    return true;
+  }
+
+  function wholeRunStatusText(kind) {
+    var adding = [];
+    var missing = [];
+    for (var i = 0; i < state.pulls.length; i++) {
+      var n = state.pulls[i];
+      if (!pullInGroupKind(n, kind)) continue;
+      if (state.parsed.has(n)) continue;
+      var fail = state.failed.get(n);
+      var label = pullDisplayLabel(n);
+      if (fail) {
+        missing.push("pull " + n + " (" + label + ")" + (fail.permanent ? " missing" : " missing, retrying"));
+      } else {
+        adding.push(label);
+      }
+    }
+    var parts = [];
+    if (adding.length > 0) parts.push("adding " + adding.join(", ") + "…");
+    if (missing.length > 0) parts.push(missing.join(", "));
+    return parts.join(" · ");
+  }
+
+  function clearLiveNote() {
+    var notes = document.querySelectorAll(".tab-live-note");
+    for (var i = 0; i < notes.length; i++) {
+      if (notes[i].parentNode) notes[i].parentNode.removeChild(notes[i]);
+    }
+  }
+
+  function showLiveNote(tab, text) {
+    if (!text) return;
+    var panel = tabPanels[tab];
+    if (!panel) return;
+    var note = el("div", text, "note-banner tab-live-note");
+    note.id = "tab-live-note";
+    note.setAttribute("role", "status");
+    note.setAttribute("aria-live", "polite");
+    panel.insertBefore(note, panel.firstChild);
+  }
+
   function renderTabs(data) {
     var kind = viewKindFor(state.selected);
     var available = tabsForViewKind(kind);
@@ -6992,16 +7112,25 @@ export const REPORT_SCRIPT = String.raw`
 
   function renderActiveTab(data) {
     var tab = state.tab;
+    clearLiveNote();
     if (isOverviewView()) {
       if (tab === "summary") return;
       if (tab === "loot") { renderLootTab(); return; }
       var prog = overviewProgress();
-      if (!prog.complete) { renderOverviewTabLoading(tab); return; }
+      var completeKey = "overview:" + tab;
+      var complete = prog.complete;
+      if (complete) state.tabShownComplete[completeKey] = true;
+      if (!complete && !state.tabShownComplete[completeKey]) {
+        renderOverviewTabLoading(tab);
+        return;
+      }
       if (tab === "utility") renderUtilityBody(null);
       else if (tab === "deathlog") renderDeathLogTab(null);
       else if (tab === "consumes") renderConsumablesTab(null);
+      showLiveNote(tab, wholeRunStatusText("overview"));
       return;
     }
+    var groupKind = isGroupView() ? selectedGroupKey() : null;
     if (tab === "meters") {
       renderMetersForSelection();
       renderFightCurve(isGroupView() ? null : data);
@@ -7031,6 +7160,9 @@ export const REPORT_SCRIPT = String.raw`
       renderLootTab();
     } else if (tab === "events") {
       renderEventsTab(data);
+    }
+    if (groupKind && (tab === "meters" || tab === "utility" || tab === "deathlog" || tab === "timeline" || tab === "consumes")) {
+      showLiveNote(tab, wholeRunStatusText(groupKind));
     }
   }
 
@@ -7186,6 +7318,11 @@ export const REPORT_SCRIPT = String.raw`
       pullTabsEl.hidden = false;
       if (pullLootEl) { pullLootEl.hidden = true; pullLootEl.textContent = ""; }
       renderOverview();
+      if (overviewProgress().complete) {
+        state.tabShownComplete["overview:consumes"] = true;
+        state.tabShownComplete["overview:deathlog"] = true;
+        state.tabShownComplete["overview:utility"] = true;
+      }
       renderTabs(null);
       if (state.detailName !== null && detailDialog.open) {
         var overviewDetail = detailSource();
@@ -7247,13 +7384,80 @@ export const REPORT_SCRIPT = String.raw`
     if (tooltipEl && !tooltipEl.hidden) hideMeterTooltip();
   }
 
+  function captureFocusState() {
+    var active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return null;
+    var attrs = [];
+    var names = [
+      "data-tab", "data-view", "data-player", "data-category", "data-pull",
+      "data-heal-mode", "data-picker", "data-overview-series", "data-series",
+      "data-aura-picker", "data-item", "data-key", "data-buff-player", "aria-label"
+    ];
+    for (var i = 0; i < names.length; i++) {
+      if (active.hasAttribute && active.hasAttribute(names[i])) {
+        attrs.push([names[i], active.getAttribute(names[i])]);
+      }
+    }
+    return {
+      node: active,
+      id: active.id || "",
+      tag: active.tagName,
+      attrs: attrs,
+      text: (active.textContent || "").trim().slice(0, 160)
+    };
+  }
+
+  function findFocusReplacement(desc) {
+    if (!desc) return null;
+    if (desc.id) {
+      var byId = document.getElementById(desc.id);
+      if (byId && byId.tagName === desc.tag) return byId;
+    }
+    if (desc.attrs.length === 0 && !desc.text) return null;
+    var nodes = document.getElementsByTagName(desc.tag);
+    var fallback = null;
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var ok = true;
+      for (var j = 0; j < desc.attrs.length; j++) {
+        if (node.getAttribute(desc.attrs[j][0]) !== desc.attrs[j][1]) { ok = false; break; }
+      }
+      if (!ok) continue;
+      var txt = (node.textContent || "").trim().slice(0, 160);
+      if (desc.text && txt !== desc.text) {
+        if (!fallback) fallback = node;
+        continue;
+      }
+      return node;
+    }
+    return fallback;
+  }
+
+  function restoreFocusState(desc) {
+    if (!desc) return;
+    var active = document.activeElement;
+    if (desc.node && desc.node.isConnected) {
+      if (active === desc.node) return;
+      if (!active || active === document.body || active === document.documentElement) {
+        try { desc.node.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+      }
+      return;
+    }
+    var target = findFocusReplacement(desc);
+    if (target && typeof target.focus === "function") {
+      try { target.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
   function render() {
     var sx = window.scrollX || 0;
     var sy = window.scrollY || 0;
+    var focus = captureFocusState();
     renderMain();
     if ((window.scrollX || 0) !== sx || (window.scrollY || 0) !== sy) {
       try { window.scrollTo(sx, sy); } catch (e) { /* ignore */ }
     }
+    restoreFocusState(focus);
   }
 
 
