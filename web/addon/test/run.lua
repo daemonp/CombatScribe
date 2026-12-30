@@ -74,6 +74,7 @@ local function reset(overrides)
     logging_fail = false,
     instance_type = "party",
     map_id = 51,
+    instance_name = "Test Instance",
     player_name = "Tester",
     player_surname = "",
     player_full = "Tester",
@@ -144,7 +145,7 @@ local function reset(overrides)
     if S.instance_type == "none" then
       return "Outside", "none", 0, "", 0, 0, false, 0, 0
     end
-    return "Test Instance", S.instance_type, 1, "Normal", 5, 0, false, S.map_id, 5
+    return S.instance_name, S.instance_type, 1, "Normal", 5, 0, false, S.map_id, 5
   end
   UnitName = function(unit)
     if unit == "player" then return S.player_name, S.player_surname end
@@ -272,21 +273,22 @@ end
 
 -- Decode tagged payloads from captured C_Log messages. Returns arrays of
 -- messages and decoded record tables, also verifies checksum/framing.
-local function decode_messages()
+local function decode_all_batches()
   local buffers = {}
   local order = {}
   local raw = {}
-  local filler_bytes = 0
-  local filler_count = 0
   local max_data_line = 0
   local max_filler_line = 0
+  local batches = {}
   for i = 1, #S.messages do
     local msg = S.messages[i]
     raw[#raw + 1] = msg
     if msg:sub(1, 7) == "CSLPAD " then
-      filler_count = filler_count + 1
-      filler_bytes = filler_bytes + #msg
       if #msg > max_filler_line then max_filler_line = #msg end
+      if #batches > 0 then
+        batches[#batches].filler_count = batches[#batches].filler_count + 1
+        batches[#batches].filler_bytes = batches[#batches].filler_bytes + #msg
+      end
     elseif msg:sub(1, 5) == "CSL1|" then
       if #msg > max_data_line then max_data_line = #msg end
       local tag, sid, seq, parttotal, chk, hex, rest = msg:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]*)(.*)$")
@@ -299,7 +301,7 @@ local function decode_messages()
       local key = sid .. ":" .. seq
       local b = buffers[key]
       if not b then
-        b = { sid = sid, seq = tonumber(seq), total = tonumber(total), chk = chk, parts = {}, hex = hex, got = 0 }
+        b = { sid = sid, seq = tonumber(seq), total = tonumber(total), chk = chk, parts = {}, hex = hex, got = 0, filler_count = 0, filler_bytes = 0 }
         buffers[key] = b
         order[#order + 1] = b
       end
@@ -307,19 +309,37 @@ local function decode_messages()
       assert(b.chk == chk, "chk mismatch")
       b.parts[tonumber(part)] = hex
       b.got = b.got + 1
+      if b.got == b.total then
+        local joined = {}
+        for p = 1, b.total do joined[#joined + 1] = b.parts[p] or "" end
+        local payload = from_hex(table.concat(joined))
+        assert(checksum(payload) == b.chk, "payload checksum mismatch")
+        local lines = {}
+        for line in (payload .. "\n"):gmatch("(.-)\n") do
+          if #line > 0 then lines[#lines + 1] = line end
+        end
+        batches[#batches + 1] = { sid = b.sid, seq = b.seq, lines = lines, parts = b.total, filler_count = 0, filler_bytes = 0 }
+      end
     end
   end
+  return batches, raw, { max_data = max_data_line, max_filler = max_filler_line }
+end
+
+local function decode_messages()
+  local all, raw, dims = decode_all_batches()
   local records = {}
   local batches = {}
-  for _, b in ipairs(order) do
-    if b.got == b.total then
-      local joined = {}
-      for p = 1, b.total do joined[#joined + 1] = b.parts[p] or "" end
-      local payload = from_hex(table.concat(joined))
-      assert(checksum(payload) == b.chk, "payload checksum mismatch")
+  local filler_bytes = 0
+  local filler_count = 0
+  for _, b in ipairs(all) do
+    local has_loot = false
+    for _, line in ipairs(b.lines) do
+      if line:sub(1, 2) == "R|" then has_loot = true end
+    end
+    if has_loot then
       local batch = {}
-      for line in (payload .. "\n"):gmatch("(.-)\n") do
-        if #line > 0 then
+      for _, line in ipairs(b.lines) do
+        if line:sub(1, 2) == "R|" then
           local f = {}
           for piece in (line .. "|"):gmatch("(.-)|") do f[#f + 1] = piece end
           assert(#f == 13, "record field count: " .. line)
@@ -356,10 +376,52 @@ local function decode_messages()
           batch[#batch + 1] = rec
         end
       end
-      batches[#batches + 1] = { sid = b.sid, seq = b.seq, records = batch, parts = b.total }
+      batches[#batches + 1] = { sid = b.sid, seq = b.seq, records = batch, parts = b.parts }
+      filler_bytes = filler_bytes + b.filler_bytes
+      filler_count = filler_count + b.filler_count
     end
   end
-  return records, batches, filler_bytes, filler_count, raw, { max_data = max_data_line, max_filler = max_filler_line }
+  return records, batches, filler_bytes, filler_count, raw, dims
+end
+
+local function decode_presence()
+  local all = decode_all_batches()
+  local out = {}
+  for _, b in ipairs(all) do
+    for _, line in ipairs(b.lines) do
+      if line:sub(1, 2) == "P|" then
+        local f = {}
+        for piece in (line .. "|"):gmatch("(.-)|") do f[#f + 1] = piece end
+        assert(#f == 12, "presence field count: " .. line)
+        assert(f[1] == "P", "presence tag")
+        local rec = {
+          sid = f[2], key = f[3], state = f[4],
+          mapId = tonumber(f[5]), visitId = tonumber(f[6]),
+          zone = from_hex(f[7]), at = tonumber(f[8]),
+          encId = tonumber(f[9]), encName = from_hex(f[10]),
+          fightStart = tonumber(f[11]),
+          roster = {},
+          line = line,
+          filler_count = b.filler_count,
+          filler_bytes = b.filler_bytes,
+          parts = b.parts,
+        }
+        assert(#rec.sid == 16, "presence sid")
+        assert(rec.at and rec.at > 0, "presence time")
+        if f[12] ~= "" then
+          for token in (f[12] .. ";"):gmatch("(.-);") do
+            if #token > 0 then
+              local nm, cls = token:match("^(.-):([a-z]+)$")
+              assert(nm and cls, "presence roster token")
+              rec.roster[#rec.roster + 1] = { name = from_hex(nm), cls = cls }
+            end
+          end
+        end
+        out[#out + 1] = rec
+      end
+    end
+  end
+  return out
 end
 
 local function assert_eq(a, b, msg)
@@ -396,14 +458,14 @@ test("logging turns on advanced CVar then logging and prints one line", function
   advance(60)
   assert_eq(S.cvar_calls, 1)
   assert_eq(S.logging_calls, 1)
-  assert_eq(#S.messages, 0, "nothing logged for logging state")
+  assert_eq(#decode_messages(), 0, "nothing logged for logging state")
   slash()
   local status = S.prints[#S.prints]
   assert(status:find("combat logging on", 1, true), status)
   assert(status:find("advanced on", 1, true), status)
   assert(status:find("items recorded: 0", 1, true), status)
-  assert(status:find("last write: none", 1, true), status)
-  assert_eq(#S.messages, 0)
+  assert(status:find("last write:", 1, true), status)
+  assert_eq(#decode_messages(), 0)
 end)
 
 test("advanced CVar change dropping logging is not manual off; both true after retry", function()
@@ -580,7 +642,7 @@ test("reload mid-roll does not write an incomplete roll and next roll has new se
   chat("Alice needs " .. link)
   S.fire("PLAYER_ENTERING_WORLD", false, true)
   advance(5)
-  assert_eq(#S.messages, 0, "no incomplete roll logged")
+  assert_eq(#decode_messages(), 0, "no incomplete roll logged")
   assert_eq(#CombatScribeLiveDB.recent, 0, "no incomplete roll in saved variables")
   local old_sid = CombatScribeLive._session_id
   -- Reload the addon file in place (fresh frames/timers, as on /reload).
@@ -615,7 +677,7 @@ test("group roll records choices, rolls, pass, disenchant, winner and own name",
   advance(0.6)
   local link = item_link(1001, "Rare Ring", 3)
   start_roll(1, link, 3)
-  assert_eq(#S.messages, 0, "open roll not yet logged")
+  assert_eq(#decode_messages(), 0, "open roll not yet logged")
   chat("Alice Slayer needs " .. link)
   chat("Bob passes " .. link)
   chat("Cara greeds " .. link)
@@ -731,12 +793,12 @@ test("unrolled loot incl. master loot is grouped over a couple seconds, uncommon
   local common = item_link(2004, "Common Junk", 1)
   chat("Bob receives loot: " .. rare .. ".")
   advance(1)
-  assert_eq(#S.messages, 0, "waits to group")
+  assert_eq(#decode_messages(), 0, "waits to group")
   chat("You receive loot: " .. epic .. ".")
   chat("Bob receives loot: " .. green .. "x2.")
   chat("You receive loot: " .. common .. ".")
   advance(0.8)
-  assert_eq(#S.messages, 0, "still grouping before 2s")
+  assert_eq(#decode_messages(), 0, "still grouping before 2s")
   advance(0.3)
   local recs, batches = decode_messages()
   assert_eq(#recs, 3, "three uncommon+ items")
@@ -834,7 +896,7 @@ test("secret values never crash, never leak; normal loot still follows", functio
   S.player_name = secret
   S.fire("PLAYER_ENTERING_WORLD", false, false)
   advance(5)
-  assert_eq(#S.messages, 0, "nothing recorded from secret values")
+  assert_eq(#decode_messages(), 0, "nothing recorded from secret values")
   S.player_name = "Tester"
   local link = item_link(5001, "After Secret", 3)
   start_roll(10, link, 3)
@@ -1323,6 +1385,187 @@ test("the full loot message set produces the same records in every locale", func
       error(loc .. " records differ:\n" .. got .. "\n--- expected ---\n" .. expected, 2)
     end
   end
+end)
+
+test("presence: enter emits waiting P record with map, zone, visit, roster and filler", function()
+  reset({ party = {
+    party1 = { name = "Alice", surname = "Slayer", class = "WARRIOR" },
+    party2 = { name = "Bob", class = "PRIEST" },
+  } })
+  local ps = decode_presence()
+  assert(#ps >= 1, "enter presence")
+  local p = ps[#ps]
+  assert_eq(p.state, "w")
+  assert_eq(p.mapId, 51)
+  assert_eq(p.visitId, 1)
+  assert_eq(p.zone, "Test Instance")
+  assert_eq(p.encId, 0)
+  assert_eq(p.encName, "")
+  assert_eq(p.fightStart, 0)
+  assert_eq(#p.roster, 2)
+  local by_name = {}
+  for _, m in ipairs(p.roster) do by_name[m.name] = m.cls end
+  assert_eq(by_name["Alice Slayer"], "warrior")
+  assert_eq(by_name["Bob"], "priest")
+  assert_eq(p.filler_count, 657, "presence writes the same filler")
+  assert(p.filler_bytes >= 65536 + 100)
+  assert(#decode_messages() == 0, "no loot record on enter")
+  local count = #S.messages
+  advance(180)
+  assert_eq(#S.messages, count, "no periodic presence heartbeat from the addon")
+end)
+
+test("presence: leave clears and re-entering the same dungeon gets a new visit", function()
+  reset()
+  assert_eq(decode_presence()[#decode_presence()].state, "w")
+  S.instance_type = "none"
+  S.instance_name = "Outside"
+  S.fire("ZONE_CHANGED_NEW_AREA")
+  local ps = decode_presence()
+  assert_eq(ps[#ps].state, "o")
+  assert_eq(ps[#ps].mapId, 0)
+  assert_eq(ps[#ps].visitId, 0)
+  assert_eq(CombatScribeLiveDB.presence, nil, "snapshot cleared on leave")
+  advance(5)
+  assert_eq(#decode_presence(), #ps, "no keepalive or repeat outside")
+  S.instance_type = "party"
+  S.instance_name = "Test Instance"
+  S.map_id = 51
+  S.fire("PLAYER_ENTERING_WORLD", false, false)
+  ps = decode_presence()
+  assert_eq(ps[#ps].state, "w")
+  assert_eq(ps[#ps].visitId, 2, "new visit on re-entry")
+  assert_eq(ps[#ps].mapId, 51)
+end)
+
+test("presence: encounter start fights with timer, end returns to waiting next", function()
+  reset()
+  S.clock = 10
+  S.fire("ENCOUNTER_START", 101, "Boss One", 1, 5, 51)
+  local ps = decode_presence()
+  local p = ps[#ps]
+  assert_eq(p.state, "f")
+  assert_eq(p.encId, 101)
+  assert_eq(p.encName, "Boss One")
+  assert(p.fightStart > 0, "fight start wall time")
+  advance(7)
+  S.fire("ENCOUNTER_END", 101, "Boss One", 1, 5, 0, 7000)
+  ps = decode_presence()
+  p = ps[#ps]
+  assert_eq(p.state, "n")
+  assert_eq(p.encId, 0)
+  assert_eq(p.encName, "")
+  assert_eq(p.fightStart, 0)
+  assert_eq(p.visitId, 1, "same visit")
+  -- A wipe then pull again starts a fresh fight time.
+  S.fire("ENCOUNTER_START", 102, "Boss Two", 1, 5, 51)
+  ps = decode_presence()
+  p = ps[#ps]
+  assert_eq(p.state, "f")
+  assert_eq(p.encId, 102)
+  assert_eq(p.encName, "Boss Two")
+end)
+
+test("presence: group changes are debounced and at most about one a minute", function()
+  reset({ party = { party1 = { name = "Alice", surname = "Slayer", class = "WARRIOR" } } })
+  local base = #decode_presence()
+  local before_msgs = #S.messages
+  S.party = { party1 = { name = "Cara", surname = "Holt", class = "ROGUE" } }
+  S.fire("GROUP_ROSTER_UPDATE")
+  S.clock = S.clock + 0.5
+  S.party = { party1 = { name = "Dane", surname = "Reed", class = "MAGE" } }
+  S.fire("GROUP_ROSTER_UPDATE")
+  advance(1)
+  assert_eq(#decode_presence(), base, "debounce has not fired")
+  advance(2)
+  local ps = decode_presence()
+  assert_eq(#ps, base + 1, "one debounced group presence")
+  assert_eq(ps[#ps].roster[1].name, "Dane Reed")
+  assert_eq(ps[#ps].roster[1].cls, "mage")
+  assert(#S.messages > before_msgs)
+  local sent_at = S.clock
+  S.party = { party1 = { name = "Eve", surname = "Stone", class = "PRIEST" } }
+  S.fire("GROUP_ROSTER_UPDATE")
+  advance(5)
+  assert_eq(#decode_presence(), base + 1, "throttled within the minute")
+  advance(57)
+  ps = decode_presence()
+  assert_eq(#ps, base + 2, "sent after the minute")
+  assert_eq(ps[#ps].roster[1].name, "Eve Stone")
+  assert(S.clock - sent_at >= 59.9, "at least about a minute apart")
+  local c = #decode_presence()
+  advance(120)
+  assert_eq(#decode_presence(), c, "no periodic group heartbeat")
+end)
+
+test("presence: secret names and encounter text never error and keep noted roster", function()
+  reset({ instance_type = "none", instance_name = "Outside", party = {
+    party1 = { name = "Alice", surname = "Slayer", class = "WARRIOR" },
+    party2 = { name = "Bob", class = "PRIEST" },
+  } })
+  S.fire("PLAYER_ENTERING_WORLD", false, false)
+  local secret = setmetatable({}, { __tostring = function() error("secret leaked") end })
+  secret_values[secret] = true
+  S.instance_type = "party"
+  S.instance_name = secret
+  S.map_id = 77
+  S.party.party1.name = secret
+  S.party.party1.surname = secret
+  S.party.party2.name = secret
+  S.fire("PLAYER_ENTERING_WORLD", false, false)
+  local ps = decode_presence()
+  local p = ps[#ps]
+  assert_eq(p.state, "w")
+  assert_eq(p.zone, "", "secret zone becomes empty, not an error")
+  assert_eq(#p.roster, 2, "roster noted before entering is kept")
+  local noted = {}
+  for _, m in ipairs(p.roster) do noted[m.name] = m.cls end
+  assert_eq(noted["Alice Slayer"], "warrior")
+  assert_eq(noted["Bob"], "priest")
+  S.fire("ENCOUNTER_START", 55, secret, 1, 5, 77)
+  ps = decode_presence()
+  p = ps[#ps]
+  assert_eq(p.state, "f")
+  assert_eq(p.encName, "Unknown boss")
+  assert_eq(p.encId, 55)
+  S.fire("ENCOUNTER_END", 55, secret, 1, 5, 1, 1000)
+  ps = decode_presence()
+  assert_eq(ps[#ps].state, "n")
+  advance(1)
+end)
+
+test("presence: reload inside an instance restores visit and mid-fight state", function()
+  reset({ party = { party1 = { name = "Alice", surname = "Slayer", class = "WARRIOR" } } })
+  advance(0.6)
+  S.clock = 20
+  S.fire("ENCOUNTER_START", 202, "Reload Boss", 1, 5, 51)
+  advance(5)
+  local ps = decode_presence()
+  local before = ps[#ps]
+  assert_eq(before.state, "f")
+  local old_sid = before.sid
+  -- Simulate /reload: fresh Lua state, same SavedVariables table.
+  Frames = {}
+  Timers = {}
+  dofile(addon_path)
+  S.fire("ADDON_LOADED", "CombatScribeLive")
+  S.fire("PLAYER_ENTERING_WORLD", false, true)
+  ps = decode_presence()
+  local after = ps[#ps]
+  assert(after.sid ~= old_sid, "new addon session id")
+  assert_eq(after.state, "f", "still fighting after reload")
+  assert_eq(after.visitId, before.visitId, "same visit recovered")
+  assert_eq(after.mapId, 51)
+  assert_eq(after.zone, "Test Instance")
+  assert_eq(after.encId, 202)
+  assert_eq(after.encName, "Reload Boss")
+  assert_eq(after.fightStart, before.fightStart, "same fight start time")
+  assert_eq(#after.roster, 1)
+  assert_eq(after.roster[1].name, "Alice Slayer")
+  S.fire("ENCOUNTER_END", 202, "Reload Boss", 1, 5, 1, 5000)
+  ps = decode_presence()
+  assert_eq(ps[#ps].state, "n")
+  assert_eq(ps[#ps].visitId, before.visitId)
 end)
 
 -- ---------------------------------------------------------------------------

@@ -29,6 +29,7 @@ import type { PullSummary, UploadSummaryHeaders } from "./logmeta";
 import {
   checkFingerprint,
   deleteRaidRecord,
+  getRaidRecord,
   listRaidPulls,
   listSessions,
   publicUploadsEnabled,
@@ -53,12 +54,30 @@ import {
   allowFreshBypass,
   authorizeHeartbeat,
   authorizeLootEdit,
+  authorizePresenceWrite,
   authorizeUpload,
   checkPublicCaps,
   claimUpload,
   finishUploadRecords,
   UploadError,
 } from "./upload";
+import {
+  PRESENCE_BODY_MAX_BYTES,
+  PRESENCE_EXPIRE_MS,
+  PRESENCE_ID_RE,
+  PRESENCE_MAX_ACTIVE,
+  PresenceValidationError,
+  buildPresenceMeta,
+  deletePresenceMeta,
+  headPresence,
+  listPresenceEntries,
+  markPresenceUploaded,
+  presenceIsActive,
+  presenceVisibleKey,
+  putPresenceMeta,
+  validatePresenceBody,
+} from "./presence";
+import { editKeyMatches } from "./identity";
 import {
   LootValidationError,
   mergeLootDocuments,
@@ -212,6 +231,8 @@ async function storeBufferedUpload(
   rosterMeta: string,
   compressed: Uint8Array,
   purger?: SharedCachePurger | null,
+  presenceId?: string | null,
+  presenceKey?: string | null,
 ): Promise<Response> {
   const { summary, fingerprint } = uploadSummaryFromPrefix(prefix, uploader);
   await checkPublicCaps(env, auth, compressed.length);
@@ -229,6 +250,9 @@ async function storeBufferedUpload(
   const records = await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, compressed.length);
   await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
   await refreshRaidSummary(env.LOGS, raidId, records.anchorKey).catch(() => false);
+  if (presenceId && auth.editKeyHash) {
+    await markPresenceUploaded(env.LOGS, presenceId, raidId, auth.editKeyHash, presenceKey ?? null, Date.now()).catch(() => false);
+  }
   await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(201, {
     ok: true,
@@ -248,6 +272,8 @@ async function handlePutKnownLength(
   rosterMeta: string,
   totalLen: number,
   purger?: SharedCachePurger | null,
+  presenceId?: string | null,
+  presenceKey?: string | null,
 ): Promise<Response> {
   if (totalLen === 0) throw new HttpError(400, "request body is empty");
   if (!request.body) throw new HttpError(400, "request body is empty");
@@ -319,6 +345,9 @@ async function handlePutKnownLength(
   const records = await finishUploadRecords(env, raidId, auth, claim, summary, fingerprint, storedSize);
   await putRoster(env.LOGS, raidId, n, rosterMeta).catch(() => undefined);
   await refreshRaidSummary(env.LOGS, raidId, records.anchorKey).catch(() => false);
+  if (presenceId && auth.editKeyHash) {
+    await markPresenceUploaded(env.LOGS, presenceId, raidId, auth.editKeyHash, presenceKey ?? null, Date.now()).catch(() => false);
+  }
   await invalidateSharedCache(defaultSharedCache(), raidId, purger);
   return json(201, {
     ok: true,
@@ -346,6 +375,12 @@ async function handlePut(
   }
   const uploader: UploadSummaryHeaders = parsedUploader;
   const rosterMeta = rosterMetadataValue(parseRosterHeader(request.headers.get("X-Pull-Roster")));
+  const presenceRaw = request.headers.get("X-Presence-Id");
+  const presenceId = presenceRaw !== null && PRESENCE_ID_RE.test(presenceRaw) ? presenceRaw : null;
+  const presenceKeyRaw = request.headers.get("X-Presence-Key");
+  const presenceKey = presenceId !== null && presenceKeyRaw !== null && /^[0-9a-f]{32}$/.test(presenceKeyRaw)
+    ? presenceKeyRaw
+    : null;
   if (declared !== null && /^[0-9]+$/.test(declared)) {
     const totalLen = Number(declared);
     if (!Number.isSafeInteger(totalLen)) {
@@ -354,14 +389,14 @@ async function handlePut(
     if (totalLen > MAX_COMPRESSED_BYTES) {
       throw new HttpError(413, `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`);
     }
-    return handlePutKnownLength(request, env, raidId, n, auth, uploader, rosterMeta, totalLen, purger);
+    return handlePutKnownLength(request, env, raidId, n, auth, uploader, rosterMeta, totalLen, purger, presenceId, presenceKey);
   }
   // Chunked request body (no Content-Length): R2 streams require a known
   // length, so buffer this bounded fallback path.
   const compressed = await readBodyCapped(request, MAX_COMPRESSED_BYTES);
   if (compressed.length === 0) throw new HttpError(400, "request body is empty");
   const prefix = await parseUploadPrefix(compressed);
-  return storeBufferedUpload(env, raidId, n, auth, prefix, uploader, rosterMeta, compressed, purger);
+  return storeBufferedUpload(env, raidId, n, auth, prefix, uploader, rosterMeta, compressed, purger, presenceId, presenceKey);
 }
 
 function metadataNumber(raw: unknown): number | null {
@@ -681,6 +716,118 @@ async function handleHeartbeat(
   return json(200, { ok: true, state, serverNow: at });
 }
 
+function parsePresenceId(raw: string): string {
+  if (!PRESENCE_ID_RE.test(raw)) {
+    throw new HttpError(400, "presence id must be 32 lowercase hex characters");
+  }
+  return raw;
+}
+
+async function handlePutPresence(
+  request: Request,
+  env: Env,
+  presenceId: string,
+  purger?: SharedCachePurger | null,
+): Promise<Response> {
+  const auth = await authorizePresenceWrite(request, env);
+  if (request.headers.get("Content-Length") !== null) {
+    const declared = request.headers.get("Content-Length");
+    if (declared !== null && /^[0-9]+$/.test(declared) && Number(declared) > PRESENCE_BODY_MAX_BYTES) {
+      throw new HttpError(413, "presence body is too large");
+    }
+  }
+  const bytes = await readBodyCapped(request, PRESENCE_BODY_MAX_BYTES, "presence body is too large");
+  if (bytes.length === 0) throw new HttpError(400, "presence body is empty");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new HttpError(400, "presence body is not valid UTF-8");
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "presence body is not valid JSON");
+  }
+  let input;
+  try {
+    input = validatePresenceBody(raw);
+  } catch (err) {
+    if (err instanceof PresenceValidationError) throw new HttpError(400, err.message);
+    throw err;
+  }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const now = Date.now();
+    const current = await headPresence(env.LOGS, presenceId);
+    if (current) {
+      if (!(await editKeyMatches(auth.editKey, current.meta.editKeyHash))) {
+        throw new HttpError(403, "forbidden");
+      }
+    }
+    const record = await getRaidRecord(env.LOGS, input.raid);
+    if (record) {
+      if (!record.editKeyHash || !(await editKeyMatches(auth.editKey, record.editKeyHash))) {
+        throw new HttpError(403, "forbidden");
+      }
+    } else if (input.uploaded) {
+      throw new HttpError(403, "forbidden");
+    }
+    if (!current) {
+      const entries = await listPresenceEntries(env.LOGS);
+      let active = 0;
+      const expired: string[] = [];
+      for (const entry of entries) {
+        if (presenceIsActive(entry.meta, now)) active++;
+        else expired.push(entry.meta.presenceId);
+      }
+      if (active >= PRESENCE_MAX_ACTIVE) {
+        throw new HttpError(403, "live placeholder limit reached");
+      }
+      for (const id of expired.slice(0, 8)) {
+        await deletePresenceMeta(env.LOGS, id).catch(() => undefined);
+      }
+    }
+    const meta = buildPresenceMeta(
+      presenceId,
+      input,
+      current ? current.meta : null,
+      auth.editKeyHash,
+      now,
+    );
+    const stored = await putPresenceMeta(env.LOGS, meta, current ? current.etag : null).catch(() => null);
+    if (!stored) continue;
+    const changed = !current || presenceVisibleKey(current.meta) !== presenceVisibleKey(meta);
+    if (changed) await invalidateSharedCache(defaultSharedCache(), meta.raid, purger);
+    return json(200, {
+      ok: true,
+      presenceId,
+      serverNow: now,
+      expiresAt: now + PRESENCE_EXPIRE_MS,
+    });
+  }
+  throw new HttpError(503, "presence could not be stored; try again");
+}
+
+async function handleDeletePresence(
+  request: Request,
+  env: Env,
+  presenceId: string,
+  purger?: SharedCachePurger | null,
+): Promise<Response> {
+  const auth = await authorizePresenceWrite(request, env);
+  const current = await headPresence(env.LOGS, presenceId);
+  if (!current) {
+    return json(200, { ok: true, presenceId, cleared: false, serverNow: Date.now() });
+  }
+  if (!(await editKeyMatches(auth.editKey, current.meta.editKeyHash))) {
+    throw new HttpError(403, "forbidden");
+  }
+  await deletePresenceMeta(env.LOGS, presenceId);
+  await invalidateSharedCache(defaultSharedCache(), current.meta.raid, purger);
+  return json(200, { ok: true, presenceId, cleared: true, serverNow: Date.now() });
+}
+
 async function serveSharedList(
   request: Request,
   env: Env,
@@ -714,6 +861,13 @@ async function route(
   const url = new URL(request.url);
   const path = url.pathname;
   let m: RegExpExecArray | null;
+
+  if ((m = /^\/api\/presence\/([^/]+)$/.exec(path))) {
+    const presenceId = parsePresenceId(m[1]);
+    if (request.method === "PUT") return handlePutPresence(request, env, presenceId, purger);
+    if (request.method === "DELETE") return handleDeletePresence(request, env, presenceId, purger);
+    return methodNotAllowed("PUT, DELETE");
+  }
 
   if ((m = /^\/api\/raids\/([^/]+)\/loot$/.exec(path))) {
     const raidId = parseRaidId(m[1]);

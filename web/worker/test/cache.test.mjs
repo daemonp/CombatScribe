@@ -165,7 +165,7 @@ test("50 viewers inside the cache window share one R2 read set", async () => {
   assert.equal(first.headers.get("cache-control"), "public, max-age=0, s-maxage=15");
   assert.equal(first.headers.get("cache-tag"), "sessions");
   const opsAfterWarm = bucket.ops.length;
-  assert.equal(opsAfterWarm, 4, "1 anchor list + 1 per-raid list + summary and live backfill writes");
+  assert.equal(opsAfterWarm, 5, "1 anchor list + 1 presence list + 1 per-raid list + summary and live backfill writes");
   const results = await Promise.all(Array.from({ length: 49 }, () => call("https://raids.example.test/api/sessions")));
   assert.equal(results.length, 49);
   for (const res of results) {

@@ -3587,6 +3587,338 @@ async function scenarioAddonMapVisitMatching() {
   }
 }
 
+let presenceIpN = 1;
+async function apiSessionsFresh() {
+  const ip = `198.51.100.${(presenceIpN++ % 240) + 5}`;
+  const res = await fetch(`${server.base}/api/sessions?fresh=${Date.now()}-${Math.random()}`, {
+    headers: { "CF-Connecting-IP": ip },
+  });
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+function presenceRecord({ sid, key, state, mapId, visitId, zone, at, encId = 0, encName = "", fightStart = 0, roster = [] }) {
+  return [
+    "P", sid, key, state, mapId, visitId, addonHex(zone || ""), at, encId,
+    addonHex(encName || ""), fightStart,
+    roster.map((p) => `${addonHex(p.name)}:${p.cls}`).join(";"),
+  ].join("|");
+}
+
+function emitPresence(generalPath, sid, seq, rec) {
+  appendInBlocks(generalPath, addonGeneralBlock(addonTaggedLines(sid, seq, [rec])), 65536);
+}
+
+function fmtLocalLogTs(ms) {
+  const d = new Date(ms);
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+
+async function waitPlaceholder(predicate, what, timeoutMs = 15000) {
+  return waitFor(async () => {
+    const page = await apiSessionsFresh();
+    const found = page.placeholders.find(predicate);
+    return found || null;
+  }, timeoutMs, what, 200);
+}
+
+async function waitNoPlaceholder(id, what, timeoutMs = 15000) {
+  return waitFor(async () => {
+    const page = await apiSessionsFresh();
+    return !page.placeholders.some((p) => p.presenceId === id);
+  }, timeoutMs, what, 200);
+}
+
+async function scenarioPresenceDeadServerSilent() {
+  console.log("scenario: presence failures never block or fail fight uploads");
+  const g = makeGame("presence-dead");
+  const sid = "deadbeefdeadbeef";
+  emitPresence(path.join(g.logsDir, "General.log"), sid, 1, presenceRecord({
+    sid, key: "p1", state: "w", mapId: 101, visitId: 1, zone: "Invented Stuck Keep",
+    at: Date.now(), roster: [{ name: "Alice", cls: "warrior" }],
+  }));
+  let puts = 0;
+  let presenceCalls = 0;
+  const fake = await startFakeServer(async (info) => {
+    if (info.url.includes("/api/presence/")) {
+      presenceCalls++;
+      return { status: 200, body: { ok: true }, delayMs: 5000 };
+    }
+    if (info.method === "PUT" && info.url.includes("/pulls/")) {
+      puts++;
+      return { status: 201, body: { ok: true, pull: puts, size: 1, etag: '"x"' } };
+    }
+    if (info.url.includes("/heartbeat")) return { status: 200, body: { ok: true } };
+    return { status: 404, body: { error: "not found" } };
+  });
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: fake.base });
+  try {
+    await h.raidId();
+    const logPath = path.join(g.logsDir, "WoWCombatLog-deadpresence.txt");
+    writeChunk(logPath, fixture("forever"), "w");
+    await waitFor(() => puts >= 1, 5000, "upload while presence request is stuck");
+    await waitFor(() => presenceCalls >= 1, 5000, "presence request attempted");
+    writeChunk(logPath, foreverContinuation(2));
+    const started = Date.now();
+    await waitFor(() => puts >= 2, 5000, "second upload while presence is still slow");
+    assert.ok(Date.now() - started < 3000, `fight upload delayed by presence: ${Date.now() - started} ms`);
+    assert.ok(!/presence/i.test(h.stderr), `presence failures are silent: ${h.stderr}`);
+    h.assertRunning();
+  } finally {
+    await h.stop();
+    await fake.close();
+  }
+}
+
+async function scenarioPresenceAddonLifecycle() {
+  console.log("scenario: live presence placeholder from addon, fighting, upload transition, leave/re-enter, different dungeon and normal stop");
+  const g = makeGame("presence-addon");
+  const general = path.join(g.logsDir, "General.log");
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  const sid = "a1b2c3d4e5f60718";
+  const roster = [{ name: "Alice Slayer", cls: "warrior" }, { name: "Bob", cls: "priest" }];
+  const now = () => Date.now();
+  try {
+    const raid = await h.raidId();
+    emitPresence(general, sid, 1, presenceRecord({
+      sid, key: "p1", state: "w", mapId: 101, visitId: 1, zone: "Invented Dungeon",
+      at: now(), roster,
+    }));
+    let ph = await waitPlaceholder((p) => p.zone === "Invented Dungeon" && p.state === "waiting", "waiting placeholder");
+    assert.equal("link" in ph, false);
+    assert.equal("raidId" in ph, false);
+    assert.deepEqual(ph.roster.map((x) => x.name), ["Bob", "Alice Slayer"]);
+    const presenceId = ph.presenceId;
+
+    emitPresence(general, sid, 2, presenceRecord({
+      sid, key: "p2", state: "f", mapId: 101, visitId: 1, zone: "Invented Dungeon",
+      at: now(), encId: 55, encName: "Invented Boss", fightStart: now(), roster,
+    }));
+    ph = await waitPlaceholder((p) => p.presenceId === presenceId && p.state === "fighting", "fighting placeholder");
+    assert.equal(ph.boss, "Invented Boss");
+    assert.ok(ph.startedAt > 0);
+
+    const logPath = path.join(g.logsDir, "WoWCombatLog-presence.txt");
+    writeChunk(logPath, inventedLog({
+      zone: "Invented Dungeon", mapId: 101, server: 7001, uid: 5001, boss: "Invented Boss",
+      startMs: Date.now() - 60000, durationMs: 60000, success: 1, id: 1,
+    }), "w");
+    await waitPulls(raid, 1);
+    await waitNoPlaceholder(presenceId, "placeholder removed on upload", 15000);
+    let page = await apiSessionsFresh();
+    let row = page.sessions.find((s) => s.raidId === raid);
+    assert.ok(row, "report appears with upload");
+    assert.equal(row.presence.state, "fighting");
+    assert.equal(row.presence.boss, "Invented Boss");
+    assert.equal(page.placeholders.filter((p) => p.presenceId === presenceId).length, 0);
+
+    emitPresence(general, sid, 3, presenceRecord({
+      sid, key: "p3", state: "n", mapId: 101, visitId: 1, zone: "Invented Dungeon",
+      at: now(), roster,
+    }));
+    await waitFor(async () => {
+      const pg = await apiSessionsFresh();
+      const r = pg.sessions.find((s) => s.raidId === raid);
+      return r && r.presence && r.presence.state === "waiting_next";
+    }, 15000, "waiting next after wipe");
+    page = await apiSessionsFresh();
+    assert.equal(page.placeholders.filter((p) => p.presenceId === presenceId).length, 0, "still one row");
+
+    emitPresence(general, sid, 4, presenceRecord({
+      sid, key: "p4", state: "f", mapId: 101, visitId: 1, zone: "Invented Dungeon",
+      at: now(), encId: 56, encName: "Second Boss", fightStart: now(), roster,
+    }));
+    await waitFor(async () => {
+      const pg = await apiSessionsFresh();
+      const r = pg.sessions.find((s) => s.raidId === raid);
+      return r && r.presence && r.presence.boss === "Second Boss";
+    }, 15000, "second boss attached to report row");
+    page = await apiSessionsFresh();
+    assert.equal(page.placeholders.filter((p) => p.presenceId === presenceId).length, 0, "no second placeholder");
+
+    // Leave, re-enter the same dungeon (new visit), then a different dungeon straight after.
+    emitPresence(general, sid, 5, presenceRecord({
+      sid, key: "p5", state: "o", mapId: 0, visitId: 0, zone: "", at: now(),
+    }));
+    await waitNoPlaceholder(presenceId, "placeholder cleared on leaving");
+    await waitFor(async () => {
+      const pg = await apiSessionsFresh();
+      const r = pg.sessions.find((s) => s.raidId === raid);
+      return r && !r.presence;
+    }, 10000, "report row presence cleared on leave");
+    emitPresence(general, sid, 6, presenceRecord({
+      sid, key: "p6", state: "w", mapId: 101, visitId: 2, zone: "Invented Dungeon",
+      at: now(), roster,
+    }));
+    ph = await waitPlaceholder((p) => p.zone === "Invented Dungeon" && p.state === "waiting", "placeholder after re-enter");
+    const secondVisitId = ph.presenceId;
+    assert.notEqual(secondVisitId, presenceId, "new presence id for new visit");
+    emitPresence(general, sid, 7, presenceRecord({
+      sid, key: "p7", state: "o", mapId: 0, visitId: 0, zone: "", at: now(),
+    }));
+    await waitNoPlaceholder(secondVisitId, "re-enter placeholder left");
+    emitPresence(general, sid, 8, presenceRecord({
+      sid, key: "p8", state: "w", mapId: 202, visitId: 3, zone: "Invented Other Keep",
+      at: now(), roster: [{ name: "Cara", cls: "mage" }],
+    }));
+    ph = await waitPlaceholder((p) => p.zone === "Invented Other Keep" && p.state === "waiting", "different dungeon placeholder");
+    const otherPresenceId = ph.presenceId;
+    assert.deepEqual(ph.roster.map((x) => x.name), ["Cara"]);
+    writeChunk(logPath, inventedLog({
+      zone: "Invented Other Keep", mapId: 202, server: 7001, uid: 9001, boss: "Other Boss",
+      startMs: Date.now() - 30000, durationMs: 30000, success: 1, id: 2,
+    }));
+    const newRaid = await waitFor(() => {
+      const m = [...h.stdout.matchAll(/\/r\/([0-9a-f]{32})/g)].map((x) => x[1]);
+      return m.find((id) => id !== raid) || null;
+    }, 15000, "new report for different dungeon");
+    await waitPulls(newRaid, 1);
+    await waitNoPlaceholder(otherPresenceId, "different dungeon placeholder becomes its report");
+    page = await apiSessionsFresh();
+    const newRow = page.sessions.find((s) => s.raidId === newRaid);
+    assert.ok(newRow, "new different dungeon report appears");
+    assert.equal(newRow.presence.state, "waiting", "attached waiting state after upload end");
+    emitPresence(general, sid, 9, presenceRecord({
+      sid, key: "p9", state: "f", mapId: 202, visitId: 3, zone: "Invented Other Keep",
+      at: now(), encId: 57, encName: "Other Second", fightStart: now(), roster: [{ name: "Cara", cls: "mage" }],
+    }));
+    await waitFor(async () => {
+      const pg = await apiSessionsFresh();
+      const r = pg.sessions.find((s) => s.raidId === newRaid);
+      return r && r.presence && r.presence.boss === "Other Second";
+    }, 15000, "second fight on different dungeon report row");
+    await h.stop();
+    await waitFor(async () => {
+      const pg = await apiSessionsFresh();
+      const r = pg.sessions.find((s) => s.raidId === newRaid);
+      return r && !r.presence;
+    }, 5000, "normal stop clears attached presence immediately");
+    page = await apiSessionsFresh();
+    assert.ok(page.sessions.some((s) => s.raidId === newRaid), "report stays after stop");
+    assert.equal(page.placeholders.filter((p) => p.zone === "Invented Other Keep").length, 0);
+  } finally {
+    await h.stop();
+    try {
+      const page = await apiSessionsFresh();
+      for (const ph of page.placeholders) {
+        if (["Invented Dungeon", "Invented Other Keep"].includes(ph.zone)) {
+          await fetch(`${server.base}/api/presence/${ph.presenceId}`, {
+            method: "DELETE",
+            headers: { "CF-Connecting-IP": `198.51.100.${(presenceIpN++ % 240) + 5}`, "X-Edit-Key": h.key() },
+          }).catch(() => {});
+        }
+      }
+    } catch {}
+  }
+}
+
+async function scenarioPresenceTwoPlayersFallbackStaleAndKilled() {
+  console.log("scenario: two players streaming, no-addon ZONE_CHANGE fallback, stale pre-start presence and helper killed");
+  // Two players streaming at once.
+  const g1 = makeGame("presence-two-a");
+  const g2 = makeGame("presence-two-b");
+  const h1 = startHelper({ logsDir: g1.logsDir, stateRoot: g1.stateRoot, url: server.base });
+  const h2 = startHelper({ logsDir: g2.logsDir, stateRoot: g2.stateRoot, url: server.base });
+  const sid1 = "1111222233334444";
+  const sid2 = "5555666677778888";
+  try {
+    await h1.raidId();
+    await h2.raidId();
+    emitPresence(path.join(g1.logsDir, "General.log"), sid1, 1, presenceRecord({
+      sid: sid1, key: "p1", state: "w", mapId: 301, visitId: 1, zone: "Two Players A",
+      at: Date.now(), roster: [{ name: "Alpha", cls: "warrior" }],
+    }));
+    emitPresence(path.join(g2.logsDir, "General.log"), sid2, 1, presenceRecord({
+      sid: sid2, key: "p1", state: "w", mapId: 302, visitId: 1, zone: "Two Players B",
+      at: Date.now(), roster: [{ name: "Bravo", cls: "mage" }],
+    }));
+    await waitPlaceholder((p) => p.zone === "Two Players A", "player A placeholder");
+    await waitPlaceholder((p) => p.zone === "Two Players B", "player B placeholder");
+    const page = await apiSessionsFresh();
+    const both = page.placeholders.filter((p) => p.zone.startsWith("Two Players"));
+    assert.equal(both.length, 2, "two simultaneous placeholders");
+  } finally {
+    await h1.stop();
+    await h2.stop();
+  }
+
+  // No addon: fallback ZONE_CHANGE inside/outside and an unusable empty name.
+  const gf = makeGame("presence-fallback");
+  const hf = startHelper({ logsDir: gf.logsDir, stateRoot: gf.stateRoot, url: server.base });
+  const fbLog = path.join(gf.logsDir, "WoWCombatLog-fallback.txt");
+  try {
+    await hf.raidId();
+    writeChunk(fbLog, `${fmtLocalLogTs(Date.now())}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n${fmtLocalLogTs(Date.now())}  ZONE_CHANGE,301,"Invented Fallback",1\n`, "w");
+    let ph = await waitPlaceholder((p) => p.zone === "Invented Fallback", "fallback placeholder");
+    assert.equal(ph.state, "waiting");
+    assert.equal(ph.boss, "");
+    writeChunk(fbLog, `${fmtLocalLogTs(Date.now())}  ZONE_CHANGE,0,"Outside",0\n`);
+    await waitNoPlaceholder(ph.presenceId, "fallback outside clears", 15000);
+    writeChunk(fbLog, `${fmtLocalLogTs(Date.now())}  ZONE_CHANGE,302,"",1\n`);
+    ph = await waitPlaceholder((p) => p.mapId === 302, "fallback empty name placeholder");
+    assert.equal(ph.zone, "");
+    assert.equal(ph.state, "waiting");
+    writeChunk(fbLog, `${fmtLocalLogTs(Date.now())}  ZONE_CHANGE,0,"Outside",0\n`);
+    await hf.stop();
+  } finally {
+    await hf.stop();
+  }
+
+  // Stale pre-start presence: old inside line ignored, recent inside line accepted.
+  const gs = makeGame("presence-stale");
+  const gsGeneral = path.join(gs.logsDir, "General.log");
+  const oldAt = Date.now() - 20 * 60 * 1000;
+  const oldSid = "99990000aaaa2222";
+  emitPresence(gsGeneral, oldSid, 1, presenceRecord({
+    sid: oldSid, key: "p1", state: "w", mapId: 401, visitId: 1, zone: "Stale Dungeon",
+    at: oldAt, roster: [{ name: "Old", cls: "warrior" }],
+  }));
+  const hs = startHelper({ logsDir: gs.logsDir, stateRoot: gs.stateRoot, url: server.base });
+  const recentSid = "8888777766665555";
+  try {
+    await hs.raidId();
+    await sleep(3500);
+    let page = await apiSessionsFresh();
+    assert.ok(!page.placeholders.some((p) => p.zone === "Stale Dungeon"), "old pre-start presence ignored");
+    emitPresence(gsGeneral, recentSid, 1, presenceRecord({
+      sid: recentSid, key: "p1", state: "w", mapId: 401, visitId: 2, zone: "Recent Dungeon",
+      at: Date.now() - 2 * 60 * 1000, roster: [{ name: "Recent", cls: "priest" }],
+    }));
+    const ph = await waitPlaceholder((p) => p.zone === "Recent Dungeon", "recent pre-start inside presence accepted");
+    assert.equal(ph.state, "waiting");
+  } finally {
+    await hs.stop();
+  }
+
+  // Helper killed: no clean stop, so the placeholder is left for timestamp expiry.
+  const gk = makeGame("presence-killed");
+  const hk = startHelper({ logsDir: gk.logsDir, stateRoot: gk.stateRoot, url: server.base });
+  try {
+    await hk.raidId();
+    emitPresence(path.join(gk.logsDir, "General.log"), "aaaabbbbccccdddd", 1, presenceRecord({
+      sid: "aaaabbbbccccdddd", key: "p1", state: "w", mapId: 501, visitId: 1, zone: "Killed Helper Keep",
+      at: Date.now(), roster: [],
+    }));
+    const ph = await waitPlaceholder((p) => p.zone === "Killed Helper Keep", "placeholder before kill");
+    try { process.kill(-hk.child.pid, "SIGKILL"); } catch {}
+    await hk.waitExit(5000);
+    await sleep(500);
+    const page = await apiSessionsFresh();
+    const still = page.placeholders.find((p) => p.zone === "Killed Helper Keep");
+    assert.ok(still, "killed helper sent no clear; expiry owns removal");
+    // Clean up through the API so later scenarios are not capped.
+    const key = hk.key();
+    const del = await fetch(`${server.base}/api/presence/${still.presenceId}`, {
+      method: "DELETE",
+      headers: { "CF-Connecting-IP": `198.51.100.${(presenceIpN++ % 240) + 5}`, "X-Edit-Key": key },
+    });
+    assert.equal(del.status, 200);
+  } finally {
+    await hk.stop();
+  }
+}
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -3655,8 +3987,13 @@ async function main() {
     scenarioRosterParity,
     scenarioHeartbeatGrowth,
     scenarioHeartbeatDeadServerSilent,
+    scenarioPresenceDeadServerSilent,
+    scenarioPresenceAddonLifecycle,
+    scenarioPresenceTwoPlayersFallbackStaleAndKilled,
   ];
+  const only = process.env.E2E_ONLY ? process.env.E2E_ONLY.split(",").map((x) => x.trim()).filter(Boolean) : null;
   for (const fn of scenarios) {
+    if (only && !only.includes(fn.name)) continue;
     await fn();
     console.log(`  ok: ${fn.name}`);
   }

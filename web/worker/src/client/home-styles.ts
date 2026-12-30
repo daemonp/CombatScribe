@@ -200,6 +200,12 @@ export const HOME_CSS = String.raw`
 .session-card-wrap.is-live { border-left: 2px solid var(--red); padding-left: 8px; background: rgba(255, 90, 100, 0.045); }
 .session-title-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .live-last { color: var(--text); font-variant-numeric: tabular-nums; }
+.session-live-status { font-size: 13.5px; color: var(--text); overflow-wrap: anywhere; }
+.live-fight-name { color: var(--text-strong); overflow-wrap: anywhere; }
+.live-fight-timer { color: var(--accent-text); font-variant-numeric: tabular-nums; }
+.session-placeholder-wrap .session-placeholder-card { cursor: default; }
+.session-placeholder-wrap .session-placeholder-card:hover { background: transparent; }
+.session-placeholder-wrap .session-zone { overflow-wrap: anywhere; }
 .boss-chip { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 4px; margin-right: 8px; }
 .boss-result { font-size: 12px; color: var(--text-secondary); }
 .boss-result.wipe { color: var(--wipe); }
@@ -250,6 +256,7 @@ export const HOME_CSS = String.raw`
   .session-zone { font-size: 17px; }
   .session-card-wrap { padding: 9px 2px; }
   .session-card-wrap.is-live { padding-left: 7px; }
+  .session-live-status { font-size: 12.5px; }
   .roster-player { font-size: 11.5px; }
 }
 @media (prefers-reduced-motion: reduce) {

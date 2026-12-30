@@ -4,5 +4,5 @@ export const PARSER_WASM_PATH = "/assets/scribe_parser.42ffe4876eaced76.wasm";
 export const PARSER_WORKER_PATH = "/assets/parse_worker.1fc10fa448339ad7.js";
 export const REPORT_JS_PATH = "/assets/report.8c79904cf887fdc2.js";
 export const REPORT_CSS_PATH = "/assets/report.c1bce375ce40a181.css";
-export const HOME_JS_PATH = "/assets/home.e389eb9b4e250cc4.js";
-export const HOME_CSS_PATH = "/assets/home.ea513c2a67fe7334.css";
+export const HOME_JS_PATH = "/assets/home.d7a878dcbcbfdfe6.js";
+export const HOME_CSS_PATH = "/assets/home.82e065682733db15.css";

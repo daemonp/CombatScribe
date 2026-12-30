@@ -60,6 +60,11 @@ struct Session {
     last_seen_len: u64,
     last_seen_mtime_ns: i64,
     last_heartbeat_sec: u64,
+    fb_seq: u64,
+    fb_inside: bool,
+    fb_map_id: u64,
+    fb_zone: str,
+    fb_at_ms: u64,
     cutter: Cutter,
     pending_buf: std.bytes.Bytes,
     retry_key: str,
@@ -465,6 +470,11 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         last_seen_len: 0,
         last_seen_mtime_ns: 0,
         last_heartbeat_sec: 0,
+        fb_seq: 0,
+        fb_inside: false,
+        fb_map_id: 0,
+        fb_zone: "",
+        fb_at_ms: 0,
         cutter: cutter_new(true, 1),
         pending_buf: std.bytes.Bytes.new(),
         retry_key: "",
@@ -842,6 +852,19 @@ priv fn close_active_pull(mut s: Session) needs { std.sys.Host } fails { AppErro
 
 priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     let ev = event_name(line) ?? ""
+    if ev == "ZONE_CHANGE" {
+        match zone_change_inside(line) {
+            .Some(t) => {
+                let (inside, map_id, zone) = t
+                s.fb_seq += 1
+                s.fb_inside = inside
+                s.fb_map_id = map_id
+                s.fb_zone = zone
+                s.fb_at_ms = timestamp_ms(line)
+            },
+            .None => {},
+        }
+    }
     let active_before = cutter_is_active(s.cutter)
     match cutter_line(mut s.cutter, line, start_abs, end_abs) {
         .Some(cut) => handle_cut(mut s, cut)?,
@@ -1138,8 +1161,10 @@ priv fn run_upload_curl(
     meta: UploadMeta,
     edit_key: str,
     deadline_ms: u64,
+    presence_id: str,
+    presence_key: str,
 ) -> UploadCall needs { std.sys.Host, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
-    write_curl_config(cfg_path, edit_key)?
+    write_curl_config_with_presence(cfg_path, edit_key, presence_key)?
     let max_time: u64 = 60
     if run.stopping {
         let now = now_ms()
@@ -1152,7 +1177,7 @@ priv fn run_upload_curl(
         max_time = if secs < 1 { 1 } else if secs > 60 { 60 } else { secs }
     }
     let spawned = try {
-        spawn_put(base_url, cfg_path, item.path, item.raid, item.n, meta, max_time)?
+        spawn_put(base_url, cfg_path, item.path, item.raid, item.n, meta, max_time, presence_id)?
     } catch {
         std.sys.IoError { kind, path: _ } => {
             remove_quiet(cfg_path)
@@ -1219,6 +1244,7 @@ priv fn upload_pending(
     mut run: RunState,
     w: std.sys.SignalWatcher,
     shutdown: bool,
+    mut presence: PresenceTracker,
 ) -> u8 needs { std.sys.Host, std.sys.Clock } fails { AppError, std.sys.IoError } {
     let items = pending_list(s.state_dir)?
     if items.len() == 0 {
@@ -1282,7 +1308,10 @@ priv fn upload_pending(
                 continue
             },
         }
-        let call = run_upload_curl(mut run, w, s.base_url, cfg_path, s, item, meta, edit_key, run.deadline_ms)?
+        let send_presence = presence.active && presence.report_raid == item.raid
+        let up_presence_id = if send_presence { presence.presence_id.clone() } else { "" }
+        let up_presence_key = if send_presence { presence.auth_key.clone() } else { "" }
+        let call = run_upload_curl(mut run, w, s.base_url, cfg_path, s, item, meta, edit_key, run.deadline_ms, up_presence_id, up_presence_key)?
         match call {
             .Aborted { detail, second_signal } => {
                 if second_signal {
@@ -1319,6 +1348,9 @@ priv fn upload_pending(
                                 },
                                 meta.map_id,
                             )
+                        }
+                        if item.raid == s.raid_id {
+                            presence_note_upload(mut presence, item.raid.clone(), s.edit_key.clone())
                         }
                         if item.raid == s.raid_id && !s.claimed {
                             s.claimed = true
@@ -1459,6 +1491,140 @@ priv fn reap_heartbeat(move hb: Option<std.sys.IoChild>, cfg_path: str, mut s: S
 
 priv fn abort_heartbeat(move hb: Option<std.sys.IoChild>, cfg_path: str) needs { std.sys.Host } {
     match hb {
+        .Some(c) => {
+            std.sys.IoChild.abort(move c)
+            remove_quiet(cfg_path)
+        },
+        .None => {},
+    }
+}
+
+priv fn reap_presence_child(
+    move ch: Option<std.sys.IoChild>,
+    cfg_path: str,
+    mut p: PresenceTracker,
+) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    match ch {
+        .Some(c) => {
+            let cc = c
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .Some(_) => {
+                    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                        .Ok(std.sys.IoChild.close(move cc)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                    }
+                    let ok = match closed {
+                        .Ok(out) => out.status is .Code { code: 0 },
+                        .Err(_) => false,
+                    }
+                    remove_quiet(cfg_path)
+                    let kind = p.child_kind.clone()
+                    let sig = p.child_sig.clone()
+                    let del_id = p.child_del_id.clone()
+                    let del_key = p.child_del_key.clone()
+                    if kind == "put" {
+                        let now = now_secs()
+                        if ok {
+                            presence_mark_sent_ok(mut p, sig.clone(), now)
+                        } else {
+                            presence_mark_sent_failed(mut p, now)
+                        }
+                    } else if kind == "delete" {
+                        if !ok {
+                            presence_add_delete(mut p, del_id.clone(), del_key.clone())
+                        }
+                    }
+                    p.child_kind = ""
+                    p.child_sig = ""
+                    p.child_del_id = ""
+                    p.child_del_key = ""
+                    .None
+                },
+                .None => .Some(cc),
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn finish_presence_clears(
+    mut p: PresenceTracker,
+    s: Session,
+    cfg_path: str,
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    deadline_ms: u64,
+) -> u8 needs { std.sys.Host, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    loop {
+        let del_opt = presence_pop_delete(mut p)
+        let del = match del_opt {
+            .Some(v) => v,
+            .None => return 0,
+        }
+        if now_ms() >= deadline_ms {
+            presence_add_delete(mut p, del.id.clone(), del.key.clone())
+            return 0
+        }
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(spawn_presence_delete(s.base_url.clone(), cfg_path.clone(), del.id.clone(), del.key.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+        }
+        let child = match spawned {
+            .Ok(c) => c,
+            .Err(_) => {
+                remove_quiet(cfg_path.clone())
+                presence_add_delete(mut p, del.id.clone(), del.key.clone())
+                return 0
+            },
+        }
+        let cc = child
+        loop {
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .Some(_) => {
+                    let _closed = try {
+                        let _ = std.sys.IoChild.close(move cc)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    remove_quiet(cfg_path.clone())
+                    break
+                },
+                .None => {
+                    let sg = poll_watcher(mut run, w)
+                    if sg == 2 {
+                        std.sys.IoChild.abort(move cc)
+                        remove_quiet(cfg_path.clone())
+                        return 2
+                    }
+                    if now_ms() >= deadline_ms {
+                        std.sys.IoChild.abort(move cc)
+                        remove_quiet(cfg_path.clone())
+                        presence_add_delete(mut p, del.id.clone(), del.key.clone())
+                        return 0
+                    }
+                    std.time.sleep(std.time.millis(25))
+                },
+            }
+        }
+    }
+    0
+}
+
+priv fn abort_presence_child(move ch: Option<std.sys.IoChild>, cfg_path: str) needs { std.sys.Host } {
+    match ch {
         .Some(c) => {
             std.sys.IoChild.abort(move c)
             remove_quiet(cfg_path)
@@ -1711,10 +1877,15 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
     let first_loot_tick = true
     let hb_cfg = std.path.join(s.state_dir, "heartbeat.config")
     let hb_child: Option<std.sys.IoChild> = .None
+    let presence_cfg = std.path.join(s.state_dir, "presence.config")
+    let presence_child: Option<std.sys.IoChild> = .None
+    let presence = presence_new(now_ms())
+    let fb_seen: u64 = 0
     while true {
         let rc = poll_watcher(mut run, w)
         if rc == 2 {
             abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
         }
         if rc == 1 {
@@ -1725,35 +1896,42 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         } catch {
             AppError { msg } => {
                 abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
                 fail AppError { msg }
             },
             std.sys.IoError { kind, path } => {
                 abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
                 fail std.sys.IoError { kind, path }
             },
         }
         let rc2 = poll_watcher(mut run, w)
         if rc2 == 2 {
             abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
         }
         if rc2 == 1 {
             break
         }
+        presence_sync_report(mut presence, s.raid_id.clone())
         let up = try {
-            upload_pending(mut s, mut run, w, false)?
+            upload_pending(mut s, mut run, w, false, mut presence)?
         } catch {
             AppError { msg } => {
                 abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
                 fail AppError { msg }
             },
             std.sys.IoError { kind, path } => {
                 abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
                 fail std.sys.IoError { kind, path }
             },
         }
         if up == 2 {
             abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
         }
         let force_loot = first_loot_tick
@@ -1774,8 +1952,44 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             mut loot_watcher,
             force_loot,
         )
+        let presence_events = addon_take_presences(mut loot_watcher.addon)
+        let pnow_ms = now_ms()
+        let pnow_sec = now_secs()
+        let pi: u64 = 0
+        while pi < presence_events.len() {
+            let _res: Result<bool, AppError> = try {
+                .Ok(presence_accept_addon(mut presence, presence_events[pi], pnow_ms, s.raid_id.clone(), s.edit_key.clone())?)
+            } catch {
+                AppError { msg } => .Err(AppError { msg }),
+            }
+            pi += 1
+        }
+        if s.fb_seq != fb_seen {
+            fb_seen = s.fb_seq
+            let event_epoch = if s.fb_at_ms > 0 { wall_ms_to_epoch_ms(s.fb_at_ms) } else { 0 }
+            let age = if event_epoch > 0 && pnow_ms > event_epoch { pnow_ms - event_epoch } else if event_epoch > 0 { 0 } else { 999999999 }
+            let fb_apply = if s.fb_inside {
+                age <= PRESENCE_STALE_ACCEPT_MS
+            } else {
+                event_epoch > 0 && age <= 60000
+            }
+            if fb_apply {
+                let _res: Result<bool, AppError> = try {
+                    .Ok(presence_apply_fallback(mut presence, s.fb_seq, s.fb_inside, s.fb_map_id, s.fb_zone.clone(), s.raid_id.clone(), s.edit_key.clone())?)
+                } catch {
+                    AppError { msg } => .Err(AppError { msg }),
+                }
+            }
+        }
+        presence_sync_report(mut presence, s.raid_id.clone())
         if run.stopping {
             break
+        }
+        // Reap the single non-blocking presence request, if any.
+        presence_child = reap_presence_child(move presence_child, presence_cfg.clone(), mut presence)
+        presence_child = match move presence_child {
+            .Some(c) => .Some(c),
+            .None => presence_spawn_next(mut presence, s.base_url.clone(), presence_cfg.clone(), pnow_ms, pnow_sec),
         }
         hb_child = reap_heartbeat(move hb_child, hb_cfg, mut s)
         hb_child = match move hb_child {
@@ -1797,6 +2011,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         let sl = sleep_interruptible(mut run, w, 1000)
         if sl == 2 {
             abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
         }
         if sl == 1 {
@@ -1804,6 +2019,14 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         }
     }
     abort_heartbeat(move hb_child, hb_cfg)
+    abort_presence_child(move presence_child, presence_cfg.clone())
+    presence_queue_clear(mut presence)
+    let pclear_deadline = now_ms() + 2000
+    let pclear_end = if run.deadline_ms > 0 && run.deadline_ms < pclear_deadline { run.deadline_ms } else { pclear_deadline }
+    let pclear = finish_presence_clears(mut presence, s, presence_cfg.clone(), mut run, w, pclear_end)
+    if pclear == 2 {
+        return 130
+    }
     save_session_state(mut s)?
     let ended_child: Option<std.sys.IoChild> = if s.claimed {
         start_heartbeat(s, hb_cfg, true)
@@ -1811,7 +2034,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         .None
     }
     let sc = try {
-        upload_pending(mut s, mut run, w, true)?
+        upload_pending(mut s, mut run, w, true, mut presence)?
     } catch {
         AppError { msg } => {
             abort_heartbeat(move ended_child, hb_cfg)

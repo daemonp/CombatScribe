@@ -214,7 +214,7 @@ priv fn upload_pull(
     while true {
         write_curl_config(cfg_path, edit_key)?
         let spawned = try {
-            spawn_put(base_url, cfg_path, data_path, raid_id, n, meta, 60)?
+            spawn_put(base_url, cfg_path, data_path, raid_id, n, meta, 60, "")?
         } catch {
             std.sys.IoError { kind, path: _ } => {
                 remove_quiet(cfg_path)

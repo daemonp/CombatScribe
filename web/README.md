@@ -51,6 +51,19 @@ Forever combat logs. Three pieces:
   per day/total. Each raid is claimed by the first upload's `X-Edit-Key`; the
   Worker stores only its SHA-256 hash. Rosters are validated untrusted input
   (max 40 players, name and class whitelist) and only ever rendered as text.
+- **Waiting-for-first-boss placeholder is R2 presence, not a guess.** While the
+  helper stream is inside a dungeon or raid before that visit's first boss is
+  uploaded, the addon's presence records (or combat-log `ZONE_CHANGE` fallback)
+  update a small `presence/<presenceId>.json` object. The session list shows a
+  non-link row at the top with a LIVE badge, dungeon name (or no name when the
+  zone name is unusable), group roster and "waiting for first boss"; pulls show
+  "fighting <boss>" with a server-timed clock. The helper sends keep-alive
+  updates about every 60 s while inside and a delete on normal stop; a crashed
+  or disconnected helper's row expires after 3 minutes by timestamp on read.
+  Once a boss of the visit uploads to a report (the upload's optional
+  `X-Presence-Id` header marks the same presence in the same upload request),
+  the placeholder disappears and later fighting/waiting state appears on that
+  report's own row instead. Placeholders never link to a report.
 - **Live status is a heartbeat, not a guess.** `helper stream` posts a
   heartbeat about every 60 seconds only after the raid is claimed and only
   while the combat log has grown in the last ten minutes. A session is live
@@ -390,6 +403,15 @@ Objects are stored in the `LOGS` bucket:
 - `live/<invertedStart>-<raidId>.json`: heartbeat mirror read by the session
   list; metadata has `v="1"`, `raid`, `at=<server ms>`, `ended="0"|"1"`.
   Heartbeats write this and `status.json` without touching the summary anchor.
+- `presence/<presenceId>.json`: one active presence placeholder/visit per
+  stream (`presenceId` 32 lowercase hex). Metadata has `v="1"`, `raid` (target
+  report id), `map`, `zone`, `visit`, `state` (`waiting|waiting_next|fighting`),
+  `boss`, `enc`, `start`, `up` (`0|1`, boss of this visit uploaded), `at`,
+  `kh` (SHA-256 of the edit key for the claim) and `r` (roster JSON, same
+  validation as pull rosters). The session list reads all active presence in
+  one `list` with prefix `presence/` (following at most 4 cursors); expired
+  objects (`at` older than 3 minutes) are ignored by timestamp and cleaned up
+  on later creates.
 - `fingerprints/<64hex>.json`: duplicate-upload index pointing at a raid.
 - `usage/shard/<nn>.json`: 64 fixed anonymous usage shard counters.
 - `raids/<raidId>/status.json`: tiny heartbeat object; metadata has `v="1"`,
@@ -518,8 +540,15 @@ removes the summary so the next read aggregates from the raid list and
 backfills immediately instead of trusting stale metadata for five minutes.
 
 `GET /api/sessions` normally spends one Class A list on `sessions/` anchor
-metadata and one Class A list on the matching `live/` range, and no per-raid
-lists or reads. Legacy anchors without `sum` fall back to the previous bounded
+metadata, one Class A list on the matching `live/` range and one Class A list
+on `presence/`, and no per-raid lists or reads. The presence list is one call
+regardless of how many placeholders exist. Per hour of play inside an instance
+the helper sends about 60 keep-alive presence writes (each a Class B `head`
+and Class A conditional `put`), plus event/roster changes (debounced group
+changes at most one a minute, two per boss encounter, enter/leave, and one
+upload attachment per boss), so roughly 120-250 Class A writes and 60-120
+Class B reads per hour plus 1 Class A list per uncached session-list origin
+(at most 1 per 15 s, plus upload/presence change invalidations). Legacy anchors without `sum` fall back to the previous bounded
 per-raid aggregation, then gain a conditional summary and live mirror (at most
 20 backfilled entries per request). A stale summary (older than 5 minutes) is
 revalidated from its raid list, at most one oldest-stale entry per uncached
@@ -643,6 +672,13 @@ hits skip Worker execution entirely.
 - Re-uploading a pull replaces the raw object; the etag changes and browser
   caches keyed on the old etag are bypassed.
 
+- Optional `X-Presence-Id` (32 lowercase hex) and `X-Presence-Key` (the
+  placeholder's edit key) attach that visit to the uploaded pull in the same
+  Worker request: the presence object must already exist, the presence key
+  (or the upload key) must match its stored hash, and then it is retargeted to
+  this raid, marked uploaded and re-keyed to the upload key before the response
+  and cache invalidation. Invalid/mismatched headers are ignored without
+  failing the pull upload.
 - Optional `X-Pull-Roster`: percent-encoded JSON array of `[name, class]`
   pairs from the real parser. Names allow Unicode letters/marks/numbers plus
   apostrophe, hyphen and inner spaces, up to 32 code points and 64 UTF-8
@@ -673,12 +709,28 @@ Other routes:
   returns 403 for an unclaimed raid, an old owner-only record, a wrong key or
   when `PUBLIC_UPLOADS=false`; it never creates or claims a raid. Success is
   `200 {"ok":true,"state":"live|ended","serverNow":<ms>}`.
-- `GET /api/sessions` returns `{sessions, nextCursor, now}`, cached for 15
+- `PUT /api/presence/:presenceId` with `X-Edit-Key` sets or refreshes one
+  presence object. `DELETE /api/presence/:presenceId` clears it idempotently.
+  First write claims the placeholder with the key hash; later writes require
+  the same key, cross-origin writes and `PUBLIC_UPLOADS=false` are refused, and
+  a placeholder pointing at an existing report requires that report's edit key.
+  Bodies are strict JSON of exactly `{raid,map,zone,visit,state,boss,encounter,
+  roster,fightMs,uploaded}`, at most 4096 bytes; fields are strictly validated,
+  rosters use the 40-player report name/class rules, `uploaded:true` requires
+  an existing report and matching key, a server clock stamps `at`/fight start,
+  and at most 50 active placeholders may exist. Presence writes use the upload
+  rate limiter with the `presence` action prefix and invalidate the session
+  cache only when visible fields change.
+- `GET /api/sessions` returns `{sessions, placeholders, nextCursor, now}`, cached for 15
   seconds (bypass with `?fresh=<ms>`). Each session includes `live`,
   `heartbeatAt`, `heartbeatEnded`, `lastBossEndMs`, `bossResults` (per-boss
   kills/wipes) and the union `roster` (`[{name,class}]`, sorted by class then
   name). The page computes live status and the "last boss N min ago" text
-  from the server `now` value, not the viewer's clock.
+  from the server `now` value, not the viewer's clock. `placeholders` lists
+  active, unattached visits as `{presenceId, zone, mapId, state, boss,
+  startedAt, roster, updatedAt}` (never a link or report id). A session whose
+  visit has uploaded a boss gains `presence: {state, boss, startedAt,
+  encounterId}` and `live: true`; it does not also appear in `placeholders`.
 - `GET /api/sessions/check?fp=...`, `GET /api/config`, `GET /r/:raidId`,
   `GET /`, `GET /favicon.svg`, `GET /assets/class-icons/:class.png`,
   `GET /assets/fonts/*` keep their public behavior; sessions list aggregate

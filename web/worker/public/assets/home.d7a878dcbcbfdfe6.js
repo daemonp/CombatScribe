@@ -683,6 +683,9 @@ var CslPullCut = (function () {
     serverNowPerf: 0,
     sessionById: {},
     sessionEls: {},
+    placeholders: [],
+    placeholderById: {},
+    placeholderEls: {},
     rosterExpanded: {},
     quietInFlight: false,
     refreshTimer: null,
@@ -947,7 +950,9 @@ var CslPullCut = (function () {
   }
 
   function sessionIsLive(s) {
-    if (!s || typeof s.heartbeatAt !== "number" || !isFinite(s.heartbeatAt) || s.heartbeatAt <= 0) return false;
+    if (!s) return false;
+    if (s.presence) return true;
+    if (typeof s.heartbeatAt !== "number" || !isFinite(s.heartbeatAt) || s.heartbeatAt <= 0) return false;
     if (s.heartbeatEnded) return false;
     var diff = serverNow() - s.heartbeatAt;
     return diff >= -5000 && diff <= 180000;
@@ -972,9 +977,12 @@ var CslPullCut = (function () {
         rosterKey.push([p && p.name, p && p.class]);
       }
     }
+    var presenceKey = s.presence
+      ? [s.presence.state, s.presence.boss, s.presence.startedAt, s.presence.encounterId]
+      : null;
     return JSON.stringify([
       s.raidId, s.zone, s.startMs, s.lastBossEndMs, s.bosses, s.bossResults,
-      s.kills, s.wipes, s.totalFightMs, s.fingerprint, rosterKey
+      s.kills, s.wipes, s.totalFightMs, s.fingerprint, rosterKey, presenceKey
     ]);
   }
 
@@ -1022,8 +1030,9 @@ var CslPullCut = (function () {
     parent.appendChild(chip);
   }
 
-  function buildRoster(s) {
+  function buildRoster(s, rosterKey) {
     if (!Array.isArray(s.roster) || s.roster.length === 0) return null;
+    var key = rosterKey || s.raidId;
     var valid = [];
     for (var i = 0; i < s.roster.length; i++) {
       var p = s.roster[i];
@@ -1037,9 +1046,9 @@ var CslPullCut = (function () {
     for (var fi = 0; fi < firstCount; fi++) addRosterChip(list, valid[fi]);
     if (valid.length > firstCount) {
       var extra = valid.slice(firstCount);
-      var expanded = !!state.rosterExpanded[s.raidId];
+      var expanded = !!state.rosterExpanded[key];
       var extraWrap = el("span", "roster-extra");
-      extraWrap.id = "roster-extra-" + s.raidId;
+      extraWrap.id = "roster-extra-" + key;
       extraWrap.hidden = !expanded;
       for (var ei = 0; ei < extra.length; ei++) addRosterChip(extraWrap, extra[ei]);
       list.appendChild(extraWrap);
@@ -1052,8 +1061,8 @@ var CslPullCut = (function () {
       btn.addEventListener("click", function (ev) {
         ev.preventDefault();
         ev.stopPropagation();
-        var now = !state.rosterExpanded[s.raidId];
-        state.rosterExpanded[s.raidId] = now;
+        var now = !state.rosterExpanded[key];
+        state.rosterExpanded[key] = now;
         extraWrap.hidden = !now;
         btn.setAttribute("aria-expanded", now ? "true" : "false");
         btn.textContent = now ? "Show fewer" : "+" + moreCount + " more";
@@ -1063,6 +1072,89 @@ var CslPullCut = (function () {
     }
     box.appendChild(list);
     return box;
+  }
+
+  function fmtFightTimer(ms) {
+    var total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var s = total % 60;
+    if (h > 0) return h + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+    return m + ":" + String(s).padStart(2, "0");
+  }
+
+  function buildLiveStatus(p, hasZone, attached) {
+    if (!p || !p.state) return null;
+    var wrap = el("div", "session-live-status");
+    if (p.state === "fighting") {
+      var boss = typeof p.boss === "string" && p.boss.length > 0 ? p.boss : "boss";
+      wrap.appendChild(document.createTextNode((hasZone ? "" : "live, ") + "fighting "));
+      wrap.appendChild(el("span", "live-fight-name", boss));
+      wrap.appendChild(document.createTextNode(" "));
+      var started = Number(p.startedAt);
+      if (isFinite(started) && started > 0) {
+        var timer = el("span", "live-fight-timer", fmtFightTimer(serverNow() - started));
+        timer.setAttribute("aria-hidden", "true");
+        timer.dataset.startedAt = String(started);
+        wrap.appendChild(timer);
+      }
+      return wrap;
+    }
+    if (p.state === "waiting_next" || (attached && p.state === "waiting")) {
+      wrap.textContent = hasZone ? "waiting for next boss" : "live, waiting for next boss";
+      return wrap;
+    }
+    wrap.textContent = hasZone ? "waiting for first boss" : "live, waiting for first boss";
+    return wrap;
+  }
+
+  function tickTimers() {
+    var timers = document.querySelectorAll(".live-fight-timer");
+    for (var i = 0; i < timers.length; i++) {
+      var node = timers[i];
+      var started = Number(node.dataset.startedAt);
+      if (!isFinite(started) || started <= 0) continue;
+      var text = fmtFightTimer(serverNow() - started);
+      if (node.textContent !== text) node.textContent = text;
+    }
+  }
+
+  function presencePlaceholderKey(p) {
+    var rosterKey = [];
+    if (Array.isArray(p.roster)) {
+      for (var i = 0; i < p.roster.length; i++) {
+        var e = p.roster[i];
+        rosterKey.push([e && e.name, e && e.class]);
+      }
+    }
+    return JSON.stringify([
+      p.zone, p.mapId, p.state, p.boss, p.startedAt, rosterKey
+    ]);
+  }
+
+  function buildPlaceholderCard(li, p) {
+    clear(li);
+    li.className = "session-item session-placeholder-item";
+    li.dataset.presenceId = p.presenceId;
+    var wrap = el("div", "session-card-wrap is-live session-placeholder-wrap");
+    var card = el("div", "session-card session-placeholder-card");
+    var top = el("div", "session-top");
+    var titleWrap = el("div", "session-title-wrap");
+    var liveBadge = el("span", "live-badge");
+    liveBadge.appendChild(el("span", "live-dot"));
+    liveBadge.appendChild(document.createTextNode("LIVE"));
+    titleWrap.appendChild(liveBadge);
+    var hasZone = typeof p.zone === "string" && p.zone.length > 0;
+    if (hasZone) titleWrap.appendChild(el("span", "session-zone", p.zone));
+    top.appendChild(titleWrap);
+    card.appendChild(top);
+    var status = buildLiveStatus(p, hasZone);
+    if (status) card.appendChild(status);
+    wrap.appendChild(card);
+    var rosterEl = buildRoster({ raidId: p.presenceId, roster: p.roster }, p.presenceId);
+    if (rosterEl) wrap.appendChild(rosterEl);
+    li.appendChild(wrap);
+    li._stableKey = presencePlaceholderKey(p);
   }
 
   function updateLiveUi(li, s, live) {
@@ -1096,6 +1188,10 @@ var CslPullCut = (function () {
     top.appendChild(titleWrap);
     top.appendChild(date);
     card.appendChild(top);
+    if (s.presence) {
+      var presenceStatus = buildLiveStatus(s.presence, true, true);
+      if (presenceStatus) card.appendChild(presenceStatus);
+    }
     card.appendChild(bossLine(s));
 
     var meta = el("div", "session-meta");
@@ -1180,6 +1276,7 @@ var CslPullCut = (function () {
   }
 
   function anySessionLive() {
+    if (state.placeholders.length > 0) return true;
     for (var i = 0; i < state.sessions.length; i++) {
       if (sessionIsLive(state.sessions[i])) return true;
     }
@@ -1190,12 +1287,13 @@ var CslPullCut = (function () {
     return JSON.stringify([
       s.raidId, s.zone, s.startMs, s.lastBossEndMs, s.bosses, s.bossResults,
       s.kills, s.wipes, s.totalFightMs, s.fingerprint, s.roster,
-      s.heartbeatEnded, sessionIsLive(s)
+      s.heartbeatEnded, sessionIsLive(s),
+      s.presence ? [s.presence.state, s.presence.boss, s.presence.startedAt, s.presence.encounterId] : null
     ]);
   }
 
   function updateSessionsSub() {
-    var liveCount = 0;
+    var liveCount = state.placeholders.length;
     for (var i = 0; i < state.sessions.length; i++) {
       if (sessionIsLive(state.sessions[i])) liveCount++;
     }
@@ -1206,7 +1304,7 @@ var CslPullCut = (function () {
     sessionsSub.textContent = sub;
   }
 
-  function mergeSessions(sessions, reset) {
+  function mergeSessions(sessions, placeholders, reset) {
     var focusInfo = reset ? null : captureSessionFocus();
     var changed = false;
     if (reset) {
@@ -1214,6 +1312,9 @@ var CslPullCut = (function () {
       state.sessions = [];
       state.sessionById = {};
       state.sessionEls = {};
+      state.placeholders = [];
+      state.placeholderById = {};
+      state.placeholderEls = {};
       state.totalShown = 0;
       changed = true;
     }
@@ -1234,6 +1335,43 @@ var CslPullCut = (function () {
         changed = true;
       }
     }
+    var incomingPlaceholders = Array.isArray(placeholders) ? placeholders : [];
+    var nextPlaceholders = [];
+    var nextPlaceholderById = {};
+    var seenIds = {};
+    for (var pi = 0; pi < incomingPlaceholders.length; pi++) {
+      var ph = incomingPlaceholders[pi];
+      if (!ph || typeof ph.presenceId !== "string" || ph.presenceId.length === 0) continue;
+      if (seenIds[ph.presenceId]) continue;
+      seenIds[ph.presenceId] = true;
+      nextPlaceholders.push(ph);
+      nextPlaceholderById[ph.presenceId] = ph;
+      var oldPh = state.placeholderById[ph.presenceId];
+      if (!oldPh || presencePlaceholderKey(oldPh) !== presencePlaceholderKey(ph)) changed = true;
+    }
+    var oldIds = Object.keys(state.placeholderEls);
+    for (var oi = 0; oi < oldIds.length; oi++) {
+      if (!seenIds[oldIds[oi]] && state.placeholderEls[oldIds[oi]]) {
+        var oldEl = state.placeholderEls[oldIds[oi]];
+        if (oldEl.parentNode) oldEl.parentNode.removeChild(oldEl);
+        delete state.placeholderEls[oldIds[oi]];
+        changed = true;
+      }
+    }
+    state.placeholders = nextPlaceholders;
+    state.placeholderById = nextPlaceholderById;
+
+    for (var phIndex = 0; phIndex < state.placeholders.length; phIndex++) {
+      var pdata = state.placeholders[phIndex];
+      var pli = state.placeholderEls[pdata.presenceId];
+      if (!pli) {
+        pli = el("li", "session-item session-placeholder-item");
+        state.placeholderEls[pdata.presenceId] = pli;
+      }
+      var pkey = presencePlaceholderKey(pdata);
+      if (pli._stableKey !== pkey) buildPlaceholderCard(pli, pdata);
+    }
+
     if (changed) state.lastListChangeAt = Date.now();
     sortSessionList();
     for (var si = 0; si < state.sessions.length; si++) {
@@ -1246,13 +1384,21 @@ var CslPullCut = (function () {
       }
       renderSessionIntoLi(s, li);
     }
-    for (var oi = 0; oi < state.sessions.length; oi++) {
-      var desired = state.sessionEls[state.sessions[oi].raidId];
-      var current = sessionsList.children[oi] || null;
+    var order = [];
+    for (var pj = 0; pj < state.placeholders.length; pj++) {
+      order.push(state.placeholderEls[state.placeholders[pj].presenceId]);
+    }
+    for (var sk = 0; sk < state.sessions.length; sk++) {
+      order.push(state.sessionEls[state.sessions[sk].raidId]);
+    }
+    for (var di = 0; di < order.length; di++) {
+      var desired = order[di];
+      var current = sessionsList.children[di] || null;
       if (current !== desired) sessionsList.insertBefore(desired, current);
     }
     restoreSessionFocus(focusInfo);
     updateSessionsSub();
+    tickTimers();
     return changed;
   }
 
@@ -1281,7 +1427,8 @@ var CslPullCut = (function () {
       var body = await res.json();
       applyServerNow(body.now);
       var sessions = Array.isArray(body.sessions) ? body.sessions : [];
-      mergeSessions(sessions, false);
+      var placeholders = Array.isArray(body.placeholders) ? body.placeholders : [];
+      mergeSessions(sessions, placeholders, false);
       if (!anySessionLive() && Date.now() - state.lastListChangeAt >= 30 * 60 * 1000) {
         state.refreshStopped = true;
       }
@@ -1318,6 +1465,9 @@ var CslPullCut = (function () {
       state.sessions = [];
       state.sessionById = {};
       state.sessionEls = {};
+      state.placeholders = [];
+      state.placeholderById = {};
+      state.placeholderEls = {};
       state.totalShown = 0;
       state.refreshStopped = false;
       if (state.refreshTimer !== null) {
@@ -1341,14 +1491,15 @@ var CslPullCut = (function () {
       var body = await res.json();
       applyServerNow(body.now);
       var sessions = Array.isArray(body.sessions) ? body.sessions : [];
-      mergeSessions(sessions, reset);
+      var placeholders = Array.isArray(body.placeholders) ? body.placeholders : [];
+      mergeSessions(sessions, placeholders, reset);
       if (reset) {
         state.lastListChangeAt = Date.now();
         updateSessionsSub();
       }
       state.cursor = typeof body.nextCursor === "string" && body.nextCursor.length > 0 ? body.nextCursor : null;
       show(sessionsLoading, false);
-      show(sessionsEmpty, reset && state.totalShown === 0);
+      show(sessionsEmpty, reset && state.totalShown === 0 && state.placeholders.length === 0);
       show(sessionsMoreWrap, !!state.cursor);
       sessionsMoreBtn.disabled = false;
       sessionsMoreBtn.textContent = "Load more sessions";
@@ -1943,6 +2094,9 @@ var CslPullCut = (function () {
     openUploadBtn.disabled = !state.uploadsOpen;
     if (!state.uploadsOpen) setUploadStatus("Public uploads are currently closed.", false);
     loadSessions(true, false);
+    setInterval(function () {
+      if (!document.hidden) tickTimers();
+    }, 1000);
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) resumeQuietRefresh();
     });

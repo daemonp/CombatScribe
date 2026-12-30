@@ -446,3 +446,161 @@ test "addon matching maps a different map between same-dungeon runs and requires
     let matched2 = match_loot_with_addon(reports, Vec.new(), addon2, pending, "")
     assert !matched2[2].json.contains("Wrong Pending Map")
 }
+
+fn test_presence_line(sid: str, key: str, state: str, map_id: u64, visit_id: u64, zone: str, at_ms: u64, enc_id: u64, enc_name: str, fight_start_ms: u64, roster: str) -> str {
+    "P|${sid}|${key}|${state}|${map_id}|${visit_id}|${test_hex_name(zone)}|${at_ms}|${enc_id}|${test_hex_name(enc_name)}|${fight_start_ms}|${roster}"
+}
+
+fn test_presence(state: str, map_id: u64, visit_id: u64, at_ms: u64, roster: Vec<PresenceMember>) -> AddonPresence {
+    AddonPresence {
+        sid: "0123456789abcdef",
+        key: "p1",
+        state: state.clone(),
+        map_id,
+        visit_id,
+        zone: "Test Instance",
+        at_ms,
+        enc_id: 0,
+        enc_name: "",
+        fight_start_ms: 0,
+        roster: clone_presence_roster(roster),
+    }
+}
+
+test "presence record parser accepts locator records and rejects malformed ones" {
+    let sid = "0123456789abcdef"
+    let roster = "${test_hex_name("Alice")}:warrior;${test_hex_name("Bob")}:priest"
+    let line = test_presence_line(sid, "p1", "f", 51, 3, "Test Instance", 1700000000000, 77, "Boss One", 1700000000500, roster)
+    let rec = parse_addon_presence(line) ?? fail AppError { msg: "presence parse failed" }
+    assert rec.sid == sid
+    assert rec.key == "p1"
+    assert rec.state == "f"
+    assert rec.map_id == 51
+    assert rec.visit_id == 3
+    assert rec.zone == "Test Instance"
+    assert rec.at_ms == 1700000000000
+    assert rec.enc_id == 77
+    assert rec.enc_name == "Boss One"
+    assert rec.fight_start_ms == 1700000000500
+    assert rec.roster.len() == 2
+    assert rec.roster[0].name == "Alice"
+    assert rec.roster[0].cls == "warrior"
+    assert rec.roster[1].name == "Bob"
+    assert rec.roster[1].cls == "priest"
+    let leave = test_presence_line(sid, "p2", "o", 0, 0, "", 1700000001000, 0, "", 0, "")
+    let gone = parse_addon_presence(leave) ?? fail AppError { msg: "leave parse failed" }
+    assert gone.state == "o"
+    assert gone.map_id == 0
+    let cases: Vec<str> = Vec.new()
+    cases.push(line.replace("P|", "R|"))
+    cases.push(test_presence_line(sid, "p1", "x", 51, 3, "Zone", 1700000000000, 0, "", 0, ""))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 1700000000000, 9, "", 0, ""))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 0, 0, "", 0, ""))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 1700000000000, 0, "", 0, "zz:warrior"))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 1700000000000, 0, "", 0, "416c696365:necromancer"))
+    let i: u64 = 0
+    while i < cases.len() {
+        assert parse_addon_presence(cases[i]).is_none()
+        i += 1
+    }
+}
+
+test "legacy loot payload path ignores P presence lines while new helper reads them" {
+    let sid = "0123456789abcdef"
+    let line = test_presence_line(sid, "p1", "w", 51, 1, "Test Instance", 1700000000000, 0, "", 0, "")
+    // 911a451 only called parse_addon_record on each payload line.
+    assert parse_addon_record(line).is_none()
+    let frames = test_tag_lines(sid, 1, line)
+    let w = addon_watcher_new()
+    let i: u64 = 0
+    while i < frames.len() {
+        let _ = addon_process_line(mut w, frames[i])
+        i += 1
+    }
+    assert w.records.len() == 0
+    assert w.presences.len() == 1
+    assert w.pending_presences.len() == 1
+    let taken = addon_take_presences(mut w)
+    assert taken.len() == 1
+    assert taken[0].state == "w"
+    assert addon_take_presences(mut w).len() == 0
+    // A payload mixing loot and presence keeps both paths separate.
+    let rline = test_record_line(sid, "r1", false, 1001, "Ring", 3, 1700000000000, 1, "Alice", "416c696365:mage:need:91")
+    let globals = "${rline}\n${line}"
+    let mixed = test_tag_lines(sid, 2, globals)
+    let w2 = addon_watcher_new()
+    let j: u64 = 0
+    while j < mixed.len() {
+        let _ = addon_process_line(mut w2, mixed[j])
+        j += 1
+    }
+    assert w2.records.len() == 1
+    assert w2.presences.len() == 1
+}
+
+test "presence stale rule ignores old pre-start lines but accepts a recent inside state" {
+    let roster: Vec<PresenceMember> = Vec.new()
+    let now: u64 = 2000000000000
+    let started: u64 = now - 1000
+    let old_inside = test_presence("w", 51, 1, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(old_inside, now, started)
+    let old_outside = test_presence("o", 0, 0, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(old_outside, now, started)
+    let recent_inside = test_presence("w", 51, 1, now - PRESENCE_STALE_ACCEPT_MS + 1000, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(recent_inside, now, started)
+    let recent_outside = test_presence("o", 0, 0, now - 5000, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(recent_outside, now, started)
+    let live = test_presence("w", 51, 1, now - 100, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(live, now, started)
+    let future = test_presence("w", 51, 1, now + 200000, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(future, now, started)
+}
+
+test "presence JSON body has only allowed fields, escapes names and keeps the 60s keepalive" {
+    let roster: Vec<PresenceMember> = Vec.new()
+    roster.push(PresenceMember { name: "A\"<>&Name", cls: "mage" })
+    let p = presence_new(1000)
+    assert !p.active
+    p.active = true
+    p.source = "log"
+    p.presence_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    p.auth_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    p.report_raid = "cccccccccccccccccccccccccccccccc"
+    p.map_id = 51
+    p.visit_id = 1
+    p.zone = "Shadowfang \"Keep\""
+    p.state = "waiting"
+    p.roster = clone_presence_roster(roster.clone())
+    let body = presence_body_json(p, 2000)
+    assert body.contains("\"map\":51")
+    assert body.contains("\"zone\":\"Shadowfang \\\"Keep\\\"\"")
+    assert body.contains("\"state\":\"waiting\"")
+    assert body.contains("\"fightMs\":0")
+    assert body.contains("\"uploaded\":false")
+    assert !body.contains("at\"")
+    assert body.contains("A\\\"<>&Name")
+    assert presence_should_send(p, 0)
+    let sig = presence_visible_sig(p)
+    presence_mark_sent_ok(mut p, sig.clone(), 100)
+    assert !presence_should_send(p, 159)
+    assert presence_should_send(p, 160)
+}
+
+test "presence fallback parses ZONE_CHANGE map, name and difficulty id" {
+    let inside = "11/20/2026 20:00:01.000-7  ZONE_CHANGE,3004,\"The Venomous Abyss\",16"
+    let (ok1, map1, zone1) = zone_change_inside(inside) ?? fail AppError { msg: "inside parse failed" }
+    assert ok1
+    assert map1 == 3004
+    assert zone1 == "The Venomous Abyss"
+    let outside = "11/20/2026 22:58:27.3961  ZONE_CHANGE,0,\"Silverpine Forest\",0"
+    let (ok2, map2, zone2) = zone_change_inside(outside) ?? fail AppError { msg: "outside parse failed" }
+    assert !ok2
+    assert map2 == 0
+    assert zone2 == ""
+    let empty_name = "11/20/2026 20:00:01.000  ZONE_CHANGE,33,\"\",1"
+    let (ok3, map3, zone3) = zone_change_inside(empty_name) ?? fail AppError { msg: "empty name parse failed" }
+    assert ok3
+    assert map3 == 33
+    assert zone3 == ""
+    assert zone_change_inside("11/20/2026 20:00:01.000  SWING_DAMAGE,1,2,3").is_none()
+}

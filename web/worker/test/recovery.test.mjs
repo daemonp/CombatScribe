@@ -282,7 +282,7 @@ test("50-session list costs one bounded R2 list per session", async () => {
   const listOps = bucket.ops.filter((o) => o.op === "list").length;
   const otherOps = bucket.ops.filter((o) => o.op !== "list").length;
   assert.equal(otherOps, 40, "2 bounded backfill puts for each of the 20 capped legacy sessions");
-  assert.equal(listOps, 51, "1 anchor list + 50 per-raid lists carrying pulls, rosters and status");
+  assert.equal(listOps, 52, "1 anchor list + 1 presence list + 50 per-raid lists carrying pulls, rosters and status");
   assert.ok(elapsed < 1000, `in-memory list took ${elapsed.toFixed(1)} ms`);
 });
 
@@ -309,8 +309,9 @@ test("raid listing follows R2 cursors past 1000 keys and skips parsed/ keys", as
   assert.equal(page.sessions[0].roster.length, 40, "roster union capped at 40");
   assert.equal(page.sessions[0].live, true);
   const listOps = bucket.ops.filter((o) => o.op === "list");
-  // 1 anchor list + 2 per-raid lists (1202 keys in two pages); legacy parsed key never listed.
-  assert.equal(listOps.length, 3, JSON.stringify(listOps));
+  // 1 anchor list + 1 presence list + 2 per-raid lists (1202 keys in two pages);
+  // legacy parsed key never listed.
+  assert.equal(listOps.length, 4, JSON.stringify(listOps));
 });
 
 test("old raids do not add R2 work or roster parsing to a bounded session page", async () => {
@@ -343,10 +344,10 @@ test("old raids do not add R2 work or roster parsing to a bounded session page",
   assert.equal(page.sessions[0].raidId, newRaid);
   assert.equal(page.sessions[0].roster.length, 1);
   assert.equal(page.sessions[0].roster[0].name, "NewPlayer");
-  // 1 anchor list + 1 per-raid list; none of the 100 old raids or their
-  // 2000 roster objects were listed or parsed.
+  // 1 anchor list + 1 presence list + 1 per-raid list; none of the 100 old
+  // raids or their 2000 roster objects were listed or parsed.
   const listOps = bucket.ops.filter((o) => o.op === "list");
-  assert.equal(listOps.length, 2, JSON.stringify(listOps));
+  assert.equal(listOps.length, 3, JSON.stringify(listOps));
   const writes = bucket.ops.filter((o) => o.op !== "list");
   assert.equal(writes.length, 2, "summary and live backfill writes only for the new raid");
   assert.ok(writes.every((o) => String(o.key).startsWith(`sessions/`) || String(o.key).startsWith("live/")));

@@ -122,6 +122,19 @@ The report link is printed at start and after every successful upload
 with `--disable` as its first argument, so `~/.curlrc` cannot enable redirects
 or verbose output.
 
+Stream presence reads the addon's `P` records from the same live `General.log`
+and falls back to combat-log `ZONE_CHANGE` lines when no addon records are
+present (`mapId`, quoted name, last field difficulty id; 0 is outside; an empty
+or unusable name becomes an empty zone). Messages older than 10 minutes from
+before the stream started are ignored, except a recent inside-instance state,
+which is accepted so a stream started mid-dungeon still shows the placeholder.
+While inside, stream keeps a `presence/<presenceId>.json` alive about every
+60 seconds with an asynchronous curl (never blocking fight/loot uploads) and
+deletes it on normal stop; failed requests retry after 5 seconds. Uploads pass
+`X-Presence-Id` so the Worker attaches the visit to the report in the same
+upload request; the helper does not change its run-splitting decision. State
+files are unchanged and remain compatible with older versions.
+
 After a raid is claimed by its first successful upload, stream mode sends a
 heartbeat about every 60 seconds while the combat log has grown in the last
 ten minutes: `POST /api/raids/<raid>/heartbeat` with the raid's edit key and

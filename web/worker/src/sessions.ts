@@ -16,6 +16,7 @@ import {
   sortRoster,
   type RosterEntry,
 } from "./roster.ts";
+import { listActivePresences, type PresenceMeta } from "./presence.ts";
 
 // Reuse parsed rosters within one request; fights in a raid and raids in a
 // page usually share the same player roster string.
@@ -797,6 +798,24 @@ export interface BossResult {
   wipes: number;
 }
 
+export interface SessionPresenceView {
+  state: "waiting" | "waiting_next" | "fighting";
+  boss: string;
+  startedAt: number | null;
+  encounterId: number;
+}
+
+export interface PresencePlaceholderView {
+  presenceId: string;
+  zone: string;
+  mapId: number;
+  state: "waiting" | "waiting_next" | "fighting";
+  boss: string;
+  startedAt: number | null;
+  roster: RosterEntry[];
+  updatedAt: number;
+}
+
 interface SessionView {
   raidId: string;
   link: string;
@@ -813,6 +832,7 @@ interface SessionView {
   heartbeatAt: number | null;
   heartbeatEnded: boolean;
   live: boolean;
+  presence?: SessionPresenceView;
 }
 
 interface AggregatedRaid {
@@ -1144,7 +1164,12 @@ export async function listSessions(
   cursor: string | undefined,
   limit = SESSION_PAGE_SIZE,
   now = Date.now(),
-): Promise<{ sessions: SessionView[]; nextCursor: string | null; now: number }> {
+): Promise<{
+  sessions: SessionView[];
+  placeholders: PresencePlaceholderView[];
+  nextCursor: string | null;
+  now: number;
+}> {
   const pageLimit = Math.max(1, Math.min(50, Math.floor(limit) || SESSION_PAGE_SIZE));
   const rosterCache = new Map<string, RosterEntry[]>();
   const result: SessionView[] = [];
@@ -1305,5 +1330,46 @@ export async function listSessions(
       view.live = heartbeatIsLive(view.heartbeatAt, view.heartbeatEnded, now);
     }
   }
-  return { sessions: result, nextCursor, now };
+
+  // Live presence placeholders share one bounded R2 list. A visit attached to
+  // a listed report is folded into that report's row; everything else stays a
+  // non-link placeholder.
+  let presences: PresenceMeta[] = [];
+  try {
+    presences = await listActivePresences(bucket, now);
+  } catch {
+    presences = [];
+  }
+  const sessionsById = new Map(result.map((view) => [view.raidId, view]));
+  const placeholders: PresencePlaceholderView[] = [];
+  for (const p of presences) {
+    if (p.uploaded) {
+      const view = sessionsById.get(p.raid);
+      if (view) {
+        view.presence = {
+          state: p.state,
+          boss: p.state === "fighting" ? p.boss : "",
+          startedAt: p.state === "fighting" ? p.startedAt : null,
+          encounterId: p.state === "fighting" ? p.encounterId : 0,
+        };
+        view.live = true;
+      }
+      continue;
+    }
+    placeholders.push({
+      presenceId: p.presenceId,
+      zone: p.zone,
+      mapId: p.mapId,
+      state: p.state,
+      boss: p.state === "fighting" ? p.boss : "",
+      startedAt: p.state === "fighting" ? p.startedAt : null,
+      roster: p.roster.map((e) => ({ name: e.name, class: e.class })),
+      updatedAt: p.at,
+    });
+  }
+  placeholders.sort((a, b) => {
+    if (a.zone !== b.zone) return a.zone < b.zone ? -1 : 1;
+    return a.presenceId < b.presenceId ? -1 : a.presenceId > b.presenceId ? 1 : 0;
+  });
+  return { sessions: result, placeholders, nextCursor, now };
 }

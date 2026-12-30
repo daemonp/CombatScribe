@@ -152,8 +152,8 @@ test("summary fits metadata with 20 pulls x 40 players and pages in 2 list ops",
   const page = await listSessions(bucket, undefined, 20, now);
   assert.equal(page.sessions.length, 20);
   const lists = bucket.ops.filter((o) => o.op === "list");
-  assert.deepEqual(lists.map((o) => o.prefix), ["sessions/", "live/"]);
-  assert.equal(bucket.ops.length, 2, "no gets, writes or per-raid lists on the summary path");
+  assert.deepEqual(lists.map((o) => o.prefix), ["sessions/", "live/", "presence/"]);
+  assert.equal(bucket.ops.length, 3, "no gets, writes or per-raid lists on the summary path");
   const first = page.sessions[0];
   assert.equal(first.kills + first.wipes, 20);
   assert.equal(first.roster.length, 40);
@@ -191,7 +191,7 @@ test("oversized summaries fall back to a small object with a marker and stay cor
   assert.equal(page.sessions[0].roster.length, 40);
   assert.equal(page.sessions[0].bosses.length, 20);
   const lists = bucket.ops.filter((o) => o.op === "list").map((o) => o.prefix);
-  assert.deepEqual(lists, ["sessions/", "live/"]);
+  assert.deepEqual(lists, ["sessions/", "live/", "presence/"]);
   assert.equal(bucket.ops.filter((o) => o.op === "get").length, 1, "one summary object get");
   // Rewriting inline (or null) deletes the previous object.
   assert.equal(await refreshRaidSummary(bucket, raidId, key, base + 2000), true);
@@ -261,8 +261,8 @@ test("legacy anchors fall back, are backfilled in bounded writes, then use summa
   assert.equal(second.sessions[0].fingerprint, first.sessions[0].fingerprint);
   assert.deepEqual(second.sessions[0].roster, first.sessions[0].roster);
   assert.equal(second.sessions[0].heartbeatAt, base - 600000);
-  assert.deepEqual(bucket.ops.filter((o) => o.op === "list").map((o) => o.prefix), ["sessions/", "live/"]);
-  assert.equal(bucket.ops.length, 2, "summary path after backfill");
+  assert.deepEqual(bucket.ops.filter((o) => o.op === "list").map((o) => o.prefix), ["sessions/", "live/", "presence/"]);
+  assert.equal(bucket.ops.length, 3, "summary path after backfill");
 });
 
 test("read backfill is capped per page", async () => {
@@ -339,7 +339,7 @@ test("re-upload and direct R2 deletion self-heal (upload rewrite and read rotati
   bucket.resetOps();
   page = await listSessions(bucket, undefined, 20, later + 1000);
   assert.equal(page.sessions[0].wipes, 1);
-  assert.deepEqual(bucket.ops.filter((o) => o.op === "list").map((o) => o.prefix), ["sessions/", "live/"]);
+  assert.deepEqual(bucket.ops.filter((o) => o.op === "list").map((o) => o.prefix), ["sessions/", "live/", "presence/"]);
 });
 
 test("heartbeats update live status without rewriting the summary anchor", async () => {
@@ -358,7 +358,7 @@ test("heartbeats update live status without rewriting the summary anchor", async
   const page = await listSessions(bucket, undefined, 20, base + 6000);
   assert.equal(page.sessions[0].heartbeatAt, base + 5000);
   assert.equal(page.sessions[0].live, true);
-  assert.deepEqual(bucket.ops.map((o) => o.op + ":" + (o.prefix ?? o.key)), ["list:sessions/", "list:live/"]);
+  assert.deepEqual(bucket.ops.map((o) => o.op + ":" + (o.prefix ?? o.key)), ["list:sessions/", "list:live/", "list:presence/"]);
   await putHeartbeat(bucket, raidId, true, base + 9000);
   await putLiveHeartbeat(bucket, key, raidId, true, base + 9000);
   const ended = await listSessions(bucket, undefined, 20, base + 10000);

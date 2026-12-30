@@ -65,6 +65,9 @@ fn clone_addon_file_cache(c: AddonFileCache) -> AddonFileCache {
 
 pub struct AddonWatcher {
     pub records: Vec<AddonRecord>,
+    pub presences: Vec<AddonPresence>,
+    pub pending_presences: Vec<AddonPresence>,
+    pub presence_seen: Vec<str>,
     pub msgs: Vec<AddonMsgBuf>,
     pub log_path: str,
     pub log_has_sig: bool,
@@ -83,6 +86,9 @@ pub struct AddonWatcher {
 pub fn addon_watcher_new() -> AddonWatcher {
     AddonWatcher {
         records: Vec.new(),
+        presences: Vec.new(),
+        pending_presences: Vec.new(),
+        presence_seen: Vec.new(),
         msgs: Vec.new(),
         log_path: "",
         log_has_sig: false,
@@ -517,15 +523,26 @@ fn merge_record_list(mut records: Vec<AddonRecord>, incoming: AddonRecord) -> bo
     merge_addon_records(mut records, incoming)
 }
 
-fn apply_addon_payload(mut records: Vec<AddonRecord>, payload: str) -> bool {
+fn apply_addon_payload(mut w: AddonWatcher, payload: str) -> bool {
     let changed = false
     for raw_line in payload.split("\n") {
         if raw_line.len() == 0 {
             continue
         }
+        if raw_line.starts_with("P|") {
+            match parse_addon_presence(raw_line) {
+                .Some(p) => {
+                    if add_presence_record(mut w, p) {
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            continue
+        }
         match parse_addon_record(raw_line) {
             .Some(rec) => {
-                if merge_record_list(mut records, rec) {
+                if merge_record_list(mut w.records, rec) {
                     changed = true
                 }
             },
@@ -533,6 +550,175 @@ fn apply_addon_payload(mut records: Vec<AddonRecord>, payload: str) -> bool {
         }
     }
     changed
+}
+
+fn valid_presence_text(s: str) -> bool {
+    if s.len() > 256 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn decode_presence_hex(s: str, max_len: u64) -> Option<str> {
+    if s.len() == 0 {
+        return .Some("")
+    }
+    if !is_hex_any(s) || s.len() / 2 > max_len {
+        return .None
+    }
+    let text = hex_decode_str(s) ?? return .None
+    if !valid_presence_text(text) {
+        return .None
+    }
+    .Some(text)
+}
+
+pub fn parse_addon_presence(line: str) -> Option<AddonPresence> {
+    if !line.starts_with("P|") {
+        return .None
+    }
+    let f = split_char(line, '|')
+    if f.len() != 12 || f[0] != "P" {
+        return .None
+    }
+    if !valid_session_id(f[1]) || !valid_record_key(f[2]) {
+        return .None
+    }
+    let state = f[3].clone()
+    if state != "w" && state != "n" && state != "f" && state != "o" {
+        return .None
+    }
+    let map_id = parse_u64_text(f[4]) ?? return .None
+    let visit_id = parse_u64_text(f[5]) ?? return .None
+    if state == "o" {
+        if map_id > 1000000 || visit_id > 1000000000 {
+            return .None
+        }
+    } else {
+        if map_id < 1 || map_id > 1000000 || visit_id < 1 || visit_id > 1000000000 {
+            return .None
+        }
+    }
+    let zone = decode_presence_hex(f[6], 256) ?? return .None
+    let at_ms = parse_u64_text(f[7]) ?? return .None
+    if at_ms == 0 || at_ms > 4102444800000 {
+        return .None
+    }
+    let enc_id = parse_u64_text(f[8]) ?? return .None
+    if enc_id > 1000000000 {
+        return .None
+    }
+    let enc_name = decode_presence_hex(f[9], 256) ?? return .None
+    let fight_start_ms = parse_u64_text(f[10]) ?? return .None
+    if fight_start_ms > 4102444800000 {
+        return .None
+    }
+    if state != "f" && (enc_id != 0 || enc_name.len() != 0 || fight_start_ms != 0) {
+        return .None
+    }
+    let roster: Vec<PresenceMember> = Vec.new()
+    if f[11].len() > 0 {
+        let tokens = split_char(f[11], ';')
+        if tokens.len() > 40 {
+            return .None
+        }
+        let ti: u64 = 0
+        while ti < tokens.len() {
+            let token = tokens[ti]
+            let tf = split_char(token, ':')
+            if tf.len() != 2 || tf[0].len() == 0 || !is_hex_any(tf[0]) {
+                return .None
+            }
+            let name = hex_decode_str(tf[0]) ?? return .None
+            if !is_valid_loot_name(name) || name.len() > 64 {
+                return .None
+            }
+            let cls = tf[1].clone()
+            if !valid_class_text(cls) {
+                return .None
+            }
+            let mut_duplicate = false
+            let ri: u64 = 0
+            while ri < roster.len() {
+                if roster[ri].name == name {
+                    mut_duplicate = true
+                    break
+                }
+                ri += 1
+            }
+            if !mut_duplicate {
+                roster.push(PresenceMember { name, cls })
+            }
+            ti += 1
+        }
+    }
+    .Some(AddonPresence {
+        sid: f[1].clone(),
+        key: f[2].clone(),
+        state,
+        map_id,
+        visit_id,
+        zone,
+        at_ms,
+        enc_id,
+        enc_name,
+        fight_start_ms,
+        roster,
+    })
+}
+
+pub fn addon_take_presences(mut w: AddonWatcher) -> Vec<AddonPresence> {
+    let out: Vec<AddonPresence> = Vec.new()
+    let i: u64 = 0
+    while i < w.pending_presences.len() {
+        out.push(clone_addon_presence(w.pending_presences[i]))
+        i += 1
+    }
+    w.pending_presences.clear()
+    out
+}
+
+fn add_presence_record(mut w: AddonWatcher, rec: AddonPresence) -> bool {
+    let dedupe = "${rec.sid}:${rec.key}"
+    let i: u64 = 0
+    while i < w.presence_seen.len() {
+        if w.presence_seen[i] == dedupe {
+            return false
+        }
+        i += 1
+    }
+    if w.presence_seen.len() >= 2048 {
+        let kept: Vec<str> = Vec.new()
+        let start = w.presence_seen.len() - 1024
+        let k = start
+        while k < w.presence_seen.len() {
+            kept.push(w.presence_seen[k].clone())
+            k += 1
+        }
+        w.presence_seen = kept
+    }
+    w.presence_seen.push(dedupe)
+    if w.presences.len() >= 256 {
+        let kept: Vec<AddonPresence> = Vec.new()
+        let start = w.presences.len() - 127
+        let k = start
+        while k < w.presences.len() {
+            kept.push(clone_addon_presence(w.presences[k]))
+            k += 1
+        }
+        w.presences = kept
+    }
+    w.presences.push(clone_addon_presence(rec))
+    w.pending_presences.push(clone_addon_presence(rec))
+    true
 }
 
 fn process_addon_tag_line(mut w: AddonWatcher, line: str) -> bool {
@@ -651,7 +837,7 @@ fn process_addon_tag_line(mut w: AddonWatcher, line: str) -> bool {
     if addon_checksum_hex(payload) != cur_msg.chk {
         return false
     }
-    apply_addon_payload(mut w.records, payload)
+    apply_addon_payload(mut w, payload)
 }
 
 /// Processes one complete General.log line (test/helper entry point).

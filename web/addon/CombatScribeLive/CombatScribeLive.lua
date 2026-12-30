@@ -17,6 +17,10 @@ local ROLL_LINK_WINDOW = 300000
 local ROLL_RECEIVE_WINDOW = 300000
 local LOG_RETRY_TIMES = { 0.5, 5, 10, 15, 22, 30 }
 local LOG_RECHECK_DELAY = 30
+local MAX_PRESENCE_ROSTER = 40
+local PRESENCE_GROUP_DEBOUNCE = 2.0
+local PRESENCE_GROUP_INTERVAL = 60.0
+local PRESENCE_RESTORE_WINDOW_MS = 60 * 60 * 1000
 
 local CLASS_NAMES = {
   warrior = true, paladin = true, hunter = true, rogue = true, priest = true,
@@ -121,6 +125,7 @@ local my_class = ""
 local class_by_name = {}
 local class_by_first = {}
 local class_entry_count = 0
+local last_roster = {}
 
 -- Forever gives the surname as the second return of UnitName/UnitFullName;
 -- keep a previously learned own name when names are hidden (secret) inside.
@@ -221,6 +226,24 @@ local function scan_group()
     end
   end
   if #visible == 0 then return end
+  do
+    local sorted = {}
+    local seen_names = {}
+    for i = 1, #visible do
+      local v = visible[i]
+      local nm = sanitize_text(v.name)
+      local cls = type(v.cls) == "string" and v.cls:lower() or ""
+      if nm ~= "" and CLASS_NAMES[cls] and not seen_names[nm] and #sorted < MAX_PRESENCE_ROSTER then
+        seen_names[nm] = true
+        sorted[#sorted + 1] = { name = nm, cls = cls }
+      end
+    end
+    table.sort(sorted, function(a, b)
+      if a.cls ~= b.cls then return a.cls < b.cls end
+      return a.name < b.name
+    end)
+    if #sorted > 0 then last_roster = sorted end
+  end
   local overlap = 0
   for i = 1, #visible do
     if class_by_name[visible[i].name] then overlap = overlap + 1 end
@@ -639,15 +662,22 @@ end
 
 local visit_state = { seq = 0, active = false, map_id = 0, visit_id = 0 }
 
-local function current_instance_map()
-  if type(GetInstanceInfo) ~= "function" then return false, 0 end
+local function current_instance_info()
+  if type(GetInstanceInfo) ~= "function" then return false, 0, "" end
   local ok, name, itype, _, _, _, _, _, map_id = pcall(GetInstanceInfo)
-  if not ok then return false, 0 end
+  if not ok then return false, 0, "" end
+  name = plain(name)
   itype = plain(itype)
   map_id = plain(map_id)
-  if itype ~= "party" and itype ~= "raid" then return false, 0 end
-  if type(map_id) ~= "number" or map_id <= 0 then return false, 0 end
-  return true, math.floor(map_id)
+  if itype ~= "party" and itype ~= "raid" then return false, 0, "" end
+  if type(map_id) ~= "number" or map_id <= 0 then return false, 0, "" end
+  local zone = type(name) == "string" and sanitize_text(name) or ""
+  return true, math.floor(map_id), zone
+end
+
+local function current_instance_map()
+  local inside, map_id = current_instance_info()
+  return inside, map_id
 end
 
 local function sync_record_visit(force_new)
@@ -790,6 +820,24 @@ local function write_filler()
   return true
 end
 
+local function write_framed_payload(payload)
+  if type(payload) ~= "string" or #payload == 0 then return false end
+  local chk = checksum(payload)
+  local total = math.ceil(#payload / MAX_PAYLOAD_CHUNK)
+  if total < 1 then total = 1 end
+  seq_no = seq_no + 1
+  local seq_text = tostring(seq_no)
+  for part = 1, total do
+    local s = (part - 1) * MAX_PAYLOAD_CHUNK + 1
+    local e = math.min(part * MAX_PAYLOAD_CHUNK, #payload)
+    local hex = hex_encode(payload:sub(s, e))
+    local line = "CSL1|" .. SESSION_ID .. "|" .. seq_text .. "|" .. tostring(part) .. "/" .. tostring(total) .. "|" .. chk .. "|" .. hex
+    if not write_log_message(line) then return false end
+  end
+  if not write_filler() then return false end
+  return true
+end
+
 local function flush_log()
   flush_due = nil
   local dirty = {}
@@ -805,21 +853,7 @@ local function flush_log()
     lines[#lines + 1] = serialize_record(dirty[i])
   end
   local payload = table.concat(lines, "\n")
-  if #payload == 0 then return end
-  local chk = checksum(payload)
-  local total = math.ceil(#payload / MAX_PAYLOAD_CHUNK)
-  if total < 1 then total = 1 end
-  seq_no = seq_no + 1
-  local seq_text = tostring(seq_no)
-  local all_ok = true
-  for part = 1, total do
-    local s = (part - 1) * MAX_PAYLOAD_CHUNK + 1
-    local e = math.min(part * MAX_PAYLOAD_CHUNK, #payload)
-    local hex = hex_encode(payload:sub(s, e))
-    local line = "CSL1|" .. SESSION_ID .. "|" .. seq_text .. "|" .. tostring(part) .. "/" .. tostring(total) .. "|" .. chk .. "|" .. hex
-    if not write_log_message(line) then all_ok = false end
-  end
-  if not all_ok then return end
+  if not write_framed_payload(payload) then return end
   for i = 1, #dirty do
     local rec = dirty[i]
     rec.logged = true
@@ -827,7 +861,6 @@ local function flush_log()
     rec.last_sig = serialize_record(rec)
   end
   last_write_wall = now_wall()
-  write_filler()
 end
 
 local function schedule_flush(delay)
@@ -1136,6 +1169,336 @@ local function on_chat_loot(raw_text)
 end
 
 -- ---------------------------------------------------------------------------
+-- Presence records (live placeholder for the helper)
+
+local presence = {
+  inside = false,
+  map_id = 0,
+  visit_id = 0,
+  zone = "",
+  state = "",
+  enc_id = 0,
+  enc_name = "",
+  fight_start_ms = 0,
+  roster = {},
+  roster_sig = "",
+  visit_seq = 0,
+  key_seq = 0,
+  last_group_send = -1000,
+  group_pending = false,
+  group_due = 0,
+  group_token = 0,
+  db_snap = nil,
+}
+
+local CLASS_VALID = CLASS_NAMES
+
+local function roster_signature(list)
+  local parts = {}
+  for i = 1, #list do
+    local e = list[i]
+    if e and type(e.name) == "string" and CLASS_VALID[e.cls] then
+      parts[#parts + 1] = e.name .. ":" .. e.cls
+    end
+  end
+  return table.concat(parts, ";")
+end
+
+local function copy_roster()
+  local out = {}
+  if type(last_roster) == "table" then
+    for i = 1, #last_roster do
+      local e = last_roster[i]
+      if e and type(e.name) == "string" and type(e.cls) == "string" and CLASS_VALID[e.cls] and #out < MAX_PRESENCE_ROSTER then
+        local nm = sanitize_text(e.name)
+        if nm ~= "" then out[#out + 1] = { name = nm, cls = e.cls } end
+      end
+    end
+  end
+  return out
+end
+
+local function presence_db_save()
+  set_addon_db()
+  CombatScribeLiveDB.visit_seq = presence.visit_seq
+  if presence.inside then
+    local roster_tokens = {}
+    for i = 1, #presence.roster do
+      local e = presence.roster[i]
+      if e and type(e.name) == "string" and CLASS_VALID[e.cls] then
+        roster_tokens[#roster_tokens + 1] = sanitize_text(e.name) .. ":" .. e.cls
+      end
+    end
+    CombatScribeLiveDB.presence = {
+      map = presence.map_id,
+      visit = presence.visit_id,
+      zone = sanitize_text(presence.zone),
+      state = presence.state,
+      enc = presence.enc_id,
+      enc_name = sanitize_text(presence.enc_name),
+      fight_start = presence.fight_start_ms,
+      at = now_ms(),
+      roster = roster_tokens,
+    }
+  else
+    CombatScribeLiveDB.presence = nil
+  end
+end
+
+local function presence_db_load()
+  local seq = plain(CombatScribeLiveDB and CombatScribeLiveDB.visit_seq)
+  if type(seq) == "number" and seq >= 0 then presence.visit_seq = math.floor(seq) end
+  local snap = plain(CombatScribeLiveDB and CombatScribeLiveDB.presence)
+  presence.db_snap = nil
+  if type(snap) ~= "table" then return end
+  local map = plain(snap.map)
+  local visit = plain(snap.visit)
+  local zone = plain(snap.zone)
+  local st = plain(snap.state)
+  local enc = plain(snap.enc)
+  local enc_name = plain(snap.enc_name)
+  local fight_start = plain(snap.fight_start)
+  local at = plain(snap.at)
+  if type(map) ~= "number" or map <= 0 or map > 1000000 then return end
+  if type(visit) ~= "number" or visit <= 0 then return end
+  if st ~= "w" and st ~= "n" and st ~= "f" then return end
+  local roster = {}
+  local rtab = plain(snap.roster)
+  if type(rtab) == "table" then
+    for i = 1, #rtab do
+      local tok = plain(rtab[i])
+      if type(tok) == "string" then
+        local nm, cls = tok:match("^(.-):(%a+)$")
+        if nm and type(cls) == "string" then
+          nm = sanitize_text(nm)
+          cls = cls:lower()
+          if nm ~= "" and CLASS_VALID[cls] and #roster < MAX_PRESENCE_ROSTER then
+            roster[#roster + 1] = { name = nm, cls = cls }
+          end
+        end
+      end
+    end
+  end
+  presence.db_snap = {
+    map = math.floor(map),
+    visit = math.floor(visit),
+    zone = type(zone) == "string" and sanitize_text(zone) or "",
+    state = st,
+    enc = type(enc) == "number" and math.floor(enc) or 0,
+    enc_name = type(enc_name) == "string" and sanitize_text(enc_name) or "",
+    fight_start = type(fight_start) == "number" and math.floor(fight_start) or 0,
+    at = type(at) == "number" and math.floor(at) or 0,
+    roster = roster,
+  }
+end
+
+local function presence_send_line(line)
+  return write_framed_payload(line)
+end
+
+local function presence_emit_current()
+  if not presence.inside then return end
+  local tokens = {}
+  local seen = {}
+  for i = 1, #presence.roster do
+    local e = presence.roster[i]
+    if e and type(e.name) == "string" and CLASS_VALID[e.cls] and #tokens < MAX_PRESENCE_ROSTER then
+      local nm = sanitize_text(e.name)
+      if nm ~= "" and not seen[nm] then
+        seen[nm] = true
+        tokens[#tokens + 1] = hex_encode(nm) .. ":" .. e.cls
+      end
+    end
+  end
+  presence.key_seq = presence.key_seq + 1
+  local key = "p" .. tostring(presence.key_seq)
+  local at_ms = now_ms()
+  local st = presence.state
+  if st ~= "n" and st ~= "f" then st = "w" end
+  local enc_id = st == "f" and presence.enc_id or 0
+  local enc_name = st == "f" and sanitize_text(presence.enc_name) or ""
+  local fight_start = st == "f" and presence.fight_start_ms or 0
+  local zone = sanitize_text(presence.zone)
+  local line = table.concat({
+    "P",
+    SESSION_ID,
+    key,
+    st,
+    tostring(presence.map_id or 0),
+    tostring(presence.visit_id or 0),
+    hex_encode(zone),
+    tostring(at_ms),
+    tostring(enc_id),
+    hex_encode(enc_name),
+    tostring(fight_start),
+    table.concat(tokens, ";"),
+  }, "|")
+  if presence_send_line(line) then
+    last_write_wall = now_wall()
+  end
+  presence_db_save()
+end
+
+local function presence_emit_leave()
+  presence.key_seq = presence.key_seq + 1
+  local key = "p" .. tostring(presence.key_seq)
+  local line = table.concat({
+    "P",
+    SESSION_ID,
+    key,
+    "o",
+    "0",
+    "0",
+    "",
+    tostring(now_ms()),
+    "0",
+    "",
+    "0",
+    "",
+  }, "|")
+  presence_send_line(line)
+  presence.inside = false
+  presence.map_id = 0
+  presence.visit_id = 0
+  presence.zone = ""
+  presence.state = ""
+  presence.enc_id = 0
+  presence.enc_name = ""
+  presence.fight_start_ms = 0
+  presence.roster = {}
+  presence.roster_sig = ""
+  presence.group_pending = false
+  presence.group_token = presence.group_token + 1
+  presence_db_save()
+  last_write_wall = now_wall()
+end
+
+local function presence_refresh_roster()
+  local copied = copy_roster()
+  presence.roster = copied
+  presence.roster_sig = roster_signature(copied)
+end
+
+local function presence_sync_world(is_reload)
+  local inside, map_id, zone = current_instance_info()
+  if not inside then
+    if presence.inside then
+      presence_emit_leave()
+    elseif presence.db_snap ~= nil then
+      presence.db_snap = nil
+      presence_db_save()
+    end
+    return
+  end
+  if presence.inside and presence.map_id == map_id then
+    if zone ~= "" and zone ~= presence.zone then presence.zone = zone; presence_emit_current() end
+    return
+  end
+  if is_reload and presence.db_snap ~= nil and presence.db_snap.map == map_id then
+    local snap = presence.db_snap
+    local age = now_ms() - snap.at
+    if age >= 0 and age <= PRESENCE_RESTORE_WINDOW_MS then
+      presence.inside = true
+      presence.map_id = map_id
+      presence.visit_id = snap.visit
+      presence.zone = zone ~= "" and zone or snap.zone
+      presence.state = snap.state
+      presence.enc_id = snap.enc
+      presence.enc_name = snap.enc_name
+      presence.fight_start_ms = snap.fight_start
+      if #snap.roster > 0 then
+        last_roster = {}
+        for i = 1, #snap.roster do
+          last_roster[#last_roster + 1] = { name = snap.roster[i].name, cls = snap.roster[i].cls }
+        end
+      end
+      presence_refresh_roster()
+      presence_emit_current()
+      return
+    end
+  end
+  presence.visit_seq = presence.visit_seq + 1
+  presence.inside = true
+  presence.map_id = map_id
+  presence.visit_id = presence.visit_seq
+  presence.zone = zone
+  presence.state = "w"
+  presence.enc_id = 0
+  presence.enc_name = ""
+  presence.fight_start_ms = 0
+  presence_refresh_roster()
+  presence_emit_current()
+end
+
+local function presence_on_encounter_start(encounter_id, encounter_name)
+  local inside, map_id, zone = current_instance_info()
+  if not inside then return end
+  if not presence.inside or presence.map_id ~= map_id then
+    presence_sync_world(false)
+  end
+  if not presence.inside then return end
+  if zone ~= "" and zone ~= presence.zone then presence.zone = zone end
+  local id = tonumber(plain(encounter_id))
+  if not id or id < 0 or id > 1000000000 then id = 0 end
+  local name = sanitize_text(plain(encounter_name))
+  if name == "" then name = "Unknown boss" end
+  presence.state = "f"
+  presence.enc_id = math.floor(id)
+  presence.enc_name = name
+  presence.fight_start_ms = now_ms()
+  presence_refresh_roster()
+  presence_emit_current()
+end
+
+local function presence_on_encounter_end()
+  if not presence.inside then return end
+  presence.state = "n"
+  presence.enc_id = 0
+  presence.enc_name = ""
+  presence.fight_start_ms = 0
+  presence_emit_current()
+end
+
+local function presence_schedule_group_update()
+  if not presence.inside then return end
+  local sig = roster_signature(copy_roster())
+  if sig == presence.roster_sig and #presence.roster > 0 then return end
+  if sig == "" then return end
+  local now = now_clock()
+  local due = now + PRESENCE_GROUP_DEBOUNCE
+  local earliest = presence.last_group_send + PRESENCE_GROUP_INTERVAL
+  if earliest > due then due = earliest end
+  if presence.group_pending and presence.group_due > due then due = presence.group_due end
+  presence.group_pending = true
+  presence.group_due = due
+  presence.group_token = presence.group_token + 1
+  local token = presence.group_token
+  local delay = due - now
+  if delay < 0 then delay = 0 end
+  if C_Timer and type(C_Timer.After) == "function" then
+    C_Timer.After(delay, function()
+      pcall(function()
+        if presence.group_token ~= token or not presence.inside then return end
+        local cur = now_clock()
+        if cur + 0.001 < presence.group_due then
+          presence_schedule_group_update()
+          return
+        end
+        presence.group_pending = false
+        presence.last_group_send = cur
+        presence_refresh_roster()
+        presence_emit_current()
+      end)
+    end)
+  elseif presence.group_pending and now + 0.001 >= presence.group_due then
+    presence.group_pending = false
+    presence.last_group_send = now
+    presence_refresh_roster()
+    presence_emit_current()
+  end
+end
+
+-- ---------------------------------------------------------------------------
 -- Combat logging state machine
 
 local log_state = {
@@ -1409,15 +1772,19 @@ local function on_event(event, ...)
     local name = ...
     if name ~= "CombatScribeLive" then return end
     set_addon_db()
+    presence_db_load()
   elseif event == "PLAYER_ENTERING_WORLD" then
+    local _, is_reloading = ...
     pcall(update_self)
     pcall(scan_group)
     pcall(refresh_record_classes)
     sync_record_visit(true)
     begin_visit(true)
+    pcall(presence_sync_world, is_reloading == true)
   elseif event == "ZONE_CHANGED_NEW_AREA" then
     sync_record_visit(false)
     begin_visit(false)
+    pcall(presence_sync_world, false)
   elseif event == "LOADING_SCREEN_ENABLED" then
     log_state.interference = true
   elseif event == "ENCOUNTER_START" then
@@ -1425,11 +1792,18 @@ local function on_event(event, ...)
     if inside then
       if not log_state.active then begin_visit(false) end
       if log_state.active then recheck_logging(log_state.token) end
+      pcall(presence_on_encounter_start, ...)
+    end
+  elseif event == "ENCOUNTER_END" then
+    local inside = current_instance_map()
+    if inside then
+      pcall(presence_on_encounter_end)
     end
   elseif event == "GROUP_ROSTER_UPDATE" then
     pcall(update_self)
     pcall(scan_group)
     pcall(refresh_record_classes)
+    pcall(presence_schedule_group_update)
   elseif event == "CHAT_MSG_LOOT" then
     on_chat_loot(...)
   elseif event == "START_LOOT_ROLL" then
@@ -1447,6 +1821,7 @@ if frame and frame.RegisterEvent and frame.SetScript then
     "ZONE_CHANGED_NEW_AREA",
     "LOADING_SCREEN_ENABLED",
     "ENCOUNTER_START",
+    "ENCOUNTER_END",
     "GROUP_ROSTER_UPDATE",
     "CHAT_MSG_LOOT",
     "START_LOOT_ROLL",

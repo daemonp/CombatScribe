@@ -118,6 +118,18 @@ pub fn write_curl_config(path: str, key: str) needs { std.sys.Host } fails { std
     std.sys.Fs.write_all(fd, cfg)?
 }
 
+pub fn write_curl_config_with_presence(path: str, key: str, presence_key: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cfg = "header = \"X-Edit-Key: $key\"\n"
+    if presence_key.len() > 0 {
+        cfg.push("header = \"X-Presence-Key: $presence_key\"\n")
+    }
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384)?
+    std.sys.Fs.write_all(fd, cfg)?
+}
+
 pub fn remove_quiet(path: str) needs { std.sys.Host } {
     let res: Result<(), std.sys.IoError> = try {
         if (std.sys.Fs.exists(path) ?? false) {
@@ -154,6 +166,7 @@ pub fn spawn_put(
     n: u64,
     meta: UploadMeta,
     max_time_sec: u64,
+    presence_id: str,
 ) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("curl")
     std.sys.arg(mut cmd, "--disable")
@@ -178,6 +191,10 @@ pub fn spawn_put(
     if meta.roster.len() > 0 {
         std.sys.arg(mut cmd, "--header")
         std.sys.arg(mut cmd, "X-Pull-Roster: ${meta.roster}")
+    }
+    if presence_id.len() > 0 {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Presence-Id: ${presence_id}")
     }
     let data_arg = "@${data_path}"
     std.sys.arg(mut cmd, "--data-binary")
@@ -285,6 +302,71 @@ pub fn spawn_heartbeat(
     std.sys.arg(mut cmd, "--proto")
     std.sys.arg(mut cmd, "=http,https")
     let url = "${base_url}/api/raids/${raid_id}/heartbeat"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_presence_put(
+    base_url: str,
+    cfg_path: str,
+    presence_id: str,
+    edit_key: str,
+    body: str,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "PUT")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, body)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    let url = "${base_url}/api/presence/${presence_id}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_presence_delete(
+    base_url: str,
+    cfg_path: str,
+    presence_id: str,
+    edit_key: str,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "DELETE")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    let url = "${base_url}/api/presence/${presence_id}"
     std.sys.arg(mut cmd, "--url")
     std.sys.arg(mut cmd, url)
     let opts = std.sys.SpawnOptions.piped()

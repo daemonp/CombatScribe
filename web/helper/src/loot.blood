@@ -121,6 +121,51 @@ pub fn clone_addon_record_public(r: AddonRecord) -> AddonRecord {
     }
 }
 
+pub struct PresenceMember {
+    pub name: str,
+    pub cls: str,
+}
+
+pub struct AddonPresence {
+    pub sid: str,
+    pub key: str,
+    pub state: str,
+    pub map_id: u64,
+    pub visit_id: u64,
+    pub zone: str,
+    pub at_ms: u64,
+    pub enc_id: u64,
+    pub enc_name: str,
+    pub fight_start_ms: u64,
+    pub roster: Vec<PresenceMember>,
+}
+
+pub fn clone_presence_member(m: PresenceMember) -> PresenceMember {
+    PresenceMember { name: m.name.clone(), cls: m.cls.clone() }
+}
+
+pub fn clone_addon_presence(p: AddonPresence) -> AddonPresence {
+    let roster: Vec<PresenceMember> = Vec.new()
+    let i: u64 = 0
+    while i < p.roster.len() {
+        roster.push(clone_presence_member(p.roster[i]))
+        i += 1
+    }
+    AddonPresence {
+        sid: p.sid.clone(),
+        key: p.key.clone(),
+        state: p.state.clone(),
+        map_id: p.map_id,
+        visit_id: p.visit_id,
+        zone: p.zone.clone(),
+        at_ms: p.at_ms,
+        enc_id: p.enc_id,
+        enc_name: p.enc_name.clone(),
+        fight_start_ms: p.fight_start_ms,
+        roster,
+    }
+}
+
 pub struct ReportLoot {
     pub raid_id: str,
     pub json: str,

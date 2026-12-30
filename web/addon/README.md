@@ -46,6 +46,27 @@ client. No setup, settings or slash-command configuration is needed.
   unrolled items are grouped over about two seconds; later changes to an
   earlier item resend an update. Nothing is written when there is nothing new.
 
+## Presence messages
+
+The addon writes a `P` record on entering a dungeon/raid, leaving it, debounced
+group changes (at most about one a minute), `ENCOUNTER_START` and
+`ENCOUNTER_END`. There is no periodic heartbeat from the addon. Records use the
+same `CSL1` framing, 80-byte chunks, djb2 checksum and 657-line filler as loot;
+the old helper ignores unknown non-`R` lines safely. Only map id, instance
+name, visit id, times, encounter id/name and group member names/classes are
+included:
+
+```
+P|<session>|<key>|<state>|<mapId>|<visitId>|namehex|atMs|encId|encNamehex|fightStartMs|players
+```
+
+`state` is `w` waiting, `n` waiting next, `f` fighting, or `o` outside.
+`players` is `;`-separated `namehex:class`. Names noted before entering are
+kept when unit names are secret inside instances; secret zone/encounter values
+become empty/`Unknown boss` without errors. Reload inside an instance restores
+the visit and mid-fight state from the local SavedVariables snapshot (within an
+hour), and leaving clears it.
+
 ## Log line format
 
 Tagged lines are written with `C_Log.LogMessage`:

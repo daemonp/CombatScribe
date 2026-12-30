@@ -184,6 +184,24 @@ export async function authorizeHeartbeat(
   return record;
 }
 
+export interface PresenceAuth {
+  editKey: string;
+  editKeyHash: string;
+}
+
+export async function authorizePresenceWrite(
+  request: Request,
+  env: UploadEnv,
+): Promise<PresenceAuth> {
+  checkOrigin(request);
+  if (!publicUploadsEnabled(env)) {
+    throw new UploadError(403, "public uploads are closed");
+  }
+  await enforceRate(env, env.RATE_UPLOAD, request, "presence", "too many presence updates; try again later");
+  const key = editKeyFromRequest(request);
+  return { editKey: key, editKeyHash: await hashEditKey(key) };
+}
+
 export async function checkPublicCaps(
   env: UploadEnv,
   auth: UploadAuth,

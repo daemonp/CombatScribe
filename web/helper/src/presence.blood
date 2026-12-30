@@ -1,0 +1,508 @@
+namespace helper
+
+pub const PRESENCE_STALE_ACCEPT_MS: u64 = 10 * 60 * 1000
+pub const PRESENCE_KEEPALIVE_SEC: u64 = 60
+pub const PRESENCE_EXPIRE_MS: u64 = 3 * 60 * 1000
+const PRESENCE_MAX_FIGHT_MS: u64 = 24 * 60 * 60 * 1000
+
+pub struct PresenceDelete {
+    pub id: str,
+    pub key: str,
+}
+
+pub struct PresenceTracker {
+    pub active: bool,
+    pub addon_seen: bool,
+    pub source: str,
+    pub presence_id: str,
+    pub auth_key: str,
+    pub report_raid: str,
+    pub map_id: u64,
+    pub visit_id: u64,
+    pub zone: str,
+    pub state: str,
+    pub boss: str,
+    pub encounter_id: u64,
+    pub fight_start_ms: u64,
+    pub roster: Vec<PresenceMember>,
+    pub uploaded: bool,
+    pub started_ms: u64,
+    pub stream_started_ms: u64,
+    pub fb_visit_seq: u64,
+    pub deletes: Vec<PresenceDelete>,
+    pub sent_sig: str,
+    pub last_ok_sec: u64,
+    pub last_try_sec: u64,
+    pub retry_after_sec: u64,
+    pub child_kind: str,
+    pub child_sig: str,
+    pub child_del_id: str,
+    pub child_del_key: str,
+}
+
+pub fn presence_new(now_ms: u64) -> PresenceTracker {
+    PresenceTracker {
+        active: false,
+        addon_seen: false,
+        source: "",
+        presence_id: "",
+        auth_key: "",
+        report_raid: "",
+        map_id: 0,
+        visit_id: 0,
+        zone: "",
+        state: "waiting",
+        boss: "",
+        encounter_id: 0,
+        fight_start_ms: 0,
+        roster: Vec.new(),
+        uploaded: false,
+        started_ms: now_ms,
+        stream_started_ms: now_ms,
+        fb_visit_seq: 0,
+        deletes: Vec.new(),
+        sent_sig: "",
+        last_ok_sec: 0,
+        last_try_sec: 0,
+        retry_after_sec: 0,
+        child_kind: "",
+        child_sig: "",
+        child_del_id: "",
+        child_del_key: "",
+    }
+}
+
+fn clone_presence_roster(list: Vec<PresenceMember>) -> Vec<PresenceMember> {
+    let out: Vec<PresenceMember> = Vec.new()
+    let i: u64 = 0
+    while i < list.len() {
+        out.push(clone_presence_member(list[i]))
+        i += 1
+    }
+    out
+}
+
+fn queue_presence_delete(mut p: PresenceTracker, id: str, key: str) {
+    if id.len() == 0 || key.len() == 0 {
+        return
+    }
+    p.deletes.push(PresenceDelete { id: id.clone(), key: key.clone() })
+}
+
+fn clear_active_presence(mut p: PresenceTracker) {
+    if p.active && p.presence_id.len() > 0 {
+        queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+    }
+    p.active = false
+    p.presence_id = ""
+    p.auth_key = ""
+    p.map_id = 0
+    p.visit_id = 0
+    p.zone = ""
+    p.state = "waiting"
+    p.boss = ""
+    p.encounter_id = 0
+    p.fight_start_ms = 0
+    p.roster = Vec.new()
+    p.uploaded = false
+    p.sent_sig = ""
+}
+
+fn state_from_code(code: str) -> str {
+    if code == "f" {
+        return "fighting"
+    }
+    if code == "n" {
+        return "waiting_next"
+    }
+    "waiting"
+}
+
+pub fn presence_should_accept(rec: AddonPresence, now_ms: u64, stream_started_ms: u64) -> bool {
+    if rec.at_ms > now_ms + 120000 {
+        return false
+    }
+    let age = if now_ms > rec.at_ms { now_ms - rec.at_ms } else { 0 }
+    if rec.at_ms < stream_started_ms {
+        if rec.state == "o" {
+            return false
+        }
+        return age <= PRESENCE_STALE_ACCEPT_MS
+    }
+    age <= 4 * 60 * 60 * 1000
+}
+
+pub fn presence_accept_addon(
+    mut p: PresenceTracker,
+    rec: AddonPresence,
+    now_ms: u64,
+    current_raid: str,
+    current_edit_key: str,
+) -> bool needs { std.sys.Random } fails { AppError } {
+    if !presence_should_accept(rec, now_ms, p.stream_started_ms) {
+        return false
+    }
+    p.addon_seen = true
+    if rec.state == "o" {
+        if p.active {
+            clear_active_presence(mut p)
+            return true
+        }
+        return false
+    }
+    let switching_from_log = p.active && p.source == "log" && p.map_id == rec.map_id
+    let new_visit = !p.active || p.map_id != rec.map_id || p.visit_id != rec.visit_id || p.source != "addon"
+    if !p.active || (new_visit && !switching_from_log) {
+        if p.active {
+            queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+        }
+        p.presence_id = new_raid_id()?
+        p.auth_key = current_edit_key.clone()
+        p.report_raid = current_raid.clone()
+        p.active = true
+        p.uploaded = false
+        p.sent_sig = ""
+        p.last_ok_sec = 0
+        p.last_try_sec = 0
+        p.retry_after_sec = 0
+    } else if p.report_raid.len() == 0 {
+        p.report_raid = current_raid.clone()
+    }
+    if switching_from_log {
+        p.presence_id = p.presence_id.clone()
+        p.auth_key = p.auth_key.clone()
+    }
+    p.source = "addon"
+    p.map_id = rec.map_id
+    p.visit_id = rec.visit_id
+    if rec.zone.len() > 0 || p.zone.len() == 0 {
+        p.zone = rec.zone.clone()
+    }
+    p.state = state_from_code(rec.state)
+    if p.state == "fighting" {
+        p.boss = rec.enc_name.clone()
+        if p.boss.len() == 0 {
+            p.boss = "Unknown boss"
+        }
+        p.encounter_id = rec.enc_id
+        p.fight_start_ms = rec.fight_start_ms
+    } else {
+        p.boss = ""
+        p.encounter_id = 0
+        p.fight_start_ms = 0
+    }
+    if rec.roster.len() > 0 || p.state != "fighting" {
+        p.roster = clone_presence_roster(rec.roster)
+    }
+    true
+}
+
+pub fn presence_apply_fallback(
+    mut p: PresenceTracker,
+    fb_seq: u64,
+    inside: bool,
+    map_id: u64,
+    zone: str,
+    current_raid: str,
+    current_edit_key: str,
+) -> bool needs { std.sys.Random } fails { AppError } {
+    if p.addon_seen {
+        return false
+    }
+    if !inside {
+        if p.active && p.source == "log" {
+            clear_active_presence(mut p)
+            return true
+        }
+        return false
+    }
+    if p.active && p.source == "log" && p.map_id == map_id {
+        if zone.len() > 0 && zone != p.zone {
+            p.zone = zone.clone()
+            return true
+        }
+        return false
+    }
+    if p.active {
+        queue_presence_delete(mut p, p.presence_id.clone(), p.auth_key.clone())
+    }
+    p.fb_visit_seq += 1
+    p.active = true
+    p.source = "log"
+    p.presence_id = new_raid_id()?
+    p.auth_key = current_edit_key.clone()
+    p.report_raid = current_raid.clone()
+    p.map_id = map_id
+    p.visit_id = p.fb_visit_seq
+    p.zone = zone.clone()
+    p.state = "waiting"
+    p.boss = ""
+    p.encounter_id = 0
+    p.fight_start_ms = 0
+    p.roster = Vec.new()
+    p.uploaded = false
+    p.sent_sig = ""
+    p.last_ok_sec = 0
+    p.last_try_sec = 0
+    p.retry_after_sec = 0
+    true
+}
+
+pub fn presence_sync_report(mut p: PresenceTracker, current_raid: str) {
+    if p.active && p.report_raid != current_raid {
+        p.report_raid = current_raid.clone()
+    }
+}
+
+pub fn presence_note_upload(mut p: PresenceTracker, raid_id: str, current_edit_key: str) {
+    if p.active && p.report_raid == raid_id {
+        p.uploaded = true
+        p.auth_key = current_edit_key.clone()
+        p.sent_sig = ""
+        p.retry_after_sec = 0
+    }
+}
+
+pub fn parse_zone_change(line: str) -> Option<str> {
+    let ev = event_name(line) ?? return .None
+    if ev != "ZONE_CHANGE" {
+        return .None
+    }
+    let _map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? return .None
+    let _diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? return .None
+    let raw_zone = unquote_csv(nth_field(line, 2) ?? "")
+    .Some(raw_zone)
+}
+
+pub fn zone_change_inside(line: str) -> Option<(bool, u64, str)> {
+    let ev = event_name(line) ?? return .None
+    if ev != "ZONE_CHANGE" {
+        return .None
+    }
+    let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? return .None
+    let raw_zone = unquote_csv(nth_field(line, 2) ?? "")
+    let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? return .None
+    let mut_zone = ""
+    let i: u64 = 0
+    let keep = true
+    while i < raw_zone.len() {
+        let b = raw_zone.byte(i)
+        if b < 0x20 || b == 0x7f {
+            keep = false
+        }
+        i += 1
+    }
+    if keep {
+        mut_zone = trim_text(raw_zone.clone())
+        if mut_zone.len() > 256 {
+            mut_zone = ""
+        }
+    } else {
+        mut_zone = ""
+    }
+    let inside = diff != 0 && map_id > 0 && map_id <= 1000000
+    if !inside {
+        return .Some((false, 0, ""))
+    }
+    .Some((true, map_id, mut_zone))
+}
+
+fn presence_json_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 || b == 0x7f {
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            let digits = "0123456789abcdef"
+            out.push("\\u00")
+            out.push(digits[hi..hi + 1])
+            out.push(digits[lo..lo + 1])
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn presence_body_json(p: PresenceTracker, now_ms: u64) -> str {
+    let fighting = p.state == "fighting"
+    let boss = if fighting { p.boss.clone() } else { "" }
+    let encounter = if fighting { p.encounter_id } else { 0 }
+    let mut_fight_ms: u64 = 0
+    if fighting && p.fight_start_ms > 0 && now_ms > p.fight_start_ms {
+        mut_fight_ms = now_ms - p.fight_start_ms
+        if mut_fight_ms > PRESENCE_MAX_FIGHT_MS {
+            mut_fight_ms = PRESENCE_MAX_FIGHT_MS
+        }
+    }
+    let out = "{\"raid\":\""
+    out.push(presence_json_escape(p.report_raid.clone()))
+    out.push("\",\"map\":${p.map_id},\"zone\":\"")
+    out.push(presence_json_escape(p.zone.clone()))
+    out.push("\",\"visit\":${p.visit_id},\"state\":\"")
+    out.push(p.state.clone())
+    out.push("\",\"boss\":\"")
+    out.push(presence_json_escape(boss))
+    out.push("\",\"encounter\":${encounter},\"roster\":[")
+    let ri: u64 = 0
+    while ri < p.roster.len() && ri < 40 {
+        if ri > 0 {
+            out.push(",")
+        }
+        let m = p.roster[ri]
+        out.push("[\"")
+        out.push(presence_json_escape(m.name.clone()))
+        out.push("\",\"")
+        out.push(presence_json_escape(m.cls.clone()))
+        out.push("\"]")
+        ri += 1
+    }
+    out.push("],\"fightMs\":${mut_fight_ms},\"uploaded\":${p.uploaded}}")
+    out
+}
+
+fn roster_sig_for(list: Vec<PresenceMember>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < list.len() {
+        out.push(list[i].name.clone())
+        out.push(":")
+        out.push(list[i].cls.clone())
+        out.push(";")
+        i += 1
+    }
+    out
+}
+
+pub fn presence_visible_sig(p: PresenceTracker) -> str {
+    let fstart = if p.state == "fighting" { p.fight_start_ms } else { 0 }
+    "${p.report_raid}|${p.map_id}|${p.zone}|${p.visit_id}|${p.state}|${p.boss}|${p.encounter_id}|${fstart}|${p.uploaded}|${roster_sig_for(p.roster)}"
+}
+
+pub fn presence_should_send(p: PresenceTracker, now_sec: u64) -> bool {
+    if !p.active {
+        return false
+    }
+    let sig = presence_visible_sig(p)
+    if sig != p.sent_sig {
+        return true
+    }
+    if p.last_ok_sec == 0 {
+        return true
+    }
+    if now_sec >= p.retry_after_sec && now_sec >= p.last_try_sec {
+        if now_sec >= p.last_ok_sec + PRESENCE_KEEPALIVE_SEC {
+            return true
+        }
+    }
+    false
+}
+
+pub fn presence_mark_sent_ok(mut p: PresenceTracker, sig: str, now_sec: u64) {
+    p.sent_sig = sig.clone()
+    p.last_ok_sec = now_sec
+    p.last_try_sec = now_sec
+    p.retry_after_sec = 0
+}
+
+pub fn presence_mark_sent_failed(mut p: PresenceTracker, now_sec: u64) {
+    p.last_try_sec = now_sec
+    p.retry_after_sec = now_sec + 5
+}
+
+pub fn presence_queue_clear(mut p: PresenceTracker) {
+    clear_active_presence(mut p)
+}
+
+pub fn presence_add_delete(mut p: PresenceTracker, id: str, key: str) {
+    queue_presence_delete(mut p, id, key)
+}
+
+pub fn presence_pop_delete(mut p: PresenceTracker) -> Option<PresenceDelete> {
+    if p.deletes.len() == 0 {
+        return .None
+    }
+    let first_id = p.deletes[0].id.clone()
+    let first_key = p.deletes[0].key.clone()
+    let kept: Vec<PresenceDelete> = Vec.new()
+    let i: u64 = 1
+    while i < p.deletes.len() {
+        kept.push(PresenceDelete { id: p.deletes[i].id.clone(), key: p.deletes[i].key.clone() })
+        i += 1
+    }
+    p.deletes = kept
+    .Some(PresenceDelete { id: first_id, key: first_key })
+}
+
+pub fn presence_spawn_next(
+    mut p: PresenceTracker,
+    base_url: str,
+    cfg_path: str,
+    now_ms: u64,
+    now_sec: u64,
+) -> Option<std.sys.IoChild> needs { std.sys.Host, std.sys.Process } {
+    if p.deletes.len() > 0 {
+        let del_opt = presence_pop_delete(mut p)
+        match del_opt {
+            .Some(del) => {
+                let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+                    .Ok(spawn_presence_delete(base_url.clone(), cfg_path.clone(), del.id.clone(), del.key.clone())?)
+                } catch {
+                    std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                }
+                match spawned {
+                    .Ok(c) => {
+                        p.child_kind = "delete"
+                        p.child_sig = ""
+                        p.child_del_id = del.id.clone()
+                        p.child_del_key = del.key.clone()
+                        return .Some(c)
+                    },
+                    .Err(_) => {
+                        remove_quiet(cfg_path.clone())
+                        presence_add_delete(mut p, del.id.clone(), del.key.clone())
+                        return .None
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+    if p.active && presence_should_send(p, now_sec) {
+        let body = presence_body_json(p, now_ms)
+        let sig = presence_visible_sig(p)
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(spawn_presence_put(base_url.clone(), cfg_path.clone(), p.presence_id.clone(), p.auth_key.clone(), body)?)
+        } catch {
+            std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+        }
+        match spawned {
+            .Ok(c) => {
+                p.child_kind = "put"
+                p.child_sig = sig.clone()
+                p.child_del_id = ""
+                p.child_del_key = ""
+                p.last_try_sec = now_sec
+                return .Some(c)
+            },
+            .Err(_) => {
+                remove_quiet(cfg_path.clone())
+                presence_mark_sent_failed(mut p, now_sec)
+            },
+        }
+    }
+    .None
+}
