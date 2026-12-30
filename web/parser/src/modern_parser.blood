@@ -852,10 +852,14 @@ priv fn loadout_wb_death(mut cursor: ParseCursor, guid: str, ts: f64) {
                 let bit = world_buff_bit_for_group(g)
                 if vs[li].wb_mask & bit != 0 {
                     vs[li].wb_mask = vs[li].wb_mask - bit
+                    // No real log showed a world buff still active at a death
+                    // without an explicit removal line: the apparent cases had
+                    // been removed at an earlier death. Do not claim the death
+                    // caused the loss; emit unknown until evidence says more.
                     vs[li].losses.push(LoadoutLoss {
                         buff_id: world_buff_id(g),
                         timestamp: ts,
-                        reason: 1,
+                        reason: 0,
                     })
                 }
                 g += 1
@@ -1070,7 +1074,9 @@ pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
     let ev: view str = f[0]
     if ev == "UNIT_DIED" {
         let is_player = dfl & T_PLAYER != 0
-        if is_player {
+        // The last field is 1 for Feign Death, 0 for a real death.
+        let is_feign = f.len() >= 10 && f[9] == "1"
+        if is_player && !is_feign {
             loadout_wb_death(mut cursor, dst, ts)
         }
         if dfl & T_PET_OR_GUARDIAN == 0 && (!is_player || is_affiliated(dfl)) {

@@ -222,14 +222,43 @@ test("world buff losses: death, dispelled, unknown, recast and initial snapshot 
   assert.deepEqual(c.worldBuffLosses, [{ id: 15366, t: 7, reason: "unknown" }]);
 });
 
-test("death with active world buff and no explicit removal still reports death", () => {
+test("death with active world buff and no explicit removal is unknown, not claimed as death", () => {
   const out = parse(log([
     ci(A, { gear: `[(1,10,(),(),())]`, auras: `[${A},16609,1]` }),
     damage("1/1/2026 20:00:01.000", A, "Alpha-Realm"),
     `1/1/2026 20:00:04.000  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,${A},"Alpha-Realm",0x512,0x80000000,0`,
   ]), "gear");
   assert.deepEqual(out.players[0].worldBuffs, [16609]);
-  assert.deepEqual(out.players[0].worldBuffLosses, [{ id: 16609, t: 4, reason: "death" }]);
+  assert.deepEqual(out.players[0].worldBuffLosses, [{ id: 16609, t: 4, reason: "unknown" }]);
+});
+
+test("feign death (UNIT_DIED last field 1) is not a death and loses no world buffs", () => {
+  const out = parse(log([
+    ci(A, { gear: `[(1,10,(),(),())]`, auras: `[${A},22888,1,${A},460939,1]` }),
+    damage("1/1/2026 20:00:01.000", A, "Alpha-Realm"),
+    // Feign first: must be ignored completely.
+    `1/1/2026 20:00:03.000  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,${A},"Alpha-Realm",0x512,0x80000000,1`,
+    // Real death later, with explicit removals: death is recorded once.
+    `1/1/2026 20:00:05.000  SPELL_AURA_REMOVED,${A},"Alpha-Realm",0x512,0x80000000,${A},"Alpha-Realm",0x512,0x80000000,22888,"Rallying Cry of the Dragonslayer",0x1,BUFF`,
+    `1/1/2026 20:00:05.002  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,${A},"Alpha-Realm",0x512,0x80000000,0`,
+  ]), "gear");
+  const a = out.players.find((x) => x.name === "Alpha-Realm");
+  assert.deepEqual(a.worldBuffs, [22888, 460939]);
+  assert.deepEqual(a.worldBuffLosses, [
+    { id: 22888, t: 5, reason: "death" },
+    { id: 460939, t: 5, reason: "unknown" },
+  ]);
+});
+
+test("feign death alone leaves world buffs intact and emits no losses", () => {
+  const out = parse(log([
+    ci(A, { gear: `[(1,10,(),(),())]`, auras: `[${A},22888,1]` }),
+    damage("1/1/2026 20:00:01.000", A, "Alpha-Realm"),
+    `1/1/2026 20:00:03.000  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,${A},"Alpha-Realm",0x512,0x80000000,1`,
+  ]), "gear");
+  const a = out.players.find((x) => x.name === "Alpha-Realm");
+  assert.deepEqual(a.worldBuffs, [22888]);
+  assert.deepEqual(a.worldBuffLosses, []);
 });
 
 test("existing main output is unchanged by the separate gear/buffs call", () => {
