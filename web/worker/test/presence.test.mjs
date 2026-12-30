@@ -12,9 +12,13 @@ import {
   PRESENCE_BODY_MAX_BYTES,
   PRESENCE_EXPIRE_MS,
   PRESENCE_MAX_ACTIVE,
+  PRESENCE_MAX_METADATA_BYTES,
+  buildPresenceMeta,
   presenceIsActive,
+  presenceMetadata,
   validatePresenceBody,
 } from "../src/presence.ts";
+import { metadataSize } from "../src/logmeta.ts";
 
 function hit() { return crypto.randomBytes(16).toString("hex"); }
 function sha256(buf) { return crypto.createHash("sha256").update(buf).digest("hex"); }
@@ -443,4 +447,119 @@ test("presence validation rejects wrong shapes without touching storage", () => 
   assert.throws(() => validatePresenceBody(presenceBody({ raid: "bad" })));
   const ok = validatePresenceBody(presenceBody());
   assert.equal(ok.state, "waiting");
+});
+
+test("presence metadata fits 2048 bytes with largest non-Latin values by dropping roster entries", async () => {
+  const zone = "龙".repeat(128); // 384 UTF-8 bytes, 128 code points, max allowed
+  const boss = "한".repeat(128); // 384 UTF-8 bytes, 128 code points
+  const names = [];
+  for (let i = 0; i < 40; i++) {
+    const base = String.fromCodePoint(0x4e00 + i);
+    // 18 CJK chars = 54 bytes, valid unique Unicode letter name under 64 bytes
+    names.push(`${base}${"文".repeat(17)}`);
+  }
+  const classes = ["warrior", "paladin", "hunter", "rogue", "priest", "shaman", "mage", "warlock", "druid"];
+  const roster = names.map((name, i) => [name, classes[i % classes.length]]);
+  const raidId = hit();
+  const key = hit();
+  const id = hit();
+  remember(id, key);
+  const input = validatePresenceBody(presenceBody({
+    raid: raidId,
+    zone,
+    state: "fighting",
+    boss,
+    encounter: 999,
+    roster,
+  }));
+  const meta = buildPresenceMeta(id, input, null, "a".repeat(64), Date.now());
+  const storedMeta = presenceMetadata(meta);
+  assert.ok(metadataSize(storedMeta) <= PRESENCE_MAX_METADATA_BYTES, `metadata ${metadataSize(storedMeta)} > 2048`);
+  assert.equal(storedMeta.zone, zone, "zone text kept");
+  assert.equal(storedMeta.boss, boss, "boss text kept");
+  const keptRoster = JSON.parse(storedMeta.r);
+  assert.ok(keptRoster.length > 0 && keptRoster.length < 40, `roster trimmed to ${keptRoster.length}`);
+  assert.ok(!storedMeta.r.includes("\ufffd"), "no replacement chars");
+  // Through the API, largest allowed text + a large roster stores and lists without 503.
+  const r = await putPresence(server.base, id, key, {
+    raid: raidId,
+    map: 101,
+    zone,
+    visit: 1,
+    state: "fighting",
+    boss,
+    encounter: 999,
+    roster: roster.slice(0, 24),
+    fightMs: 0,
+    uploaded: false,
+  });
+  assert.equal(r.status, 200, r.text.slice(0, 300));
+  const page = await listSessions(server.base);
+  const ph = page.placeholders.find((p) => p.presenceId === id);
+  assert.ok(ph);
+  assert.equal(ph.zone, zone);
+  assert.equal(ph.boss, boss);
+  assert.ok(ph.roster.length > 0 && ph.roster.length < 24);
+  await deletePresence(server.base, id, key);
+});
+
+test("presence uploaded to one report cannot be retargeted by PUT without an upload to the other", async () => {
+  const key = hit();
+  const raidA = hit();
+  const raidB = hit();
+  assert.equal((await putPull(server.base, raidA, 1, syntheticLog({ boss: "Boss A" }), key)).status, 201);
+  assert.equal((await putPull(server.base, raidB, 1, syntheticLog({ boss: "Boss B" }), key)).status, 201);
+  const id = hit();
+  remember(id, key);
+  assert.equal((await putPresence(server.base, id, key, presenceBody({ raid: raidA }))).status, 200);
+  assert.equal((await putPull(server.base, raidA, 2, syntheticLog({ boss: "Boss A2", id: 2 }), key, { presenceId: id })).status, 201);
+  let page = await listSessions(server.base);
+  assert.equal(page.sessions.find((s) => s.raidId === raidA).presence.state, "waiting");
+  const retarget = await putPresence(server.base, id, key, presenceBody({ raid: raidB, state: "waiting_next" }));
+  assert.equal(retarget.status, 403);
+  assert.equal(retarget.json.error, "forbidden");
+  page = await listSessions(server.base);
+  assert.ok(page.sessions.find((s) => s.raidId === raidB).presence === undefined, "B not attached");
+  assert.ok(page.placeholders.every((p) => p.presenceId !== id), "not turned into a placeholder for B");
+  // An upload to B with the presence headers is allowed to move it.
+  const moved = await putPull(server.base, raidB, 2, syntheticLog({ boss: "Boss B2", id: 2 }), key, { presenceId: id, presenceKey: key });
+  assert.equal(moved.status, 201);
+  page = await listSessions(server.base);
+  assert.ok(page.sessions.find((s) => s.raidId === raidB).presence);
+  assert.ok(page.sessions.find((s) => s.raidId === raidA).presence === undefined);
+  await deletePresence(server.base, id, key);
+});
+
+test("presence: an unattached placeholder hides the older report's live badge", async () => {
+  const key = hit();
+  const raidId = hit();
+  assert.equal((await putPull(server.base, raidId, 1, syntheticLog({ boss: "Old Live" }), key)).status, 201);
+  const hb = await fetch(`${server.base}/api/raids/${raidId}/heartbeat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": nextIp(), "X-Edit-Key": key },
+    body: JSON.stringify({ state: "live" }),
+  });
+  assert.equal(hb.status, 200);
+  let page = await listSessions(server.base);
+  let row = page.sessions.find((s) => s.raidId === raidId);
+  assert.equal(row.live, true, "heartbeat makes old report live");
+  const id = hit();
+  remember(id, key);
+  assert.equal((await putPresence(server.base, id, key, presenceBody({
+    raid: raidId, state: "fighting", boss: "New Visit Boss", encounter: 1,
+  }))).status, 200);
+  page = await listSessions(server.base);
+  row = page.sessions.find((s) => s.raidId === raidId);
+  assert.ok(page.placeholders.some((p) => p.presenceId === id), "placeholder visible");
+  assert.equal(row.live, false, "old report not also live");
+  assert.equal(row.liveBlocked, true);
+  assert.equal(row.presence, undefined);
+  // After upload the placeholder attaches and the row is live again.
+  assert.equal((await putPull(server.base, raidId, 2, syntheticLog({ boss: "New Visit Boss", id: 2 }), key, { presenceId: id, presenceKey: key })).status, 201);
+  page = await listSessions(server.base);
+  row = page.sessions.find((s) => s.raidId === raidId);
+  assert.equal(row.live, true);
+  assert.equal(row.presence.boss, "New Visit Boss");
+  assert.equal(row.liveBlocked, undefined);
+  await deletePresence(server.base, id, key);
 });

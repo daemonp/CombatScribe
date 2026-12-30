@@ -951,6 +951,7 @@ var CslPullCut = (function () {
 
   function sessionIsLive(s) {
     if (!s) return false;
+    if (s.liveBlocked) return false;
     if (s.presence) return true;
     if (typeof s.heartbeatAt !== "number" || !isFinite(s.heartbeatAt) || s.heartbeatAt <= 0) return false;
     if (s.heartbeatEnded) return false;
@@ -1287,7 +1288,7 @@ var CslPullCut = (function () {
     return JSON.stringify([
       s.raidId, s.zone, s.startMs, s.lastBossEndMs, s.bosses, s.bossResults,
       s.kills, s.wipes, s.totalFightMs, s.fingerprint, s.roster,
-      s.heartbeatEnded, sessionIsLive(s),
+      s.heartbeatEnded, sessionIsLive(s), !!s.liveBlocked,
       s.presence ? [s.presence.state, s.presence.boss, s.presence.startedAt, s.presence.encounterId] : null
     ]);
   }

@@ -764,6 +764,9 @@ async function handlePutPresence(
       if (!(await editKeyMatches(auth.editKey, current.meta.editKeyHash))) {
         throw new HttpError(403, "forbidden");
       }
+      if (current.meta.uploaded && current.meta.raid !== input.raid) {
+        throw new HttpError(403, "forbidden");
+      }
     }
     const record = await getRaidRecord(env.LOGS, input.raid);
     if (record) {

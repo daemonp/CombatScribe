@@ -75,12 +75,12 @@ async function upload(raidId, n, key, boss, presenceId) {
     "Content-Type": "application/gzip",
     "CF-Connecting-IP": nextIp(),
     "X-Edit-Key": key,
-    "X-Presence-Id": presenceId,
     "X-Pull-Result": "kill",
     "X-Pull-Duration-Ms": "60000",
     "X-Pull-End": "1",
     "X-Pull-Fingerprint": sha256(raw),
   };
+  if (presenceId) headers["X-Presence-Id"] = presenceId;
   const res = await fetch(`${server.base}/api/raids/${raidId}/pulls/${n}`, {
     method: "PUT", headers, body: zlib.gzipSync(raw),
   });
@@ -268,7 +268,52 @@ test("placeholder rows: waiting, fighting timer, transition to report, HTML as t
     })()`);
     assert.equal(nameless.status, "live, waiting for first boss");
     assert.equal(nameless.xss, undefined, "HTML names never executed");
+    await deletePresence(idA, keyA).catch(() => {});
+    await deletePresence(idB, keyB).catch(() => {});
   } finally {
     if (trap && trap.identifier) await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: trap.identifier }).catch(() => {});
   }
+});
+
+test("unattached placeholder hides the older report live badge", { timeout: 60000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not available");
+  const raidId = hit();
+  const key = hit();
+  const id = hit();
+  created.push([id, key]);
+  await upload(raidId, 1, key, "Old Boss", undefined);
+  const hb = await fetch(`${server.base}/api/raids/${raidId}/heartbeat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": nextIp(), "X-Edit-Key": key },
+    body: JSON.stringify({ state: "live" }),
+  });
+  assert.equal(hb.status, 200);
+  await putPresence(id, key, body(raidId, {
+    zone: "New Visit Keep",
+    state: "fighting",
+    boss: "New Visit Boss",
+    encounter: 5,
+  }));
+  await cdp.send("Page.navigate", { url: server.base + "/" });
+  await cdp.waitFor(
+    `document.getElementById('sessions-loading').hidden === true && !!document.querySelector('#sessions-list .session-placeholder-item[data-presence-id="${id}"]') && !!document.querySelector('#sessions-list .session-item[data-raid-id="${raidId}"]')`,
+    { timeout: 15000, label: "placeholder and old report loaded" },
+  );
+  const state = await cdp.evaluate(`(function () {
+    var ph = document.querySelector('#sessions-list .session-placeholder-item[data-presence-id="${id}"]');
+    var row = document.querySelector('#sessions-list .session-item[data-raid-id="${raidId}"]');
+    return {
+      phLive: !ph.querySelector('.live-badge').hidden,
+      rowLive: !row.querySelector('.live-badge').hidden,
+      rowHiddenAttr: row.querySelector('.live-badge').hidden,
+      rowZone: row.querySelector('.session-zone').textContent,
+      phZone: ph.querySelector('.session-zone').textContent,
+    };
+  })()`);
+  assert.equal(state.phLive, true, "placeholder live");
+  assert.equal(state.rowLive, false, "older report not also live");
+  assert.equal(state.rowHiddenAttr, true);
+  assert.equal(state.phZone, "New Visit Keep");
+  assert.equal(state.rowZone, "Invented Keep");
+  await deletePresence(id, key);
 });

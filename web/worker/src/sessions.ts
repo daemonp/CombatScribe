@@ -832,6 +832,7 @@ interface SessionView {
   heartbeatAt: number | null;
   heartbeatEnded: boolean;
   live: boolean;
+  liveBlocked?: boolean;
   presence?: SessionPresenceView;
 }
 
@@ -1353,8 +1354,14 @@ export async function listSessions(
           encounterId: p.state === "fighting" ? p.encounterId : 0,
         };
         view.live = true;
+        delete view.liveBlocked;
       }
       continue;
+    }
+    const blocked = sessionsById.get(p.raid);
+    if (blocked) {
+      blocked.live = false;
+      blocked.liveBlocked = true;
     }
     placeholders.push({
       presenceId: p.presenceId,

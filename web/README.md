@@ -408,10 +408,16 @@ Objects are stored in the `LOGS` bucket:
   report id), `map`, `zone`, `visit`, `state` (`waiting|waiting_next|fighting`),
   `boss`, `enc`, `start`, `up` (`0|1`, boss of this visit uploaded), `at`,
   `kh` (SHA-256 of the edit key for the claim) and `r` (roster JSON, same
-  validation as pull rosters). The session list reads all active presence in
-  one `list` with prefix `presence/` (following at most 4 cursors); expired
-  objects (`at` older than 3 minutes) are ignored by timestamp and cleaned up
-  on later creates.
+  validation as pull rosters). Presence custom metadata is guaranteed to fit
+  the 2048-byte R2 limit by dropping roster entries first (zone/boss/fields
+  stay). An uploaded presence cannot be retargeted by a normal PUT; only an
+  upload to another report with the presence headers can move it. The session
+  list reads all active presence in one `list` with prefix `presence/`
+  (following at most 4 cursors); expired objects (`at` older than 3 minutes)
+  are ignored by timestamp and cleaned up on later creates. An unattached
+  placeholder naming an existing report marks that older report
+  `liveBlocked: true` and `live: false` so one player never shows two LIVE
+  rows; the placeholder remains visible until the visit boss uploads.
 - `fingerprints/<64hex>.json`: duplicate-upload index pointing at a raid.
 - `usage/shard/<nn>.json`: 64 fixed anonymous usage shard counters.
 - `raids/<raidId>/status.json`: tiny heartbeat object; metadata has `v="1"`,

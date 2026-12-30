@@ -1,6 +1,7 @@
 // Live "waiting for first boss" presence placeholders. One small R2 object
 // per active stream visit; the session list reads them in one bounded list.
 import { editKeyMatches } from "./identity.ts";
+import { metadataSize } from "./logmeta.ts";
 import {
   normalizeRosterClass,
   parseRosterMetadata,
@@ -16,6 +17,7 @@ export const PRESENCE_EXPIRE_MS = 3 * 60 * 1000;
 export const PRESENCE_MAX_ACTIVE = 50;
 export const PRESENCE_BODY_MAX_BYTES = 4096;
 export const PRESENCE_MAX_FIGHT_MS = 24 * 60 * 60 * 1000;
+export const PRESENCE_MAX_METADATA_BYTES = 2048;
 export const PRESENCE_STATES = ["waiting", "waiting_next", "fighting"] as const;
 export type PresenceState = (typeof PRESENCE_STATES)[number];
 
@@ -139,8 +141,8 @@ function presenceBody(): string {
   return `{"v":1}`;
 }
 
-function presenceMetadata(meta: PresenceMeta): Record<string, string> {
-  return {
+export function presenceMetadata(meta: PresenceMeta): Record<string, string> {
+  const base: Record<string, string> = {
     v: "1",
     raid: meta.raid,
     map: String(meta.mapId),
@@ -153,8 +155,27 @@ function presenceMetadata(meta: PresenceMeta): Record<string, string> {
     up: meta.uploaded ? "1" : "0",
     at: String(meta.at),
     kh: meta.editKeyHash,
-    r: rosterMetadataValue(meta.roster),
+    r: "[]",
   };
+  let roster = meta.roster.slice();
+  for (;;) {
+    const candidate = { ...base, r: rosterMetadataValue(roster) };
+    if (metadataSize(candidate) <= PRESENCE_MAX_METADATA_BYTES) return candidate;
+    if (roster.length > 0) {
+      roster.pop();
+      continue;
+    }
+    // Validation caps each field so this should be unreachable; keep the
+    // guarantee even for direct callers by trimming zone then boss.
+    let zone = base.zone;
+    let boss = base.boss;
+    while (metadataSize({ ...base, zone, boss }) > PRESENCE_MAX_METADATA_BYTES) {
+      if (boss.length > 0) boss = boss.slice(0, -1);
+      else if (zone.length > 0) zone = zone.slice(0, -1);
+      else return { ...base, zone: "", boss: "" };
+    }
+    return { ...base, zone, boss };
+  }
 }
 
 export function parsePresenceMetadata(
