@@ -479,6 +479,12 @@ async function runJob(job) {
     });
     return { data: data, rawBytes: rawBytes };
   }
+  if (view === "gear") {
+    const data = callJson(wasm, function (ptr, cap) {
+      return wasm.scribe_stream_finish_gear_buffs(active.handle, ptr, cap);
+    });
+    return { data: data, rawBytes: rawBytes };
+  }
   if (view === "detail") {
     const params = new URLSearchParams(job.query || "");
     const player = queryPlayer(params, true);

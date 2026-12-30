@@ -129,6 +129,21 @@ test("browser parser views are versioned, cached locally and served from same-or
       assert.equal(j.events.length, 5);
       assert.equal(j.hasMore, true);
     }],
+    ["gear", "", (j) => {
+      assert.ok(Array.isArray(j.players));
+      assert.ok(j.players.length > 0);
+      for (const p of j.players) {
+        assert.ok(p.status === "known" || p.status === "unknown");
+        if (p.status === "unknown") {
+          assert.equal(p.gear, null);
+          assert.equal(p.worldBuffs, null);
+        } else {
+          assert.ok(Array.isArray(p.gear) && Array.isArray(p.talents));
+          assert.ok(Array.isArray(p.auras) && Array.isArray(p.worldBuffs));
+          assert.ok(Array.isArray(p.worldBuffLosses));
+        }
+      }
+    }],
   ];
   for (const [view, query, verify] of urls) {
     const first = await parseJson(RAID, 1, view, query);
