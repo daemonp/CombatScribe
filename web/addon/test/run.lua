@@ -73,10 +73,12 @@ local function reset(overrides)
     logging_ignore_count = 0,
     logging_fail = false,
     instance_type = "party",
-    instance_id = 51,
+    map_id = 51,
     player_name = "Tester",
+    player_surname = "",
     player_full = "Tester",
     player_class = "MAGE",
+    logging_read_fail = 0,
     party = {},
     roll_links = {},
     roll_info = {},
@@ -142,18 +144,18 @@ local function reset(overrides)
     if S.instance_type == "none" then
       return "Outside", "none", 0, "", 0, 0, false, 0, 0
     end
-    return "Test Instance", S.instance_type, 1, "Normal", 5, 0, false, S.instance_id, 5
+    return "Test Instance", S.instance_type, 1, "Normal", 5, 0, false, S.map_id, 5
   end
   UnitName = function(unit)
-    if unit == "player" then return S.player_name end
+    if unit == "player" then return S.player_name, S.player_surname end
     local p = S.party[unit]
-    if p then return p.name end
-    return nil
+    if p then return p.name, p.surname end
+    return nil, nil
   end
   UnitFullName = function(unit)
-    if unit == "player" then return S.player_full, nil end
+    if unit == "player" then return S.player_full, S.player_surname end
     local p = S.party[unit]
-    if p then return p.name, nil end
+    if p then return p.name, p.surname end
     return nil, nil
   end
   UnitClass = function(unit)
@@ -170,6 +172,10 @@ local function reset(overrides)
   end
   C_ChatInfo = {
     IsLoggingCombat = function()
+      if S.logging_read_fail and S.logging_read_fail > 0 then
+        S.logging_read_fail = S.logging_read_fail - 1
+        error("logging state unavailable")
+      end
       return S.logging.enabled, S.logging.advanced
     end,
   }
@@ -246,8 +252,8 @@ local function advance(dt)
   S.clock = target
 end
 
-local function slash()
-  SlashCmdList["CSLIVE"]()
+local function slash(cmd)
+  SlashCmdList["CSLIVE"](cmd)
 end
 
 local function from_hex(h)
@@ -272,13 +278,17 @@ local function decode_messages()
   local raw = {}
   local filler_bytes = 0
   local filler_count = 0
+  local max_data_line = 0
+  local max_filler_line = 0
   for i = 1, #S.messages do
     local msg = S.messages[i]
     raw[#raw + 1] = msg
     if msg:sub(1, 7) == "CSLPAD " then
       filler_count = filler_count + 1
       filler_bytes = filler_bytes + #msg
+      if #msg > max_filler_line then max_filler_line = #msg end
     elseif msg:sub(1, 5) == "CSL1|" then
+      if #msg > max_data_line then max_data_line = #msg end
       local tag, sid, seq, parttotal, chk, hex, rest = msg:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]+)|([^|]*)(.*)$")
       assert(tag == "CSL1", "bad tag")
       assert(sid:match("^[0-9a-f]+$") and #sid == 16, "sid format")
@@ -312,19 +322,22 @@ local function decode_messages()
         if #line > 0 then
           local f = {}
           for piece in (line .. "|"):gmatch("(.-)|") do f[#f + 1] = piece end
-          assert(#f == 11, "record field count: " .. line)
+          assert(#f == 13, "record field count: " .. line)
           assert(f[1] == "R", "record tag")
           local rec = {
             sid = f[2], key = f[3], kind = f[4], id = tonumber(f[5]),
             name = from_hex(f[6]), quality = tonumber(f[7]),
             rollAt = tonumber(f[8]), rollId = tonumber(f[9]),
-            winner = f[10] ~= "" and from_hex(f[10]) or nil,
+            mapId = tonumber(f[10]), visitId = tonumber(f[11]),
+            winner = f[12] ~= "" and from_hex(f[12]) or nil,
             players = {},
             line = line,
           }
           assert(#rec.sid == 16, "record sid")
-          if f[11] ~= "" then
-            for token in (f[11] .. ";"):gmatch("(.-);") do
+          assert(rec.mapId and rec.mapId > 0, "record map id")
+          assert(rec.visitId and rec.visitId > 0, "record visit id")
+          if f[13] ~= "" then
+            for token in (f[13] .. ";"):gmatch("(.-);") do
               if #token > 0 then
                 local tf = {}
                 for piece in (token .. ":"):gmatch("(.-):") do tf[#tf + 1] = piece end
@@ -346,7 +359,7 @@ local function decode_messages()
       batches[#batches + 1] = { sid = b.sid, seq = b.seq, records = batch, parts = b.total }
     end
   end
-  return records, batches, filler_bytes, filler_count, raw
+  return records, batches, filler_bytes, filler_count, raw, { max_data = max_data_line, max_filler = max_filler_line }
 end
 
 local function assert_eq(a, b, msg)
@@ -433,6 +446,26 @@ test("loading screen ignores LoggingCombat; retries are rate spaced then succeed
   assert_eq(S.logging_calls, 4, "stops after success")
 end)
 
+test("unreadable logging state keeps retrying, then succeeds or warns", function()
+  reset({ logging_read_fail = 2 })
+  advance(0.6)
+  assert_eq(S.cvar_calls, 0, "first read failed")
+  advance(5)
+  assert_eq(S.cvar_calls, 0, "second read failed")
+  advance(5)
+  assert_eq(S.cvar_calls, 1, "third attempt can read and fix")
+  assert_eq(S.logging.enabled, true)
+  assert_eq(S.logging.advanced, true)
+  -- Persistent read failure still warns once after the retry window.
+  reset({ logging_read_fail = 999 })
+  advance(31)
+  local warnings = 0
+  for _, p in ipairs(S.prints) do
+    if p:find("could not turn on combat logging", 1, true) then warnings = warnings + 1 end
+  end
+  assert_eq(warnings, 1, "warning after retries")
+end)
+
 test("logging failure warns once around 30s without reload advice or off calls", function()
   reset({ logging_fail = true })
   advance(31)
@@ -448,8 +481,8 @@ test("logging failure warns once around 30s without reload advice or off calls",
   assert_eq(S.logging_calls, calls, "no retries after warning")
 end)
 
-test("outside instances nothing changes; manual off is respected during visit", function()
-  reset({ instance_type = "none", logging = { enabled = false, advanced = false } })
+test("outside instances nothing changes; manual off is respected after a stable confirmation", function()
+  reset({ instance_type = "none", logging = { enabled = true, advanced = true } })
   advance(60)
   assert_eq(S.cvar_calls, 0)
   assert_eq(S.logging_calls, 0)
@@ -457,20 +490,85 @@ test("outside instances nothing changes; manual off is respected during visit", 
   S.fire("PLAYER_ENTERING_WORLD", false, false)
   advance(0.6)
   assert_eq(S.logging.enabled, true)
+  advance(30)
   local calls = S.logging_calls
-  -- Player turns logging off during the same visit.
+  -- Player turns logging off after it was confirmed on with no own change in between.
   S.logging.enabled = false
-  S.fire("ZONE_CHANGED_NEW_AREA")
-  advance(60)
+  S.fire("ENCOUNTER_START", 1, "Boss", 1, 5, 51)
+  advance(0.2)
   assert_eq(S.logging_calls, calls, "does not turn it back on in same visit")
   assert_eq(S.logging.enabled, false)
   slash()
   local status = S.prints[#S.prints]
   assert(status:find("combat logging off", 1, true), status)
-  -- A reload is a new visit and may turn it on again.
+  assert(status:find("manual off", 1, true), status)
+  -- ENCOUNTER_START still respects the manual off.
+  S.fire("ENCOUNTER_START", 1, "Boss", 1, 5, 51)
+  advance(2)
+  assert_eq(S.logging_calls, calls, "encounter start respects manual off")
+  -- A reload is a new visit and turns it on again.
   S.fire("PLAYER_ENTERING_WORLD", false, true)
   advance(0.6)
   assert_eq(S.logging_calls, calls + 1, "reload is a new visit")
+  assert_eq(S.logging.enabled, true)
+end)
+
+test("30s recheck and ENCOUNTER_START recover logging, with own-change uncertainty kept on", function()
+  reset({ logging = { enabled = true, advanced = false }, cvar_drops_logging = true })
+  advance(0.6)
+  assert_eq(S.logging.enabled, true)
+  assert_eq(S.logging.advanced, true)
+  local on_lines = 0
+  for _, p in ipairs(S.prints) do if p:find("combat logging is on", 1, true) then on_lines = on_lines + 1 end end
+  assert_eq(on_lines, 1)
+  -- Right after our own CVar change a drop to off is ambiguous: keep logging on.
+  S.logging.enabled = false
+  S.logging.advanced = true
+  advance(30)
+  assert_eq(S.logging_calls, 2, "re-enabled by the 30s recheck")
+  assert_eq(S.logging.enabled, true)
+  -- First check at 30s saw it on and clears the own-change uncertainty.
+  on_lines = 0
+  for _, p in ipairs(S.prints) do if p:find("combat logging is on", 1, true) then on_lines = on_lines + 1 end end
+  assert_eq(on_lines, 2, "one line for the recovery")
+  -- A drop observed by ENCOUNTER_START with advanced off is fixed too.
+  S.logging.enabled = true
+  S.logging.advanced = false
+  S.fire("ENCOUNTER_START", 2, "Boss", 1, 5, 51)
+  assert_eq(S.logging.advanced, true, "encounter start turns advanced on")
+  assert_eq(S.logging.enabled, true)
+  local count = 0
+  for _, p in ipairs(S.prints) do if p:find("combat logging is on", 1, true) then count = count + 1 end end
+  assert_eq(count, 3, "one line for encounter recovery")
+end)
+
+test("/cslive off stops automatic logging for that visit and new visit resets it", function()
+  reset()
+  slash("off")
+  advance(60)
+  assert_eq(S.cvar_calls, 0)
+  assert_eq(S.logging_calls, 0)
+  slash()
+  assert(S.prints[#S.prints]:find("auto off for this visit", 1, true), S.prints[#S.prints])
+  S.fire("ENCOUNTER_START", 1, "Boss", 1, 5, 51)
+  advance(5)
+  assert_eq(S.logging_calls, 0)
+  S.fire("PLAYER_ENTERING_WORLD", false, true)
+  advance(0.6)
+  assert_eq(S.cvar_calls, 1)
+  assert_eq(S.logging_calls, 1)
+  assert_eq(S.logging.enabled, true)
+end)
+
+test("loading screen makes a drop ambiguous and prefers keeping logging on", function()
+  reset({ logging = { enabled = true, advanced = true } })
+  advance(0.6)
+  advance(30)
+  S.fire("LOADING_SCREEN_ENABLED")
+  S.logging.enabled = false
+  S.fire("ENCOUNTER_START", 1, "Boss", 1, 5, 51)
+  advance(0.1)
+  assert_eq(S.logging_calls, 1, "ambiguous drop is re-enabled")
   assert_eq(S.logging.enabled, true)
 end)
 
@@ -527,7 +625,7 @@ test("group roll records choices, rolls, pass, disenchant, winner and own name",
   advance(0.6)
   local recs, batches = decode_messages()
   assert_eq(#recs, 1)
-  assert_eq(batches[1].parts, 1)
+  assert(batches[1].parts >= 1)
   local r = recs[1]
   assert_eq(r.kind, "r")
   assert_eq(r.id, 1001)
@@ -545,9 +643,11 @@ test("group roll records choices, rolls, pass, disenchant, winner and own name",
   assert_eq(r.players["Tester"].class, "mage")
   assert_eq(r.players["Tester"].choice, "greed")
   assert_eq(r.players["Tester"].roll, 91)
-  local _, _, filler_bytes, filler_count, raw = decode_messages()
-  assert_eq(filler_count, 16)
-  assert(filler_bytes >= 65536, "filler >= 64 KiB: " .. tostring(filler_bytes))
+  local _, _, filler_bytes, filler_count, raw, dims = decode_messages()
+  assert_eq(filler_count, 657)
+  assert(filler_bytes >= 65536 + 100, "filler >= 64 KiB plus one line: " .. tostring(filler_bytes))
+  assert(dims.max_data <= 220, "data line <= 220: " .. tostring(dims.max_data))
+  assert(dims.max_filler <= 100, "filler line <= 100: " .. tostring(dims.max_filler))
   for _, m in ipairs(raw) do
     assert(m:sub(1, 5) == "CSL1|" or m:sub(1, 7) == "CSLPAD ", "only tagged or filler lines")
   end
@@ -640,7 +740,7 @@ test("unrolled loot incl. master loot is grouped over a couple seconds, uncommon
   advance(0.3)
   local recs, batches = decode_messages()
   assert_eq(#recs, 3, "three uncommon+ items")
-  assert_eq(batches[1].parts, 1, "grouped in one batch")
+  assert_eq(#batches, 1, "grouped in one batch")
   local byid = {}
   for _, r in ipairs(recs) do byid[r.id] = r end
   assert(byid[2001], "rare master loot item")
@@ -687,24 +787,38 @@ test("won roll then received item is listed once; pending unrolled is suppressed
   assert(found and found.kind == "r" and found.winner == "Tester", "kept roll only")
 end)
 
-test("own name You and realm/first name forms merge into one player", function()
-  reset({ strings = { YOU = "Du" }, player_name = "Tester", player_full = "Tester" })
+test("own full name is stored, first name maps only for self and namesakes stay separate", function()
+  reset({
+    strings = { YOU = "Du" },
+    player_name = "Tester",
+    player_surname = "Main",
+    player_full = "Tester Main",
+    party = {
+      party1 = { name = "Tester", surname = "Other", class = "WARRIOR" },
+      party2 = { name = "Alice", surname = "Slayer", class = "MAGE" },
+    },
+  })
   advance(0.6)
   local link = item_link(4001, "Name Ring", 3)
   start_roll(8, link, 3)
   chat("Du needs " .. link)
-  chat("Tester-Server greeds " .. link)
-  chat("Tester Surname passes " .. link)
-  chat("You won " .. link)
+  chat("Tester Main greeds " .. link)
+  chat("Tester Other passes " .. link)
+  chat("Tester disenchants " .. link)
+  chat("Tester Other won " .. link)
   advance(0.6)
   local recs = decode_messages()
   assert_eq(#recs, 1)
   local r = recs[1]
   local count = 0
-  for name in pairs(r.players) do count = count + 1 end
-  assert_eq(count, 1, "one own player row")
-  assert(r.players["Tester"], "own canonical name")
-  assert_eq(r.winner, "Tester")
+  for _ in pairs(r.players) do count = count + 1 end
+  assert_eq(count, 2, "own player and namesake stay apart")
+  assert(r.players["Tester Main"], "own full name stored")
+  assert_eq(r.players["Tester Main"].class, "mage")
+  assert_eq(r.players["Tester Main"].choice, "de")
+  assert_eq(r.players["Tester Other"].class, "warrior")
+  assert_eq(r.players["Tester Other"].choice, "pass")
+  assert_eq(r.winner, "Tester Other")
 end)
 
 test("secret values never crash, never leak; normal loot still follows", function()
@@ -770,6 +884,171 @@ test("log write failure keeps saved backup and does not claim last write", funct
   local status = S.prints[#S.prints]
   assert(status:find("last write: none", 1, true), status)
   assert(status:find("items recorded: 1", 1, true), status)
+end)
+
+test("loot is recorded only in dungeons/raids with map and visit ids", function()
+  reset({ instance_type = "none", logging = { enabled = true, advanced = true } })
+  advance(0.6)
+  local link0 = item_link(8000, "Open World Ring", 3)
+  start_roll(20, link0, 3)
+  chat("Alice needs " .. link0)
+  chat("Alice won " .. link0)
+  advance(0.6)
+  assert_eq(#S.messages, 0, "no loot in open world")
+
+  S.instance_type = "party"
+  S.map_id = 101
+  S.fire("PLAYER_ENTERING_WORLD", false, false)
+  advance(0.6)
+  local link1 = item_link(8001, "First Visit Ring", 3)
+  start_roll(21, link1, 3)
+  chat("Alice needs " .. link1)
+  chat("Alice won " .. link1)
+  advance(0.6)
+  local recs = decode_messages()
+  assert_eq(#recs, 1)
+  assert_eq(recs[1].mapId, 101)
+  assert_eq(recs[1].visitId, 1)
+
+  S.instance_type = "none"
+  S.fire("ZONE_CHANGED_NEW_AREA")
+  advance(0.2)
+  S.instance_type = "raid"
+  S.map_id = 101
+  S.fire("PLAYER_ENTERING_WORLD", false, false)
+  advance(0.6)
+  local link2 = item_link(8002, "Second Visit Ring", 3)
+  start_roll(22, link2, 3)
+  chat("Bob needs " .. link2)
+  chat("Bob won " .. link2)
+  advance(0.6)
+  recs = decode_messages()
+  assert_eq(#recs, 2)
+  assert_eq(recs[2].mapId, 101)
+  assert_eq(recs[2].visitId, 2, "new visit for re-entering same dungeon")
+
+  S.map_id = 202
+  S.fire("PLAYER_ENTERING_WORLD", false, false)
+  advance(0.6)
+  local link3 = item_link(8003, "Other Map Ring", 3)
+  start_roll(23, link3, 3)
+  chat("Cara needs " .. link3)
+  chat("Cara won " .. link3)
+  advance(0.6)
+  recs = decode_messages()
+  assert_eq(#recs, 3)
+  assert_eq(recs[3].mapId, 202)
+  assert_eq(recs[3].visitId, 3, "new visit for a different map")
+end)
+
+test("group classes are retained while names are secret and cleared on a new group or big list", function()
+  reset({
+    logging = { enabled = true, advanced = true },
+    party = { party1 = { name = "Alice", surname = "Slayer", class = "WARRIOR" } },
+  })
+  advance(0.6)
+  local secret = setmetatable({}, { __tostring = function() error("secret") end })
+  secret_values[secret] = true
+  S.party.party1.name = secret
+  S.party.party1.surname = secret
+  S.fire("GROUP_ROSTER_UPDATE")
+  local link = item_link(8101, "Secret Group Ring", 3)
+  start_roll(30, link, 3)
+  chat("Alice Slayer needs " .. link)
+  chat("Alice Slayer won " .. link)
+  advance(0.6)
+  local recs = decode_messages()
+  assert_eq(#recs, 1)
+  assert_eq(recs[1].players["Alice Slayer"].class, "warrior", "class learned before entering is retained")
+
+  -- Completely different visible group clears the old entries.
+  S.party = { party1 = { name = "Bob", surname = "Builder", class = "ROGUE" } }
+  S.fire("GROUP_ROSTER_UPDATE")
+  local link2 = item_link(8102, "Changed Group Ring", 3)
+  start_roll(31, link2, 3)
+  chat("Alice Slayer needs " .. link2)
+  chat("Bob Builder needs " .. link2)
+  chat("Bob Builder won " .. link2)
+  advance(0.6)
+  recs = decode_messages()
+  local r2 = recs[2]
+  assert_eq(r2.players["Alice Slayer"].class, nil, "old group member cleared")
+  assert_eq(r2.players["Bob Builder"].class, "rogue", "new group member stored")
+
+  -- A huge changing list clears old entries too.
+  local big = {}
+  for i = 1, 305 do
+    big["party" .. tostring(i)] = { name = "Giant" .. tostring(i), surname = "Hero", class = "MAGE" }
+  end
+  S.party = big
+  S.fire("GROUP_ROSTER_UPDATE")
+  local link3 = item_link(8103, "Big Group Ring", 3)
+  start_roll(32, link3, 3)
+  chat("Bob Builder needs " .. link3)
+  chat("Giant305 Hero needs " .. link3)
+  chat("Giant305 Hero won " .. link3)
+  advance(0.6)
+  recs = decode_messages()
+  local r3 = recs[3]
+  assert_eq(r3.players["Bob Builder"].class, nil, "big list clears old entries")
+  assert_eq(r3.players["Giant305 Hero"].class, "mage", "current big list still stored")
+end)
+
+test("duplicate roll id in the same session keeps the new drop under a new key", function()
+  reset({ logging = { enabled = true, advanced = true } })
+  advance(0.6)
+  local link1 = item_link(8201, "First Roll ID Drop", 3)
+  start_roll(55, link1, 3)
+  chat("Alice needs " .. link1)
+  chat("Alice won " .. link1)
+  advance(0.6)
+  local recs = decode_messages()
+  assert_eq(#recs, 1)
+  assert_eq(recs[1].rollId, 55)
+  local key1 = recs[1].key
+  local link2 = item_link(8202, "Reused Roll ID Drop", 4)
+  S.roll_links[55] = link2
+  S.roll_info[55] = { name = "Reused Roll ID Drop", quality = 4, texture = "x", count = 1 }
+  S.fire("START_LOOT_ROLL", 55, 60000, 1)
+  chat("Bob needs " .. link2)
+  chat("Bob won " .. link2)
+  advance(0.6)
+  recs = decode_messages()
+  assert_eq(#recs, 2, "second drop not dropped")
+  assert_eq(recs[2].rollId, 55)
+  assert(recs[2].key ~= key1, "new record key")
+  assert_eq(recs[2].winner, "Bob")
+end)
+
+test("loot history link id picks the right one of two simultaneous identical rolls", function()
+  reset({ logging = { enabled = true, advanced = true } })
+  advance(0.6)
+  local link = item_link(8301, "Twin Roll Item", 3)
+  start_roll(201, link, 3)
+  start_roll(202, link, 3)
+  chat("|HlootHistory:202|h[Loot]|h: Alice needs " .. link)
+  chat("|HlootHistory:202|h[Loot]|h: Alice won " .. link)
+  advance(0.6)
+  local recs = decode_messages()
+  assert_eq(#recs, 1, "only the linked roll finished")
+  assert_eq(recs[1].rollId, 202)
+  assert_eq(recs[1].winner, "Alice")
+  chat("Bob needs " .. link)
+  chat("Bob won " .. link)
+  advance(0.6)
+  recs = decode_messages()
+  assert_eq(#recs, 2)
+  local r201, r202
+  for _, r in ipairs(recs) do
+    if r.rollId == 201 then r201 = r end
+    if r.rollId == 202 then r202 = r end
+  end
+  assert(r201 and r202, "both rolls recorded")
+  assert_eq(r201.winner, "Bob")
+  assert_eq(r201.players["Bob"].choice, "need")
+  assert_eq(r202.winner, "Alice")
+  assert_eq(r202.players["Alice"].choice, "need")
+  assert(r202.players["Bob"] == nil, "unlinked line did not go to the finished roll")
 end)
 
 -- ---------------------------------------------------------------------------

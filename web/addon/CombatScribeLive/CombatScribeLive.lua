@@ -7,21 +7,21 @@ _G.CombatScribeLive = CSL
 local FORMAT_VERSION = 1
 local SESSION_ID = "0000000000000000"
 local MAX_RECENT = 200
-local MAX_PAYLOAD_CHUNK = 512
-local FILLER_LINES = 16
-local FILLER_LINE_LEN = 4096
+local MAX_PAYLOAD_CHUNK = 80
+local FILLER_LINE_LEN = 100
+local FILLER_LINES = 657
 local ROLL_FLUSH_DELAY = 0.5
 local LOOT_FLUSH_DELAY = 2.0
 local MAX_PLAYERS = 40
 local ROLL_LINK_WINDOW = 300000
 local ROLL_RECEIVE_WINDOW = 300000
-local WIN_SWEEP_WINDOW = 300000
+local LOG_RETRY_TIMES = { 0.5, 5, 10, 15, 22, 30 }
+local LOG_RECHECK_DELAY = 30
 
 local CLASS_NAMES = {
   warrior = true, paladin = true, hunter = true, rogue = true, priest = true,
   shaman = true, mage = true, warlock = true, druid = true,
 }
-local VALID_CHOICE = { need = true, greed = true, de = true, pass = true }
 
 -- ---------------------------------------------------------------------------
 -- Small helpers (safe against secret values)
@@ -115,50 +115,86 @@ end
 -- ---------------------------------------------------------------------------
 -- Names, classes and item info
 
-local my_name = ""
-local my_full_name = ""
+local my_first = ""
+local my_full = ""
 local my_class = ""
 local class_by_name = {}
 local class_by_first = {}
-local first_count = {}
+local class_entry_count = 0
 
-local function update_self()
-  local n = plain(UnitName and UnitName("player"))
-  local fn, fr = nil, nil
-  if type(UnitFullName) == "function" then
-    local ok, a, b = pcall(UnitFullName, "player")
+-- Forever gives the surname as the second return of UnitName/UnitFullName;
+-- keep a previously learned own name when names are hidden (secret) inside.
+local function parse_unit_name(unit)
+  local first, sur = nil, nil
+  if type(UnitName) == "function" then
+    local ok, a, b = pcall(UnitName, unit)
     if ok then
-      fn = plain(a)
-      fr = plain(b)
+      first = plain(a)
+      sur = plain(b)
     end
   end
-  if type(n) == "string" and n ~= "" then
-    my_name = trim(n)
-  elseif type(fn) == "string" and fn ~= "" then
-    my_name = trim(fn):match("^(%S+)") or trim(fn)
-  else
-    my_name = ""
+  if type(first) ~= "string" or trim(first) == "" then
+    if type(UnitFullName) == "function" then
+      local ok, a, b = pcall(UnitFullName, unit)
+      if ok then
+        first = plain(a)
+        if (type(sur) ~= "string" or sur == "") then sur = plain(b) end
+      end
+    end
   end
-  if type(fn) == "string" and fn ~= "" then
-    my_full_name = trim(fn)
-  elseif type(fn) == "string" and fn ~= "" then
-    my_full_name = trim(fn)
+  if type(first) ~= "string" then return nil, nil end
+  first = trim(first)
+  if first == "" then return nil, nil end
+  local sr = type(sur) == "string" and trim(sur) or ""
+  local full
+  if first:find(" ", 1, true) then
+    full = first
+    first = first:match("^(%S+)") or first
+  elseif sr ~= "" and sr ~= first then
+    full = first .. " " .. sr
   else
-    my_full_name = my_name
+    full = first
+  end
+  return first, full
+end
+
+local function self_name()
+  if my_full ~= "" then return my_full end
+  return my_first
+end
+
+local function update_self()
+  local first, full = parse_unit_name("player")
+  if first and first ~= "" then
+    my_first = first
+    if not full or full == "" then full = first end
+    my_full = full
   end
   if type(UnitClass) == "function" then
     local ok, _, cls = pcall(UnitClass, "player")
     cls = ok and plain(cls) or nil
-    if type(cls) == "string" then
+    if type(cls) == "string" and CLASS_NAMES[cls:lower()] then
       my_class = cls:lower()
     end
   end
 end
 
+local function rebuild_first_classes()
+  local counts = {}
+  local by_first = {}
+  for name, cls in pairs(class_by_name) do
+    local first = name:match("^(%S+)") or name
+    counts[first] = (counts[first] or 0) + 1
+    if counts[first] == 1 then
+      by_first[first] = cls
+    else
+      by_first[first] = nil
+    end
+  end
+  class_by_first = by_first
+end
+
 local function scan_group()
-  class_by_name = {}
-  class_by_first = {}
-  first_count = {}
   local raid = false
   if type(IsInRaid) == "function" then
     local ok, v = pcall(IsInRaid)
@@ -170,43 +206,53 @@ local function scan_group()
     v = ok and plain(v) or 0
     if type(v) == "number" then total = v end
   end
+  local visible = {}
   for i = 1, total do
     local unit = (raid and "raid" or "party") .. tostring(i)
-    local nm = nil
-    if type(UnitName) == "function" then
-      local ok, v = pcall(UnitName, unit)
-      nm = ok and plain(v) or nil
-    end
+    local first, full = parse_unit_name(unit)
     local cls = nil
     if type(UnitClass) == "function" then
       local ok, _, v = pcall(UnitClass, unit)
       cls = ok and plain(v) or nil
     end
-    nm = type(nm) == "string" and trim(nm) or ""
     cls = type(cls) == "string" and cls:lower() or ""
-    if nm ~= "" and CLASS_NAMES[cls] then
-      class_by_name[nm] = cls
-      local first = nm:match("^(%S+)") or nm
-      first_count[first] = (first_count[first] or 0) + 1
-      if first_count[first] == 1 then
-        class_by_first[first] = cls
-      else
-        class_by_first[first] = nil
-      end
+    if first and full and CLASS_NAMES[cls] then
+      visible[#visible + 1] = { name = full, cls = cls }
     end
   end
+  if #visible == 0 then return end
+  local overlap = 0
+  for i = 1, #visible do
+    if class_by_name[visible[i].name] then overlap = overlap + 1 end
+  end
+  if class_entry_count > 0 and overlap == 0 then
+    class_by_name = {}
+    class_entry_count = 0
+  end
+  local new_names = 0
+  for i = 1, #visible do
+    if not class_by_name[visible[i].name] then new_names = new_names + 1 end
+  end
+  if class_entry_count + new_names > 300 then
+    class_by_name = {}
+    class_entry_count = 0
+  end
+  for i = 1, #visible do
+    if not class_by_name[visible[i].name] then class_entry_count = class_entry_count + 1 end
+    class_by_name[visible[i].name] = visible[i].cls
+  end
+  rebuild_first_classes()
 end
 
 local function class_for(name)
   if type(name) ~= "string" or name == "" then return nil end
-  if name == my_name or name == my_full_name then
+  if name == my_full or (my_first ~= "" and name == my_first) then
     if CLASS_NAMES[my_class] then return my_class end
   end
   local cls = class_by_name[name]
   if CLASS_NAMES[cls] then return cls end
   local first = name:match("^(%S+)")
   if first then
-    if first == my_name and CLASS_NAMES[my_class] then return my_class end
     cls = class_by_first[first]
     if CLASS_NAMES[cls] then return cls end
   end
@@ -221,16 +267,13 @@ local function normalize_player(raw)
   if raw == "" then return nil end
   local you = plain(YOU)
   if raw == "You" or (type(you) == "string" and you ~= "" and raw == you) then
-    return my_name ~= "" and my_name or nil
+    local self = self_name()
+    return self ~= "" and self or nil
   end
   raw = raw:gsub("%-.*$", "")
-  if my_name ~= "" then
-    if raw == my_name or raw == my_full_name then return my_name end
-    if raw:sub(1, #my_name + 1) == my_name .. " " then return my_name end
-  end
-  local first = raw:match("^(%S+)") or raw
-  if my_name ~= "" and first == my_name and raw ~= my_name then
-    return my_name
+  local self = self_name()
+  if self ~= "" and (raw == my_first or raw == my_full) then
+    return self
   end
   return raw
 end
@@ -269,19 +312,7 @@ local function item_quality_by_id(id)
   return nil
 end
 
-local function parse_item_link(link)
-  link = plain(link)
-  if type(link) ~= "string" then return nil, nil, nil end
-  local id = tonumber(link:match("item:(%d+)") or "")
-  if not id then return nil, nil, nil end
-  local name = link:match("%[(.-)%]")
-  name = name and sanitize_text(name) or ""
-  local q = item_quality_from_link(link)
-  if q == nil then q = item_quality_by_id(id) end
-  return id, name ~= "" and name or nil, q
-end
-
-local function parse_link_generic(link)
+local function parse_link(link)
   link = plain(link)
   if type(link) ~= "string" then return nil, nil, nil end
   local id = tonumber(link:match("item:(%d+)") or "")
@@ -504,13 +535,13 @@ local function parse_roll_text(text)
     if args then
       local r = item.rule
       local link = r.item and args[r.item] or nil
-      local id = parse_item_link(link)
+      local id = parse_link(link)
       if id then
         local roll = r.roll and tonumber(args[r.roll]) or nil
         if roll and (roll < 1 or roll > 100) then roll = nil end
         local player = nil
         if r.me then
-          player = my_name
+          player = self_name()
         elseif r.name then
           player = normalize_player(args[r.name])
         end
@@ -528,11 +559,11 @@ local function parse_loot_text(text)
     if args then
       local r = item.rule
       local link = args[r.item]
-      local id, name, quality = parse_link_generic(link)
+      local id, name, quality = parse_link(link)
       if id then
         local receiver
         if r[2] == "self" then
-          receiver = my_name
+          receiver = self_name()
         else
           receiver = normalize_player(args[r.name])
         end
@@ -546,6 +577,50 @@ local function parse_loot_text(text)
 end
 
 -- ---------------------------------------------------------------------------
+-- Instance map and visit id
+
+local visit_state = { seq = 0, active = false, map_id = 0, visit_id = 0 }
+
+local function current_instance_map()
+  if type(GetInstanceInfo) ~= "function" then return false, 0 end
+  local ok, name, itype, _, _, _, _, _, map_id = pcall(GetInstanceInfo)
+  if not ok then return false, 0 end
+  itype = plain(itype)
+  map_id = plain(map_id)
+  if itype ~= "party" and itype ~= "raid" then return false, 0 end
+  if type(map_id) ~= "number" or map_id <= 0 then return false, 0 end
+  return true, math.floor(map_id)
+end
+
+local function sync_record_visit(force_new)
+  local inside, map_id = current_instance_map()
+  if not inside then
+    visit_state.active = false
+    visit_state.map_id = 0
+    return
+  end
+  if force_new or not visit_state.active or visit_state.map_id ~= map_id then
+    visit_state.seq = visit_state.seq + 1
+    visit_state.visit_id = visit_state.seq
+    visit_state.map_id = map_id
+    visit_state.active = true
+  end
+end
+
+local function record_context()
+  local inside, map_id = current_instance_map()
+  if not inside then
+    visit_state.active = false
+    visit_state.map_id = 0
+    return nil, nil
+  end
+  if not visit_state.active or visit_state.map_id ~= map_id then
+    sync_record_visit(false)
+  end
+  return visit_state.map_id, visit_state.visit_id
+end
+
+-- ---------------------------------------------------------------------------
 -- Records and record encoding
 
 local records = {}
@@ -553,7 +628,6 @@ local record_by_key = {}
 local active_rolls = {}
 local next_key_seq = 0
 local seq_no = 0
-local last_write_clock = nil
 local last_write_wall = nil
 local flush_due = nil
 
@@ -572,9 +646,10 @@ local function new_record(kind, key)
     quality = 0,
     rollAt = 0,
     rollId = 0,
+    mapId = 0,
+    visitId = 0,
     winner = nil,
     players = {},
-    player_order = {},
     done = kind == "loot",
     logged = false,
     dirty = false,
@@ -611,6 +686,8 @@ local function serialize_record(rec)
     tostring(rec.quality),
     tostring(rec.rollAt),
     tostring(rec.rollId or 0),
+    tostring(rec.mapId or 0),
+    tostring(rec.visitId or 0),
     rec.winner and hex_encode(rec.winner) or "",
     table.concat(tokens, ";"),
   }, "|")
@@ -691,7 +768,6 @@ local function flush_log()
     rec.dirty = false
     rec.last_sig = serialize_record(rec)
   end
-  last_write_clock = now_clock()
   last_write_wall = now_wall()
   write_filler()
 end
@@ -755,7 +831,6 @@ local function get_player(rec, name, cls)
   if not p then
     p = { name = name, cls = cls or class_for(name), choice = nil, roll = nil }
     rec.players[name] = p
-    rec.player_order[#rec.player_order + 1] = name
   elseif cls and not p.cls then
     p.cls = cls
   elseif not p.cls then
@@ -823,11 +898,23 @@ local function find_recent_roll(item_id)
   return nil
 end
 
-local function create_roll_record(item_id, name, quality, link, roll_id)
+local function find_roll_by_id(history_id, item_id)
+  if not history_id then return nil end
+  for i = #records, 1, -1 do
+    local rec = records[i]
+    if rec.kind == "roll" and rec.rollId == history_id and rec.id == item_id and not rec.removed then
+      return rec
+    end
+  end
+  return nil
+end
+
+local function create_roll_record(item_id, name, quality, link, roll_id, map_id, visit_id)
   local key = roll_id and roll_id > 0 and ("r" .. tostring(roll_id)) or next_key("x")
   if record_by_key[key] then
-    if roll_id and roll_id > 0 then return nil end
-    key = next_key("x")
+    local base = roll_id and roll_id > 0 and ("r" .. tostring(roll_id) .. "_") or "x"
+    key = next_key(base)
+    while record_by_key[key] do key = next_key(base) end
   end
   local rec = new_record("roll", key)
   rec.id = item_id
@@ -835,6 +922,8 @@ local function create_roll_record(item_id, name, quality, link, roll_id)
   rec.quality = quality or 0
   rec.rollAt = now_ms()
   rec.rollId = roll_id or 0
+  rec.mapId = map_id or 0
+  rec.visitId = visit_id or 0
   if roll_id and roll_id > 0 then active_rolls[roll_id] = rec end
   return rec
 end
@@ -858,7 +947,7 @@ local function finish_roll(rec, winner)
     mark_changed(rec, ROLL_FLUSH_DELAY)
   end
   if rec.done then
-    if rec.rollId and rec.rollId > 0 then active_rolls[rec.rollId] = nil end
+    if rec.rollId and rec.rollId > 0 and active_rolls[rec.rollId] == rec then active_rolls[rec.rollId] = nil end
   end
 end
 
@@ -879,52 +968,60 @@ local function on_start_loot_roll(rollID)
   ensure_patterns()
   rollID = tonumber(plain(rollID))
   if not rollID or rollID <= 0 then return end
+  local map_id, visit_id = record_context()
+  if not map_id then return end
   if active_rolls[rollID] and not active_rolls[rollID].done then return end
   local link = get_roll_link(rollID)
-  local id, name, quality = parse_item_link(link)
+  local id, name, quality = parse_link(link)
   local info_name, info_q = get_roll_info(rollID)
   if not id then return end
   if (not name or name == "") and info_name then name = info_name end
   if quality == nil then quality = info_q end
   if quality == nil then quality = item_quality_by_id(id) end
   if not name or name == "" then return end
-  local rec = create_roll_record(id, name, quality or 0, link, rollID)
-  if rec then
-    -- Do not write while a roll is open; it is sent when it finishes.
-  end
+  create_roll_record(id, name, quality or 0, link, rollID, map_id, visit_id)
 end
 
 local function on_chat_loot(raw_text)
   ensure_patterns()
   local text = plain(raw_text)
   if type(text) ~= "string" or text == "" then return end
+  local map_id, visit_id = record_context()
+  if not map_id then return end
+  local history_id = nil
+  do
+    local m = text:match("|HlootHistory:([%-]?%d+)")
+    if m then history_id = tonumber(m) end
+  end
   local cleaned = clean_text(text)
   local kind, choice, player, link, id, roll, q = parse_roll_text(cleaned)
   if kind then
-    local item_id, item_name, quality = parse_item_link(link)
+    local item_id, item_name, quality = parse_link(link)
     if not item_id then return end
     if q then quality = q end
     if kind == "allpass" then
-      local rec = find_open_roll(item_id, nil, "end")
+      local rec = find_roll_by_id(history_id, item_id)
+      if not rec then rec = find_open_roll(item_id, nil, "end") end
       if not rec then rec = find_recent_roll(item_id) end
       if not rec then
         local q2 = quality or item_quality_by_id(item_id) or 0
-        rec = create_roll_record(item_id, item_name, q2, link, 0)
+        rec = create_roll_record(item_id, item_name, q2, link, 0, map_id, visit_id)
       end
       if rec then finish_roll(rec, nil) end
       return
     end
-    local rec = find_open_roll(item_id, player, kind)
+    local rec = find_roll_by_id(history_id, item_id)
+    if not rec then rec = find_open_roll(item_id, player, kind) end
     if not rec then rec = find_recent_roll(item_id) end
     if not rec then
       local q2 = quality or item_quality_by_id(item_id) or 0
-      rec = create_roll_record(item_id, item_name, q2, link, 0)
+      rec = create_roll_record(item_id, item_name, q2, link, 0, map_id, visit_id)
     end
     if not rec then return end
     if item_name and (not rec.name or rec.name == "") then rec.name = item_name end
     if quality and (not rec.quality or rec.quality == 0) then rec.quality = quality end
     if kind == "won" then
-      local winner = player or my_name
+      local winner = player or self_name()
       if winner and winner ~= "" then
         local p = get_player(rec, winner)
         if p then
@@ -935,7 +1032,7 @@ local function on_chat_loot(raw_text)
         rec.done = true
         suppress_pending_unrolled_for_win(item_id, winner, now_ms())
         mark_changed(rec, ROLL_FLUSH_DELAY)
-        if rec.rollId and rec.rollId > 0 then active_rolls[rec.rollId] = nil end
+        if rec.rollId and rec.rollId > 0 and active_rolls[rec.rollId] == rec then active_rolls[rec.rollId] = nil end
       end
       return
     end
@@ -963,18 +1060,18 @@ local function on_chat_loot(raw_text)
       local p = get_player(rec, receiver)
       if p then
         rec.received = true
-        rec.receivedBy = receiver
         return
       end
     end
   end
-  -- If an unrolled copy is later superseded by a won roll, remove it.
   local rec = new_record("loot", next_key("u"))
   rec.id = lid
   rec.name = lname
   rec.quality = lq
   rec.rollAt = when
   rec.rollId = 0
+  rec.mapId = map_id
+  rec.visitId = visit_id
   rec.winner = receiver
   rec.done = true
   mark_changed(rec, LOOT_FLUSH_DELAY)
@@ -983,33 +1080,24 @@ end
 -- ---------------------------------------------------------------------------
 -- Combat logging state machine
 
-local LOG_ATTEMPTS = { 0.5, 5, 10, 15, 22, 30 }
 local log_state = {
   visit = 0,
   token = 0,
   active = false,
-  instance_id = nil,
+  instance_id = 0,
   started = 0,
-  attempt = 0,
-  succeeded = false,
-  warned = false,
+  retry_started = 0,
+  retry_id = 0,
+  confirmed = false,
+  confirmed_visit = 0,
+  interference = false,
   manual_off = false,
-  did_action = false,
-  announced = false,
+  lock_off = false,
+  warned = false,
+  announce_pending = false,
 }
-local log_attempt
-
-local function in_dungeon_or_raid()
-  if type(GetInstanceInfo) ~= "function" then return false, nil end
-  local ok, name, itype, _, _, _, _, _, instance_id = pcall(GetInstanceInfo)
-  if not ok then return false, nil end
-  itype = plain(itype)
-  instance_id = plain(instance_id)
-  if itype == "party" or itype == "raid" then
-    return true, instance_id
-  end
-  return false, instance_id
-end
+local check_logging
+local recheck_logging
 
 local function read_logging_state()
   if not (C_ChatInfo and type(C_ChatInfo.IsLoggingCombat) == "function") then
@@ -1049,123 +1137,180 @@ local function print_line(msg)
   end
 end
 
-local function schedule_log_attempt(token)
-  local elapsed = now_clock() - log_state.started
+local function warn_logging()
+  if not log_state.warned then
+    log_state.warned = true
+    print_line("could not turn on combat logging automatically; enable it in the game options")
+  end
+end
+
+local function schedule_next_retry(token)
+  local elapsed = now_clock() - log_state.retry_started
   local next_at = nil
-  for i = 1, #LOG_ATTEMPTS do
-    if LOG_ATTEMPTS[i] > elapsed + 0.001 then
-      next_at = LOG_ATTEMPTS[i]
+  for i = 1, #LOG_RETRY_TIMES do
+    if LOG_RETRY_TIMES[i] > elapsed + 0.001 then
+      next_at = LOG_RETRY_TIMES[i]
       break
     end
   end
   if next_at == nil then
-    if not log_state.warned and not log_state.succeeded then
-      log_state.warned = true
-      print_line("could not turn on combat logging automatically; enable it in the game options")
-    end
+    warn_logging()
     return
   end
   local delay = next_at - elapsed
   if delay < 0.05 then delay = 0.05 end
-  if C_Timer and type(C_Timer.After) == "function" then
-    C_Timer.After(delay, function()
-      pcall(function()
-        if log_state.token ~= token or not log_state.active or log_state.succeeded or log_state.warned then return end
-        log_attempt(token)
-      end)
+  if not (C_Timer and type(C_Timer.After) == "function") then return end
+  local rid = log_state.retry_id
+  C_Timer.After(delay, function()
+    pcall(function()
+      if log_state.token ~= token or not log_state.active or log_state.manual_off or log_state.lock_off then return end
+      if log_state.retry_id ~= rid then return end
+      check_logging(token)
     end)
+  end)
+end
+
+local function confirm_logging(token)
+  local was_confirmed = log_state.confirmed and log_state.confirmed_visit == token
+  log_state.confirmed = true
+  log_state.confirmed_visit = token
+  log_state.retry_id = log_state.retry_id + 1
+  if log_state.announce_pending then
+    log_state.announce_pending = false
+    print_line("combat logging is on")
+  end
+  if was_confirmed and log_state.interference then
+    -- A later check still saw both values on: our earlier CVar/logging
+    -- change has settled, so a future drop without loading/reload can be
+    -- treated as manual.
+    log_state.interference = false
   end
 end
 
-log_attempt = function(token)
-  if log_state.token ~= token or not log_state.active or log_state.succeeded or log_state.warned then return end
-  if log_state.manual_off then return end
-  local ok_inst = in_dungeon_or_raid()
-  if not ok_inst then
+local function is_manual_off(token, enabled)
+  return enabled == false and log_state.confirmed and log_state.confirmed_visit == token and not log_state.interference
+end
+
+check_logging = function(token)
+  if log_state.token ~= token or not log_state.active then return end
+  if log_state.manual_off or log_state.lock_off then return end
+  local inside = current_instance_map()
+  if not inside then
     log_state.active = false
     return
   end
   local enabled, advanced = read_logging_state()
-  if enabled == nil then return end
-  if enabled and advanced then
-    log_state.succeeded = true
-    if log_state.did_action and not log_state.announced then
-      log_state.announced = true
-      print_line("combat logging is on")
-    end
+  if enabled == true and advanced == true then
+    confirm_logging(token)
     return
   end
-  -- If we already succeeded earlier this visit and the player turned logging
-  -- off by hand, respect it until the next visit.
-  if log_state.succeeded and (not enabled) then
+  if is_manual_off(token, enabled) then
     log_state.manual_off = true
+    log_state.retry_id = log_state.retry_id + 1
     return
   end
-  local changed = false
+  if enabled == nil then
+    schedule_next_retry(token)
+    return
+  end
   if not advanced then
-    changed = set_cvar_advanced() or changed
-    log_state.did_action = true
+    set_cvar_advanced()
+    log_state.interference = true
+    log_state.announce_pending = true
   end
   local enabled2, advanced2 = read_logging_state()
-  if enabled2 == nil then return end
+  if enabled2 == nil then
+    schedule_next_retry(token)
+    return
+  end
   if not enabled2 then
     request_logging_on()
-    log_state.did_action = true
-    changed = true
+    log_state.interference = true
+    log_state.announce_pending = true
   end
   local enabled3, advanced3 = read_logging_state()
-  if enabled3 and advanced3 then
-    log_state.succeeded = true
-    if not log_state.announced then
-      log_state.announced = true
-      print_line("combat logging is on")
+  if enabled3 == true and advanced3 == true then
+    confirm_logging(token)
+    return
+  end
+  schedule_next_retry(token)
+end
+
+recheck_logging = function(token)
+  if log_state.token ~= token or not log_state.active then return end
+  if log_state.manual_off or log_state.lock_off then return end
+  local inside = current_instance_map()
+  if not inside then
+    log_state.active = false
+    return
+  end
+  local enabled, advanced = read_logging_state()
+  if enabled == true and advanced == true then
+    if log_state.confirmed and log_state.confirmed_visit == token and log_state.interference then
+      log_state.interference = false
+      log_state.confirmed = true
+    else
+      log_state.confirmed = true
+      log_state.confirmed_visit = token
     end
     return
   end
-  -- A false right after our own SetCVar/LoggingCombat call is our own change,
-  -- never a manual off; keep retrying within the schedule.
-  log_state.attempt = log_state.attempt + 1
-  if now_clock() - log_state.started >= 30 then
-    if not log_state.warned then
-      log_state.warned = true
-      print_line("could not turn on combat logging automatically; enable it in the game options")
-    end
+  if is_manual_off(token, enabled) then
+    log_state.manual_off = true
+    log_state.retry_id = log_state.retry_id + 1
     return
   end
-  schedule_log_attempt(token)
+  -- Start a fresh retry window for this recovery attempt.
+  log_state.retry_id = log_state.retry_id + 1
+  log_state.retry_started = now_clock() - 0.5
+  check_logging(token)
 end
 
 local function begin_visit(force)
-  local inside, instance_id = in_dungeon_or_raid()
+  local inside, map_id = current_instance_map()
   if not inside then
     log_state.active = false
-    log_state.visit = log_state.visit + 1
+    log_state.token = log_state.token + 1
+    log_state.retry_id = log_state.retry_id + 1
     return
   end
-  if not force and log_state.active and log_state.instance_id == instance_id then
-    if log_state.succeeded then
-      local enabled = read_logging_state()
-      if enabled == false then log_state.manual_off = true end
-    end
+  if not force and log_state.active and log_state.instance_id == map_id then
     return
   end
   log_state.visit = log_state.visit + 1
   log_state.token = log_state.visit
   log_state.active = true
-  log_state.instance_id = instance_id
+  log_state.instance_id = map_id
   log_state.started = now_clock()
-  log_state.attempt = 0
-  log_state.succeeded = false
-  log_state.warned = false
+  log_state.retry_started = log_state.started
+  log_state.retry_id = log_state.retry_id + 1
+  log_state.confirmed = false
+  log_state.confirmed_visit = 0
+  log_state.interference = false
   log_state.manual_off = false
-  log_state.did_action = false
-  log_state.announced = false
-  local enabled, advanced = read_logging_state()
-  if enabled and advanced then
-    log_state.succeeded = true
-    return
+  log_state.lock_off = false
+  log_state.warned = false
+  log_state.announce_pending = false
+  local token = log_state.token
+  local rid = log_state.retry_id
+  if C_Timer and type(C_Timer.After) == "function" then
+    C_Timer.After(0.5, function()
+      pcall(function()
+        if log_state.token ~= token or log_state.retry_id ~= rid then return end
+        if not log_state.active or log_state.manual_off or log_state.lock_off then return end
+        check_logging(token)
+      end)
+    end)
+    C_Timer.After(LOG_RECHECK_DELAY, function()
+      pcall(function()
+        if log_state.token ~= token or not log_state.active then return end
+        if not log_state.confirmed then return end
+        recheck_logging(token)
+      end)
+    end)
+  else
+    check_logging(token)
   end
-  schedule_log_attempt(log_state.token)
 end
 
 local function show_status()
@@ -1181,8 +1326,10 @@ local function show_status()
   if advanced ~= nil then
     log_text = log_text .. (advanced and ", advanced on" or ", advanced off")
   end
-  if log_state.manual_off then
-    log_text = log_text .. " (turned off by hand this visit)"
+  if log_state.lock_off then
+    log_text = log_text .. " (auto off for this visit)"
+  elseif log_state.manual_off then
+    log_text = log_text .. " (manual off this visit)"
   end
   local last = "none"
   if last_write_wall and last_write_wall > 0 then
@@ -1205,14 +1352,24 @@ local function on_event(event, ...)
     if name ~= "CombatScribeLive" then return end
     set_addon_db()
   elseif event == "PLAYER_ENTERING_WORLD" then
-    local _, is_reload = ...
     pcall(update_self)
     pcall(scan_group)
     pcall(refresh_record_classes)
-    begin_visit(is_reload == true)
+    sync_record_visit(true)
+    begin_visit(true)
   elseif event == "ZONE_CHANGED_NEW_AREA" then
+    sync_record_visit(false)
     begin_visit(false)
+  elseif event == "LOADING_SCREEN_ENABLED" then
+    log_state.interference = true
+  elseif event == "ENCOUNTER_START" then
+    local inside = current_instance_map()
+    if inside then
+      if not log_state.active then begin_visit(false) end
+      if log_state.active then recheck_logging(log_state.token) end
+    end
   elseif event == "GROUP_ROSTER_UPDATE" then
+    pcall(update_self)
     pcall(scan_group)
     pcall(refresh_record_classes)
   elseif event == "CHAT_MSG_LOOT" then
@@ -1230,6 +1387,8 @@ if frame and frame.RegisterEvent and frame.SetScript then
     "ADDON_LOADED",
     "PLAYER_ENTERING_WORLD",
     "ZONE_CHANGED_NEW_AREA",
+    "LOADING_SCREEN_ENABLED",
+    "ENCOUNTER_START",
     "GROUP_ROSTER_UPDATE",
     "CHAT_MSG_LOOT",
     "START_LOOT_ROLL",
@@ -1245,16 +1404,22 @@ end
 
 SLASH_CSLIVE1 = "/cslive"
 SlashCmdList = SlashCmdList or {}
-SlashCmdList["CSLIVE"] = function()
-  pcall(show_status)
+SlashCmdList["CSLIVE"] = function(cmd)
+  local arg = type(cmd) == "string" and cmd:lower():match("^%s*(.-)%s*$") or ""
+  if arg == "off" then
+    log_state.lock_off = true
+    log_state.manual_off = true
+    log_state.retry_id = log_state.retry_id + 1
+    print_line("automatic combat logging is off for this visit")
+  else
+    pcall(show_status)
+  end
 end
 
-if true then
-  -- Initialise immediately so SavedVariables and the slash command are usable
-  -- even before the first event in small test harnesses.
-  SESSION_ID = make_session_id()
-  set_addon_db()
-  CSL._session_id = SESSION_ID
-  CSL._show_status = show_status
-  update_self()
-end
+-- Initialise immediately so SavedVariables and the slash command are usable
+-- even before the first event in small test harnesses.
+SESSION_ID = make_session_id()
+set_addon_db()
+CSL._session_id = SESSION_ID
+CSL._show_status = show_status
+update_self()

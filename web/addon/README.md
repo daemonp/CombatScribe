@@ -18,19 +18,33 @@ client. No setup, settings or slash-command configuration is needed.
   `advancedCombatLogging` to `1` with `SetCVar`, turns logging on with
   `LoggingCombat(true)`, checks both values again and retries on a bounded
   schedule (first attempt after 0.5 s, then around 5, 10, 15, 22 and 30 s).
-  It never turns logging off, never calls `LoggingCombat(false)`, respects a
-  manual off during the same visit and warns once after about 30 s if logging
-  could not be enabled. It never mentions `/reload` and registers no
-  `COMBAT_LOG_EVENT*` events.
-- Group rolls come from `START_LOOT_ROLL` plus the client's localized
-  `LOOT_ROLL_*` global strings (`%s`/`%d`, positional arguments and the loot
-  history prefix are supported). Unrolled loot comes from the client's
-  `LOOT_ITEM*` strings (uncommon+ only, including master loot). Own names
-  from `You` or a realm/first-name form map to the player name; secret values
-  are ignored safely.
-- A roll is written when it finishes (winner or all passed); unrolled items
-  are grouped over about two seconds; later changes to an earlier item resend
-  an update. Nothing is written when there is nothing new.
+  An unreadable `IsLoggingCombat` keeps retrying on that schedule and then
+  warns once. It checks again about 30 s after entering and at
+  `ENCOUNTER_START`, re-enabling with one chat line when needed. It never
+  turns logging off, never calls `LoggingCombat(false)`, never mentions
+  `/reload` and registers no `COMBAT_LOG_EVENT*` events.
+- Manual off: a drop to logging off after a confirmed on is respected only
+  when there was no loading screen, no reload, and no addon CVar/logging
+  change in between. If the addon itself changed the CVar/logging in that
+  visit, it cannot reliably tell a client-side drop from the user turning it
+  off, so it prefers keeping logging on. `/cslive off` is the reliable way to
+  stop automatic logging for the rest of that visit; a new visit resets it.
+- Loot is recorded only inside a dungeon or raid instance, with the instance
+  map id (`GetInstanceInfo` map value) and a visit id (new on each entry) in
+  every record. Group rolls come from `START_LOOT_ROLL` plus the client's
+  localized `LOOT_ROLL_*` global strings (`%s`/`%d`, positional arguments and
+  the loot history prefix are supported); a loot-history link id matching an
+  open roll id picks that roll when two copies of an item are rolled at once.
+  Unrolled loot comes from the client's `LOOT_ITEM*` strings (uncommon+ only,
+  including master loot). Own names use the full name from `UnitName`'s
+  surname when known; `You` and the bare first name map only for the player,
+  never for a namesake. Class knowledge from group scans is kept when names
+  are hidden (secret) and cleared only on a completely new group or a list
+  over 300 entries.
+- A roll is written when it finishes (winner or all passed); a reused roll id
+  in the same session gets a new record key instead of dropping the loot;
+  unrolled items are grouped over about two seconds; later changes to an
+  earlier item resend an update. Nothing is written when there is nothing new.
 
 ## Log line format
 
@@ -43,7 +57,8 @@ CSL1|<session>|<seq>|<part>/<total>|<checksum>|<hex payload>
 - `CSL1`: tag and format version 1.
 - `session`: 16 lowercase hex chars, new per addon load.
 - `seq`: decimal message sequence starting at 1.
-- `part/total`: parts of one payload (chunks of at most 512 payload bytes).
+- `part/total`: parts of one payload (chunks of at most 80 payload bytes).
+  Every data line is at most 220 characters.
 - `checksum`: 8 lowercase hex digits, djb2 (h = h * 33 + byte mod 2^32) over
   the whole payload before hex encoding.
 - `hex payload`: lowercase hex of the raw UTF-8 payload.
@@ -51,15 +66,17 @@ CSL1|<session>|<seq>|<part>/<total>|<checksum>|<hex payload>
 A payload is newline-separated record lines:
 
 ```
-R|<session>|<key>|r|l|id|namehex|quality|rollAtMs|rollId|winnerhex|players
+R|<session>|<key>|r|l|id|namehex|quality|rollAtMs|rollId|mapId|visitId|winnerhex|players
 ```
 
 `r` is a group roll, `l` an unrolled item (receiver in `winner`, empty
-players). `players` is `;`-separated `namehex:class:choice:roll` tokens, with
-empty class/choice/roll omitted. Strings are UTF-8 hex. After a successful
-flush the addon writes 16 `CSLPAD` lines of 4096 bytes each (64 KiB) so the
-client flushes `General.log`, and the newest 200 completed record lines are
-kept in `CombatScribeLiveDB.recent` as a SavedVariables backup.
+players). `mapId` is the instance map id and `visitId` the visit number in
+that session. `players` is `;`-separated `namehex:class:choice:roll` tokens,
+with empty class/choice/roll omitted. Strings are UTF-8 hex. After a
+successful flush the addon writes 657 `CSLPAD` lines of 100 characters each
+(65,700 bytes, over 64 KiB plus one line without the client prefix), and the
+newest 200 completed record lines are kept in `CombatScribeLiveDB.recent` as
+a SavedVariables backup.
 
 ## Tests
 
