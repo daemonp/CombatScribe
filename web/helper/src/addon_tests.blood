@@ -718,3 +718,24 @@ test "presence life action timeline idles when logs stop and revives on growth" 
     assert presence_life_action(true, false, false) == 0
     assert presence_life_action(true, false, true) == 2
 }
+
+test "addon loot JSON keeps accented, Cyrillic, Korean and Chinese names" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    reports.push(test_addon_report_map("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", t + 60000, 101))
+    let players: Vec<LootPlayer> = Vec.new()
+    players.push(test_lp_named("Élara", "mage", "need", 91))
+    players.push(test_lp_named("Иван", "warrior", "greed", 42))
+    players.push(test_lp_named("김철", "priest", "pass", 0))
+    players.push(test_lp_named("张三", "rogue", "de", 77))
+    let addon: Vec<AddonRecord> = Vec.new()
+    addon.push(test_addon_rec("0123456789abcdef", "r1", false, 9301, "Кольцо 魔法 로그", 3, t + 63000, 1, "Élara", players))
+    let matched = match_loot_with_addon(reports, Vec.new(), addon, Vec.new(), "")
+    let j = matched[0].json
+    assert j.contains("\"name\":\"Кольцо 魔法 로그\"")
+    assert j.contains("\"name\":\"Élara\"")
+    assert j.contains("\"name\":\"Иван\"")
+    assert j.contains("\"name\":\"김철\"")
+    assert j.contains("\"name\":\"张三\"")
+    assert j.contains("\"winner\":\"Élara\"")
+}

@@ -413,44 +413,6 @@ pub fn zone_change_inside(line: str) -> Option<(bool, u64, str)> {
     .Some((true, map_id, mut_zone))
 }
 
-fn presence_json_escape(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == '"' {
-            out.push_byte('\\')
-            out.push_byte('"')
-        } else if b == '\\' {
-            out.push_byte('\\')
-            out.push_byte('\\')
-        } else if b == '\n' {
-            out.push_byte('\\')
-            out.push_byte('n')
-        } else if b == '\r' {
-            out.push_byte('\\')
-            out.push_byte('r')
-        } else if b == '\t' {
-            out.push_byte('\\')
-            out.push_byte('t')
-        } else if b < 0x20 || b == 0x7f {
-            let hi = (b >> 4) & 15
-            let lo = b & 15
-            let digits = "0123456789abcdef"
-            out.push_byte('\\')
-            out.push_byte('u')
-            out.push_byte('0')
-            out.push_byte('0')
-            out.push_byte(digits.byte(hi.to_u64()))
-            out.push_byte(digits.byte(lo.to_u64()))
-        } else {
-            out.push_byte(b)
-        }
-        i += 1
-    }
-    out.to_str() ?? ""
-}
-
 pub fn presence_body_json(p: PresenceTracker, now_ms: u64) -> str {
     let fighting = p.state == "fighting"
     let boss = if fighting { p.boss.clone() } else { "" }
@@ -463,13 +425,13 @@ pub fn presence_body_json(p: PresenceTracker, now_ms: u64) -> str {
         }
     }
     let out = "{\"raid\":\""
-    out.push(presence_json_escape(p.report_raid.clone()))
+    out.push(json_escape(p.report_raid.clone()))
     out.push("\",\"map\":${p.map_id},\"zone\":\"")
-    out.push(presence_json_escape(p.zone.clone()))
+    out.push(json_escape(p.zone.clone()))
     out.push("\",\"visit\":${p.visit_id},\"state\":\"")
     out.push(p.state.clone())
     out.push("\",\"boss\":\"")
-    out.push(presence_json_escape(boss))
+    out.push(json_escape(boss))
     out.push("\",\"encounter\":${encounter},\"roster\":[")
     let ri: u64 = 0
     while ri < p.roster.len() && ri < 40 {
@@ -478,9 +440,9 @@ pub fn presence_body_json(p: PresenceTracker, now_ms: u64) -> str {
         }
         let m = p.roster[ri]
         out.push("[\"")
-        out.push(presence_json_escape(m.name.clone()))
+        out.push(json_escape(m.name.clone()))
         out.push("\",\"")
-        out.push(presence_json_escape(m.cls.clone()))
+        out.push(json_escape(m.cls.clone()))
         out.push("\"]")
         ri += 1
     }

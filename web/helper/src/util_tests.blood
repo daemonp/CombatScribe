@@ -51,3 +51,12 @@ test "fnv is stable" {
     assert fnv1a(b"") == 14695981039346656037
     assert fnv1a(b"a") != fnv1a(b"b")
 }
+
+test "unquote_csv and json_escape preserve non-ASCII UTF-8 bytes" {
+    let zone = "\"Élan Зачарованный 魔法 달빛\""
+    assert unquote_csv(zone.clone()) == "Élan Зачарованный 魔法 달빛"
+    assert unquote_csv("\"A\"\"B\"") == "A\"B"
+    let text = "Élara \"quoted\"\\Иван\n김철\t张三"
+    let escaped = json_escape(text.clone())
+    assert escaped == "Élara \\\"quoted\\\"\\\\Иван\\n김철\\t张三"
+}

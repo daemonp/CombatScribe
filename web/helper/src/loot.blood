@@ -1430,16 +1430,17 @@ pub fn is_valid_loot_name(name: str) -> bool {
 }
 
 fn class_lower(cls: str) -> str {
-    let low = ""
+    let out = std.bytes.Bytes.with_capacity(cls.len())
     let i: u64 = 0
     while i < cls.len() {
         let c = cls.byte(i)
         if c >= 'A' && c <= 'Z' {
             c = c + 32
         }
-        low.push_byte(c)
+        out.push_byte(c)
         i += 1
     }
+    let low = out.to_str() ?? return ""
     if low == "warrior" || low == "paladin" || low == "hunter" || low == "rogue" || low == "priest" || low == "shaman" || low == "mage" || low == "warlock" || low == "druid" {
         low
     } else {
@@ -2530,34 +2531,6 @@ pub fn match_loot_with_addon_no_active(
     pending: Vec<PendingKill>,
 ) -> Vec<ReportLoot> {
     match_loot_with_addon(reports, runs, addon, pending, "")
-}
-
-fn json_escape(s: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == '"' {
-            out.push("\\\"")
-        } else if b == '\\' {
-            out.push("\\\\")
-        } else if b == '\n' {
-            out.push("\\n")
-        } else if b == '\r' {
-            out.push("\\r")
-        } else if b == '\t' {
-            out.push("\\t")
-        } else if b < 0x20 || b == 0x7f {
-            out.push("\\u00")
-            let hex = "0123456789abcdef"
-            out.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
-            out.push(hex[(b & 15).to_u64()..(b & 15).to_u64() + 1])
-        } else {
-            out.push_byte(b)
-        }
-        i += 1
-    }
-    out
 }
 
 fn push_json_str(mut out: str, s: str) {

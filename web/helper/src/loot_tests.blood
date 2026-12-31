@@ -359,3 +359,75 @@ test "loot matching names only the kill in whose window the unrecorded roll fall
     assert j.contains("\"name\":\"Trash Later\"")
     assert j.contains("\"source\":null")
 }
+
+test "OneForAll loot parser and hostile non-ASCII class never trap" {
+    let link = "|cnIQ3:|Hitem:8301::::::::60:1486::1:::::::|h[Ожерелье 魔法 月亮]|h|r"
+    let p1 = test_lua_player("Élara", "MAGE", "need", 91, true)
+    let p2 = test_lua_player("Иван", "МАГ", "greed", 42, true)
+    let players = "{${p1}${p2}}"
+    let roll = test_lua_roll(7, 8301, link, 1700000000, "Élara", players)
+    let run = test_lua_run(1699999900, 1699999950, 1700000100, "test", "[\"Boss Ü\"] = 1,", roll, true)
+    let lua = "OneForAllCharDB = {\n[\"runs\"] = {${run}},\n}\n"
+    let db = parse_oneforall(lua) ?? fail AppError { msg: "unicode parse failed" }
+    assert db.runs.len() == 1
+    let r = db.runs[0]
+    assert r.kills[0].name == "Boss Ü"
+    assert r.rolls.len() == 1
+    let roll0 = r.rolls[0]
+    assert roll0.name == "Ожерелье 魔法 月亮"
+    assert roll0.winner == "Élara"
+    assert roll0.players.len() == 2
+    assert roll0.players[0].name == "Élara"
+    assert roll0.players[0].cls == "MAGE"
+    assert roll0.players[1].name == "Иван"
+    assert roll0.players[1].cls == "МАГ"
+    // Hostile non-ASCII class/missing fields are dropped in matching JSON, not trapped.
+    let reports: Vec<ReportRecord> = Vec.new()
+    let fits: Vec<ReportFight> = Vec.new()
+    let t = 1700000000000
+    fits.push(test_fight(1, "Boss Ü", t + 10000, "kill"))
+    reports.push(test_report("66666666666666666666666666666666", move fits))
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(test_run("dungeon", t, t + 1000, 9000, "Boss Ü", move Vec.new()))
+    // Direct serialization of a unicode class value (invalid class becomes absent).
+    let ps: Vec<LootPlayer> = Vec.new()
+    ps.push(test_lp("Иван", "МАГ", "greed", 42))
+    let rolls: Vec<LootRoll> = Vec.new()
+    rolls.push(test_roll(8302, "Плащ 星光", t + 11000, 8, "Élara", move ps))
+    let runs2: Vec<LootRun> = Vec.new()
+    runs2.push(test_run("dungeon", t, t + 1000, 9000, "Boss Ü", move rolls))
+    let matched = match_loot(reports, runs2)
+    let j = matched[0].json
+    assert j.contains("\"name\":\"Плащ 星光\"")
+    assert j.contains("\"winner\":\"Élara\"")
+    assert j.contains("\"name\":\"Иван\"")
+}
+
+
+test "own-name variant merging keeps non-ASCII full names intact" {
+    let bare: Vec<LootPlayer> = Vec.new()
+    bare.push(test_lp_named("Élara", "mage", "need", 91))
+    bare.push(test_lp_named("Élara Moon", "mage", "need", 91))
+    bare.push(test_lp_named("Иван", "warrior", "greed", 42))
+    bare.push(test_lp_named("Иван Грозный", "warrior", "greed", 42))
+    bare.push(test_lp_named("김철", "priest", "pass", 0))
+    bare.push(test_lp_named("김철 수", "priest", "pass", 0))
+    bare.push(test_lp_named("张三", "rogue", "de", 77))
+    bare.push(test_lp_named("张三 丰", "rogue", "de", 77))
+    let merged = normalize_variant_players(bare)
+    assert merged.len() == 4
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < merged.len() {
+        names.push(merged[i].name.clone())
+        i += 1
+    }
+    assert str_list_contains(names, "Élara Moon")
+    assert str_list_contains(names, "Иван Грозный")
+    assert str_list_contains(names, "김철 수")
+    assert str_list_contains(names, "张三 丰")
+    assert !str_list_contains(names, "Élara")
+    assert !str_list_contains(names, "Иван")
+    assert !str_list_contains(names, "김철")
+    assert !str_list_contains(names, "张三")
+}

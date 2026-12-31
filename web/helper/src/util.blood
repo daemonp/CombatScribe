@@ -303,7 +303,7 @@ pub fn unquote_csv(field: str) -> str {
     let n = field.len()
     if n >= 2 && field.byte(0) == '"' && field.byte(n - 1) == '"' {
         let inner: str = field[1..n - 1]
-        let out = ""
+        let out = std.bytes.Bytes.with_capacity(inner.len())
         let i: u64 = 0
         while i < inner.len() {
             let c = inner.byte(i)
@@ -311,13 +311,53 @@ pub fn unquote_csv(field: str) -> str {
                 out.push_byte('"')
                 i += 2
             } else {
-                out.push(inner[i..i + 1])
+                out.push_byte(c)
                 i += 1
             }
         }
-        return out
+        return out.to_str() ?? field.clone()
     }
     field.clone()
+}
+
+/// JSON string escape that preserves raw UTF-8 bytes unchanged and escapes
+/// ASCII quotes, backslashes and control bytes. Shared by loot and presence.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if b < 0x20 || b == 0x7f {
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            let digits = "0123456789abcdef"
+            out.push_byte('\\')
+            out.push_byte('u')
+            out.push_byte('0')
+            out.push_byte('0')
+            out.push_byte(digits.byte(hi.to_u64()))
+            out.push_byte(digits.byte(lo.to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
 }
 
 /// Parses a numeric CSV field the way JavaScript Number(trimmed) does for the

@@ -4204,6 +4204,137 @@ async function scenarioReportLiveStopsAfterLeavingInstance() {
   }
 }
 
+async function scenarioLootUnicode() {
+  console.log("scenario: unicode addon, OneForAll, SavedVariables, roster header and own-name loot reach the Worker intact");
+  const g = makeGame("loot-unicode");
+  const env = { XDG_STATE_HOME: g.stateRoot };
+  const t0 = Date.UTC(2026, 11, 24, 20, 0, 0);
+  const killMs = t0 + 60000;
+  const killSec = Math.floor(killMs / 1000);
+  const ts = fmtLogTs(t0);
+  const endTs = fmtLogTs(t0 + 60000);
+  const players = [
+    ["Lâra", 12294, "warrior"],
+    ["Иван", 635, "paladin"],
+    ["김철", 2973, "hunter"],
+    ["张三", 1752, "rogue"],
+    ["Mírelle", 585, "priest"],
+    ["Þór", 403, "shaman"],
+    ["Élara", 133, "mage"],
+    ["Влад", 686, "warlock"],
+    ["고양", 5176, "druid"],
+  ];
+  const guid = "Creature-0-7001-101-5001-990001-0000A0B001";
+  const lines = [
+    `${ts}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${ts}  ZONE_CHANGE,101,"Invented Unicode Zone",1`,
+    `${ts}  ENCOUNTER_START,77,"Boss Unicode",1,5,101`,
+  ];
+  for (let i = 0; i < players.length; i++) {
+    const [name, spellId] = players[i];
+    const pg = `Player-1-0A1B2C0${i}`;
+    lines.push(`${ts}  SWING_DAMAGE,${pg},"${name}",0x511,0x80000000,${guid},"Boss Unicode",0xa48,0x80,${pg},0000000000000000,2,3,4,0,5,0,0,0,1,84,100,0,0,0,0,0,0,100,200,-1,1,0,0,0,nil,nil,nil`);
+    lines.push(`${ts}  SWING_DAMAGE,${guid},"Boss Unicode",0xa48,0x80,${pg},"${name}",0x511,0x80000000,${guid},0000000000000000,2,3,4,0,5,0,0,0,1,84,100,0,0,0,0,0,0,100,200,-1,1,0,0,0,nil,nil,nil`);
+    lines.push(`${ts}  SPELL_CAST_SUCCESS,${pg},"${name}",0x511,0x80000000,${guid},"Boss Unicode",0xa48,0x80,${spellId},"Spell",0x1`);
+  }
+  lines.push(`${endTs}  ENCOUNTER_END,77,"Boss Unicode",1,5,1,60000`);
+  const log1 = path.join(g.logsDir, "WoWCombatLog-unicode1.txt");
+  fs.writeFileSync(log1, lines.join("\n") + "\n");
+
+  // Addon record in SavedVariables (winner + four non-ASCII player names).
+  const sid = "aabbccddeeff0011";
+  const addonRec = addonRecord({
+    sid, key: "r1", id: 8101, name: "Кольцо 魔法 로그", quality: 4, rollAt: killMs + 2000, rollId: 11,
+    winner: "Élara",
+    players: [
+      { name: "Élara", cls: "mage", choice: "need", roll: 91 },
+      { name: "Иван", cls: "warrior", choice: "greed", roll: 42 },
+      { name: "김철", cls: "priest", choice: "pass", roll: 0 },
+      { name: "张三", cls: "rogue", choice: "de", roll: 77 },
+    ],
+  });
+  const ownVariantRec = addonRecord({
+    sid, key: "r2", id: 8104, name: "Серьги 月光", quality: 3, rollAt: killMs + 2500, rollId: 13,
+    winner: "Élara Moon",
+    players: [
+      { name: "Élara", cls: "mage", choice: "need", roll: 91 },
+      { name: "Élara Moon", cls: "mage", choice: "need", roll: 91 },
+      { name: "Иван", cls: "warrior", choice: "greed", roll: 42 },
+      { name: "Иван Грозный", cls: "warrior", choice: "greed", roll: 42 },
+      { name: "김철", cls: "priest", choice: "pass", roll: 0 },
+      { name: "김철 수", cls: "priest", choice: "pass", roll: 0 },
+      { name: "张三", cls: "rogue", choice: "de", roll: 77 },
+      { name: "张三 丰", cls: "rogue", choice: "de", roll: 77 },
+    ],
+  });
+  writeAddonSV(g, [addonRec, ownVariantRec]);
+  // OneForAll roll with non-ASCII item, winner and players.
+  writeOFA(g, [{
+    t0: killSec - 60, ts: killSec, last: killSec + 200, kills: [{ name: "Boss Unicode", duration: 0 }],
+    rolls: [{
+      t: killSec + 2, id: 8102, name: "Ожерелье 魔法 月亮", quality: 3, winner: "Lâra", rollID: 12,
+      players: [
+        { name: "Lâra", cls: "WARRIOR", choice: "need", roll: 95 },
+        { name: "Þór", cls: "SHAMAN", choice: "greed", roll: 33 },
+        { name: "고양", cls: "DRUID", choice: "pass", roll: 0 },
+      ],
+    }],
+  }]);
+
+  let r = await runOnce(["upload", log1, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `unicode upload exit=${r.code}: ${r.stderr}`);
+  const raid1 = reportFromOutput(r.stdout);
+  let stored = await waitLoot(raid1, (d) => d.items.length >= 3, "unicode upload loot", 15000);
+  const addonItem = stored.items.find((x) => x.id === 8101);
+  const ownItem = stored.items.find((x) => x.id === 8104);
+  const ofaItem = stored.items.find((x) => x.id === 8102);
+  assert.ok(addonItem, "addon loot stored");
+  assert.equal(addonItem.name, "Кольцо 魔法 로그");
+  assert.equal(addonItem.winner, "Élara");
+  const addonPlayers = Object.fromEntries(addonItem.players.map((p) => [p.name, [p.class, p.choice, p.roll]]));
+  assert.deepEqual(addonPlayers["Élara"], ["mage", "need", 91]);
+  assert.deepEqual(addonPlayers["Иван"], ["warrior", "greed", 42]);
+  assert.deepEqual(addonPlayers["김철"], ["priest", "pass", null]);
+  assert.deepEqual(addonPlayers["张三"], ["rogue", "de", 77]);
+  assert.ok(ownItem, "own-name variant loot stored");
+  assert.equal(ownItem.name, "Серьги 月光");
+  assert.equal(ownItem.winner, "Élara Moon");
+  assert.deepEqual(
+    ownItem.players.map((p) => p.name).sort(),
+    ["Élara Moon", "Иван Грозный", "김철 수", "张三 丰"].sort(),
+    "own-name variants merged to full Unicode names",
+  );
+  assert.ok(ofaItem, "OneForAll loot stored");
+  assert.equal(ofaItem.name, "Ожерелье 魔法 月亮");
+  assert.equal(ofaItem.winner, "Lâra");
+  const ofaPlayers = Object.fromEntries(ofaItem.players.map((p) => [p.name, p.class]));
+  assert.equal(ofaPlayers["Lâra"], "warrior");
+  assert.equal(ofaPlayers["Þór"], "shaman");
+  assert.equal(ofaPlayers["고양"], "druid");
+
+  // Roster header from the same log reaches the Worker's stored pull roster.
+  const pullsRes = await fetch(`${server.base}/api/raids/${raid1}`);
+  assert.equal(pullsRes.status, 200);
+  const pullList = (await pullsRes.json()).pulls;
+  assert.ok(pullList.length >= 1);
+  const rosterMap = Object.fromEntries(pullList[0].roster.map((e) => [e.name, e.class]));
+  for (const [name, , cls] of players) assert.equal(rosterMap[name], cls, `roster ${name}`);
+
+  // Addon General.log path (loot command) with a fresh unrolled unicode item.
+  const general = path.join(g.logsDir, "General.log");
+  const rec2 = addonRecord({
+    sid: "bbccddeeff001122", key: "u2", unrolled: true, id: 8103, name: "Плащ 星光", quality: 3,
+    rollAt: killMs + 3500, rollId: 0, winner: "Élara", players: [],
+  });
+  appendInBlocks(general, addonGeneralBlock(addonTaggedLines("bbccddeeff001122", 1, [rec2])), 65536);
+  r = await runOnce(["loot", g.logsDir, "--url", server.base], { envExtra: env });
+  assert.equal(r.code, 0, `unicode loot command exit=${r.code}: ${r.stderr}`);
+  stored = await waitLoot(raid1, (d) => d.items.some((x) => x.id === 8103), "General.log unrolled loot", 15000);
+  const logItem = stored.items.find((x) => x.id === 8103);
+  assert.equal(logItem.name, "Плащ 星光");
+  assert.equal(logItem.winner, "Élara");
+}
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -4261,6 +4392,7 @@ async function main() {
     scenarioAddonPendingKillBeforeUpload,
     scenarioAddonSavedVariablesAndCrossSourceDedupe,
     scenarioAddonMapVisitMatching,
+    scenarioLootUnicode,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,
