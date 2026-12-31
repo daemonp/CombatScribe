@@ -55,6 +55,7 @@ struct Session {
     run_copy: str,
     run_last_end_ms: u64,
     run_killed: Vec<str>,
+    finished: Vec<FinishedCut>,
     reports: Vec<str>,
     last_growth_sec: u64,
     last_seen_len: u64,
@@ -465,6 +466,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         run_copy: "",
         run_last_end_ms: 0,
         run_killed: Vec.new(),
+        finished: Vec.new(),
         reports: Vec.new(),
         last_growth_sec: 0,
         last_seen_len: 0,
@@ -523,6 +525,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         let target_run_copy = st.run_copy.clone()
         let target_run_last_end_ms = st.run_last_end_ms
         let target_run_killed = clone_strings(st.run_killed)
+        let target_finished = clone_finished_cuts(st.finished)
         let target_keys = clone_keys(st.raid_keys)
         match prev_opt {
             .Some(prev) => {
@@ -547,6 +550,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
                 target_run_copy = prev.run_copy.clone()
                 target_run_last_end_ms = prev.run_last_end_ms
                 target_run_killed = clone_strings(prev.run_killed)
+                target_finished = clone_finished_cuts(prev.finished)
                 let pkeys = clone_keys(prev.raid_keys)
                 let pi: u64 = 0
                 while pi < pkeys.len() {
@@ -588,6 +592,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         s.run_copy = target_run_copy
         s.run_last_end_ms = target_run_last_end_ms
         s.run_killed = target_run_killed
+        s.finished = target_finished
         s.continuing_raid = true
         s.cutter = cutter_new(true, s.next_pull)
     } else {
@@ -662,6 +667,7 @@ priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
         run_copy: s.run_copy.clone(),
         run_last_end_ms: s.run_last_end_ms,
         run_killed: clone_strings(s.run_killed),
+        finished: clone_finished_cuts(s.finished),
         raid_keys: retain_pending_keys(s.state_dir, clone_keys(s.raid_keys)),
     }
 }
@@ -729,8 +735,50 @@ priv fn send_ended_heartbeat_for(s: Session, raid_id: str, edit_key: str) needs 
     remove_quiet(cfg_path)
 }
 
+priv fn finished_has(s: Session, start_ms: u64, encounter_id: str) -> bool {
+    let i: u64 = 0
+    while i < s.finished.len() {
+        if s.finished[i].start_ms == start_ms && s.finished[i].encounter_id == encounter_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn remember_finished(mut s: Session, start_ms: u64, encounter_id: str) {
+    if finished_has(s, start_ms, encounter_id.clone()) {
+        return
+    }
+    s.finished.push(FinishedCut { start_ms, encounter_id: encounter_id.clone() })
+}
+
+priv fn apply_skipped_finished(mut s: Session, cut: CutPull) {
+    if !s.run_initialized {
+        s.run_initialized = true
+        s.run_map_id = cut.map_id
+        if cut.copy.len() > 0 {
+            s.run_copy = cut.copy.clone()
+        }
+    }
+    if cut.result == "kill" && !str_in_list(s.run_killed, cut.boss) {
+        s.run_killed.push(cut.boss.clone())
+    }
+    let cut_end = if cut.end_ms > 0 { cut.end_ms } else { cut.start_ms + cut.duration_ms }
+    if cut_end > s.run_last_end_ms {
+        s.run_last_end_ms = cut_end
+    }
+    note_session_report(mut s, s.raid_id.clone())
+}
+
 priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if s.pre_start_suppress {
+        return
+    }
+    if cut.complete && finished_has(s, cut.start_ms, cut.start_id.clone()) {
+        apply_skipped_finished(mut s, cut)
+        cutter_renumber_active(mut s.cutter, s.next_pull)
+        save_session_state(mut s)?
         return
     }
     let cut_n = cut.number
@@ -787,6 +835,7 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
             s.run_copy = ""
             s.run_last_end_ms = 0
             s.run_killed.clear()
+            s.finished = Vec.new()
             n = 1
             send_ended_heartbeat_for(s, old_raid, old_key)
             say("new run detected; starting a new report: ${report_url(s.base_url, s.raid_id)}")
@@ -803,6 +852,7 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
         s.run_killed.push(boss.clone())
     }
     s.run_last_end_ms = if cut_end_ms > 0 { cut_end_ms } else { cut_start_ms + cut_duration_ms }
+    remember_finished(mut s, cut_start_ms, cut.start_id.clone())
     note_session_report(mut s, s.raid_id.clone())
     if new_run {
         cutter_renumber_active(mut s.cutter, n + 1)
@@ -841,6 +891,7 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
     write_private_file(meta_path, meta)?
     s.next_pull = n + 1
     s.last_pull_sec = now_secs()
+    save_session_state(mut s)?
 }
 
 priv fn close_active_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
@@ -1992,6 +2043,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
                 }
             }
         }
+        let _fight_expired = presence_expire_fight(mut presence, pnow_ms)
         let alive_now = presence_sign_of_life(latest_growth, pnow_sec, presence.state == "fighting")
         let _life: Result<bool, AppError> = try {
             .Ok(presence_tick_life(mut presence, alive_now, s.raid_id.clone(), s.edit_key.clone())?)

@@ -4236,6 +4236,149 @@ function overlapLogLines({ zone = "Overlap Zone", mapId = 301, server = 8001, ui
   return { lines, bStartIdx, aEndIdx, bEndIdx, offsetAtLine: offsetAtLine(bStartIdx) };
 }
 
+function overlapLineOffset(lines, idx) {
+  return Buffer.byteLength(lines.slice(0, idx).join("\n") + "\n", "utf8");
+}
+
+async function overlapNestedRestartCase(sig) {
+  const t0 = Date.UTC(2026, 10, 18, 20, 0, 0);
+  const nested = overlapLogLines({ zone: "Nested Restart", t0, nested: true });
+  const s = newScenario(`overlap-nested-${sig}`);
+  const logPath = path.join(s.logsDir, "WoWCombatLog-1.txt");
+  const aStart = nested.lines.findIndex((l) => l.includes("ENCOUNTER_START,101"));
+  const bEnd = nested.lines.findIndex((l) => l.includes("ENCOUNTER_END,102"));
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base });
+  let raid;
+  try {
+    raid = await h1.raidId();
+    writeChunk(logPath, nested.lines.slice(0, bEnd + 1).join("\n") + "\n", "w");
+    const pulls1 = await waitPulls(raid, 1);
+    assert.deepEqual(pulls1.map((p) => [p.pull, p.boss]), [[1, "Overlap Beta"]], `${sig} first B pull`);
+    await waitFor(() => {
+      const m = /^log_offset=(\d+)$/m.exec(h1.stateText());
+      return m && Number(m[1]) === overlapLineOffset(nested.lines, aStart);
+    }, 6000, `${sig} state committed at A START offset`);
+    h1.signal(sig);
+    const exited = await h1.waitExit(5000);
+    assert.equal(exited.timeout, undefined, `${sig} helper stopped promptly`);
+  } finally {
+    await h1.stop();
+  }
+  writeChunk(logPath, nested.lines.slice(bEnd + 1).join("\n") + "\n");
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h2.raidId(), raid, `${sig} resume same raid`);
+    const pulls2 = await waitPulls(raid, 2);
+    assert.deepEqual(pulls2.map((p) => [p.pull, p.boss, p.durationMs]), [
+      [1, "Overlap Beta", 2000],
+      [2, "Overlap Alpha", 6000],
+    ], `${sig} nested restart keeps numbers and no B duplicate`);
+    await sleep(1200);
+    assert.equal((await listPulls(raid)).length, 2, `${sig} no duplicate after restart`);
+  } finally {
+    await h2.stop();
+  }
+}
+
+async function scenarioOverlapRestartNoDuplicates() {
+  console.log("scenario: overlap restart skips finished cuts for nested, leftover and pending cases");
+  await overlapNestedRestartCase("SIGTERM");
+  await overlapNestedRestartCase("SIGKILL");
+
+  const t0 = Date.UTC(2026, 10, 19, 20, 0, 0);
+  const ts = (sec) => fmtLogTs(t0 + sec * 1000);
+  const guid = "Creature-0-8101-301-9101-990001-0000A0B001";
+  const leftoverLines = [
+    `${ts(0)}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${ts(0)}  ZONE_CHANGE,301,"Leftover Zone",1`,
+    `${ts(1)}  ENCOUNTER_START,201,"Leftover Boss",1,5,301`,
+    `${ts(2)}  SWING_DAMAGE,${guid},"Leftover Boss",0xa48,0x80,Player-1,"Rowan",0x511,0x80000000,1,2,3`,
+    `${ts(60)}  ENCOUNTER_START,202,"Finished One",1,5,301`,
+    `${ts(70)}  SWING_DAMAGE,${guid},"Finished One",0xa48,0x80,Player-1,"Rowan",0x511,0x80000000,1,2,3`,
+    `${ts(90)}  ENCOUNTER_END,202,"Finished One",1,5,1,30000`,
+    `${ts(120)}  ENCOUNTER_START,203,"Finished Two",1,5,301`,
+    `${ts(130)}  SWING_DAMAGE,${guid},"Finished Two",0xa48,0x80,Player-1,"Rowan",0x511,0x80000000,1,2,3`,
+    `${ts(150)}  ENCOUNTER_END,203,"Finished Two",1,5,1,30000`,
+    `${ts(21 * 60)}  ENCOUNTER_START,204,"After Stale",1,5,301`,
+    `${ts(21 * 60 + 10)}  SWING_DAMAGE,${guid},"After Stale",0xa48,0x80,Player-1,"Rowan",0x511,0x80000000,1,2,3`,
+    `${ts(21 * 60 + 30)}  ENCOUNTER_END,204,"After Stale",1,5,1,30000`,
+  ];
+  const sl = newScenario("overlap-leftover-restart");
+  const slLog = path.join(sl.logsDir, "WoWCombatLog-1.txt");
+  const lh1 = startHelper({ logsDir: sl.logsDir, stateRoot: sl.stateRoot, url: server.base });
+  let lraid;
+  try {
+    lraid = await lh1.raidId();
+    writeChunk(slLog, leftoverLines.slice(0, 10).join("\n") + "\n", "w");
+    const pulls1 = await waitPulls(lraid, 2);
+    assert.deepEqual(pulls1.map((p) => [p.pull, p.boss]), [[1, "Finished One"], [2, "Finished Two"]]);
+    await waitFor(() => {
+      const m = /^log_offset=(\d+)$/m.exec(lh1.stateText());
+      return m && Number(m[1]) === overlapLineOffset(leftoverLines, 2);
+    }, 6000, "leftover restart offset at leftover START");
+    lh1.signal("SIGTERM");
+    assert.equal((await lh1.waitExit(5000)).timeout, undefined, "leftover helper stopped");
+  } finally {
+    await lh1.stop();
+  }
+  writeChunk(slLog, leftoverLines.slice(10).join("\n") + "\n");
+  const lh2 = startHelper({ logsDir: sl.logsDir, stateRoot: sl.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await lh2.raidId(), lraid, "leftover resume same raid");
+    const pulls2 = await waitFor(async () => {
+      const p = await listPulls(lraid);
+      return p.length >= 3 ? p : null;
+    }, 10000, "leftover restart pulls");
+    assert.deepEqual(pulls2.map((p) => [p.pull, p.boss]), [
+      [1, "Finished One"],
+      [2, "Finished Two"],
+      [4, "After Stale"],
+    ], "leftover restart skips finished pulls and does not shift numbers");
+    await sleep(1200);
+    assert.equal((await listPulls(lraid)).length, 3, "leftover restart has no duplicates");
+  } finally {
+    await lh2.stop();
+  }
+
+  // Restart while the first completed pull is still queued in pending/.
+  const pend = overlapLogLines({ zone: "Pending Restart", t0: Date.UTC(2026, 10, 20, 20, 0, 0), nested: true });
+  const sp = newScenario("overlap-pending-restart");
+  const spLog = path.join(sp.logsDir, "WoWCombatLog-1.txt");
+  const oldServer = server;
+  let restored = false;
+  let ph1;
+  let ph2;
+  try {
+    const pStart = pend.lines.findIndex((l) => l.includes("ENCOUNTER_START,101"));
+    const pBEnd = pend.lines.findIndex((l) => l.includes("ENCOUNTER_END,102"));
+    ph1 = startHelper({ logsDir: sp.logsDir, stateRoot: sp.stateRoot, url: oldServer.base });
+    const praid = await ph1.raidId();
+    await oldServer.stop();
+    writeChunk(spLog, pend.lines.slice(0, pBEnd + 1).join("\n") + "\n", "w");
+    const pendingPath = path.join(ph1.stateDir, "pending", praid, "1.txt.gz");
+    await waitFor(() => fs.existsSync(pendingPath), 8000, "overlap pending pull 1");
+    await waitFor(() => {
+      const m = /^log_offset=(\d+)$/m.exec(ph1.stateText());
+      return m && Number(m[1]) === overlapLineOffset(pend.lines, pStart);
+    }, 6000, "pending restart state offset");
+    ph1.signal("SIGKILL");
+    assert.equal((await ph1.waitExit(5000)).timeout, undefined, "pending helper killed");
+    server = await spawnWrangler(oldServer.port, oldServer.persistDir);
+    restored = true;
+    writeChunk(spLog, pend.lines.slice(pBEnd + 1).join("\n") + "\n");
+    ph2 = startHelper({ logsDir: sp.logsDir, stateRoot: sp.stateRoot, url: server.base, args: ["--resume"] });
+    assert.equal(await ph2.raidId(), praid, "pending resume same raid");
+    const ppulls = await waitPulls(praid, 2, 20000);
+    assert.deepEqual(ppulls.map((p) => [p.pull, p.boss]), [[1, "Overlap Beta"], [2, "Overlap Alpha"]], "pending restart uploads B once then A once");
+    await sleep(1200);
+    assert.equal((await listPulls(praid)).length, 2, "pending restart no duplicate pull");
+  } finally {
+    if (ph2) await ph2.stop();
+    if (ph1) await ph1.stop();
+    if (!restored) server = await spawnWrangler(oldServer.port, oldServer.persistDir);
+  }
+}
+
 async function scenarioOverlapEncounters() {
   console.log("scenario: overlapping encounters upload separately in stream and upload, including resume between ENDs");
   const t0 = Date.UTC(2026, 10, 17, 20, 0, 0);
@@ -4568,6 +4711,7 @@ async function main() {
     scenarioAddonMapVisitMatching,
     scenarioOverlapEncounters,
     scenarioOverlapPresenceLootSplit,
+    scenarioOverlapRestartNoDuplicates,
     scenarioLootUnicode,
     scenarioCurlrcDisable,
     scenarioOversized,

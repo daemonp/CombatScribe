@@ -372,6 +372,102 @@ test "cutter bounds active encounters and evicts oldest incomplete" {
     }
 }
 
+test "cutter same-map zone rename keeps fight open and preserves its zone" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("12/31/2026 13:10:54.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("12/31/2026 13:00:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    lines.push("12/31/2026 13:10:54.509  ENCOUNTER_START,100,\"Rename Boss\",1,5,230")
+    lines.push("12/31/2026 13:11:01.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-1-230-2-3-4,\"Rename Boss\",0xa48,0x80,1,2,3")
+    lines.push("12/31/2026 13:14:48.075  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("12/31/2026 13:14:48.075  ZONE_CHANGE,230,\"UNKNOWN AREA\",1")
+    lines.push("12/31/2026 13:14:48.375  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    lines.push("12/31/2026 13:15:00.000  ENCOUNTER_END,100,\"Rename Boss\",1,5,1,245491")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 1
+    assert cuts[0].complete && cuts[0].boss == "Rename Boss"
+    assert cuts[0].zone == "Blackrock Depths"
+}
+
+test "cutter outside marks encounters left and a later END still completes them" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("12/31/2026 13:08:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("12/31/2026 13:08:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    lines.push("12/31/2026 13:10:54.509  ENCOUNTER_START,101,\"Graveyard Boss\",1,5,230")
+    lines.push("12/31/2026 13:11:30.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-1-230-2-3-4,\"Graveyard Boss\",0xa48,0x80,1,2,3")
+    lines.push("12/31/2026 13:12:00.000  ZONE_CHANGE,0,\"Searing Gorge\",0")
+    lines.push("12/31/2026 13:14:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    lines.push("12/31/2026 13:15:00.000  ENCOUNTER_END,101,\"Graveyard Boss\",1,5,1,245491")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 1
+    assert cuts[0].complete && cuts[0].boss == "Graveyard Boss"
+    assert cuts[0].zone == "Blackrock Depths"
+}
+
+test "cutter left encounter closes incomplete on another START" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("12/31/2026 13:08:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("12/31/2026 13:08:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    lines.push("12/31/2026 13:10:54.509  ENCOUNTER_START,102,\"Left Boss\",1,5,230")
+    lines.push("12/31/2026 13:12:00.000  ZONE_CHANGE,0,\"Searing Gorge\",0")
+    let next_start_off = 0
+    let mut_off: u64 = 0
+    let k: u64 = 0
+    while k < lines.len() { mut_off += lines[k].len() + 1; k += 1 }
+    lines.push("12/31/2026 13:14:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    mut_off += lines[lines.len() - 1].len() + 1
+    next_start_off = mut_off
+    lines.push("12/31/2026 13:15:00.000  ENCOUNTER_START,103,\"Return Boss\",1,5,230")
+    lines.push("12/31/2026 13:16:00.000  ENCOUNTER_END,103,\"Return Boss\",1,5,1,60000")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 2
+    assert cuts[0].boss == "Left Boss" && !cuts[0].complete
+    assert cuts[0].end_offset == next_start_off
+    assert cuts[1].boss == "Return Boss" && cuts[1].complete
+}
+
+test "cutter stale encounter closes incomplete on a START after twenty minutes only" {
+    let fresh: Vec<str> = Vec.new()
+    fresh.push("12/31/2026 13:10:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    fresh.push("12/31/2026 13:10:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    fresh.push("12/31/2026 13:10:54.509  ENCOUNTER_START,110,\"Stale Boss\",1,5,230")
+    fresh.push("12/31/2026 13:25:00.000  ENCOUNTER_START,111,\"Fresh Boss\",1,5,230")
+    fresh.push("12/31/2026 13:25:10.000  ENCOUNTER_END,111,\"Fresh Boss\",1,5,1,10000")
+    fresh.push("12/31/2026 13:25:20.000  ENCOUNTER_END,110,\"Stale Boss\",1,5,1,865491")
+    let fc = cut_lines(fresh, true, 1)
+    assert fc.len() == 2
+    assert fc[0].boss == "Fresh Boss" && fc[0].complete
+    assert fc[1].boss == "Stale Boss" && fc[1].complete
+
+    let stale: Vec<str> = Vec.new()
+    stale.push("12/31/2026 13:10:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    stale.push("12/31/2026 13:10:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    stale.push("12/31/2026 13:10:54.509  ENCOUNTER_START,120,\"Theldren\",1,5,230")
+    let stale_next_off = 130
+    let mut_off: u64 = 0
+    let k: u64 = 0
+    while k < stale.len() { mut_off += stale[k].len() + 1; k += 1 }
+    stale_next_off = mut_off
+    stale.push("12/31/2026 13:38:57.760  ENCOUNTER_START,121,\"Lord Incendius\",1,5,230")
+    stale.push("12/31/2026 13:39:25.885  ENCOUNTER_END,121,\"Lord Incendius\",1,5,1,28121")
+    let sc = cut_lines(stale, true, 1)
+    assert sc.len() == 2
+    assert sc[0].boss == "Theldren" && !sc[0].complete
+    assert sc[0].end_offset == stale_next_off
+    assert sc[1].boss == "Lord Incendius" && sc[1].complete && sc[1].number == 2
+}
+
+test "cutter entering another instance map closes incomplete" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("12/31/2026 13:08:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("12/31/2026 13:08:00.000  ZONE_CHANGE,230,\"Blackrock Depths\",1")
+    lines.push("12/31/2026 13:10:54.509  ENCOUNTER_START,130,\"Map Boss\",1,5,230")
+    lines.push("12/31/2026 13:15:00.000  ZONE_CHANGE,109,\"The Temple of Atal'Hakkar\",1")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 1
+    assert cuts[0].boss == "Map Boss" && !cuts[0].complete
+    assert cuts[0].end_offset == 196
+}
+
 priv fn clone_strs(items: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let i: u64 = 0

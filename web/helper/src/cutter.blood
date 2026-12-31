@@ -10,6 +10,7 @@ pub struct SkipRange {
 pub struct CutPull {
     pub number: u64,
     pub boss: str,
+    pub start_id: str,
     pub zone: str,
     pub result: str,
     pub start_ms: u64,
@@ -80,6 +81,7 @@ struct ActiveEncounter {
     group_size: u64,
     guid_counts: Vec<GuidCount>,
     skip_ranges: Vec<SkipRange>,
+    left: bool,
 }
 
 pub struct Cutter {
@@ -318,33 +320,16 @@ fn str_list_contains(list: Vec<str>, needle: str) -> bool {
     false
 }
 
-fn zone_change_requires_close(c: Cutter, line: str) -> bool {
-    let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? 0
-    let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? 0
-    let zn = unquote_csv(nth_field(line, 2) ?? "")
-    if diff == 0 {
-        return true
-    }
-    if zn.len() > 0 && zn != c.zone_name {
-        return true
-    }
-    if c.active.len() > 0 && map_id > 0 && c.active[0].map_id > 0 && map_id != c.active[0].map_id {
-        return true
-    }
-    false
+fn zone_name_is_unknown(zn: str) -> bool {
+    zn == "UNKNOWN AREA"
 }
 
 fn update_zone(mut c: Cutter, line: str) {
     match nth_field(line, 2) {
         .Some(zf) => {
             let zn = unquote_csv(zf)
-            if zn.len() > 0 {
+            if zn.len() > 0 && !zone_name_is_unknown(zn.clone()) {
                 c.zone_name = zn.clone()
-                let i: u64 = 0
-                while i < c.active.len() {
-                    c.active[i].zone = zn.clone()
-                    i += 1
-                }
             }
         },
         .None => {},
@@ -354,9 +339,14 @@ fn update_zone(mut c: Cutter, line: str) {
 /// Rebuilds context from lines before a saved offset without cutting pulls.
 pub fn cutter_observe_only(mut c: Cutter, line: str) {
     let ev = event_name(line) ?? ""
-    context_observe(mut c.ctx, line, ev)
     if ev == "ZONE_CHANGE" {
+        let zn = unquote_csv(nth_field(line, 2) ?? "")
+        if !zone_name_is_unknown(zn) {
+            context_observe(mut c.ctx, line, ev)
+        }
         update_zone(mut c, line)
+    } else {
+        context_observe(mut c.ctx, line, ev)
     }
 }
 
@@ -476,6 +466,7 @@ fn start_active(mut c: Cutter, line: str, line_start: u64, line_end: u64) {
         group_size,
         guid_counts: Vec.new(),
         skip_ranges: Vec.new(),
+        left: false,
     })
 }
 
@@ -537,6 +528,7 @@ fn finish_active(mut c: Cutter, idx: u64, end_offset: u64) -> CutPull {
     let out = CutPull {
         number: c.pull_count,
         boss: c.active[idx].boss.clone(),
+        start_id: c.active[idx].start_id.clone(),
         zone: c.active[idx].zone.clone(),
         result: c.active[idx].result.clone(),
         start_ms: c.active[idx].start_ms,
@@ -576,29 +568,99 @@ pub fn cutter_line(mut c: Cutter, line: str, line_start: u64, line_end: u64) -> 
     let ev = event_name(line) ?? ""
     if ev == "ENCOUNTER_START" {
         let start_id = trim_text(nth_field(line, 1) ?? "")
-        let out: Option<CutPull> = .None
-        match find_active_start_id(c, start_id.clone()) {
-            .Some(idx) => { out = .Some(finish_active(mut c, idx, line_start)) },
-            .None => {
-                if c.active.len() >= MAX_ACTIVE_ENCOUNTERS {
-                    let oldest = oldest_active_index(c)
-                    out = .Some(finish_active(mut c, oldest, line_start))
+        let new_start_ms = timestamp_ms(line)
+        let stale_ms: u64 = 20 * 60 * 1000
+        loop {
+            let best_idx: Option<u64> = .None
+            let best_off: u64 = 0
+            let i: u64 = 0
+            while i < c.active.len() {
+                let same_id = start_id.len() > 0 && c.active[i].start_id == start_id
+                let stale = new_start_ms > c.active[i].start_ms && new_start_ms - c.active[i].start_ms > stale_ms
+                let qualifies = same_id || c.active[i].left || stale
+                if qualifies {
+                    if best_idx is .None || c.active[i].start_offset < best_off {
+                        best_idx = .Some(i)
+                        best_off = c.active[i].start_offset
+                    }
                 }
-            },
+                i += 1
+            }
+            match best_idx {
+                .Some(idx) => {
+                    let cut = finish_active(mut c, idx, line_start)
+                    let key = c.ready_tail
+                    c.ready.insert(key, cut)
+                    c.ready_tail += 1
+                },
+                .None => { break },
+            }
         }
-        add_skip_to_active(mut c, 999999, line_start, line_end)
-        start_active(mut c, line, line_start, line_end)
-        return out
-    }
-    if ev == "ZONE_CHANGE" && c.active.len() > 0 && zone_change_requires_close(c, line) {
-        while c.active.len() > 0 {
+        if c.active.len() >= MAX_ACTIVE_ENCOUNTERS {
             let oldest = oldest_active_index(c)
             let cut = finish_active(mut c, oldest, line_start)
             let key = c.ready_tail
             c.ready.insert(key, cut)
             c.ready_tail += 1
         }
-        context_observe(mut c.ctx, line, ev)
+        add_skip_to_active(mut c, 999999, line_start, line_end)
+        start_active(mut c, line, line_start, line_end)
+        return cutter_take_ready(mut c)
+    }
+    if ev == "ZONE_CHANGE" {
+        let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? 0
+        let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? 0
+        let zn = unquote_csv(nth_field(line, 2) ?? "")
+        let inside = diff != 0 && map_id > 0
+        let is_unknown = zone_name_is_unknown(zn.clone())
+        if inside && c.active.len() > 0 {
+            let i: u64 = 0
+            while i < c.active.len() {
+                if c.active[i].map_id > 0 && c.active[i].map_id != map_id {
+                    let cut = finish_active(mut c, i, line_start)
+                    let key = c.ready_tail
+                    c.ready.insert(key, cut)
+                    c.ready_tail += 1
+                } else {
+                    i += 1
+                }
+            }
+            if c.active.len() == 0 {
+                if !is_unknown {
+                    context_observe(mut c.ctx, line, ev)
+                }
+                update_zone(mut c, line)
+                return cutter_take_ready(mut c)
+            }
+        }
+        if !inside {
+            let i: u64 = 0
+            while i < c.active.len() {
+                c.active[i].left = true
+                i += 1
+            }
+        }
+        if c.active.len() > 0 {
+            let i: u64 = 0
+            while i < c.active.len() {
+                if !c.active[i].oversized {
+                    scan_guid_line(line, c.active[i].map_id, mut c.active[i].guid_counts)
+                }
+                if !c.active[i].oversized {
+                    let _ = append_active_line(mut c, i, line)
+                }
+                c.active[i].last_end = line_end
+                i += 1
+            }
+            if !is_unknown {
+                context_observe(mut c.ctx, line, ev)
+            }
+            update_zone(mut c, line)
+            return cutter_take_ready(mut c)
+        }
+        if !is_unknown {
+            context_observe(mut c.ctx, line, ev)
+        }
         update_zone(mut c, line)
         return cutter_take_ready(mut c)
     }

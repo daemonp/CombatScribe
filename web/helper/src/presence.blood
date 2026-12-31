@@ -7,6 +7,7 @@ pub const PRESENCE_DELETE_DROP_SEC: u64 = 3 * 60
 pub const PRESENCE_LIFE_SEC: u64 = 10 * 60
 pub const PRESENCE_LIFE_FIGHTING_SEC: u64 = 20 * 60
 const PRESENCE_MAX_FIGHT_MS: u64 = 24 * 60 * 60 * 1000
+pub const PRESENCE_FIGHT_STALE_MS: u64 = 20 * 60 * 1000
 
 pub struct PresenceDelete {
     pub id: str,
@@ -175,6 +176,21 @@ pub fn presence_sign_of_life(latest_growth_sec: u64, now_sec: u64, fighting: boo
     now_sec - latest_growth_sec <= window
 }
 
+pub fn presence_expire_fight(mut p: PresenceTracker, now_ms: u64) -> bool {
+    if p.state != "fighting" || p.fight_start_ms == 0 {
+        return false
+    }
+    if now_ms > p.fight_start_ms && now_ms - p.fight_start_ms > PRESENCE_FIGHT_STALE_MS {
+        p.state = "waiting"
+        p.boss = ""
+        p.encounter_id = 0
+        p.fight_start_ms = 0
+        p.sent_sig = ""
+        return true
+    }
+    false
+}
+
 pub fn presence_should_accept(rec: AddonPresence, now_ms: u64) -> bool {
     if rec.at_ms > now_ms + 120000 {
         return false
@@ -231,12 +247,13 @@ pub fn presence_accept_addon(
             p.boss = "Unknown boss"
         }
         p.encounter_id = rec.enc_id
-        p.fight_start_ms = rec.fight_start_ms
+        p.fight_start_ms = if rec.fight_start_ms > 0 { rec.fight_start_ms } else { rec.at_ms }
     } else {
         p.boss = ""
         p.encounter_id = 0
         p.fight_start_ms = 0
     }
+    let _expired = presence_expire_fight(mut p, now_ms)
     if rec.roster.len() > 0 || p.state != "fighting" {
         p.roster = clone_presence_roster(rec.roster)
     }

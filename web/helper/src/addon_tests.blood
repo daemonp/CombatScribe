@@ -719,6 +719,22 @@ test "presence life action timeline idles when logs stop and revives on growth" 
     assert presence_life_action(true, false, true) == 2
 }
 
+test "leftover fighting presence ages out to waiting instead of fighting for hours" {
+    let now: u64 = 2000000000000
+    let p = presence_new(now)
+    p.state = "fighting"
+    p.boss = "Long Boss".clone()
+    p.encounter_id = 9
+    p.fight_start_ms = now - PRESENCE_FIGHT_STALE_MS
+    assert !presence_expire_fight(mut p, now)
+    assert p.state == "fighting"
+    assert presence_expire_fight(mut p, now + 1)
+    assert p.state == "waiting"
+    assert p.boss == ""
+    assert p.encounter_id == 0
+    assert p.fight_start_ms == 0
+}
+
 test "addon loot JSON keeps accented, Cyrillic, Korean and Chinese names" {
     let t = 1700000000000
     let reports: Vec<ReportRecord> = Vec.new()
