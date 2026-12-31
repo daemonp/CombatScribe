@@ -26,6 +26,7 @@ fn test_pull(
         start_offset: 0,
         end_offset: 0,
         size: 0,
+        skip_ranges: Vec.new(),
     }
 }
 
@@ -118,6 +119,257 @@ test "cutter leaves copy empty when no matching creature guid exists" {
     }
     assert cut.map_id == 77
     assert cut.copy == ""
+}
+
+fn cut_lines(lines: Vec<str>, collect_raw: bool, next_pull: u64) -> Vec<CutPull> {
+    let c = cutter_new(collect_raw, next_pull)
+    let out: Vec<CutPull> = Vec.new()
+    let off: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let end = off + line.len() + 1
+        match cutter_line(mut c, line, off, end) {
+            .Some(cut) => out.push(cut),
+            .None => {},
+        }
+        loop {
+            match cutter_take_ready(mut c) {
+                .Some(cut) => out.push(cut),
+                .None => { break },
+            }
+        }
+        off = end
+        i += 1
+    }
+    while cutter_is_active(c) {
+        match cutter_finish(mut c, off) {
+            .Some(cut) => out.push(cut),
+            .None => { break },
+        }
+    }
+    out
+}
+
+fn cut_text(cut: CutPull) -> str {
+    std.text.from_utf8_lossy(cut.raw.view_of())
+}
+
+test "cutter overlapping encounters upload from own START to own END in end order" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:00.000  ZONE_CHANGE,77,\"Overlap Zone\",1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,101,\"Overlap Alpha\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0001,\"Overlap Alpha\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_START,102,\"Overlap Beta\",1,5,77")
+    lines.push("11/16/2026 20:00:04.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0002,\"Overlap Beta\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:05.000  ENCOUNTER_END,101,\"Overlap Alpha\",1,5,1,4000")
+    lines.push("11/16/2026 20:00:06.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0002,\"Overlap Beta\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:07.000  ENCOUNTER_END,102,\"Overlap Beta\",1,5,1,4000")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 2
+    assert cuts[0].number == 1 && cuts[0].boss == "Overlap Alpha" && cuts[0].complete
+    assert cuts[1].number == 2 && cuts[1].boss == "Overlap Beta" && cuts[1].complete
+    assert cuts[0].end_offset == 603 && cuts[1].end_offset == 807
+    let a = cut_text(cuts[0])
+    let b = cut_text(cuts[1])
+    assert a.contains("ENCOUNTER_START,101") && a.contains("ENCOUNTER_END,101")
+    assert !a.contains("ENCOUNTER_START,102") && !a.contains("ENCOUNTER_END,102")
+    assert a.contains("20:00:04.000")
+    assert b.contains("ENCOUNTER_START,102") && b.contains("ENCOUNTER_END,102")
+    assert !b.contains("ENCOUNTER_START,101") && !b.contains("ENCOUNTER_END,101")
+    assert b.contains("20:00:06.000")
+}
+
+test "cutter nested overlap completes in end order and omits foreign markers" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,201,\"Nested Outer\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0001,\"Nested Outer\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_START,202,\"Nested Inner\",1,5,77")
+    lines.push("11/16/2026 20:00:04.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0002,\"Nested Inner\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:05.000  ENCOUNTER_END,202,\"Nested Inner\",1,5,1,2000")
+    lines.push("11/16/2026 20:00:06.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0001,\"Nested Outer\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:07.000  ENCOUNTER_END,201,\"Nested Outer\",1,5,1,6000")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 2
+    assert cuts[0].number == 1 && cuts[0].boss == "Nested Inner" && cuts[0].complete
+    assert cuts[1].number == 2 && cuts[1].boss == "Nested Outer" && cuts[1].complete
+    let inner = cut_text(cuts[0])
+    let outer = cut_text(cuts[1])
+    assert inner.contains("ENCOUNTER_START,202") && !inner.contains("ENCOUNTER_START,201") && !inner.contains("ENCOUNTER_END,201")
+    assert outer.contains("ENCOUNTER_START,201") && !outer.contains("ENCOUNTER_START,202") && !outer.contains("ENCOUNTER_END,202")
+}
+
+test "cutter unknown END is ignored and closes nothing" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,301,\"Known Boss\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0001,\"Known Boss\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_END,999,\"Unknown Boss\",1,5,1,1000")
+    lines.push("11/16/2026 20:00:04.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0001,\"Known Boss\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:05.000  ENCOUNTER_END,301,\"Known Boss\",1,5,1,4000")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 1
+    assert cuts[0].number == 1 && cuts[0].boss == "Known Boss" && cuts[0].complete
+    assert !cut_text(cuts[0]).contains("ENCOUNTER_END,999")
+}
+
+test "cutter same id restarted without END keeps incomplete close behavior" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,401,\"Again Boss\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  ENCOUNTER_START,401,\"Again Boss\",1,5,77")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_END,401,\"Again Boss\",1,5,1,2000")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 2
+    assert cuts[0].number == 1 && cuts[0].boss == "Again Boss" && !cuts[0].complete
+    assert cuts[1].number == 2 && cuts[1].boss == "Again Boss" && cuts[1].complete
+}
+
+test "cutter missing END closes incomplete at zone change and EOF" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,501,\"Zone Ghost\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-77-456-99-0001,\"Zone Ghost\",0xa48,0x80,1,2,3")
+    let zone_line_off: u64 = 0
+    lines.push("11/16/2026 20:00:03.000  ZONE_CHANGE,88,\"Next Zone\",1")
+    lines.push("11/16/2026 20:00:04.000  SWING_DAMAGE,Player-1,\"Tester\",0x511,0x80000000,Creature-0-123-88-456-99-0002,\"New Target\",0xa48,0x80,1,2,3")
+    lines.push("11/16/2026 20:00:05.000  ENCOUNTER_START,502,\"Second Boss\",1,5,88")
+    lines.push("11/16/2026 20:00:06.000  ENCOUNTER_END,502,\"Second Boss\",1,5,1,1000")
+    let off: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].contains("ZONE_CHANGE") { zone_line_off = off }
+        off += lines[i].len() + 1
+        i += 1
+    }
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 2
+    assert cuts[0].number == 1 && cuts[0].boss == "Zone Ghost" && !cuts[0].complete
+    assert cuts[0].end_offset == zone_line_off
+    assert !cut_text(cuts[0]).contains("ZONE_CHANGE,88")
+    assert cuts[1].number == 2 && cuts[1].boss == "Second Boss" && cuts[1].complete
+}
+
+test "cutter drains multiple missing END encounters in deterministic start order" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,601,\"Missing One\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  ENCOUNTER_START,602,\"Missing Two\",1,5,77")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_START,603,\"Missing Three\",1,5,77")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 3
+    assert cuts[0].number == 1 && cuts[0].boss == "Missing One" && !cuts[0].complete
+    assert cuts[1].number == 2 && cuts[1].boss == "Missing Two" && !cuts[1].complete
+    assert cuts[2].number == 3 && cuts[2].boss == "Missing Three" && !cuts[2].complete
+}
+
+test "cutter three overlapping encounters complete in end order" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,701,\"Triple One\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  ENCOUNTER_START,702,\"Triple Two\",1,5,77")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_START,703,\"Triple Three\",1,5,77")
+    lines.push("11/16/2026 20:00:04.000  ENCOUNTER_END,702,\"Triple Two\",1,5,1,2000")
+    lines.push("11/16/2026 20:00:05.000  ENCOUNTER_END,703,\"Triple Three\",1,5,1,2000")
+    lines.push("11/16/2026 20:00:06.000  ENCOUNTER_END,701,\"Triple One\",1,5,1,5000")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 3
+    assert cuts[0].boss == "Triple Two" && cuts[0].number == 1
+    assert cuts[1].boss == "Triple Three" && cuts[1].number == 2
+    assert cuts[2].boss == "Triple One" && cuts[2].number == 3
+}
+
+test "cutter zone change closes multiple active encounters incomplete in start order" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,801,\"Ghost One\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  ENCOUNTER_START,802,\"Ghost Two\",1,5,77")
+    let zone_off: u64 = 0
+    let mut_off: u64 = 0
+    let z: u64 = 0
+    while z < lines.len() {
+        mut_off += lines[z].len() + 1
+        z += 1
+    }
+    zone_off = mut_off
+    lines.push("11/16/2026 20:00:03.000  ZONE_CHANGE,88,\"Next Zone\",1")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 2
+    assert cuts[0].number == 1 && cuts[0].boss == "Ghost One" && !cuts[0].complete
+    assert cuts[1].number == 2 && cuts[1].boss == "Ghost Two" && !cuts[1].complete
+    assert cuts[0].end_offset == zone_off && cuts[1].end_offset == zone_off
+    assert !cut_text(cuts[0]).contains("ENCOUNTER_START,802")
+    assert !cut_text(cuts[0]).contains("ZONE_CHANGE,88")
+    assert !cut_text(cuts[1]).contains("ENCOUNTER_START,801")
+}
+
+test "cutter same id restart closes only that id incomplete" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    lines.push("11/16/2026 20:00:01.000  ENCOUNTER_START,901,\"Again One\",1,5,77")
+    lines.push("11/16/2026 20:00:02.000  ENCOUNTER_START,902,\"Other Two\",1,5,77")
+    lines.push("11/16/2026 20:00:03.000  ENCOUNTER_START,901,\"Again One\",1,5,77")
+    lines.push("11/16/2026 20:00:04.000  ENCOUNTER_END,902,\"Other Two\",1,5,1,2000")
+    lines.push("11/16/2026 20:00:05.000  ENCOUNTER_END,901,\"Again One\",1,5,1,2000")
+    let cuts = cut_lines(lines.clone(), true, 1)
+    assert cuts.len() == 3
+    assert cuts[0].boss == "Again One" && !cuts[0].complete && cuts[0].number == 1
+    assert cuts[1].boss == "Other Two" && cuts[1].complete && cuts[1].number == 2
+    assert cuts[2].boss == "Again One" && cuts[2].complete && cuts[2].number == 3
+    assert !cut_text(cuts[1]).contains("ENCOUNTER_START,901")
+}
+
+test "cutter bounds active encounters and evicts oldest incomplete" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("11/16/2026 20:00:00.000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1")
+    let i: u64 = 0
+    while i < MAX_ACTIVE_ENCOUNTERS + 5 {
+        let sec = i + 1
+        let ss = if sec < 10 { "0${sec}" } else { "${sec}" }
+        lines.push("11/16/2026 20:00:${ss}.000  ENCOUNTER_START,${1000 + i},\"Bounded ${i}\",1,5,77")
+        i += 1
+    }
+    let c = cutter_new(true, 1)
+    let cuts: Vec<CutPull> = Vec.new()
+    let off: u64 = 0
+    let li: u64 = 0
+    let max_seen: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        let end = off + line.len() + 1
+        match cutter_line(mut c, line, off, end) {
+            .Some(cut) => cuts.push(cut),
+            .None => {},
+        }
+        loop {
+            match cutter_take_ready(mut c) {
+                .Some(cut) => cuts.push(cut),
+                .None => { break },
+            }
+        }
+        let active_now = cutter_active_count(c)
+        if active_now > max_seen { max_seen = active_now }
+        assert active_now <= MAX_ACTIVE_ENCOUNTERS
+        off = end
+        li += 1
+    }
+    while cutter_is_active(c) {
+        match cutter_finish(mut c, off) {
+            .Some(cut) => cuts.push(cut),
+            .None => { break },
+        }
+    }
+    assert max_seen == MAX_ACTIVE_ENCOUNTERS
+    assert cuts.len() == MAX_ACTIVE_ENCOUNTERS + 5
+    let j: u64 = 0
+    while j < cuts.len() {
+        assert cuts[j].number == j + 1
+        assert cuts[j].boss == "Bounded ${j}"
+        assert !cuts[j].complete
+        j += 1
+    }
 }
 
 priv fn clone_strs(items: Vec<str>) -> Vec<str> {

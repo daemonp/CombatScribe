@@ -844,9 +844,17 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
 }
 
 priv fn close_active_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
-    match cutter_finish(mut s.cutter, s.read_offset) {
-        .Some(cut) => handle_cut(mut s, cut)?,
-        .None => {},
+    while cutter_is_active(s.cutter) {
+        match cutter_finish(mut s.cutter, s.read_offset) {
+            .Some(cut) => handle_cut(mut s, cut)?,
+            .None => { break },
+        }
+    }
+    loop {
+        match cutter_take_ready(mut s.cutter) {
+            .Some(cut) => handle_cut(mut s, cut)?,
+            .None => { break },
+        }
     }
 }
 
@@ -865,19 +873,19 @@ priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) nee
             .None => {},
         }
     }
-    let active_before = cutter_is_active(s.cutter)
     match cutter_line(mut s.cutter, line, start_abs, end_abs) {
         .Some(cut) => handle_cut(mut s, cut)?,
         .None => {},
     }
-    if ev == "ENCOUNTER_START" {
-        s.committed_offset = start_abs
-    } else if active_before {
-        if ev == "ENCOUNTER_END" {
-            s.committed_offset = end_abs
+    loop {
+        match cutter_take_ready(mut s.cutter) {
+            .Some(cut) => handle_cut(mut s, cut)?,
+            .None => { break },
         }
-    } else {
-        s.committed_offset = end_abs
+    }
+    match cutter_oldest_active_start(s.cutter) {
+        .Some(off) => { s.committed_offset = off },
+        .None => { s.committed_offset = end_abs },
     }
 }
 

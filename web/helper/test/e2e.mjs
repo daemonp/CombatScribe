@@ -4204,6 +4204,180 @@ async function scenarioReportLiveStopsAfterLeavingInstance() {
   }
 }
 
+function overlapLogLines({ zone = "Overlap Zone", mapId = 301, server = 8001, uid = 9001, t0, nested = false }) {
+  const ts = (sec) => fmtLogTs(t0 + sec * 1000);
+  const aGuid = `Creature-0-${server}-${mapId}-${uid}-990001-0000A0B001`;
+  const bGuid = `Creature-0-${server}-${mapId}-${uid}-990001-0000A0B002`;
+  const bossA = "Overlap Alpha";
+  const bossB = "Overlap Beta";
+  const hit = (sec, guid, boss) => `${ts(sec)}  SWING_DAMAGE,${guid},"${boss}",0xa48,0x80,Player-1,"Rowan",0x511,0x80000000,1,2,3`;
+  const hitB = (sec, guid, boss) => `${ts(sec)}  SPELL_DAMAGE,Player-2,"Mira",0x511,0x80000000,${guid},"${boss}",0xa48,0x80,1,"Probe",0x1,1,2,3`;
+  const lines = [
+    `${ts(0)}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${ts(0)}  ZONE_CHANGE,${mapId},"${zone}",1`,
+    `${ts(1)}  ENCOUNTER_START,101,"${bossA}",1,5,${mapId}`,
+    hit(2, aGuid, bossA),
+    `${ts(3)}  ENCOUNTER_START,102,"${bossB}",1,5,${mapId}`,
+    hitB(4, bGuid, bossB),
+  ];
+  if (nested) {
+    lines.push(`${ts(5)}  ENCOUNTER_END,102,"${bossB}",1,5,1,2000`);
+    lines.push(hit(6, aGuid, bossA));
+    lines.push(`${ts(7)}  ENCOUNTER_END,101,"${bossA}",1,5,1,6000`);
+  } else {
+    lines.push(`${ts(5)}  ENCOUNTER_END,101,"${bossA}",1,5,1,4000`);
+    lines.push(hitB(6, bGuid, bossB));
+    lines.push(`${ts(7)}  ENCOUNTER_END,102,"${bossB}",1,5,1,4000`);
+  }
+  const bStartIdx = lines.findIndex((l) => l.includes("ENCOUNTER_START,102"));
+  const aEndIdx = lines.findIndex((l) => l.includes("ENCOUNTER_END,101"));
+  const bEndIdx = lines.findIndex((l) => l.includes("ENCOUNTER_END,102"));
+  const offsetAtLine = (idx) => Buffer.byteLength(lines.slice(0, idx).join("\n") + "\n", "utf8");
+  return { lines, bStartIdx, aEndIdx, bEndIdx, offsetAtLine: offsetAtLine(bStartIdx) };
+}
+
+async function scenarioOverlapEncounters() {
+  console.log("scenario: overlapping encounters upload separately in stream and upload, including resume between ENDs");
+  const t0 = Date.UTC(2026, 10, 17, 20, 0, 0);
+
+  // Upload nested overlap: B ends first, so end order is Beta pull 1 then Alpha pull 2.
+  const su = newScenario("overlap-upload");
+  const uploadState = path.join(su.root, "upload state");
+  fs.mkdirSync(uploadState);
+  const nested = overlapLogLines({ zone: "Overlap Upload", t0, nested: true });
+  const uploadPath = path.join(su.root, "nested.txt");
+  fs.writeFileSync(uploadPath, nested.lines.join("\n") + "\n");
+  const ru = await runOnce(["upload", uploadPath, "--url", server.base], { envExtra: { XDG_STATE_HOME: uploadState } });
+  assert.equal(ru.code, 0, `overlap upload exit=${ru.code}: ${ru.stderr}`);
+  const uploadLinks = uniqueLinks(ru.stdout);
+  assert.equal(uploadLinks.length, 1, "one report for overlapping upload");
+  const uploadRaid = uploadLinks[0].split("/r/")[1];
+  const uploadPulls = await waitPulls(uploadRaid, 2);
+  assert.deepEqual(uploadPulls.map((p) => [p.pull, p.boss, p.durationMs]), [
+    [1, "Overlap Beta", 2000],
+    [2, "Overlap Alpha", 6000],
+  ], "upload nested end-order pulls");
+  const up1 = (await getRawPull(uploadRaid, 1)).raw.toString("utf8");
+  const up2 = (await getRawPull(uploadRaid, 2)).raw.toString("utf8");
+  assert.ok(up1.includes("ENCOUNTER_START,102") && up1.includes("ENCOUNTER_END,102"));
+  assert.ok(!up1.includes("ENCOUNTER_START,101") && !up1.includes("ENCOUNTER_END,101"));
+  assert.ok(up2.includes("ENCOUNTER_START,101") && up2.includes("ENCOUNTER_END,101"));
+  assert.ok(!up2.includes("ENCOUNTER_START,102") && !up2.includes("ENCOUNTER_END,102"));
+
+  // Stream sequential overlap, restart after A ends before B ends with --resume.
+  const ss = newScenario("overlap-stream");
+  const seq = overlapLogLines({ zone: "Overlap Stream", t0, nested: false });
+  const logPath = path.join(ss.logsDir, "WoWCombatLog-1.txt");
+  const h1 = startHelper({ logsDir: ss.logsDir, stateRoot: ss.stateRoot, url: server.base });
+  let raid;
+  try {
+    raid = await h1.raidId();
+    writeChunk(logPath, seq.lines.slice(0, seq.aEndIdx + 1).join("\n") + "\n", "w");
+    const pulls1 = await waitPulls(raid, 1);
+    assert.deepEqual(pulls1.map((p) => [p.pull, p.boss, p.durationMs]), [[1, "Overlap Alpha", 4000]]);
+    const raw1 = (await getRawPull(raid, 1)).raw.toString("utf8");
+    assert.ok(raw1.includes("ENCOUNTER_START,101") && raw1.includes("ENCOUNTER_END,101"));
+    assert.ok(!raw1.includes("ENCOUNTER_START,102") && !raw1.includes("ENCOUNTER_END,102"));
+    await waitFor(() => {
+      const m = /^log_offset=(\d+)$/m.exec(h1.stateText());
+      return m && Number(m[1]) === seq.offsetAtLine;
+    }, 6000, `state committed at B START offset ${seq.offsetAtLine}`);
+    h1.signal("SIGTERM");
+    const exited = await h1.waitExit(5000);
+    assert.equal(exited.timeout, undefined, "stream stopped gracefully before B ended");
+  } finally {
+    await h1.stop();
+  }
+  // Append the overlapping tail: B combat line and B END only. A must not upload again.
+  writeChunk(logPath, seq.lines.slice(seq.aEndIdx + 1).join("\n") + "\n");
+  const h2 = startHelper({ logsDir: ss.logsDir, stateRoot: ss.stateRoot, url: server.base, args: ["--resume"] });
+  try {
+    assert.equal(await h2.raidId(), raid, "resume continues same report");
+    const pulls2 = await waitPulls(raid, 2);
+    assert.deepEqual(pulls2.map((p) => [p.pull, p.boss, p.durationMs]), [
+      [1, "Overlap Alpha", 4000],
+      [2, "Overlap Beta", 4000],
+    ]);
+    const raw2 = (await getRawPull(raid, 2)).raw.toString("utf8");
+    assert.ok(raw2.includes("ENCOUNTER_START,102") && raw2.includes("ENCOUNTER_END,102"), "B START replayed on resume");
+    assert.ok(!raw2.includes("ENCOUNTER_START,101") && !raw2.includes("ENCOUNTER_END,101"), "A markers excluded from B and A not reuploaded");
+    await sleep(1200);
+    assert.equal((await listPulls(raid)).length, 2, "A uploaded once and B uploaded once");
+  } finally {
+    await h2.stop();
+  }
+}
+
+async function scenarioOverlapPresenceLootSplit() {
+  console.log("scenario: overlapping pulls keep presence, loot attribution and run splitting consistent");
+  const g = makeGame("overlap-presence-loot");
+  const t0 = Date.UTC(2026, 11, 20, 20, 0, 0);
+  const seq = overlapLogLines({ zone: "Overlap Zone", t0, nested: false });
+  const logPath = path.join(g.logsDir, "WoWCombatLog-overlap.txt");
+  const general = path.join(g.logsDir, "General.log");
+  const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: server.base });
+  const sid = "d1d2d3d4e5f60718";
+  try {
+    const raid = await h.raidId();
+    emitPresence(general, sid, 1, presenceRecord({
+      sid, key: "p1", state: "f", mapId: 301, visitId: 1, zone: "Overlap Zone",
+      at: Date.now(), encId: 101, encName: "Overlap Alpha", fightStart: Date.now(),
+      roster: [{ name: "Rowan", cls: "warrior" }, { name: "Mira", cls: "mage" }],
+    }));
+    await waitPlaceholder((p) => p.boss === "Overlap Alpha" && p.state === "fighting", "overlap presence placeholder");
+
+    writeChunk(logPath, seq.lines.slice(0, seq.aEndIdx + 1).join("\n") + "\n", "w");
+    await waitPulls(raid, 1);
+    const page1 = await apiSessionsFresh();
+    const row1 = page1.sessions.find((x) => x.raidId === raid);
+    assert.ok(row1, "first overlap pull creates the report row");
+    assert.equal(row1.presence.state, "fighting", "presence stays fighting while B is still active");
+    assert.equal(page1.placeholders.filter((p) => p.zone === "Overlap Zone").length, 0, "placeholder becomes report row");
+
+    writeChunk(logPath, seq.lines.slice(seq.aEndIdx + 1).join("\n") + "\n");
+    await waitPulls(raid, 2);
+
+    const baseSec = Math.floor((t0 + 5000) / 1000);
+    writeOFA(g, [{
+      t0: baseSec - 60, ts: baseSec, last: baseSec + 150,
+      kills: [{ name: "Overlap Alpha", duration: 0 }, { name: "Overlap Beta", duration: 2000 }],
+      rolls: [
+        { t: baseSec, id: 9301, name: "Overlap Alpha Drop", quality: 3, winner: "Rowan", rollID: 11, players: [{ name: "Rowan", cls: "WARRIOR", choice: "need", roll: 88 }] },
+        { t: baseSec + 3, id: 9302, name: "Overlap Beta Drop", quality: 3, winner: "Mira", rollID: 12, players: [{ name: "Mira", cls: "MAGE", choice: "greed", roll: 44 }] },
+      ],
+    }]);
+    const loot = await waitLoot(raid, (d) => d.items.length >= 2, "overlap loot attribution", 15000);
+    const alphaDrop = loot.items.find((x) => x.id === 9301);
+    const betaDrop = loot.items.find((x) => x.id === 9302);
+    assert.ok(alphaDrop && betaDrop, "both overlap drops stored");
+    assert.equal(alphaDrop.pull, 1, "Alpha drop lands on pull 1 (Alpha)");
+    assert.equal(betaDrop.pull, 2, "Beta drop lands on pull 2 (Beta)");
+    assert.equal(alphaDrop.rollId, 11);
+    assert.equal(betaDrop.rollId, 12);
+
+    const page2 = await apiSessionsFresh();
+    const row2 = page2.sessions.find((x) => x.raidId === raid);
+    assert.equal(row2.presence.state, "fighting", "presence remains attached while both overlap cuts finish");
+
+    // A later map change still starts a new report after overlapping pulls.
+    writeChunk(logPath, inventedLog({
+      zone: "Overlap Next Zone", mapId: 302, server: 8002, uid: 9201, boss: "After Overlap Boss",
+      startMs: t0 + 60000, durationMs: 30000, success: 1, id: 301,
+    }));
+    await waitFor(() => /new run detected/.test(h.stdout), 8000, "split after overlap");
+    const links = uniqueLinks(h.stdout);
+    assert.equal(links.length, 2, "overlap stays one report and the later run splits");
+    const nextRaid = links[1].split("/r/")[1];
+    assert.notEqual(nextRaid, raid);
+    await waitPulls(nextRaid, 1);
+    const firstPulls = await listPulls(raid);
+    assert.deepEqual(firstPulls.map((p) => [p.pull, p.boss]), [[1, "Overlap Alpha"], [2, "Overlap Beta"]]);
+    assert.equal((await getLoot(raid)).items.length, 2, "old report keeps its overlap loot");
+  } finally {
+    await h.stop();
+  }
+}
+
 async function scenarioLootUnicode() {
   console.log("scenario: unicode addon, OneForAll, SavedVariables, roster header and own-name loot reach the Worker intact");
   const g = makeGame("loot-unicode");
@@ -4392,6 +4566,8 @@ async function main() {
     scenarioAddonPendingKillBeforeUpload,
     scenarioAddonSavedVariablesAndCrossSourceDedupe,
     scenarioAddonMapVisitMatching,
+    scenarioOverlapEncounters,
+    scenarioOverlapPresenceLootSplit,
     scenarioLootUnicode,
     scenarioCurlrcDisable,
     scenarioOversized,

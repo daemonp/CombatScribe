@@ -2,6 +2,11 @@ namespace helper
 
 pub const MAX_SESSION_GAP_MS: u64 = 4 * 60 * 60 * 1000
 
+pub struct SkipRange {
+    pub start: u64,
+    pub end: u64,
+}
+
 pub struct CutPull {
     pub number: u64,
     pub boss: str,
@@ -20,6 +25,7 @@ pub struct CutPull {
     pub end_offset: u64,
     pub size: u64,
     pub raw: std.bytes.Bytes,
+    pub skip_ranges: Vec<SkipRange>,
 }
 
 pub struct PullInfo {
@@ -38,6 +44,7 @@ pub struct PullInfo {
     pub start_offset: u64,
     pub end_offset: u64,
     pub size: u64,
+    pub skip_ranges: Vec<SkipRange>,
 }
 
 struct GuidCount {
@@ -52,30 +59,38 @@ struct GuidParts {
     uid: str,
 }
 
-pub struct Cutter {
-    ctx: Context,
-    active: bool,
+pub const MAX_ACTIVE_ENCOUNTERS: u64 = 16
+
+struct ActiveEncounter {
     oversized: bool,
     total_bytes: u64,
     prefix: str,
+    raw: std.bytes.Bytes,
+    start_id: str,
+    boss: str,
+    zone: str,
+    result: str,
+    start_ms: u64,
+    end_ms: u64,
+    duration_ms: u64,
+    has_end: bool,
+    start_offset: u64,
+    last_end: u64,
+    map_id: u64,
+    group_size: u64,
+    guid_counts: Vec<GuidCount>,
+    skip_ranges: Vec<SkipRange>,
+}
+
+pub struct Cutter {
+    ctx: Context,
+    active: Vec<ActiveEncounter>,
+    ready: std.Map<u64, CutPull>,
+    ready_head: u64,
+    ready_tail: u64,
     zone_name: str,
     collect_raw: bool,
-    raw: std.bytes.Bytes,
     pull_count: u64,
-    cur_number: u64,
-    cur_start_id: str,
-    cur_boss: str,
-    cur_zone: str,
-    cur_result: str,
-    cur_start_ms: u64,
-    cur_end_ms: u64,
-    cur_duration_ms: u64,
-    cur_has_end: bool,
-    cur_start_offset: u64,
-    cur_last_end: u64,
-    cur_map_id: u64,
-    cur_group_size: u64,
-    guid_counts: Vec<GuidCount>,
     has_non_empty: bool,
     first_non_empty: str,
 }
@@ -96,35 +111,39 @@ pub struct SessionGroup {
 pub fn cutter_new(collect_raw: bool, next_pull: u64) -> Cutter {
     Cutter {
         ctx: context_new(),
-        active: false,
-        oversized: false,
-        total_bytes: 0,
-        prefix: "",
+        active: Vec.new(),
+        ready: std.Map.new<u64, CutPull>(),
+        ready_head: 0,
+        ready_tail: 0,
         zone_name: "",
         collect_raw,
-        raw: std.bytes.Bytes.new(),
         pull_count: if next_pull > 0 { next_pull - 1 } else { 0 },
-        cur_number: 0,
-        cur_start_id: "",
-        cur_boss: "",
-        cur_zone: "",
-        cur_result: "",
-        cur_start_ms: 0,
-        cur_end_ms: 0,
-        cur_duration_ms: 0,
-        cur_has_end: false,
-        cur_start_offset: 0,
-        cur_last_end: 0,
-        cur_map_id: 0,
-        cur_group_size: 0,
-        guid_counts: Vec.new(),
         has_non_empty: false,
         first_non_empty: "",
     }
 }
 
 pub fn cutter_is_active(c: Cutter) -> bool {
-    c.active
+    c.active.len() > 0
+}
+
+pub fn cutter_active_count(c: Cutter) -> u64 {
+    c.active.len()
+}
+
+pub fn cutter_oldest_active_start(c: Cutter) -> Option<u64> {
+    if c.active.len() == 0 {
+        return .None
+    }
+    let best = c.active[0].start_offset
+    let i: u64 = 1
+    while i < c.active.len() {
+        if c.active[i].start_offset < best {
+            best = c.active[i].start_offset
+        }
+        i += 1
+    }
+    .Some(best)
 }
 
 pub fn cutter_first_non_empty(c: Cutter) -> str {
@@ -299,14 +318,32 @@ fn str_list_contains(list: Vec<str>, needle: str) -> bool {
     false
 }
 
+fn zone_change_requires_close(c: Cutter, line: str) -> bool {
+    let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? 0
+    let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? 0
+    let zn = unquote_csv(nth_field(line, 2) ?? "")
+    if diff == 0 {
+        return true
+    }
+    if zn.len() > 0 && zn != c.zone_name {
+        return true
+    }
+    if c.active.len() > 0 && map_id > 0 && c.active[0].map_id > 0 && map_id != c.active[0].map_id {
+        return true
+    }
+    false
+}
+
 fn update_zone(mut c: Cutter, line: str) {
     match nth_field(line, 2) {
         .Some(zf) => {
             let zn = unquote_csv(zf)
             if zn.len() > 0 {
                 c.zone_name = zn.clone()
-                if c.active {
-                    c.cur_zone = zn
+                let i: u64 = 0
+                while i < c.active.len() {
+                    c.active[i].zone = zn.clone()
+                    i += 1
                 }
             }
         },
@@ -323,71 +360,211 @@ pub fn cutter_observe_only(mut c: Cutter, line: str) {
     }
 }
 
-fn append_line(mut c: Cutter, line: str) -> bool {
+fn append_active_line(mut c: Cutter, idx: u64, line: str) -> bool {
     let add = line.len() + 1
-    if c.total_bytes + add > MAX_RAW_BYTES {
-        c.oversized = true
-        c.total_bytes = 0
-        c.raw.clear()
+    if c.active[idx].total_bytes + add > MAX_RAW_BYTES {
+        c.active[idx].oversized = true
+        c.active[idx].total_bytes = 0
+        c.active[idx].raw.clear()
         return false
     }
-    c.total_bytes += add
+    c.active[idx].total_bytes += add
     if c.collect_raw {
-        c.raw.push_str(line)
-        c.raw.push_byte('\n')
+        c.active[idx].raw.push_str(line)
+        c.active[idx].raw.push_byte('\n')
     }
     true
 }
 
-fn finish_current(mut c: Cutter, end_offset: u64) -> CutPull {
-    let was_oversized = c.oversized || c.total_bytes > MAX_RAW_BYTES
-    let complete = c.cur_has_end
-    let size = if was_oversized { 0 } else { c.total_bytes }
-    let copy = best_guid_copy(c.guid_counts)
-    let prefix = c.prefix.clone()
+priv fn clone_guid_counts(counts: Vec<GuidCount>) -> Vec<GuidCount> {
+    let out: Vec<GuidCount> = Vec.new()
+    let i: u64 = 0
+    while i < counts.len() {
+        out.push(GuidCount { key: counts[i].key.clone(), count: counts[i].count })
+        i += 1
+    }
+    out
+}
+
+priv fn clone_skip_ranges(ranges: Vec<SkipRange>) -> Vec<SkipRange> {
+    let out: Vec<SkipRange> = Vec.new()
+    let i: u64 = 0
+    while i < ranges.len() {
+        out.push(SkipRange { start: ranges[i].start, end: ranges[i].end })
+        i += 1
+    }
+    out
+}
+
+priv fn add_skip_to_active(mut c: Cutter, except: u64, start: u64, end: u64) {
+    let i: u64 = 0
+    let n = c.active.len()
+    while i < n && i < c.active.len() {
+        if i != except {
+            c.active[i].skip_ranges.push(SkipRange { start, end })
+        }
+        i += 1
+    }
+}
+
+priv fn oldest_active_index(c: Cutter) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 1
+    while i < c.active.len() {
+        if c.active[i].start_offset < c.active[best].start_offset {
+            best = i
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn remove_active_at(mut c: Cutter, idx: u64) {
+    let last_idx = c.active.len() - 1
+    let last_opt: Option<ActiveEncounter> = try {
+        .Some(c.active.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if idx != last_idx {
+        let .Some(last) = last_opt else {
+            return
+        }
+        c.active[idx] = last
+    }
+}
+
+fn start_active(mut c: Cutter, line: str, line_start: u64, line_end: u64) {
+    let prefix = build_prefix(c.ctx, line)
+    let start_id = trim_text(nth_field(line, 1) ?? "")
+    let boss = unquote_csv(nth_field(line, 2) ?? "")
+    let start_ms = timestamp_ms(line)
+    let map_id = parse_u64_text(trim_text(last_csv_field(line))) ?? 0
+    let group_size = parse_u64_text(trim_text(nth_field(line, 4) ?? "")) ?? 0
+    let raw = std.bytes.Bytes.new()
+    let oversized = false
+    let total_bytes: u64 = 0
+    let start_len = prefix.len() + line.len() + 1
+    if start_len > MAX_RAW_BYTES {
+        oversized = true
+        total_bytes = 0
+        raw.clear()
+    } else {
+        total_bytes = start_len
+        if c.collect_raw {
+            raw.push_str(prefix.clone())
+            raw.push_str(line)
+            raw.push_byte('\n')
+        }
+    }
+    c.active.push(ActiveEncounter {
+        oversized,
+        total_bytes,
+        prefix,
+        raw,
+        start_id,
+        boss,
+        zone: c.zone_name.clone(),
+        result: "",
+        start_ms,
+        end_ms: 0,
+        duration_ms: 0,
+        has_end: false,
+        start_offset: line_start,
+        last_end: line_end,
+        map_id,
+        group_size,
+        guid_counts: Vec.new(),
+        skip_ranges: Vec.new(),
+    })
+}
+
+priv fn find_active(c: Cutter, end_id: str, end_name: str) -> Option<u64> {
+    let i: u64 = 0
+    if end_id.len() > 0 {
+        while i < c.active.len() {
+            if c.active[i].start_id == end_id {
+                return .Some(i)
+            }
+            i += 1
+        }
+        return .None
+    }
+    if end_name.len() > 0 {
+        let found: Option<u64> = .None
+        let matches: u64 = 0
+        while i < c.active.len() {
+            if c.active[i].boss == end_name {
+                found = .Some(i)
+                matches += 1
+            }
+            i += 1
+        }
+        if matches == 1 {
+            return found
+        }
+    }
+    .None
+}
+
+priv fn find_active_start_id(c: Cutter, start_id: str) -> Option<u64> {
+    if start_id.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < c.active.len() {
+        if c.active[i].start_id == start_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn finish_active(mut c: Cutter, idx: u64, end_offset: u64) -> CutPull {
+    let was_oversized = c.active[idx].oversized || c.active[idx].total_bytes > MAX_RAW_BYTES
+    let complete = c.active[idx].has_end
+    let size = if was_oversized { 0 } else { c.active[idx].total_bytes }
+    let counts = clone_guid_counts(c.active[idx].guid_counts)
+    let copy = best_guid_copy(counts)
+    let prefix = c.active[idx].prefix.clone()
     let raw_taken = if c.collect_raw {
-        std.mem.replace(mut c.raw, std.bytes.Bytes.new())
+        std.mem.replace(mut c.active[idx].raw, std.bytes.Bytes.new())
     } else {
         std.bytes.Bytes.new()
     }
+    c.pull_count += 1
     let out = CutPull {
-        number: c.cur_number,
-        boss: c.cur_boss.clone(),
-        zone: c.cur_zone.clone(),
-        result: c.cur_result.clone(),
-        start_ms: c.cur_start_ms,
-        end_ms: c.cur_end_ms,
-        duration_ms: c.cur_duration_ms,
+        number: c.pull_count,
+        boss: c.active[idx].boss.clone(),
+        zone: c.active[idx].zone.clone(),
+        result: c.active[idx].result.clone(),
+        start_ms: c.active[idx].start_ms,
+        end_ms: c.active[idx].end_ms,
+        duration_ms: c.active[idx].duration_ms,
         complete,
         oversized: was_oversized,
-        map_id: c.cur_map_id,
-        group_size: c.cur_group_size,
+        map_id: c.active[idx].map_id,
+        group_size: c.active[idx].group_size,
         copy,
         prefix,
-        start_offset: c.cur_start_offset,
+        start_offset: c.active[idx].start_offset,
         end_offset,
         size,
         raw: raw_taken,
+        skip_ranges: clone_skip_ranges(c.active[idx].skip_ranges),
     }
-    c.active = false
-    c.oversized = false
-    c.total_bytes = 0
-    c.prefix = ""
-    c.cur_number = 0
-    c.cur_start_id = ""
-    c.cur_boss = ""
-    c.cur_zone = ""
-    c.cur_result = ""
-    c.cur_start_ms = 0
-    c.cur_end_ms = 0
-    c.cur_duration_ms = 0
-    c.cur_has_end = false
-    c.cur_start_offset = 0
-    c.cur_last_end = 0
-    c.cur_map_id = 0
-    c.cur_group_size = 0
-    c.guid_counts.clear()
+    remove_active_at(mut c, idx)
     out
+}
+
+pub fn cutter_take_ready(mut c: Cutter) -> Option<CutPull> {
+    if c.ready_head >= c.ready_tail {
+        return .None
+    }
+    let key = c.ready_head
+    c.ready_head += 1
+    c.ready.remove(key)
 }
 
 /// Feeds one line to the cutter. Returns a finished pull when this line closes one.
@@ -398,102 +575,98 @@ pub fn cutter_line(mut c: Cutter, line: str, line_start: u64, line_end: u64) -> 
     }
     let ev = event_name(line) ?? ""
     if ev == "ENCOUNTER_START" {
+        let start_id = trim_text(nth_field(line, 1) ?? "")
         let out: Option<CutPull> = .None
-        if c.active {
-            out = .Some(finish_current(mut c, line_start))
+        match find_active_start_id(c, start_id.clone()) {
+            .Some(idx) => { out = .Some(finish_active(mut c, idx, line_start)) },
+            .None => {
+                if c.active.len() >= MAX_ACTIVE_ENCOUNTERS {
+                    let oldest = oldest_active_index(c)
+                    out = .Some(finish_active(mut c, oldest, line_start))
+                }
+            },
         }
-        c.active = true
-        c.oversized = false
-        c.total_bytes = 0
-        c.pull_count += 1
-        c.prefix = build_prefix(c.ctx, line)
-        c.cur_number = c.pull_count
-        c.cur_start_offset = line_start
-        c.cur_last_end = line_end
-        c.cur_start_id = trim_text(nth_field(line, 1) ?? "")
-        c.cur_boss = unquote_csv(nth_field(line, 2) ?? "")
-        c.cur_zone = c.zone_name.clone()
-        c.cur_result = ""
-        c.cur_start_ms = timestamp_ms(line)
-        c.cur_end_ms = 0
-        c.cur_duration_ms = 0
-        c.cur_has_end = false
-        c.cur_map_id = parse_u64_text(trim_text(last_csv_field(line))) ?? 0
-        c.cur_group_size = parse_u64_text(trim_text(nth_field(line, 4) ?? "")) ?? 0
-        c.guid_counts.clear()
-        let start_len = c.prefix.len() + line.len() + 1
-        if start_len > MAX_RAW_BYTES {
-            c.oversized = true
-            c.total_bytes = 0
-            c.raw.clear()
-        } else {
-            c.total_bytes = start_len
-            if c.collect_raw {
-                c.raw.clear()
-                c.raw.push_str(c.prefix.clone())
-                c.raw.push_str(line)
-                c.raw.push_byte('\n')
-            } else {
-                c.raw.clear()
-            }
-        }
+        add_skip_to_active(mut c, 999999, line_start, line_end)
+        start_active(mut c, line, line_start, line_end)
         return out
     }
-    if c.active {
-        if !c.oversized {
-            scan_guid_line(line, c.cur_map_id, mut c.guid_counts)
+    if ev == "ZONE_CHANGE" && c.active.len() > 0 && zone_change_requires_close(c, line) {
+        while c.active.len() > 0 {
+            let oldest = oldest_active_index(c)
+            let cut = finish_active(mut c, oldest, line_start)
+            let key = c.ready_tail
+            c.ready.insert(key, cut)
+            c.ready_tail += 1
         }
+        context_observe(mut c.ctx, line, ev)
+        update_zone(mut c, line)
+        return cutter_take_ready(mut c)
+    }
+    if c.active.len() > 0 {
         if ev == "ENCOUNTER_END" {
-            if !c.oversized {
-                let _ = append_line(mut c, line)
-            }
             let end_id = trim_text(nth_field(line, 1) ?? "")
             let end_name = unquote_csv(nth_field(line, 2) ?? "")
-            let success_opt: Option<f64> = .None
-            match nth_field(line, 5) {
-                .Some(v) => { success_opt = parse_f64_text(v) },
-                .None => {},
-            }
-            match success_opt {
-                .Some(success) => {
-                    if !c.cur_has_end {
-                        let match_id = end_id.len() > 0 && end_id == c.cur_start_id
-                        let match_name = end_id.len() == 0 && end_name.len() > 0 && end_name == c.cur_boss
-                        if (match_id || match_name) && (end_name.len() > 0 || c.cur_boss.len() > 0) {
-                            let dur_opt: Option<f64> = .None
-                            match nth_field(line, 6) {
-                                .Some(v) => { dur_opt = parse_f64_text(v) },
-                                .None => {},
-                            }
-                            let d: f64 = match dur_opt {
-                                .Some(v) => if v >= 0.0 { v } else { 0.0 },
-                                .None => 0.0,
-                            }
-                            let end_ms = timestamp_ms(line)
-                            let final_dur = if d == 0.0 && end_ms > 0 && end_ms >= c.cur_start_ms {
-                                (end_ms - c.cur_start_ms).to_f64()
-                            } else {
-                                d
-                            }
-                            c.cur_has_end = true
-                            c.cur_result = if success != 0.0 { "kill" } else { "wipe" }
-                            c.cur_duration_ms = std.f64.floor(final_dur).to_u64()
-                            c.cur_end_ms = if end_ms > 0 { end_ms } else { c.cur_start_ms + c.cur_duration_ms }
-                        }
+            match find_active(c, end_id, end_name.clone()) {
+                .Some(idx) => {
+                    add_skip_to_active(mut c, idx, line_start, line_end)
+                    if !c.active[idx].oversized {
+                        let _ = append_active_line(mut c, idx, line)
                     }
+                    let success_opt: Option<f64> = .None
+                    match nth_field(line, 5) {
+                        .Some(v) => { success_opt = parse_f64_text(v) },
+                        .None => {},
+                    }
+                    match success_opt {
+                        .Some(success) => {
+                            if !c.active[idx].has_end {
+                                let dur_opt: Option<f64> = .None
+                                match nth_field(line, 6) {
+                                    .Some(v) => { dur_opt = parse_f64_text(v) },
+                                    .None => {},
+                                }
+                                let d: f64 = match dur_opt {
+                                    .Some(v) => if v >= 0.0 { v } else { 0.0 },
+                                    .None => 0.0,
+                                }
+                                let end_ms = timestamp_ms(line)
+                                let start_ms = c.active[idx].start_ms
+                                let final_dur = if d == 0.0 && end_ms > 0 && end_ms >= start_ms {
+                                    (end_ms - start_ms).to_f64()
+                                } else {
+                                    d
+                                }
+                                c.active[idx].has_end = true
+                                c.active[idx].result = if success != 0.0 { "kill" } else { "wipe" }
+                                c.active[idx].duration_ms = std.f64.floor(final_dur).to_u64()
+                                c.active[idx].end_ms = if end_ms > 0 { end_ms } else { start_ms + c.active[idx].duration_ms }
+                            }
+                        },
+                        .None => {},
+                    }
+                    return .Some(finish_active(mut c, idx, line_end))
                 },
-                .None => {},
+                .None => {
+                    add_skip_to_active(mut c, 999999, line_start, line_end)
+                    return .None
+                },
             }
-            return .Some(finish_current(mut c, line_end))
         }
-        if !c.oversized {
-            let _ = append_line(mut c, line)
+        let i: u64 = 0
+        while i < c.active.len() {
+            if !c.active[i].oversized {
+                scan_guid_line(line, c.active[i].map_id, mut c.active[i].guid_counts)
+            }
+            if !c.active[i].oversized {
+                let _ = append_active_line(mut c, i, line)
+            }
+            c.active[i].last_end = line_end
+            i += 1
         }
         context_observe(mut c.ctx, line, ev)
         if ev == "ZONE_CHANGE" {
             update_zone(mut c, line)
         }
-        c.cur_last_end = line_end
         return .None
     }
     context_observe(mut c.ctx, line, ev)
@@ -503,47 +676,28 @@ pub fn cutter_line(mut c: Cutter, line: str, line_start: u64, line_end: u64) -> 
     .None
 }
 
-/// Ends-of-file finish: closes an open pull as incomplete.
+/// Ends-of-file finish: closes one open pull as incomplete, oldest START first.
 pub fn cutter_finish(mut c: Cutter, file_offset: u64) -> Option<CutPull> {
-    if !c.active {
+    if c.active.len() == 0 {
         return .None
     }
-    let end = if c.cur_last_end > 0 { c.cur_last_end } else { file_offset }
-    .Some(finish_current(mut c, end))
+    let oldest = oldest_active_index(c)
+    let end = if c.active[oldest].last_end > 0 { c.active[oldest].last_end } else { file_offset }
+    .Some(finish_active(mut c, oldest, end))
 }
 
 pub fn cutter_renumber_active(mut c: Cutter, next_pull: u64) {
-    if c.active {
-        c.pull_count = next_pull
-        c.cur_number = next_pull
-    } else {
-        c.pull_count = if next_pull > 0 { next_pull - 1 } else { 0 }
-    }
+    c.pull_count = if next_pull > 0 { next_pull - 1 } else { 0 }
 }
 
 pub fn cutter_reset(mut c: Cutter, next_pull: u64) {
     c.ctx = context_new()
-    c.active = false
-    c.oversized = false
-    c.total_bytes = 0
-    c.prefix = ""
+    c.active = Vec.new()
+    c.ready = std.Map.new<u64, CutPull>()
+    c.ready_head = 0
+    c.ready_tail = 0
     c.zone_name = ""
-    c.raw.clear()
     c.pull_count = if next_pull > 0 { next_pull - 1 } else { 0 }
-    c.cur_number = 0
-    c.cur_start_id = ""
-    c.cur_boss = ""
-    c.cur_zone = ""
-    c.cur_result = ""
-    c.cur_start_ms = 0
-    c.cur_end_ms = 0
-    c.cur_duration_ms = 0
-    c.cur_has_end = false
-    c.cur_start_offset = 0
-    c.cur_last_end = 0
-    c.cur_map_id = 0
-    c.cur_group_size = 0
-    c.guid_counts.clear()
     c.has_non_empty = false
     c.first_non_empty = ""
 }
@@ -565,6 +719,7 @@ pub fn pull_info(cut: CutPull) -> PullInfo {
         start_offset: cut.start_offset,
         end_offset: cut.end_offset,
         size: cut.size,
+        skip_ranges: clone_skip_ranges(cut.skip_ranges),
     }
 }
 
