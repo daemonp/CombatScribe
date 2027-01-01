@@ -39,14 +39,7 @@ export const REPORT_BODY = String.raw`
     </aside>
     <main class="main">
       <div id="summary" aria-label="Encounter summary"></div>
-      <div id="overview-scope-row" class="overview-scope-row" hidden>
-        <span class="rail-label">SHOW</span>
-        <div id="overview-scope" class="seg" role="group" aria-label="Overview fights">
-          <button type="button" data-overview-scope="bosses" aria-pressed="true">Bosses</button>
-          <button type="button" data-overview-scope="trash" aria-pressed="false">Trash</button>
-          <button type="button" data-overview-scope="all" aria-pressed="false">All</button>
-        </div>
-      </div>
+      <div id="overview-scope-top" class="overview-scope-host"></div>
       <div id="pull-loot" class="pull-loot" hidden></div>
 
       <div id="tab-summary" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-summary" hidden>
@@ -64,11 +57,20 @@ export const REPORT_BODY = String.raw`
             <button class="legend-btn s-hps" type="button" data-overview-series="hps" aria-pressed="true"><span class="dot"></span>Raid HPS</button>
             <button class="legend-btn s-dtps" type="button" data-overview-series="dtps" aria-pressed="true"><span class="dot"></span>Raid DTPS</button>
             <button class="legend-btn s-deaths" type="button" data-overview-series="deaths" aria-pressed="true"><span class="dot"></span>Deaths</button>
+            <button class="legend-btn s-trash" type="button" data-overview-series="trash" aria-pressed="true" hidden><span class="dot"></span>Trash</button>
           </div>
           <div id="overview-timeline-chart" class="chart-wrap overview-chart-wrap"></div>
           <div id="overview-timeline-readout" class="readout idle">Hover or focus the chart to read rates by fight. Activate a pull band to open that pull.</div>
         </section>
-        <section class="panel" aria-labelledby="overview-pulls-title">
+        <div id="overview-scope-row" class="overview-scope-row" hidden>
+          <span class="rail-label">SHOW</span>
+          <div id="overview-scope" class="seg" role="group" aria-label="Overview fights">
+            <button type="button" data-overview-scope="bosses" aria-pressed="true">Bosses</button>
+            <button type="button" data-overview-scope="trash" aria-pressed="false">Trash</button>
+            <button type="button" data-overview-scope="all" aria-pressed="false">All</button>
+          </div>
+        </div>
+        <section id="overview-pulls-panel" class="panel" aria-labelledby="overview-pulls-title">
           <div class="panel-head">
             <div class="panel-head-text">
               <h2 id="overview-pulls-title">PULLS</h2>

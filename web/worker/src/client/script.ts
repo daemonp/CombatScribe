@@ -18,6 +18,8 @@ export const REPORT_SCRIPT = String.raw`
   var overviewScopeRowEl = document.getElementById("overview-scope-row");
   var overviewScopeEl = document.getElementById("overview-scope");
   var overviewScopeButtons = overviewScopeEl ? Array.from(overviewScopeEl.querySelectorAll("button[data-overview-scope]")) : [];
+  var overviewScopeTopEl = document.getElementById("overview-scope-top");
+  var overviewPullsPanelEl = document.getElementById("overview-pulls-panel");
   var lastUpdatedEl = document.getElementById("last-updated");
   var liveBadgeEl = document.getElementById("report-live-badge");
   var damageEl = document.getElementById("damage");
@@ -172,7 +174,7 @@ export const REPORT_SCRIPT = String.raw`
     hashInitialized: false,
     lastUploadedMs: null,
     pollFailed: false,
-    overviewVisibility: { dps: true, hps: true, dtps: true, deaths: true },
+    overviewVisibility: { dps: true, hps: true, dtps: true, deaths: true, trash: true },
     overviewChartModel: null,
     overviewHover: null,
     overviewTimelineSig: "",
@@ -3560,22 +3562,27 @@ export const REPORT_SCRIPT = String.raw`
 
   var OVERVIEW_DRAW_BUDGET = 1600;
   var OVERVIEW_READOUT_IDLE = "Hover or focus the chart to read rates by fight. Activate a pull band to open that pull.";
+  var OVERVIEW_BOSS_MIN_WIDTH = 64;
+  var OVERVIEW_TRASH_MIN_WIDTH = 40;
+
+  function overviewTimelineHasTrash() {
+    return state.overviewVisibility.trash && state.trash.length > 0;
+  }
+
+  function overviewTimelineIds() {
+    if (!state.overviewVisibility.trash || state.trash.length === 0) return state.pulls.slice();
+    var trashIds = [];
+    for (var i = 0; i < state.trash.length; i++) trashIds.push(-state.trash[i]);
+    return mergeBossAndTrashIds(state.pulls, trashIds);
+  }
 
   function overviewTimelineCopy() {
-    if (state.overviewScope === "trash") {
-      return {
-        note: "Rates are per stretch · hover or use arrow keys",
-        caption: "Trash stretches only, time outside trash is not shown",
-        idle: "Hover or focus the chart to read rates by stretch. Activate a stretch band to open that stretch.",
-        aria: "Raid timeline chart. Trash stretches are laid end to end with time outside trash removed. Hover or use the left and right arrow keys to read rates by stretch, and activate a stretch band to open that stretch."
-      };
-    }
-    if (state.overviewScope === "all") {
+    if (overviewTimelineHasTrash()) {
       return {
         note: "Rates are per pull or stretch · hover or use arrow keys",
-        caption: "Boss fights and trash stretches, time outside them is not shown",
+        caption: "Boss fights and trash stretches, time between them is not shown",
         idle: "Hover or focus the chart to read rates by pull or stretch. Activate a band to open that pull or trash stretch.",
-        aria: "Raid timeline chart. Boss fights and trash stretches are laid end to end with time outside them removed. Hover or use the left and right arrow keys to read rates by pull or stretch, and activate a band to open that pull or trash stretch."
+        aria: "Raid timeline chart. Boss fights and trash stretches are laid end to end with time between them removed. Hover or use the left and right arrow keys to read rates by pull or stretch, and activate a band to open that pull or trash stretch."
       };
     }
     return {
@@ -3663,6 +3670,68 @@ export const REPORT_SCRIPT = String.raw`
       }
       pending = nextPending;
       if (pending.length === 0) return widths;
+    }
+    return widths;
+  }
+
+  function overviewTimelineMinWidth(segment) {
+    return segment.trash ? OVERVIEW_TRASH_MIN_WIDTH : OVERVIEW_BOSS_MIN_WIDTH;
+  }
+
+  function overviewAllocateWidthsWithMin(segments, plotW) {
+    var n = segments.length;
+    var widths = new Array(n).fill(0);
+    if (n === 0) return widths;
+    var pending = [];
+    var used = 0;
+    for (var i = 0; i < n; i++) {
+      if ((segments[i].layoutDuration || 0) > 0) pending.push(i);
+      else { widths[i] = overviewTimelineMinWidth(segments[i]); used += widths[i]; }
+    }
+    var remaining = Math.max(0, plotW - used);
+    while (pending.length > 0) {
+      var totalDur = 0;
+      for (var p = 0; p < pending.length; p++) totalDur += segments[pending[p]].layoutDuration || 0;
+      if (!(totalDur > 0)) break;
+      var small = [];
+      for (var r = 0; r < pending.length; r++) {
+        var idx = pending[r];
+        var raw = ((segments[idx].layoutDuration || 0) / totalDur) * remaining;
+        if (raw < overviewTimelineMinWidth(segments[idx])) small.push(idx);
+      }
+      if (small.length === 0) {
+        for (var t = 0; t < pending.length; t++) {
+          var ti = pending[t];
+          widths[ti] = ((segments[ti].layoutDuration || 0) / totalDur) * remaining;
+        }
+        pending = [];
+        break;
+      }
+      for (var si = 0; si < small.length; si++) {
+        var sidx = small[si];
+        widths[sidx] = overviewTimelineMinWidth(segments[sidx]);
+        remaining -= widths[sidx];
+      }
+      var next = [];
+      for (var pi = 0; pi < pending.length; pi++) {
+        if (small.indexOf(pending[pi]) === -1) next.push(pending[pi]);
+      }
+      pending = next;
+      if (remaining <= 0) {
+        for (var q = 0; q < pending.length; q++) widths[pending[q]] = overviewTimelineMinWidth(segments[pending[q]]);
+        pending = [];
+      }
+    }
+    var total = 0;
+    for (var w = 0; w < n; w++) total += widths[w];
+    var leftover = plotW - total;
+    if (leftover > 0.001) {
+      var totalLayout = 0;
+      for (var ld = 0; ld < n; ld++) totalLayout += segments[ld].layoutDuration || 0;
+      for (var lw = 0; lw < n; lw++) {
+        if (totalLayout > 0) widths[lw] += ((segments[lw].layoutDuration || 0) / totalLayout) * leftover;
+        else widths[lw] += leftover / n;
+      }
     }
     return widths;
   }
@@ -3773,8 +3842,8 @@ export const REPORT_SCRIPT = String.raw`
   }
 
   function overviewTimelineSignature() {
-    var ids = overviewViewIds();
-    var parts = [state.overviewScope, ids.join(",")];
+    var ids = overviewTimelineIds();
+    var parts = [overviewTimelineHasTrash() ? "trash" : "bosses", ids.join(",")];
     for (var i = 0; i < ids.length; i++) {
       var n = ids[i];
       if (state.parsed.has(n)) {
@@ -3783,9 +3852,12 @@ export const REPORT_SCRIPT = String.raw`
       } else if (state.failed.has(n)) {
         var f = state.failed.get(n);
         parts.push(n + ":f:" + f.message + ":" + (f.permanent ? "1" : "0"));
-      } else parts.push(n + ":l");
+      } else {
+        var meta = state.meta.get(n);
+        parts.push(n + ":l" + (isTrashId(n) && meta ? ":" + meta.startMs + ":" + meta.endMs : ""));
+      }
     }
-    var keys = ["dps", "hps", "dtps", "deaths"];
+    var keys = ["dps", "hps", "dtps", "deaths", "trash"];
     for (var k = 0; k < keys.length; k++) parts.push(keys[k] + "=" + (state.overviewVisibility[keys[k]] ? "1" : "0"));
     parts.push("size=" + overviewTimelineChartEl.clientWidth + "x" + overviewTimelineChartEl.clientHeight);
     return parts.join("|");
@@ -3795,7 +3867,7 @@ export const REPORT_SCRIPT = String.raw`
     if (!overviewTimelineChartEl) return;
     var timelineCopy = updateOverviewTimelineCopy();
     var sig = overviewTimelineSignature();
-    if (sig === state.overviewTimelineSig && (overviewTimelineChartEl.firstChild || overviewViewIds().length === 0)) {
+    if (sig === state.overviewTimelineSig && (overviewTimelineChartEl.firstChild || overviewTimelineIds().length === 0)) {
       updateOverviewHover();
       return;
     }
@@ -3809,18 +3881,22 @@ export const REPORT_SCRIPT = String.raw`
       else if (active.getAttribute && active.getAttribute("class") === "chart-svg") focusChart = true;
     }
     var prevHover = state.overviewHover;
+    var prevScrollLeft = overviewTimelineChartEl.scrollLeft;
     overviewTimelineChartEl.textContent = "";
     overviewTimelineChartEl.removeAttribute("data-detail-points");
     overviewTimelineChartEl.removeAttribute("data-draw-points");
     overviewTimelineChartEl.removeAttribute("data-render-ms");
     state.overviewChartModel = null;
     var segments = [];
-    var ovIds = overviewViewIds();
+    var ovIds = overviewTimelineIds();
+    var hasTrashTimeline = false;
     for (var i = 0; i < ovIds.length; i++) {
       var n = ovIds[i];
       var trash = isTrashId(n);
+      if (trash) hasTrashTimeline = true;
       var data = overviewDataFor(n);
       var fail = state.failed.get(n);
+      var metaDuration = trash ? trashMetaDuration(n) : null;
       if (data) {
         var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
         var boss = trash ? "Trash" : (cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Unknown encounter"));
@@ -3852,26 +3928,32 @@ export const REPORT_SCRIPT = String.raw`
           pull: n, kind: "fight", boss: boss, trash: trash, isBoss: isBoss, isKill: isKill,
           outcomeText: outcomeText, attempt: trash ? null : attemptForPull(n),
           duration: duration, timeSpan: duration > 0 ? duration : Math.max(step, rawN, 1),
+          layoutDuration: trash && metaDuration !== null ? metaDuration : duration,
           step: step, rawN: rawN, points: points, deaths: deaths,
           x0: 0, x1: 0, width: 0
         });
       } else if (fail) {
         segments.push({
           pull: n, kind: "failed", trash: trash, boss: trash ? "Trash " + (-n) + " failed" : "Pull " + n + " failed",
-          outcomeText: "", attempt: null, duration: 0, timeSpan: 1, step: 1, rawN: 1,
+          outcomeText: "", attempt: null, duration: 0, timeSpan: 1,
+          layoutDuration: trash && metaDuration !== null ? metaDuration : 0,
+          step: 1, rawN: 1,
           points: [], deaths: [], x0: 0, x1: 0, width: 0
         });
       } else {
         segments.push({
           pull: n, kind: "loading", trash: trash, boss: trash ? "Loading trash " + (-n) : "Loading pull " + n,
-          outcomeText: "", attempt: null, duration: 0, timeSpan: 1, step: 1, rawN: 1,
+          outcomeText: "", attempt: null, duration: 0, timeSpan: 1,
+          layoutDuration: trash && metaDuration !== null ? metaDuration : 0,
+          step: 1, rawN: 1,
           points: [], deaths: [], x0: 0, x1: 0, width: 0
         });
       }
     }
     if (segments.length === 0) {
       overviewTimelineSubEl.textContent = "";
-      overviewTimelineChartEl.appendChild(el("div", state.overviewScope === "bosses" ? "No pulls uploaded yet." : "No trash stretches uploaded yet.", "chart-empty"));
+      overviewTimelineChartEl.className = "chart-wrap overview-chart-wrap";
+      overviewTimelineChartEl.appendChild(el("div", state.pulls.length === 0 ? "No pulls uploaded yet." : (overviewTimelineHasTrash() ? "No trash stretches uploaded yet." : "No pulls uploaded yet."), "chart-empty"));
       overviewTimelineCaptionIdle();
       state.overviewHover = null;
       overviewTimelineChartEl.setAttribute("data-detail-points", "0");
@@ -3879,19 +3961,33 @@ export const REPORT_SCRIPT = String.raw`
       overviewTimelineChartEl.setAttribute("data-render-ms", "0");
       return;
     }
-    var w = overviewTimelineChartEl.clientWidth;
-    if (!(w > 220)) w = 720;
+    var containerW = overviewTimelineChartEl.clientWidth;
+    if (!(containerW > 220)) containerW = 720;
+    var w = containerW;
     var h = overviewTimelineChartEl.clientHeight;
     if (!(h > 150)) h = 300;
-    var left = w < 420 ? 44 : 56;
+    var left = containerW < 420 ? 44 : 56;
     var right = 14;
     var bandY = 4;
     var bandH = 36;
     var plotTop = bandY + bandH + 12;
     var bottom = 24;
-    var plotW = Math.max(10, w - left - right);
     var plotH = Math.max(20, h - plotTop - bottom);
-    var widths = overviewAllocateWidths(segments, plotW);
+    var plotW = Math.max(10, containerW - left - right);
+    var widths;
+    var scrollChart = false;
+    if (hasTrashTimeline) {
+      var minSum = 0;
+      for (var ms = 0; ms < segments.length; ms++) minSum += overviewTimelineMinWidth(segments[ms]);
+      if (minSum > plotW) plotW = Math.max(minSum, Math.min(minSum * 1.5, plotW * 2));
+      widths = overviewAllocateWidthsWithMin(segments, plotW);
+      w = plotW + left + right;
+      scrollChart = w > containerW + 0.5;
+    } else {
+      widths = overviewAllocateWidths(segments, plotW);
+    }
+    if (scrollChart) overviewTimelineChartEl.className = "chart-wrap overview-chart-wrap overview-chart-scroll";
+    else overviewTimelineChartEl.className = "chart-wrap overview-chart-wrap";
     var xCursor = left;
     var totalFightTime = 0;
     var fightSegments = [];
@@ -3937,7 +4033,7 @@ export const REPORT_SCRIPT = String.raw`
     var yMax = niceMax(maxRate);
     var svg = svgEl("svg");
     svg.setAttribute("class", "chart-svg");
-    svg.setAttribute("width", "100%");
+    svg.setAttribute("width", scrollChart ? String(w) : "100%");
     svg.setAttribute("height", "100%");
     svg.setAttribute("viewBox", "0 0 " + w + " " + h);
     svg.setAttribute("role", "group");
@@ -4180,6 +4276,7 @@ export const REPORT_SCRIPT = String.raw`
       var fitText = fitTexts[ft];
       var bandEl = fitText.parentNode;
       if (bandEl && bandEl.getAttribute && /(placeholder|failed)/.test(bandEl.getAttribute("class") || "") && (fitText.getAttribute("class") || "").indexOf("band-meta") !== -1) continue;
+      if (hasTrashTimeline && bandEl && bandEl.getAttribute && /(placeholder|failed)/.test(bandEl.getAttribute("class") || "")) continue;
       var rectEl = bandEl ? bandEl.querySelector(".band-rect") : null;
       if (!rectEl) continue;
       var maxTextW = Math.max(0, Number(rectEl.getAttribute("width")) - 8);
@@ -4203,10 +4300,8 @@ export const REPORT_SCRIPT = String.raw`
       else loadingSegments++;
     }
     var subParts = [];
-    if (state.overviewScope === "bosses") {
+    if (!overviewTimelineHasTrash()) {
       subParts.push(pluralWord(segments.length, "pull", "pulls"));
-    } else if (state.overviewScope === "trash") {
-      subParts.push(pluralWord(segments.length, "stretch", "stretches"));
     } else {
       var bossSegs = 0, trashSegs = 0;
       for (var uci = 0; uci < segments.length; uci++) {
@@ -4319,6 +4414,7 @@ export const REPORT_SCRIPT = String.raw`
       overviewClearHoverVisuals(model);
       overviewTimelineCaptionIdle();
     }
+    overviewTimelineChartEl.scrollLeft = prevScrollLeft;
     var elapsed = (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - startedAt;
     overviewTimelineChartEl.setAttribute("data-detail-points", String(totalExactPoints));
     overviewTimelineChartEl.setAttribute("data-draw-points", String(totalDrawPoints));
@@ -4326,8 +4422,10 @@ export const REPORT_SCRIPT = String.raw`
   }
 
   function syncOverviewLegend() {
+    var hasTrash = state.trash.length > 0;
     for (var i = 0; i < overviewLegendButtons.length; i++) {
       var key = overviewLegendButtons[i].getAttribute("data-overview-series");
+      if (key === "trash") overviewLegendButtons[i].hidden = !hasTrash;
       overviewLegendButtons[i].setAttribute("aria-pressed", state.overviewVisibility[key] ? "true" : "false");
     }
   }
@@ -4341,6 +4439,7 @@ export const REPORT_SCRIPT = String.raw`
           state.overviewVisibility[key] = !state.overviewVisibility[key];
           syncOverviewLegend();
           renderOverviewTimeline();
+          if (key === "trash") pump();
         });
       })(overviewLegendButtons[i]);
     }
@@ -6334,6 +6433,15 @@ export const REPORT_SCRIPT = String.raw`
     return null;
   }
 
+  function trashMetaDuration(id) {
+    if (!isTrashId(id)) return null;
+    var meta = state.meta.get(id);
+    if (!meta || typeof meta.startMs !== "number" || typeof meta.endMs !== "number") return null;
+    if (!Number.isFinite(meta.startMs) || !Number.isFinite(meta.endMs)) return null;
+    var duration = (meta.endMs - meta.startMs) / 1000;
+    return duration > 0 ? duration : null;
+  }
+
   function overviewTrimPending() {
     var pending = 0;
     state.overviewTrim.forEach(function (entry) {
@@ -6686,7 +6794,7 @@ export const REPORT_SCRIPT = String.raw`
   }
 
   function updateOverlapTrims() {
-    if (!isOverviewView() || state.overviewScope === "trash") return;
+    if (!isOverviewView()) return;
     var desired = overlapWindowsForPulls();
     var stale = [];
     state.overviewTrim.forEach(function (entry, n) {
@@ -6767,7 +6875,6 @@ export const REPORT_SCRIPT = String.raw`
     if (state.overviewScope === scope) return;
     state.overviewScope = scope;
     state.tabShownComplete = {};
-    state.overviewTimelineSig = "";
     writeOverviewScopeToUrl();
     render();
     pump();
@@ -6777,6 +6884,15 @@ export const REPORT_SCRIPT = String.raw`
     if (!overviewScopeRowEl) return;
     var show = isOverviewView() && state.trash.length > 0 &&
       (state.tab === "summary" || state.tab === "consumes" || state.tab === "deathlog" || state.tab === "utility");
+    if (isOverviewView() && show) {
+      if (state.tab === "summary") {
+        if (overviewPullsPanelEl && overviewScopeRowEl.nextSibling !== overviewPullsPanelEl) {
+          overviewViewEl.insertBefore(overviewScopeRowEl, overviewPullsPanelEl);
+        }
+      } else if (overviewScopeTopEl && overviewScopeRowEl.parentNode !== overviewScopeTopEl) {
+        overviewScopeTopEl.appendChild(overviewScopeRowEl);
+      }
+    }
     overviewScopeRowEl.hidden = !show;
     for (var i = 0; i < overviewScopeButtons.length; i++) {
       var btn = overviewScopeButtons[i];
@@ -9118,6 +9234,7 @@ export const REPORT_SCRIPT = String.raw`
     }
     var isOverview = isOverviewView();
     updateOverviewScopeControl();
+    syncOverviewLegend();
     pullViewEl.hidden = isOverview;
     if (!isOverview) clearOverviewTimelineHidden();
     updateLastUpdated();
@@ -9370,6 +9487,13 @@ export const REPORT_SCRIPT = String.raw`
     }, Math.max(0, delay));
   }
 
+  function shouldLoadOverviewTrash() {
+    if (!isOverviewView()) return false;
+    if (state.tab === "summary") return state.overviewScope !== "bosses" || state.overviewVisibility.trash;
+    if (state.tab === "consumes" || state.tab === "deathlog" || state.tab === "utility") return state.overviewScope !== "bosses";
+    return false;
+  }
+
   function pump() {
     if (state.loading !== null) {
       if (typeof state.selected === "number" && state.loading !== state.selected && window.CslParser) {
@@ -9384,14 +9508,14 @@ export const REPORT_SCRIPT = String.raw`
     var nextRetry = Infinity;
     var queue = [];
     if (typeof state.selected === "number") queue.push(state.selected);
-    if (state.overviewScope !== "bosses") {
+    for (var i = state.pulls.length - 1; i >= 0; i--) {
+      if (state.pulls[i] !== state.selected) queue.push(state.pulls[i]);
+    }
+    if (shouldLoadOverviewTrash()) {
       for (var ti = 0; ti < state.trash.length; ti++) {
         var tid = -state.trash[ti];
         if (queue.indexOf(tid) === -1) queue.push(tid);
       }
-    }
-    for (var i = state.pulls.length - 1; i >= 0; i--) {
-      if (state.pulls[i] !== state.selected) queue.push(state.pulls[i]);
     }
     for (var j = 0; j < queue.length; j++) {
       var n = queue[j];

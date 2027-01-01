@@ -150,7 +150,7 @@ async function captureBossSnapshots() {
   return out;
 }
 
-test("old report has no scope switch; trash in Bosses mode is lazy and keeps every Bosses number", { timeout: 90000 }, async (t) => {
+test("old report has no scope switch; Bosses summary loads trash for the timeline and keeps every Bosses number", { timeout: 90000 }, async (t) => {
   if (!hasChromium) return t.skip("chromium not installed");
   const { raid, trashStartMs, trashEndMs } = await seedRaid();
   proxy.counts.length = 0;
@@ -158,6 +158,7 @@ test("old report has no scope switch; trash in Bosses mode is lazy and keeps eve
   await waitBossesLoaded();
   assert.equal(await cdp.evaluate('document.getElementById("overview-scope-row").hidden'), true, "old report hides the switch");
   assert.equal(await cdp.evaluate('document.querySelectorAll("#pulls .rail-trash").length'), 0);
+  assert.equal(await cdp.evaluate('document.querySelector("#overview-timeline-legend button[data-overview-series=trash]").hidden'), true);
   const before = await captureBossSnapshots();
   assert.deepEqual(exceptions, []);
 
@@ -167,11 +168,13 @@ test("old report has no scope switch; trash in Bosses mode is lazy and keeps eve
   await waitBossesLoaded();
   await cdp.waitFor('document.querySelectorAll("#pulls .rail-pull").length === 3', { timeout: 10000 });
   await cdp.waitFor('document.getElementById("overview-pulls").textContent.includes("Fenrus the Devourer")', { timeout: 10000 });
-  await sleep(400);
+  await cdp.waitFor('(function(){ var m = document.getElementById("overview-timeline-chart")._model; return !!m && m.segments.length === 3 && m.segments.every(function(s){ return s.kind === "fight"; }); })()', { timeout: 20000 });
+  await sleep(200);
 
-  assert.equal(proxy.counts.some((u) => u.includes("/trash/")), false, "Bosses mode downloads no trash: " + proxy.counts.join(" "));
-  assert.deepEqual(await cdp.evaluate("window.CslParser.cache.entries().then(function (e) { return e.map(function (x) { return x.pull; }); })").then((x) => x), [1, 2]);
+  assert.equal(proxy.counts.some((u) => u.includes("/trash/1/raw")), true, "Bosses summary loads trash for the timeline: " + proxy.counts.join(" "));
+  assert.deepEqual(await cdp.evaluate("window.CslParser.cache.entries().then(function (e) { return e.map(function (x) { return x.pull; }).sort(function (a, b) { return a - b; }); })").then((x) => x), [-1, 1, 2]);
   assert.equal(await cdp.evaluate('document.getElementById("overview-scope-row").hidden'), false);
+  assert.equal(await cdp.evaluate('document.querySelector("#overview-timeline-legend button[data-overview-series=trash]").hidden'), false);
   assert.deepEqual(
     await cdp.evaluate('Array.from(document.querySelectorAll("#overview-scope button")).map(function (b) { return [b.textContent, b.getAttribute("aria-pressed")]; })'),
     [["Bosses", "true"], ["Trash", "false"], ["All", "false"]],
@@ -184,7 +187,7 @@ test("old report has no scope switch; trash in Bosses mode is lazy and keeps eve
     await cdp.evaluate('Array.from(document.querySelectorAll("#pulls .rail-trash .pull-outcome")).map(function (o) { return o.hidden; })'),
     [true],
   );
-  assert.match(await cdp.evaluate('document.querySelector("#pulls .rail-trash").textContent'), /Trash.*5:00|Trash\s*5:00/);
+  assert.match(await cdp.evaluate('document.querySelector("#pulls .rail-trash").textContent'), /Trash.*56s/);
   assert.ok(parseFloat(await cdp.evaluate('getComputedStyle(document.querySelector("#pulls .rail-trash")).opacity')) < 1);
   const after = await captureBossSnapshots();
   assert.deepEqual(after, before, "Bosses mode numbers unchanged by trash");
@@ -232,19 +235,26 @@ test("trash page: usual pages, no result pill, fighting time rates, death log la
   assert.deepEqual(exceptions, []);
 });
 
-test("overview Bosses/Trash/All switch is lazy, persisted in the URL and drives every overview tab", { timeout: 90000 }, async (t) => {
+test("overview Bosses/Trash/All switch drives pulls table, totals and URL while timeline stays whole run", { timeout: 90000 }, async (t) => {
   if (!hasChromium) return t.skip("chromium not installed");
   const { raid, trashStartMs, trashEndMs } = await seedRaid();
   await putTrash(raid, 1, trashRaw, trashStartMs, trashEndMs);
   proxy.counts.length = 0;
   await openReport(raid);
   await waitBossesLoaded();
-  await sleep(300);
-  assert.equal(proxy.counts.some((u) => u.includes("/trash/")), false, "bosses mode never fetches trash");
+  await cdp.waitFor('(function(){ var m = document.getElementById("overview-timeline-chart")._model; return !!m && m.segments.length === 3 && m.segments.every(function(s){ return s.kind === "fight"; }); })()', { timeout: 20000 });
+  assert.ok(proxy.counts.some((u) => u.includes("/trash/1/raw")), "Bosses summary loads trash for the timeline");
+  assert.deepEqual(
+    await cdp.evaluate('document.getElementById("overview-timeline-chart")._model.segments.map(function(s){ return s.pull; })'),
+    [1, -1, 2],
+  );
 
   await cdp.evaluate('document.querySelector("#overview-scope button[data-overview-scope=trash]").click(); true');
   await cdp.waitFor('document.getElementById("overview-progress").textContent === "All 1 stretch loaded"', { timeout: 20000 });
-  assert.ok(proxy.counts.some((u) => u.includes("/trash/1/raw")), "trash fetched when needed");
+  assert.deepEqual(
+    await cdp.evaluate('document.getElementById("overview-timeline-chart")._model.segments.map(function(s){ return s.pull; })'),
+    [1, -1, 2],
+  );
   assert.equal(new URL(await cdp.evaluate("location.href")).searchParams.get("scope"), "trash");
   const trashTable = await cdp.evaluate('document.getElementById("overview-pulls").textContent');
   assert.match(trashTable, /T1Trash/);
@@ -291,6 +301,10 @@ test("overview Bosses/Trash/All switch is lazy, persisted in the URL and drives 
   assert.equal(new URL(await cdp.evaluate("location.href")).searchParams.has("scope"), false);
   const bossTable = await cdp.evaluate('document.getElementById("overview-pulls").textContent');
   assert.ok(!bossTable.includes("Trash"));
+  assert.deepEqual(
+    await cdp.evaluate('document.getElementById("overview-timeline-chart")._model.segments.map(function(s){ return s.pull; })'),
+    [1, -1, 2],
+  );
   assert.deepEqual(exceptions, []);
 });
 
@@ -323,7 +337,7 @@ function aclConsumables() {
   return Buffer.from(lines.join("\n"), "utf8");
 }
 
-test("trash bands, timeline wording, pulls links and Trash/All tabs at 1440 and 390", { timeout: 120000 }, async (t) => {
+test("timeline stays whole run across overview switches; pulls links, tabs and phones checked at 1440 and 390", { timeout: 120000 }, async (t) => {
   if (!hasChromium) return t.skip("chromium not installed");
   const raid = crypto.randomBytes(16).toString("hex");
   const boss1 = contextConsumables();
@@ -337,6 +351,7 @@ test("trash bands, timeline wording, pulls links and Trash/All tabs at 1440 and 
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
   await openReport(raid);
   await waitBossesLoaded();
+  await cdp.waitFor('(function(){ var m = document.getElementById("overview-timeline-chart")._model; return !!m && m.segments.length === 3 && m.segments.every(function(s){ return s.kind === "fight"; }); })()', { timeout: 20000 });
   await sleep(200);
 
   const copySnapshot = async () => cdp.evaluate(`(function () {
@@ -350,11 +365,11 @@ test("trash bands, timeline wording, pulls links and Trash/All tabs at 1440 and 
     };
   })()`);
   const bossCopy = await copySnapshot();
-  assert.equal(bossCopy.note, "Rates are per pull · hover or use arrow keys");
-  assert.equal(bossCopy.caption, "Boss fights only, time between pulls is not shown");
-  assert.equal(bossCopy.idle, "Hover or focus the chart to read rates by fight. Activate a pull band to open that pull.");
-  assert.match(bossCopy.aria, /Boss fights are laid end to end with time between pulls removed/);
-  assert.equal(bossCopy.sub, "2 pulls");
+  assert.equal(bossCopy.note, "Rates are per pull or stretch · hover or use arrow keys");
+  assert.equal(bossCopy.caption, "Boss fights and trash stretches, time between them is not shown");
+  assert.equal(bossCopy.idle, "Hover or focus the chart to read rates by pull or stretch. Activate a band to open that pull or trash stretch.");
+  assert.match(bossCopy.aria, /Boss fights and trash stretches are laid end to end with time between them removed/);
+  assert.equal(bossCopy.sub, "2 pulls · 1 trash stretch");
   assert.equal(await cdp.evaluate('document.querySelectorAll("#overview-pulls .pull-link-trash").length'), 0);
 
   const clickScope = async (scope, expected) => {
@@ -373,17 +388,14 @@ test("trash bands, timeline wording, pulls links and Trash/All tabs at 1440 and 
     await sleep(100);
   };
 
-  // Trash mode copy and band styling/activation.
+  // Trash mode keeps the same whole-run timeline, while the switch drives the pulls table and lists below.
   await clickScope("trash", "All 1 stretch loaded");
   const trashCopy = await copySnapshot();
-  assert.equal(trashCopy.note, "Rates are per stretch · hover or use arrow keys");
-  assert.equal(trashCopy.caption, "Trash stretches only, time outside trash is not shown");
-  assert.equal(trashCopy.idle, "Hover or focus the chart to read rates by stretch. Activate a stretch band to open that stretch.");
-  assert.match(trashCopy.aria, /Trash stretches are laid end to end with time outside trash removed/);
-  assert.equal(trashCopy.sub, "1 stretch");
-  for (const bad of ["Boss fights only", "per pull", "Activate a pull band", "fights"]) {
-    assert.ok(!JSON.stringify(trashCopy).includes(bad), "trash copy has no boss-only wording: " + bad + " " + JSON.stringify(trashCopy));
-  }
+  assert.deepEqual(trashCopy, bossCopy);
+  assert.deepEqual(
+    await cdp.evaluate('document.getElementById("overview-timeline-chart")._model.segments.map(function(s){ return s.pull; })'),
+    [1, -1, 2],
+  );
   const bandInfo = async () => cdp.evaluate(`(function () {
     var band = document.querySelector('#overview-timeline-chart .overview-band.neutral');
     if (!band) return null;
@@ -469,13 +481,11 @@ test("trash bands, timeline wording, pulls links and Trash/All tabs at 1440 and 
   await clickTab("summary", 'document.getElementById("tab-summary").hidden === false');
   await clickScope("all", "All 3 loaded");
   const allCopy = await copySnapshot();
-  assert.equal(allCopy.note, "Rates are per pull or stretch · hover or use arrow keys");
-  assert.equal(allCopy.caption, "Boss fights and trash stretches, time outside them is not shown");
-  assert.equal(allCopy.idle, "Hover or focus the chart to read rates by pull or stretch. Activate a band to open that pull or trash stretch.");
-  assert.match(allCopy.aria, /Boss fights and trash stretches are laid end to end with time outside them removed/);
-  assert.equal(allCopy.sub, "2 pulls · 1 trash stretch");
-  assert.ok(!allCopy.sub.includes("fights"));
-  assert.ok(!allCopy.caption.includes("Boss fights only"));
+  assert.deepEqual(allCopy, bossCopy);
+  assert.deepEqual(
+    await cdp.evaluate('document.getElementById("overview-timeline-chart")._model.segments.map(function(s){ return s.pull; })'),
+    [1, -1, 2],
+  );
   const allBand = await bandInfo();
   assert.equal(allBand.pull, "-1");
   assert.notEqual(allBand.fill, "rgb(0, 0, 0)");

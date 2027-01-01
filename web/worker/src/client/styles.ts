@@ -598,7 +598,10 @@ h1, h2, h3 { margin: 0; font-weight: 400; }
 .legend-btn[aria-pressed="false"] { color: var(--text-dim); opacity: 0.6; border-bottom-color: transparent; }
 .legend-btn[data-aura-picker] { --series-color: var(--accent-text); }
 .legend-btn[data-aura-picker][aria-pressed="false"] { color: var(--text-dim); opacity: 0.75; }
+.legend-btn.s-trash { --series-color: var(--accent-text); }
 .legend-btn:hover { color: var(--text-strong); }
+.overview-chart-wrap.overview-chart-scroll { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.overview-chart-wrap.overview-chart-scroll .chart-svg { width: auto; max-width: none; }
 .overview-band-overlay { background: transparent; border: 0; }
 .meters {
   display: grid;
@@ -711,6 +714,7 @@ table.data td.ability { color: var(--text); overflow-wrap: anywhere; }
 .seg button:hover { color: var(--text-strong); }
 .seg button[aria-pressed="true"] { color: var(--accent-text); }
 .overview-scope-row { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+#tab-summary > .overview-scope-row { margin: 0; }
 .overview-scope-row .seg button { font-size: 12.5px; padding: 3px 6px; }
 #pulls button.rail-trash { min-height: 40px; opacity: 0.78; }
 #pulls button.rail-trash .pull-name { font-size: 13px; color: var(--text-secondary); }
