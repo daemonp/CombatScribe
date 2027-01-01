@@ -557,8 +557,9 @@ handling and browser raw-pull parity. It requires the helper binary,
 
 The trash contract scenarios default to a small built-in contract mock in
 `e2e.mjs` (the Worker in this repo does not implement `/trash` yet). Set
-`E2E_TRASH_WORKER=1` to point those scenarios at the real wrangler dev Worker
-instead (useful once the Worker side lands).
+`E2E_TRASH_WORKER=1` to point the baseline contract-target scenario at the
+real wrangler dev Worker instead (useful once the Worker side implements the
+`/trash` contract; the fault-injection scenarios still use mock hooks).
 
 ```sh
 FIXTURES_DIR=/path/to/public-fixtures node helper/test/e2e.mjs

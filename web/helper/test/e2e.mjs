@@ -4931,6 +4931,45 @@ function contractBossLines({ id, boss, startMs, endMs, label = "Boss", mapId = 3
   ];
 }
 
+async function scenarioTrashContractTarget() {
+  console.log("scenario: trash contract target is the built-in mock by default and the real Worker with E2E_TRASH_WORKER=1");
+  let mock = null;
+  let base;
+  if (trashUseRealWorker) {
+    base = server.base;
+  } else {
+    mock = await startContractMock();
+    base = mock.base;
+  }
+  const t = (sec) => Date.UTC(2026, 11, 8, 20, 0, 0) + sec * 1000;
+  const s = newScenario("trash-target");
+  const lines = [
+    `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Target Zone",1`,
+    ...contractTrashLines({ startMs: t(1), count: 20, label: "TargetTrash" }),
+    ...contractBossLines({ id: 1, boss: "Target Boss", startMs: t(2), endMs: t(10), mapId: 310 }),
+  ];
+  const logPath = path.join(s.root, "target.txt");
+  fs.writeFileSync(logPath, lines.join("\n") + "\n");
+  try {
+    const r = await runOnce(["upload", logPath, "--url", base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+    assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+    const raid = uniqueLinks(r.stdout)[0].split("/r/")[1];
+    const res = await fetch(`${base}/api/raids/${raid}?fresh=trash-target-${Date.now()}`);
+    assert.equal(res.status, 200);
+    const doc = await res.json();
+    assert.ok(Array.isArray(doc.pulls) && doc.pulls.length >= 1, "boss pull stored");
+    assert.ok(Array.isArray(doc.trash) && doc.trash.length >= 1, "trash list returned");
+    for (const x of doc.trash) {
+      assert.ok(Number.isInteger(x.n) && x.n >= 1 && x.n <= 999);
+      assert.ok(Number.isFinite(x.startMs) && Number.isFinite(x.endMs) && x.endMs >= x.startMs);
+      assert.ok(Number.isFinite(x.size) && x.size > 0);
+    }
+  } finally {
+    if (mock) await mock.close();
+  }
+}
+
 async function scenarioTrashStreamCutRules() {
   console.log("scenario: stream trash overlap, reload, graveyard, leftover, outside timeout, accents, low-damage drop");
   const mock = await startContractMock();
@@ -5662,6 +5701,7 @@ async function main() {
     scenarioOverlapPresenceLootSplit,
     scenarioOverlapRestartNoDuplicates,
     scenarioLootUnicode,
+    scenarioTrashContractTarget,
     scenarioTrashStreamCutRules,
     scenarioTrashRestartMatrix,
     scenarioTrashBeforeFirstBossAndIncomplete,
