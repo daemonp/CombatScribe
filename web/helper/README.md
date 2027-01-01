@@ -148,10 +148,11 @@ until that next boss cut decides same-run/new-run ownership; this includes
 copy-based splits. Trash before the first boss waits locally until the first
 boss upload claims the report: the uploader only sends trash for a report
 that is claimed locally (current report) or has a recent-report record with a
-successful fight (older report). A run with no completed boss never uploads
-trash or creates a report. Boss uploads always go first; trash is spawned as
-an asynchronous curl request and never blocks or delays boss, loot, presence
-or heartbeat uploads.
+successful fight (older report). An incomplete or oversized boss cut does
+not drop held stretches; they wait for the next complete boss cut in the run.
+A run with no completed boss never uploads trash or creates a report. Boss
+uploads always go first; trash is spawned as an asynchronous curl request and
+never blocks or delays boss, loot, presence or heartbeat uploads.
 
 Responses match the pull rules with trash-specific cases: 200 stores or
 idempotently accepts the same `n` and fingerprint; 409 is kept pending when

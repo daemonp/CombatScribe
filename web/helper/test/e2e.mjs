@@ -5148,6 +5148,89 @@ async function scenarioTrashRestartMatrix() {
   }
 }
 
+async function scenarioTrashBeforeFirstBossAndIncomplete() {
+  console.log("scenario: trash before first boss waits for the claim; a bossless run uploads nothing; incomplete first boss does not drop held trash");
+  const t = (sec) => Date.UTC(2026, 11, 7, 20, 0, 0) + sec * 1000;
+  {
+    const mock = await startContractMock();
+    const s = newScenario("trash-claim");
+    const logPath = path.join(s.logsDir, "WoWCombatLog-claim.txt");
+    const header = `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Claim Zone",1\n`;
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base });
+    try {
+      const raid = await h.raidId();
+      await waitFor(() => h.stdout.includes("waiting for a combat log"), 4000, "waiting log");
+      fs.writeFileSync(logPath,
+        header + contractTrashLines({ startMs: t(1), count: 20, label: "PreClaimTrash" }).join("\n") + "\n" +
+        `${fmtLogTs(t(2))}  ENCOUNTER_START,1,"Claim Boss",1,5,310\n`);
+      await sleep(1800);
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, 0, "no trash before boss upload");
+      assert.equal(mock.raids.size, 0, "no report before first boss upload");
+      fs.appendFileSync(logPath, `${fmtLogTs(t(10))}  ENCOUNTER_END,1,"Claim Boss",1,5,1,8000\n`);
+      await waitPullsMock(mock, raid, 1);
+      const doc = await waitContractTrash(mock, raid, 1);
+      assert.deepEqual(doc.trash.map((x) => x.n), [1]);
+      assert.ok(mock.raids.get(raid).trash.get(1).raw.toString("utf8").includes("PreClaimTrash"));
+      const pullReq = mock.requests.find((x) => x.method === "PUT" && x.url.includes("/pulls/"));
+      const trashReq = mock.requests.find((x) => x.method === "PUT" && x.url.includes("/trash/"));
+      assert.ok(pullReq && trashReq && pullReq.at <= trashReq.at, "claim happens first");
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+  {
+    const mock = await startContractMock();
+    const s = newScenario("trash-noboss");
+    const logPath = path.join(s.logsDir, "WoWCombatLog-noboss.txt");
+    const header = `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n${fmtLogTs(t(0))}  ZONE_CHANGE,310,"No Boss Zone",1\n`;
+    fs.writeFileSync(logPath,
+      header + contractTrashLines({ startMs: t(1), count: 20, label: "NoBossTrash" }).join("\n") + "\n" +
+      `${fmtLogTs(t(2))}  ZONE_CHANGE,311,"Other Dungeon",1\n`);
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+    try {
+      await h.raidId();
+      await sleep(1800);
+      assert.equal(mock.raids.size, 0, "a run with no boss creates no report");
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, 0, "bossless trash never uploads");
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+  {
+    const mock = await startContractMock();
+    const s = newScenario("trash-incomplete-first");
+    const lines = [
+      `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Incomplete First Zone",1`,
+      ...contractTrashLines({ startMs: t(1), count: 20, label: "BeforeIncomplete" }),
+      `${fmtLogTs(t(2))}  ENCOUNTER_START,1,"Incomplete First",1,5,310`,
+      ...contractTrashLines({ startMs: t(3), count: 20, label: "InsideIncomplete" }),
+      ...contractTrashLines({ startMs: t(2 + 20 * 60 + 1), count: 20, label: "AfterStaleFirst" }),
+      ...contractBossLines({ id: 2, boss: "Complete Second", startMs: t(2 + 20 * 60 + 2), endMs: t(2 + 20 * 60 + 10), mapId: 310 }),
+    ];
+    fs.writeFileSync(path.join(s.logsDir, "WoWCombatLog-incfirst.txt"), lines.join("\n") + "\n");
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+    try {
+      const raid = await h.raidId();
+      await waitPullsMock(mock, raid, 1);
+      const doc = await waitContractTrash(mock, raid, 2);
+      assert.deepEqual(doc.trash.map((x) => x.n), [1, 2]);
+      const r = mock.raids.get(raid);
+      assert.ok(r.trash.get(1).raw.toString("utf8").includes("BeforeIncomplete"));
+      assert.ok(r.trash.get(2).raw.toString("utf8").includes("AfterStaleFirst"));
+      assert.ok(!r.trash.get(2).raw.toString("utf8").includes("InsideIncomplete"));
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+}
+
 async function scenarioTrashUploadAndTrashCommand() {
   console.log("scenario: upload sends trash; old site 404 stops once; trash command fills missing safely alongside stream");
   const t = (sec) => Date.UTC(2026, 11, 3, 20, 0, 0) + sec * 1000;
@@ -5581,6 +5664,7 @@ async function main() {
     scenarioLootUnicode,
     scenarioTrashStreamCutRules,
     scenarioTrashRestartMatrix,
+    scenarioTrashBeforeFirstBossAndIncomplete,
     scenarioTrashUploadAndTrashCommand,
     scenarioTrashResponseRulesAndNonBlocking,
     scenarioTrashNearCapGapSplit,

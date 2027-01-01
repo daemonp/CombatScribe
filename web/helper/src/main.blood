@@ -1052,21 +1052,6 @@ priv fn assign_held_for_cut(mut s: Session, cut_map_id: u64) -> Vec<str> needs {
     }
 }
 
-priv fn drop_all_held_trash(state_dir: str) needs { std.sys.Fs } {
-    let held = trash_held_list(state_dir.clone()) catch {
-        std.sys.IoError { .. } => {
-            let empty: Vec<HeldTrash> = Vec.new()
-            empty
-        },
-    }
-    let i: u64 = 0
-    while i < held.len() {
-        let _ = std.sys.Fs.remove(held[i].gz_path) catch { std.sys.IoError { .. } => () }
-        let _ = std.sys.Fs.remove(held[i].meta_path) catch { std.sys.IoError { .. } => () }
-        i += 1
-    }
-}
-
 priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if s.pre_start_suppress {
         return
@@ -1082,30 +1067,14 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
         std.sys.Stdio.eprintln("skipped incomplete pull $cut_n: no matching ENCOUNTER_END")
         s.next_pull = cut_n + 1
         s.last_pull_sec = now_secs()
-        let held_remove = if s.run_initialized && cut.map_id == s.run_map_id {
-            assign_held_for_cut(mut s, cut.map_id)
-        } else {
-            drop_all_held_trash(s.state_dir.clone())
-            let none: Vec<str> = Vec.new()
-            none
-        }
-        save_session_state(mut s)?
-        trash_remove_held_files(held_remove)
+        // Held trash stays held until a complete boss cut in its run claims it;
+        // an incomplete boss never uploads or creates a report.
         return
     }
     if cut.oversized {
         std.sys.Stdio.eprintln("pull $cut_n is too big: exceeds the 32 MiB raw limit; not uploaded")
         s.next_pull = cut_n + 1
         s.last_pull_sec = now_secs()
-        let held_remove = if s.run_initialized && cut.map_id == s.run_map_id {
-            assign_held_for_cut(mut s, cut.map_id)
-        } else {
-            drop_all_held_trash(s.state_dir.clone())
-            let none: Vec<str> = Vec.new()
-            none
-        }
-        save_session_state(mut s)?
-        trash_remove_held_files(held_remove)
         return
     }
     let boss = cut.boss.clone()
