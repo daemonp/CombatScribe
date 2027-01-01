@@ -95,8 +95,13 @@ startup) and stats all characters' `SavedVariables/CombatScribeLive.lua` and
 `OneForAll.lua` files about once a second without re-reading unchanged files.
 When loot changes it matches and uploads for recent reports whose keys it
 holds, including old reports from earlier runs or after a split. It checks at
-startup and on Ctrl+C. Loot work runs after fight uploads, never blocks them,
-and failures only warn and retry later.
+startup and on Ctrl+C. Loot work runs after fight uploads and never blocks
+them. Temporary loot failures (network errors, 429, 5xx) are retried with
+exponential backoff 1, 2, 4, 8, 16, 30 s capped, honouring `Retry-After`.
+Permanent refusals (400, 403, 404, 409, such as a deleted report or refused
+key) back off as well, then give up for that report with one
+`warning: giving up loot upload` line instead of retrying and warning forever
+for the rest of the stream process; a restart may try once more.
 The run identity (map, copy, killed bosses, last pull end) is stored in state;
 `--resume` behaves the same across splits and old state without an identity
 adopts the first resumed pull without splitting.

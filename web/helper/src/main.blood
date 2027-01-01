@@ -1782,7 +1782,7 @@ priv fn upload_pending(
                             return 0
                         }
                     },
-                    .Permanent { detail } => {
+                    .Permanent { detail, .. } => {
                         let dest = move_one_failed(s.state_dir, item.raid, item.n)?
                         std.sys.Stdio.eprintln("pull ${item.n} rejected by server ($detail); kept locally at $dest")
                         s.retry_key = ""

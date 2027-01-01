@@ -355,6 +355,7 @@ async function startContractMock(options = {}) {
     oldSite: !!options.oldSite,
     trashDelayMs: 0,
     trashResponseCount: 0,
+    lootNextResponses: [],
   };
   const srv = http.createServer((req, res) => {
     const chunks = [];
@@ -503,6 +504,10 @@ async function startContractMock(options = {}) {
           return jsonOut(200, { items: [] });
         }
         if (req.method === "PUT" && /\/loot$/.test(pathname)) {
+          if (mock.lootNextResponses.length > 0) {
+            const next = mock.lootNextResponses.shift();
+            return jsonOut(next.status ?? 500, next.body ?? { error: "mock loot error" }, next.headers || {});
+          }
           return jsonOut(200, { ok: true });
         }
         if (req.method === "POST" && /\/heartbeat$/.test(pathname)) {
@@ -5441,6 +5446,78 @@ async function scenarioTrashResponseRulesAndNonBlocking() {
 }
 
 
+async function scenarioStreamLootPermanentAndTemporary() {
+  console.log("scenario: stream loot backs off and gives up once on permanent 400/403/404/409; temporary 503 still retries");
+  const t0Base = Date.UTC(2026, 11, 6, 20, 0, 0);
+  for (const status of [400, 403, 404, 409]) {
+    const mock = await startContractMock();
+    mock.lootNextResponses = Array.from({ length: 12 }, () => ({ status, body: { error: `loot refused ${status}` } }));
+    const g = makeGame(`loot-giveup-${status}`);
+    const logPath = path.join(g.logsDir, `WoWCombatLog-${status}.txt`);
+    const t0 = t0Base + status * 60000;
+    fs.writeFileSync(logPath, inventedLog({
+      zone: `GiveUp Zone ${status}`, mapId: 101, server: 7001, uid: 5001,
+      boss: `GiveUp Boss ${status}`, startMs: t0, durationMs: 60000, success: 1, id: 1,
+    }));
+    const killSec = Math.floor((t0 + 60000) / 1000);
+    writeOFA(g, [{
+      t0: killSec - 60, ts: killSec, last: killSec + 120,
+      kills: [{ name: `GiveUp Boss ${status}`, duration: 0 }],
+      rolls: [{ t: killSec + 2, id: 9000 + status, name: `Loot ${status}`, quality: 3, winner: "Élara", rollID: 1, players: [{ name: "Élara", cls: "MAGE", choice: "need", roll: 90 }] }],
+    }]);
+    const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: mock.base, args: ["--from-start"] });
+    try {
+      const raid = await h.raidId();
+      await waitPullsMock(mock, raid, 1);
+      await waitFor(() => mock.requests.filter((x) => x.method === "PUT" && /\/loot$/.test(x.url)).length >= 3, 9000,
+        `three permanent loot attempts for ${status}`);
+      await sleep(3500);
+      const count = mock.requests.filter((x) => x.method === "PUT" && /\/loot$/.test(x.url)).length;
+      assert.equal(count, 3, `gave up after 3 attempts for ${status}, got ${count}`);
+      const lines = h.stderr.split("\n").filter((l) => l.includes("giving up loot"));
+      assert.equal(lines.length, 1, `one give-up line for ${status}: ${h.stderr}`);
+      assert.ok(lines[0].includes(`HTTP ${status}`), lines[0]);
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+  {
+    const mock = await startContractMock();
+    mock.lootNextResponses = [
+      { status: 503, headers: { "Retry-After": "1" }, body: { error: "busy" } },
+      { status: 429, headers: { "Retry-After": "1" }, body: { error: "slow down" } },
+    ];
+    const g = makeGame("loot-temp");
+    const t0 = t0Base + 10 * 60000;
+    const logPath = path.join(g.logsDir, "WoWCombatLog-temp.txt");
+    fs.writeFileSync(logPath, inventedLog({
+      zone: "Temp Loot Zone", mapId: 101, server: 7001, uid: 5001,
+      boss: "Temp Loot Boss", startMs: t0, durationMs: 60000, success: 1, id: 1,
+    }));
+    const killSec = Math.floor((t0 + 60000) / 1000);
+    writeOFA(g, [{
+      t0: killSec - 60, ts: killSec, last: killSec + 120,
+      kills: [{ name: "Temp Loot Boss", duration: 0 }],
+      rolls: [{ t: killSec + 2, id: 9111, name: "Temp Loot Drop", quality: 3, winner: "Élara", rollID: 2, players: [{ name: "Élara", cls: "MAGE", choice: "need", roll: 80 }] }],
+    }]);
+    const h = startHelper({ logsDir: g.logsDir, stateRoot: g.stateRoot, url: mock.base, args: ["--from-start"] });
+    try {
+      const raid = await h.raidId();
+      await waitPullsMock(mock, raid, 1);
+      await waitFor(() => mock.requests.filter((x) => x.method === "PUT" && /\/loot$/.test(x.url)).length >= 3, 15000,
+        "temporary loot errors retried until success");
+      await waitFor(() => h.stdout.includes("loot uploaded:"), 5000, "temporary loot eventually succeeds");
+      assert.ok(!h.stderr.includes("giving up loot"));
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+}
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -5507,6 +5584,7 @@ async function main() {
     scenarioTrashUploadAndTrashCommand,
     scenarioTrashResponseRulesAndNonBlocking,
     scenarioTrashNearCapGapSplit,
+    scenarioStreamLootPermanentAndTemporary,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,

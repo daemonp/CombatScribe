@@ -298,7 +298,7 @@ priv fn upload_pull(
         match outcome_from_output(out) {
             .Success => return .Success,
             .Blocked { detail, .. } => return .Failed { fatal: true, detail },
-            .Permanent { detail } => return .Failed { fatal: false, detail },
+            .Permanent { detail, .. } => return .Failed { fatal: false, detail },
             .Retryable { detail, retry_after, .. } => {
                 if attempt >= UPLOAD_MAX_RETRIES {
                     return .Failed { fatal: false, detail }

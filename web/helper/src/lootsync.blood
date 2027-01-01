@@ -10,6 +10,14 @@ pub struct LootFileCache {
     pub last_try_sec: u64,
 }
 
+pub struct LootRetryState {
+    pub raid_id: str,
+    pub attempts: u32,
+    pub next_sec: u64,
+    pub given_up: bool,
+    pub detail: str,
+}
+
 pub struct LootWatcher {
     pub files: Vec<LootFileCache>,
     pub addon: AddonWatcher,
@@ -17,6 +25,7 @@ pub struct LootWatcher {
     pub retry_after_sec: u64,
     pub last_reports_sig: str,
     pub last_checked_missing_sec: u64,
+    pub loot_retries: Vec<LootRetryState>,
 }
 
 pub fn loot_watcher_new() -> LootWatcher {
@@ -27,6 +36,7 @@ pub fn loot_watcher_new() -> LootWatcher {
         retry_after_sec: 0,
         last_reports_sig: "",
         last_checked_missing_sec: 0,
+        loot_retries: Vec.new(),
     }
 }
 
@@ -344,44 +354,74 @@ pub fn watcher_runs(w: LootWatcher) -> Vec<LootRun> {
     runs
 }
 
+pub enum LootSendResult {
+    Success,
+    Retryable { detail: str, retry_after: Option<u64> },
+    Permanent { status: u64, detail: str },
+}
+
+pub fn upload_loot_json_result(
+    base_url: str,
+    raid_id: str,
+    edit_key: str,
+    json: str,
+) -> LootSendResult needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
+    let cfg_path = try {
+        temp_config_path()?
+    } catch {
+        AppError { .. } => return .Retryable { detail: "could not create temp config".clone(), retry_after: .None },
+    }
+    let data_path = "${cfg_path}.loot"
+    let wrote = try {
+        let bytes = std.bytes.of_str(json)
+        write_private_file(data_path.clone(), bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        remove_quiet(cfg_path)
+        remove_quiet(data_path)
+        return .Retryable { detail: "could not write loot upload".clone(), retry_after: .None }
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(spawn_put_loot(base_url.clone(), cfg_path.clone(), data_path.clone(), raid_id.clone(), edit_key.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let child = match child_opt {
+        .Some(c) => c,
+        .None => {
+            remove_quiet(cfg_path)
+            remove_quiet(data_path)
+            return .Retryable { detail: "could not run curl".clone(), retry_after: .None }
+        },
+    }
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.IoChild.close(move child)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    remove_quiet(cfg_path)
+    remove_quiet(data_path)
+    let .Some(out) = out_opt else {
+        return .Retryable { detail: "could not read curl output".clone(), retry_after: .None }
+    }
+    match outcome_from_output(out) {
+        .Success => .Success,
+        .Retryable { detail, retry_after, .. } => .Retryable { detail, retry_after },
+        .Blocked { status, detail, .. } => .Permanent { status, detail },
+        .Permanent { status, detail, .. } => .Permanent { status, detail },
+    }
+}
+
 pub fn upload_loot_json(
     base_url: str,
     raid_id: str,
     edit_key: str,
     json: str,
 ) -> bool needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
-    let cfg_path = temp_config_path() ?? return false
-    let data_path = "${cfg_path}.loot"
-    let ok = try {
-        let bytes = std.bytes.of_str(json)
-        write_private_file(data_path.clone(), bytes)?
-        let child = try {
-            spawn_put_loot(base_url, cfg_path.clone(), data_path.clone(), raid_id, edit_key)?
-        } catch {
-            std.sys.IoError { .. } => {
-                remove_quiet(cfg_path.clone())
-                remove_quiet(data_path.clone())
-                return false
-            },
-        }
-        let out = try {
-            std.sys.IoChild.close(move child)?
-        } catch {
-            std.sys.IoError { .. } => {
-                remove_quiet(cfg_path.clone())
-                remove_quiet(data_path.clone())
-                return false
-            },
-        }
-        let cur = outcome_from_output(out)
-        let success = cur is .Success
-        success
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    remove_quiet(cfg_path)
-    remove_quiet(data_path)
-    ok
+    upload_loot_json_result(base_url, raid_id, edit_key, json) is .Success
 }
 
 pub struct LootSyncResult {
@@ -708,6 +748,193 @@ pub fn loot_after_upload(
     let _ = sync_loot_changed(state_dir.clone(), base_url.clone(), base_url.clone(), data.runs, addon, only_ids, true, "");
 }
 
+const LOOT_PERMANENT_MAX_ATTEMPTS: u32 = 3;
+
+fn loot_retry_find(w: LootWatcher, raid_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < w.loot_retries.len() {
+        if w.loot_retries[i].raid_id == raid_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn loot_retry_clear(mut w: LootWatcher, raid_id: str) {
+    let out: Vec<LootRetryState> = Vec.new()
+    let i: u64 = 0
+    while i < w.loot_retries.len() {
+        let st = w.loot_retries[i]
+        if st.raid_id != raid_id {
+            out.push(LootRetryState {
+                raid_id: st.raid_id.clone(),
+                attempts: st.attempts,
+                next_sec: st.next_sec,
+                given_up: st.given_up,
+                detail: st.detail.clone(),
+            })
+        }
+        i += 1
+    }
+    w.loot_retries = out
+}
+
+fn loot_retry_set(
+    mut w: LootWatcher,
+    raid_id: str,
+    attempts: u32,
+    next_sec: u64,
+    given_up: bool,
+    detail: str,
+) {
+    let idx_opt = loot_retry_find(w, raid_id.clone())
+    match idx_opt {
+        .Some(idx) => {
+            w.loot_retries[idx] = LootRetryState {
+                raid_id: raid_id.clone(),
+                attempts,
+                next_sec,
+                given_up,
+                detail: detail.clone(),
+            }
+        },
+        .None => {
+            w.loot_retries.push(LootRetryState {
+                raid_id: raid_id.clone(),
+                attempts,
+                next_sec,
+                given_up,
+                detail: detail.clone(),
+            })
+        },
+    }
+}
+
+fn loot_retry_is_due(w: LootWatcher, raid_id: str, now: u64) -> bool {
+    match loot_retry_find(w, raid_id.clone()) {
+        .Some(idx) => {
+            let st = w.loot_retries[idx]
+            if st.given_up {
+                return false
+            }
+            now >= st.next_sec
+        },
+        .None => true,
+    }
+}
+
+pub fn loot_retry_has_due(w: LootWatcher, now: u64) -> bool {
+    let i: u64 = 0
+    while i < w.loot_retries.len() {
+        let st = w.loot_retries[i]
+        if !st.given_up && now >= st.next_sec {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn loot_retry_fail(
+    mut w: LootWatcher,
+    base_url: str,
+    raid_id: str,
+    permanent: bool,
+    detail: str,
+    retry_after: Option<u64>,
+    now: u64,
+) needs { std.sys.Host } {
+    let prev_attempts: u32 = match loot_retry_find(w, raid_id.clone()) {
+        .Some(idx) => w.loot_retries[idx].attempts,
+        .None => 0,
+    }
+    let attempts = prev_attempts + 1
+    let shift: u64 = if attempts > 5 { 5 } else { attempts.to_u64() - 1 }
+    let one: u64 = 1
+    let delay_base: u64 = one << shift
+    let capped: u64 = if delay_base > 30 { 30 } else { delay_base }
+    let delay = schedule_delay_sec(capped, retry_after)
+    let link = report_url(base_url.clone(), raid_id.clone())
+    if permanent && attempts >= LOOT_PERMANENT_MAX_ATTEMPTS {
+        loot_retry_set(mut w, raid_id.clone(), attempts, 0, true, detail.clone())
+        std.sys.Stdio.eprintln("warning: giving up loot upload for ${link} after ${attempts} attempts ($detail)")
+        return
+    }
+    loot_retry_set(mut w, raid_id.clone(), attempts, now + delay, false, detail.clone())
+    if !permanent {
+        std.sys.Stdio.eprintln("warning: loot upload failed for ${link} ($detail); retrying in ${delay}s")
+    }
+}
+
+fn sync_loot_stream_changed(
+    mut w: LootWatcher,
+    state_dir: str,
+    base_url: str,
+    site_url: str,
+    runs: Vec<LootRun>,
+    addon: Vec<AddonRecord>,
+    active_raid: str,
+    now: u64,
+) -> LootSyncResult needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
+    let records: Vec<ReportRecord> = Vec.new()
+    let all = list_report_records(state_dir.clone())
+    let i: u64 = 0
+    let selected: u64 = 0
+    while i < all.len() {
+        let rec = all[i]
+        if report_record_for_site(rec, site_url) is .Some(r) {
+            selected += 1
+            records.push(r)
+        }
+        i += 1
+    }
+    if records.len() == 0 {
+        return LootSyncResult { reports: 0, uploaded: 0, failed: 0, items: 0 }
+    }
+    let pending = collect_pending_kills(state_dir.clone())
+    let matched = match_loot_with_addon(records.clone(), runs, addon, pending, active_raid)
+    let mut_uploaded: u64 = 0
+    let mut_failed: u64 = 0
+    let mut_items: u64 = 0
+    let mi: u64 = 0
+    while mi < matched.len() {
+        let ml = matched[mi]
+        let rec = records[mi]
+        if ml.item_count > 0 {
+            mut_items += ml.item_count
+            let hash = sha256_hex(std.bytes.of_str(ml.json.clone()).view_of())
+            if hash != rec.loot_hash {
+                if loot_retry_is_due(w, rec.raid_id.clone(), now) {
+                    match upload_loot_json_result(
+                        base_url.clone(),
+                        rec.raid_id.clone(),
+                        rec.edit_key.clone(),
+                        ml.json.clone(),
+                    ) {
+                        .Success => {
+                            let _ = report_record_set_loot_hash(state_dir.clone(), rec.raid_id.clone(), hash) catch { AppError { .. } => (), std.sys.IoError { .. } => () }
+                            mut_uploaded += 1
+                            say("loot uploaded: ${ml.item_count} item(s) for ${report_url(base_url.clone(), rec.raid_id.clone())}")
+                            loot_retry_clear(mut w, rec.raid_id.clone())
+                        },
+                        .Retryable { detail, retry_after } => {
+                            mut_failed += 1
+                            loot_retry_fail(mut w, base_url.clone(), rec.raid_id.clone(), false, detail, retry_after, now)
+                        },
+                        .Permanent { status: _, detail } => {
+                            mut_failed += 1
+                            loot_retry_fail(mut w, base_url.clone(), rec.raid_id.clone(), true, detail, .None, now)
+                        },
+                    }
+                }
+            }
+        }
+        mi += 1
+    }
+    LootSyncResult { reports: selected, uploaded: mut_uploaded, failed: mut_failed, items: mut_items }
+}
+
 pub fn stream_loot_tick(
     state_dir: str,
     base_url: str,
@@ -736,10 +963,8 @@ pub fn stream_loot_tick(
     let now = now_secs()
     let sig = reports_signature(state_dir.clone(), site_url.clone())
     let reports_changed = sig != w.last_reports_sig
-    if !(changed || force || reports_changed) {
-        return
-    }
-    if !force && !reports_changed && w.retry_after_sec > 0 && now < w.retry_after_sec {
+    let due_retry = loot_retry_has_due(w, now)
+    if !(changed || force || reports_changed || due_retry) {
         return
     }
     if w.files.len() == 0 && addon_records.len() == 0 {
@@ -748,19 +973,16 @@ pub fn stream_loot_tick(
     }
     w.last_reports_sig = sig
     let runs = watcher_runs(w)
-    let result = sync_loot_changed(
+    let result = sync_loot_stream_changed(
+        mut w,
         state_dir.clone(),
         base_url.clone(),
         site_url.clone(),
         runs,
         addon_records,
-        Vec.new(),
-        true,
         active_raid,
+        now,
     )
-    if result.failed > 0 {
-        w.retry_after_sec = now + 30
-    } else {
-        w.retry_after_sec = 0
-    }
+    let _ = result
+    w.retry_after_sec = 0
 }

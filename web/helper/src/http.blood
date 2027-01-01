@@ -15,7 +15,7 @@ pub enum CurlOutcome {
     Success,
     Retryable { status: u64, detail: str, retry_after: Option<u64> },
     Blocked { status: u64, detail: str, retry_after: Option<u64> },
-    Permanent { detail: str },
+    Permanent { status: u64, detail: str },
 }
 
 pub struct ParsedResponse {
@@ -655,7 +655,7 @@ pub fn outcome_from_output(out: std.sys.Output) -> CurlOutcome {
     if code == 429 || code >= 500 {
         return .Retryable { status: code, detail, retry_after: parsed.retry_after_sec }
     }
-    .Permanent { detail }
+    .Permanent { status: code, detail }
 }
 
 pub fn parse_duplicate_raid(stdout: str) -> Option<str> {
