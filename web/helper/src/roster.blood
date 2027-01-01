@@ -1,0 +1,169 @@
+namespace helper
+
+// Player roster extracted from a pull with the same CombatScribe parser as the
+// report and the browser upload. Classes use the report's supported set.
+
+const ROSTER_MAX_PLAYERS: u64 = 40
+const ROSTER_MAX_NAME_BYTES: u64 = 64
+
+struct RosterEntry {
+    name: str,
+    class: str,
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+        b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' ||
+        b == '\'' || b == '(' || b == ')'
+}
+
+priv fn percent_encode_bytes(s: str) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_unreserved(b) {
+            out.push(s[i..i + 1])
+        } else {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            out.push("%")
+            out.push(digits[hi..hi + 1])
+            out.push(digits[lo..lo + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn lower_class(cls: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(cls.len())
+    let i: u64 = 0
+    while i < cls.len() {
+        let b = cls.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            b = b + 32
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_allowed_class(cls: str) -> bool {
+    cls == "warrior" || cls == "paladin" || cls == "hunter" || cls == "rogue" ||
+        cls == "priest" || cls == "shaman" || cls == "mage" || cls == "warlock" ||
+        cls == "druid"
+}
+
+priv fn valid_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > ROSTER_MAX_NAME_BYTES {
+        return false
+    }
+    if name.byte(0) == ' ' || name.byte(n - 1) == ' ' {
+        return false
+    }
+    let codepoints: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if (b & 0xC0) != 0x80 {
+            codepoints += 1
+            if codepoints > 32 {
+                return false
+            }
+        }
+        if b < 0x80 {
+            if i == 0 {
+                if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) {
+                    return false
+                }
+            } else if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '\'' || b == '-' || b == ' ') {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn roster_has_name(entries: Vec<RosterEntry>, name: str) -> bool {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns a percent-encoded JSON roster for the X-Pull-Roster header, or "".
+pub fn roster_header_for(raw: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    let lines = text.split("\n")
+    let data = combat_scribe.parse_log(lines)
+    if data.encounters.len() == 0 {
+        return ""
+    }
+    let enc_idx: u64 = 0
+    let ei: u64 = 0
+    while ei < data.encounters.len() {
+        if data.encounters[ei].logged {
+            enc_idx = ei
+            break
+        }
+        ei += 1
+    }
+    let (fstats, _duration) = data.filtered_stats(combat_scribe.EncounterFilter.Single(enc_idx))
+    let keys = fstats.keys_view()
+    let entries: Vec<RosterEntry> = Vec.new()
+    let i: u64 = 0
+    while i < keys.len() && entries.len() < ROSTER_MAX_PLAYERS {
+        let key = keys[i]
+        if data.all_combatants.contains_str(key) {
+            let cls = ""
+            match data.all_combatants.get_view_str(key) {
+                .Some(c) => {
+                    cls = lower_class(c.class)
+                },
+                .None => {},
+            }
+            if valid_name(key) && is_allowed_class(cls) && !roster_has_name(entries, key) {
+                entries.push(RosterEntry { name: key.clone(), class: cls })
+            }
+        }
+        i += 1
+    }
+    if entries.len() == 0 {
+        return ""
+    }
+    entries.sort_by { a, b =>
+        if a.class != b.class {
+            a.class.cmp(b.class)
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
+    let json = "["
+    let j: u64 = 0
+    while j < entries.len() {
+        if j > 0 {
+            json.push(",")
+        }
+        json.push("[\"")
+        json.push(entries[j].name)
+        json.push("\",\"")
+        json.push(entries[j].class)
+        json.push("\"]")
+        j += 1
+    }
+    json.push("]")
+    let encoded = percent_encode_bytes(json)
+    if encoded.len() > 8192 {
+        return ""
+    }
+    encoded
+}

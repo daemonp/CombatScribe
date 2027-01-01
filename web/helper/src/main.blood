@@ -1,0 +1,3000 @@
+namespace helper
+
+const MAX_GZIP_BYTES: u64 = 8 * 1024 * 1024
+const MAX_READ_CHUNK: u64 = 1024 * 1024
+const PULL_NUMBER_LIMIT: u64 = 999
+const RAID_REUSE_SECONDS: u64 = 4 * 60 * 60
+const MAX_UPLOADS_PER_TICK: u64 = 8
+const SHUTDOWN_GRACE_MS: u64 = 10000
+
+struct StreamArgs {
+    logs_dir: str,
+    url: str,
+    from_start: bool,
+    resume: bool,
+}
+
+struct ReportCount {
+    raid_id: str,
+    count: u64,
+}
+
+struct RunState {
+    stopping: bool,
+    signals: u32,
+    deadline_ms: u64,
+    uploads: Vec<ReportCount>,
+}
+
+struct Session {
+    logs_dir: str,
+    state_dir: str,
+    base_url: str,
+    site_url: str,
+    from_start: bool,
+    continuing_raid: bool,
+    pre_start_suppress: bool,
+    waiting_announced: bool,
+    last_saved_state: str,
+    raid_id: str,
+    edit_key: str,
+    raid_keys: Vec<RaidKey>,
+    next_pull: u64,
+    last_pull_sec: u64,
+    log_name: str,
+    has_log: bool,
+    inode: u64,
+    inode_hi: u64,
+    dev: u64,
+    read_offset: u64,
+    committed_offset: u64,
+    head_hash: u64,
+    claimed: bool,
+    run_initialized: bool,
+    run_map_id: u64,
+    run_copy: str,
+    run_last_end_ms: u64,
+    run_killed: Vec<str>,
+    finished: Vec<FinishedCut>,
+    reports: Vec<str>,
+    last_growth_sec: u64,
+    last_seen_len: u64,
+    last_seen_mtime_ns: i64,
+    last_heartbeat_sec: u64,
+    fb_seq: u64,
+    fb_inside: bool,
+    fb_map_id: u64,
+    fb_zone: str,
+    fb_at_ms: u64,
+    cutter: Cutter,
+    trash: TrashTracker,
+    trash_next: u64,
+    trash_active_offset: u64,
+    trash_loaded: bool,
+    trash_legacy_resume: bool,
+    trash_existing: Vec<SiteTrash>,
+    trash_disabled: bool,
+    trash_retry_key: str,
+    trash_retry_attempts: u32,
+    trash_retry_next_sec: u64,
+    trash_blocked_announced: str,
+    trash_child_raid: str,
+    trash_child_n: u64,
+    trash_child_pending: str,
+    trash_child_meta: TrashMeta,
+    trash_child_cfg: str,
+    trash_child_data: str,
+    pending_buf: std.bytes.Bytes,
+    retry_key: str,
+    retry_attempts: u32,
+    retry_next_sec: u64,
+    blocked_announced: str,
+}
+
+enum CliAction {
+    Help { text: str },
+    Usage { msg: str },
+    Stream { args: StreamArgs },
+    Upload { file: str, url: str },
+    Loot { logs_dir: str, url: str },
+    Trash { input_path: str, url: str, dry_run: bool },
+}
+
+pub struct LogChoice {
+    name: str,
+    inode: u64,
+    inode_hi: u64,
+    dev: u64,
+    modified_ns: i64,
+    len: u64,
+}
+
+priv fn say(msg: str) needs { std.sys.Host } {
+    let line = msg.clone()
+    line.push("\n")
+    let _ = std.sys.Stdio.write_out(line) ?? ()
+}
+
+priv fn warn(msg: str) needs { std.sys.Host } {
+    let text = "warning: "
+    text.push(msg)
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn report_url(base_url: str, raid_id: str) -> str {
+    "$base_url/r/$raid_id"
+}
+
+priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
+    say("report: ${report_url(base_url, raid_id)}")
+}
+
+fn top_help() -> str {
+    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file and matching loot and trash\n  loot <Logs directory> --url <site>\n      send new CombatScribeLive/OneForAll loot for recent reports\n  trash <log file or Logs directory> --url <site> [--dry-run]\n      fill missing trash stretches for recent reports this helper holds\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
+}
+
+fn stream_help() -> str {
+    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report. Trash stretches\nbetween bosses are uploaded separately without delaying boss, loot,\npresence or heartbeat uploads. Live CombatScribeLive loot from General.log\nand SavedVariables (OneForAll fallback) is sent for recent reports without\ndelaying fight uploads.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
+}
+
+fn upload_help() -> str {
+    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each dungeon run\ngets its own report link (a new map or run copy, or a gap over 4 hours,\nstarts a new report); pulls already uploaded are skipped. Trash stretches
+between bosses are uploaded after the boss pulls. When the log is in a game
+Logs folder, matching CombatScribeLive and OneForAll loot is sent too.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+}
+
+fn loot_help() -> str {
+    "usage: helper loot <Logs directory> --url <site>\n\nLook for new CombatScribeLive (SavedVariables/General.log) and OneForAll loot\nfor recent reports this helper holds the edit keys for and send it. Prints\none plain line per report.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+}
+
+fn trash_help() -> str {
+    "usage: helper trash <log file or Logs directory> --url <site> [--dry-run]\n\nScan one WoW: Forever combat log (or the newest log in a Logs directory)\nfor trash stretches between bosses and fill the ones missing from recent\nreports this helper holds keys for. Skips stretches already covered or\noverlapping site trash, leaves a live trailing stretch to stream, and picks\nfree numbers without taking the running stream's next slot. Does not write\nstream state or pending files.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --dry-run         list what would be uploaded without sending trash\n  -h, --help        show this help"
+}
+
+fn usage_line() -> str {
+    "use \"helper stream <Logs directory> --url <site> [--from-start] [--resume]\", \"helper upload <log file> --url <site>\", \"helper loot <Logs directory> --url <site>\" or \"helper trash <log file or Logs directory> --url <site> [--dry-run]\""
+}
+
+priv fn wants_help(raw: Vec<str>) -> bool {
+    let i: u64 = 1
+    while i < raw.len() {
+        if raw[i] == "--help" || raw[i] == "-h" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_removed_option(raw: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i]
+        if a == "--token-file" || a.starts_with("--token-file=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn parse_stream_args(raw: Vec<str>) -> CliAction {
+    let logs_dir = ""
+    let url = ""
+    let from_start = false
+    let resume = false
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--from-start" {
+            from_start = true
+        } else if a == "--resume" {
+            resume = true
+        } else if a == "--new" || a.starts_with("--new=") {
+            return .Usage { msg: "--new was removed: starting a new report is now the default; use --resume to continue the previous report\n${stream_help()}" }
+        } else if a == "--url" {
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${stream_help()}" }
+            }
+            url = raw[i].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            return .Usage { msg: "unknown option: $a\n${stream_help()}" }
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
+    }
+    if positional.len() == 0 {
+        return .Usage { msg: "missing Logs directory\n${stream_help()}" }
+    }
+    if positional.len() > 1 {
+        return .Usage { msg: "expected one Logs directory, got ${positional.len()}\n${stream_help()}" }
+    }
+    logs_dir = positional[0].clone()
+    if url.len() == 0 {
+        return .Usage { msg: "missing --url\n${stream_help()}" }
+    }
+    if validate_url(url) is .Some(err) {
+        return .Usage { msg: err }
+    }
+    if resume && from_start {
+        return .Usage { msg: "--resume cannot be combined with --from-start\n${stream_help()}" }
+    }
+    .Stream { args: StreamArgs {
+        logs_dir,
+        url: trim_trailing_slashes(url),
+        from_start,
+        resume,
+    } }
+}
+
+priv fn parse_upload_args(raw: Vec<str>) -> CliAction {
+    let file_path = ""
+    let url = ""
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--url" {
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${upload_help()}" }
+            }
+            url = raw[i].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            return .Usage { msg: "unknown option: $a\n${upload_help()}" }
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
+    }
+    if positional.len() == 0 {
+        return .Usage { msg: "missing log file\n${upload_help()}" }
+    }
+    if positional.len() > 1 {
+        return .Usage { msg: "expected one log file, got ${positional.len()}\n${upload_help()}" }
+    }
+    file_path = positional[0].clone()
+    if url.len() == 0 {
+        return .Usage { msg: "missing --url\n${upload_help()}" }
+    }
+    if validate_url(url) is .Some(err) {
+        return .Usage { msg: err }
+    }
+    .Upload { file: file_path, url: trim_trailing_slashes(url) }
+}
+
+priv fn parse_loot_args(raw: Vec<str>) -> CliAction {
+    let logs_dir = ""
+    let url = ""
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--url" {
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${loot_help()}" }
+            }
+            url = raw[i].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            return .Usage { msg: "unknown option: $a\n${loot_help()}" }
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
+    }
+    if positional.len() == 0 {
+        return .Usage { msg: "missing Logs directory\n${loot_help()}" }
+    }
+    if positional.len() > 1 {
+        return .Usage { msg: "expected one Logs directory, got ${positional.len()}\n${loot_help()}" }
+    }
+    logs_dir = positional[0].clone()
+    if url.len() == 0 {
+        return .Usage { msg: "missing --url\n${loot_help()}" }
+    }
+    if validate_url(url) is .Some(err) {
+        return .Usage { msg: err }
+    }
+    .Loot { logs_dir, url: trim_trailing_slashes(url) }
+}
+
+priv fn parse_trash_args(raw: Vec<str>) -> CliAction {
+    let input_path = ""
+    let url = ""
+    let dry_run = false
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--url" {
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${trash_help()}" }
+            }
+            url = raw[i].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            return .Usage { msg: "unknown option: $a\n${trash_help()}" }
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
+    }
+    if positional.len() == 0 {
+        return .Usage { msg: "missing log file or Logs directory\n${trash_help()}" }
+    }
+    if positional.len() > 1 {
+        return .Usage { msg: "expected one log file or Logs directory, got ${positional.len()}\n${trash_help()}" }
+    }
+    input_path = positional[0].clone()
+    if url.len() == 0 {
+        return .Usage { msg: "missing --url\n${trash_help()}" }
+    }
+    if validate_url(url) is .Some(err) {
+        return .Usage { msg: err }
+    }
+    .Trash { input_path, url: trim_trailing_slashes(url), dry_run }
+}
+
+priv fn parse_cli(raw: Vec<str>) -> CliAction {
+    if has_removed_option(raw) {
+        return .Usage { msg: "--token-file is not supported; uploads use X-Edit-Key automatically. ${usage_line()}" }
+    }
+    if raw.len() == 0 {
+        return .Usage { msg: "missing subcommand; ${usage_line()}" }
+    }
+    let first = raw[0]
+    if first == "stream" {
+        if wants_help(raw) {
+            return .Help { text: stream_help() }
+        }
+        return parse_stream_args(raw)
+    }
+    if first == "upload" {
+        if wants_help(raw) {
+            return .Help { text: upload_help() }
+        }
+        return parse_upload_args(raw)
+    }
+    if first == "loot" {
+        if wants_help(raw) {
+            return .Help { text: loot_help() }
+        }
+        return parse_loot_args(raw)
+    }
+    if first == "trash" {
+        if wants_help(raw) {
+            return .Help { text: trash_help() }
+        }
+        return parse_trash_args(raw)
+    }
+    if first == "--help" || first == "-h" {
+        return .Help { text: top_help() }
+    }
+    .Usage { msg: "missing subcommand; ${usage_line()}" }
+}
+
+priv fn head_hash_of(path: str) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let got = std.sys.Fs.read_at(fd, 0, 256, mut buf)?
+    if got < 256 {
+        return 0
+    }
+    fnv1a(buf.view_of())
+}
+
+priv fn select_newest_log(logs_dir: str) -> Option<LogChoice> needs { std.sys.Host } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(logs_dir)?
+    let best: Option<LogChoice> = .None
+    for e in entries {
+        if !(e.kind is .File) {
+            continue
+        }
+        if !(e.name.starts_with("WoWCombatLog") && e.name.ends_with(".txt")) {
+            continue
+        }
+        let path = std.path.join(logs_dir, e.name)
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(path)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let .Some(s) = st else {
+            continue
+        }
+        let candidate = LogChoice {
+            name: e.name.clone(),
+            inode: s.inode,
+            inode_hi: s.inode_hi,
+            dev: s.dev,
+            modified_ns: s.modified.ns,
+            len: s.len,
+        }
+        let replace = match best {
+            .None => true,
+            .Some(b) => {
+                candidate.modified_ns > b.modified_ns || (candidate.modified_ns == b.modified_ns && candidate.name > b.name)
+            },
+        }
+        if replace {
+            best = .Some(candidate)
+        }
+    }
+    best
+}
+
+priv fn clone_keys(keys: Vec<RaidKey>) -> Vec<RaidKey> {
+    let out: Vec<RaidKey> = Vec.new()
+    let i: u64 = 0
+    while i < keys.len() {
+        out.push(RaidKey { raid_id: keys[i].raid_id.clone(), edit_key: keys[i].edit_key.clone() })
+        i += 1
+    }
+    out
+}
+
+priv fn clone_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn str_in_list(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn start_new_hint(a: StreamArgs) -> str {
+    "start a new report with: helper stream \"${a.logs_dir}\" --url ${a.url}"
+}
+
+priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let state_dir = resolve_state_dir()?
+    let now = now_secs()
+    let saved: Option<State> = .None
+    if a.resume {
+        let loaded: Result<Option<State>, AppError> = try {
+            .Ok(state_load(state_dir)?)
+        } catch {
+            AppError { msg } => .Err(AppError { msg }),
+            std.sys.IoError { kind: _, path: _ } => .Err(AppError { msg: "state file could not be read" }),
+        }
+        match loaded {
+            .Ok(v) => { saved = v },
+            .Err(e) => fail AppError { msg: "cannot resume: ${e.msg}; ${start_new_hint(a)}" },
+        }
+    } else {
+        saved = state_load(state_dir)?
+    }
+    let saved_serial = ""
+    let s = Session {
+        logs_dir: a.logs_dir.clone(),
+        state_dir: state_dir.clone(),
+        base_url: a.url.clone(),
+        site_url: a.url.clone(),
+        from_start: a.from_start,
+        continuing_raid: false,
+        pre_start_suppress: false,
+        waiting_announced: false,
+        last_saved_state: "",
+        raid_id: "",
+        edit_key: "",
+        raid_keys: Vec.new(),
+        next_pull: 1,
+        last_pull_sec: now,
+        log_name: "",
+        has_log: false,
+        inode: 0,
+        inode_hi: 0,
+        dev: 0,
+        read_offset: 0,
+        committed_offset: 0,
+        head_hash: 0,
+        claimed: false,
+        run_initialized: false,
+        run_map_id: 0,
+        run_copy: "",
+        run_last_end_ms: 0,
+        run_killed: Vec.new(),
+        finished: Vec.new(),
+        reports: Vec.new(),
+        last_growth_sec: 0,
+        last_seen_len: 0,
+        last_seen_mtime_ns: 0,
+        last_heartbeat_sec: 0,
+        fb_seq: 0,
+        fb_inside: false,
+        fb_map_id: 0,
+        fb_zone: "",
+        fb_at_ms: 0,
+        cutter: cutter_new(true, 1),
+        trash: trash_tracker_new(),
+        trash_next: 1,
+        trash_active_offset: 0,
+        trash_loaded: false,
+        trash_legacy_resume: false,
+        trash_existing: Vec.new(),
+        trash_disabled: false,
+        trash_retry_key: "",
+        trash_retry_attempts: 0,
+        trash_retry_next_sec: 0,
+        trash_blocked_announced: "",
+        trash_child_raid: "",
+        trash_child_n: 0,
+        trash_child_pending: "",
+        trash_child_meta: TrashMeta {
+            start_ms: 0,
+            end_ms: 0,
+            map_id: 0,
+            fingerprint: "",
+            roster: "",
+            raw_size: 0,
+        },
+        trash_child_cfg: "",
+        trash_child_data: "",
+        pending_buf: std.bytes.Bytes.new(),
+        retry_key: "",
+        retry_attempts: 0,
+        retry_next_sec: 0,
+        blocked_announced: "",
+    }
+    if a.resume {
+        let st = match saved {
+            .Some(v) => v,
+            .None => fail AppError { msg: "nothing to resume: no saved report state; ${start_new_hint(a)}" },
+        }
+        if state_is_legacy(st) {
+            fail AppError { msg: "nothing to resume: saved state has no edit key; ${start_new_hint(a)}" }
+        }
+        saved_serial = state_serialize(st)
+        let use_prev = !st.claimed && !st.run_initialized && st.next_pull <= 1
+        let prev_opt: Option<State> = .None
+        if use_prev {
+            let prev_loaded: Result<Option<State>, AppError> = try {
+                .Ok(previous_state_load(state_dir)?)
+            } catch {
+                AppError { msg } => .Err(AppError { msg }),
+                std.sys.IoError { kind: _, path: _ } => .Err(AppError { msg: "previous state file could not be read" }),
+            }
+            match prev_loaded {
+                .Ok(v) => { prev_opt = v },
+                .Err(e) => fail AppError { msg: "cannot resume: ${e.msg}; ${start_new_hint(a)}" },
+            }
+        }
+        let target_raid = st.raid_id.clone()
+        let target_key = st.edit_key.clone()
+        let target_site = st.site_url.clone()
+        let target_next = st.next_pull
+        let target_last = st.last_pull_sec
+        let target_log_name = st.log_name.clone()
+        let target_has_log = st.has_log
+        let target_inode = st.log_inode
+        let target_inode_hi = st.log_inode_hi
+        let target_dev = st.log_dev
+        let target_offset = st.log_offset
+        let target_hash = st.head_hash
+        let target_claimed = st.claimed
+        let target_run_initialized = st.run_initialized
+        let target_run_map_id = st.run_map_id
+        let target_run_copy = st.run_copy.clone()
+        let target_run_last_end_ms = st.run_last_end_ms
+        let target_run_killed = clone_strings(st.run_killed)
+        let target_finished = clone_finished_cuts(st.finished)
+        let target_keys = clone_keys(st.raid_keys)
+        let target_trash_next = st.trash_next
+        let target_trash_active_offset = st.trash_active_offset
+        let target_trash_fields_present = st.trash_fields_present
+        match prev_opt {
+            .Some(prev) => {
+                if state_is_legacy(prev) {
+                    fail AppError { msg: "nothing to resume: previous saved state has no edit key; ${start_new_hint(a)}" }
+                }
+                target_raid = prev.raid_id.clone()
+                target_key = prev.edit_key.clone()
+                target_site = prev.site_url.clone()
+                target_next = prev.next_pull
+                target_last = prev.last_pull_sec
+                target_log_name = prev.log_name.clone()
+                target_has_log = prev.has_log
+                target_inode = prev.log_inode
+                target_inode_hi = prev.log_inode_hi
+                target_dev = prev.log_dev
+                target_offset = prev.log_offset
+                target_hash = prev.head_hash
+                target_claimed = prev.claimed
+                target_run_initialized = prev.run_initialized
+                target_run_map_id = prev.run_map_id
+                target_run_copy = prev.run_copy.clone()
+                target_run_last_end_ms = prev.run_last_end_ms
+                target_run_killed = clone_strings(prev.run_killed)
+                target_finished = clone_finished_cuts(prev.finished)
+                target_trash_next = prev.trash_next
+                target_trash_active_offset = prev.trash_active_offset
+                target_trash_fields_present = prev.trash_fields_present
+                let pkeys = clone_keys(prev.raid_keys)
+                let pi: u64 = 0
+                while pi < pkeys.len() {
+                    remember_key(mut target_keys, pkeys[pi].raid_id.clone(), pkeys[pi].edit_key.clone())
+                    pi += 1
+                }
+            },
+            .None => {},
+        }
+        if target_site.len() > 0 && target_site != a.url {
+            fail AppError { msg: "cannot resume: saved report belongs to ${target_site}, not --url ${a.url}; ${start_new_hint(a)}" }
+        }
+        if use_prev {
+            // Keep keys needed for pending pulls from the unused active report.
+            let ai: u64 = 0
+            while ai < st.raid_keys.len() {
+                remember_key(mut target_keys, st.raid_keys[ai].raid_id.clone(), st.raid_keys[ai].edit_key.clone())
+                ai += 1
+            }
+            remember_key(mut target_keys, st.raid_id.clone(), st.edit_key.clone())
+        }
+        s.raid_id = target_raid
+        s.edit_key = target_key
+        s.raid_keys = retain_pending_keys(state_dir, target_keys)
+        s.next_pull = target_next
+        s.last_pull_sec = target_last
+        reconcile_pending(state_dir, s.raid_id.clone(), s.next_pull)?
+        reconcile_pending_trash(state_dir, s.raid_id.clone(), target_trash_next)?
+        s.trash_next = target_trash_next
+        s.trash_active_offset = target_trash_active_offset
+        s.trash_legacy_resume = !target_trash_fields_present
+        s.log_name = target_log_name
+        s.has_log = target_has_log && s.log_name.len() > 0
+        s.inode = target_inode
+        s.inode_hi = target_inode_hi
+        s.dev = target_dev
+        s.read_offset = target_offset
+        s.committed_offset = target_offset
+        s.head_hash = target_hash
+        s.claimed = target_claimed
+        s.run_initialized = target_run_initialized
+        s.run_map_id = target_run_map_id
+        s.run_copy = target_run_copy
+        s.run_last_end_ms = target_run_last_end_ms
+        s.run_killed = target_run_killed
+        s.finished = target_finished
+        s.continuing_raid = true
+        s.cutter = cutter_new(true, s.next_pull)
+    } else {
+        match saved {
+            .Some(st) => {
+                saved_serial = state_serialize(st)
+                if state_is_legacy(st) {
+                    let moved = move_pending_to_failed(state_dir)?
+                    say("state file has no edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
+                    s.raid_id = new_raid_id()?
+                    s.edit_key = new_edit_key()?
+                    s.next_pull = 1
+                    s.last_pull_sec = now
+                    s.cutter = cutter_new(true, 1)
+                } else {
+                    if st.claimed {
+                        previous_state_save(state_dir, st)?
+                        if now >= st.last_pull_sec && now - st.last_pull_sec < RAID_REUSE_SECONDS {
+                            let prev_base = if st.site_url.len() > 0 { st.site_url.clone() } else { a.url.clone() }
+                            std.sys.Stdio.eprintln("new report started; --resume continues the previous report: ${report_url(prev_base, st.raid_id)}")
+                        }
+                    }
+                    let keys = clone_keys(st.raid_keys)
+                    remember_key(mut keys, st.raid_id.clone(), st.edit_key.clone())
+                    s.raid_keys = retain_pending_keys(state_dir, keys)
+                    s.raid_id = new_raid_id()?
+                    s.edit_key = new_edit_key()?
+                    s.next_pull = 1
+                    s.last_pull_sec = now
+                    s.cutter = cutter_new(true, 1)
+                }
+            },
+            .None => {
+                let moved = move_pending_to_failed(state_dir)?
+                if moved > 0 {
+                    say("no saved edit key; starting a new raid; moved ${moved} pending pull(s) to failed/")
+                }
+                s.raid_id = new_raid_id()?
+                s.edit_key = new_edit_key()?
+                s.next_pull = 1
+                s.last_pull_sec = now
+                s.cutter = cutter_new(true, 1)
+            },
+        }
+    }
+    s.last_saved_state = saved_serial.clone()
+    save_session_state(mut s)?
+    if a.resume {
+        let _ = previous_state_clear(state_dir) ?? ()
+    }
+    s
+}
+
+priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
+    State {
+        version: 2,
+        raid_id: s.raid_id.clone(),
+        edit_key: s.edit_key.clone(),
+        site_url: s.site_url.clone(),
+        next_pull: s.next_pull,
+        last_pull_sec: s.last_pull_sec,
+        log_name: s.log_name.clone(),
+        log_offset: s.committed_offset,
+        log_inode: s.inode,
+        log_inode_hi: s.inode_hi,
+        log_dev: s.dev,
+        head_hash: s.head_hash,
+        has_log: s.has_log,
+        claimed: s.claimed,
+        run_initialized: s.run_initialized,
+        run_map_id: s.run_map_id,
+        run_copy: s.run_copy.clone(),
+        run_last_end_ms: s.run_last_end_ms,
+        run_killed: clone_strings(s.run_killed),
+        finished: clone_finished_cuts(s.finished),
+        raid_keys: retain_pending_keys(s.state_dir, clone_keys(s.raid_keys)),
+        trash_next: s.trash_next,
+        trash_active_offset: s.trash_active_offset,
+        trash_fields_present: true,
+    }
+}
+
+priv fn save_session_state(mut s: Session) needs { std.sys.Host } fails { std.sys.IoError } {
+    let active = s.trash_loaded && trash_tracker_has_active(s.trash)
+    let active_offset: u64 = if !s.trash_loaded {
+        s.trash_active_offset
+    } else if active {
+        s.committed_offset
+    } else {
+        0
+    }
+    if s.trash_loaded {
+        s.trash_active_offset = active_offset
+    }
+    let st = session_state(s)
+    let text = state_serialize(st)
+    if text == s.last_saved_state {
+        return
+    }
+    if active {
+        let saved = try {
+            trash_save_active(s.state_dir.clone(), s.raid_id.clone(), active_offset, s.trash)?
+            true
+        } catch {
+            AppError { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !saved {
+            return
+        }
+    }
+    state_save(s.state_dir, st)?
+    s.last_saved_state = text
+    if s.trash_loaded {
+        trash_active_cleanup(s.state_dir.clone(), s.raid_id.clone(), active_offset)
+    }
+}
+
+priv fn session_key_for(s: Session, raid_id: str) -> Option<str> {
+    if s.raid_id == raid_id && s.edit_key.len() > 0 {
+        return .Some(s.edit_key.clone())
+    }
+    let i: u64 = 0
+    while i < s.raid_keys.len() {
+        if s.raid_keys[i].raid_id == raid_id {
+            return .Some(s.raid_keys[i].edit_key.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn note_upload(mut run: RunState, raid_id: str) {
+    let i: u64 = 0
+    while i < run.uploads.len() {
+        if run.uploads[i].raid_id == raid_id {
+            run.uploads[i].count += 1
+            return
+        }
+        i += 1
+    }
+    run.uploads.push(ReportCount { raid_id: raid_id.clone(), count: 1 })
+}
+
+priv fn note_session_report(mut s: Session, raid_id: str) {
+    if !str_in_list(s.reports, raid_id) {
+        s.reports.push(raid_id.clone())
+    }
+}
+
+priv fn send_ended_heartbeat_for(s: Session, raid_id: str, edit_key: str) needs { std.sys.Host } {
+    let cfg_path = std.path.join(s.state_dir, "heartbeat-ended.config")
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(spawn_heartbeat(s.base_url, cfg_path, raid_id, edit_key, true)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+    }
+    match spawned {
+        .Ok(c) => {
+            let _closed = try {
+                let _ = std.sys.IoChild.close(move c)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .Err(_) => {},
+    }
+    remove_quiet(cfg_path)
+}
+
+priv fn finished_has(s: Session, start_ms: u64, encounter_id: str) -> bool {
+    let i: u64 = 0
+    while i < s.finished.len() {
+        if s.finished[i].start_ms == start_ms && s.finished[i].encounter_id == encounter_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn remember_finished(mut s: Session, start_ms: u64, encounter_id: str) {
+    if finished_has(s, start_ms, encounter_id.clone()) {
+        return
+    }
+    s.finished.push(FinishedCut { start_ms, encounter_id: encounter_id.clone() })
+}
+
+priv fn apply_skipped_finished(mut s: Session, cut: CutPull) {
+    if !s.run_initialized {
+        s.run_initialized = true
+        s.run_map_id = cut.map_id
+        if cut.copy.len() > 0 {
+            s.run_copy = cut.copy.clone()
+        }
+    }
+    if cut.result == "kill" && !str_in_list(s.run_killed, cut.boss) {
+        s.run_killed.push(cut.boss.clone())
+    }
+    let cut_end = if cut.end_ms > 0 { cut.end_ms } else { cut.start_ms + cut.duration_ms }
+    if cut_end > s.run_last_end_ms {
+        s.run_last_end_ms = cut_end
+    }
+    note_session_report(mut s, s.raid_id.clone())
+}
+
+priv fn write_failed_trash(state_dir: str, raid_id: str, n: u64, gz: [u8]) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        ensure_private_dir(failed_root(state_dir.clone()))?
+        write_private_file(trash_failed_path(state_dir.clone(), raid_id, n), gz)?
+        true
+    } catch {
+        AppError { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn enqueue_trash_for_raid(mut s: Session, move cut: TrashCut, ended_boss: bool) needs { std.sys.Host, std.sys.Clock } {
+    let body_view = cut.body.view_of()
+    let gz = std.compress.gzip.compress(body_view)
+    let fingerprint = sha256_hex(body_view)
+    let roster = roster_header_for(body_view)
+    let true_start = wall_ms_to_epoch_ms(cut.start_ms)
+    let true_end = wall_ms_to_epoch_ms(cut.end_ms)
+    if s.trash_existing.len() > 0 && trash_overlaps(s.trash_existing.clone(), true_start, true_end) {
+        std.sys.Stdio.eprintln("trash stretch overlaps an existing site stretch; skipped")
+        return
+    }
+    let held = ended_boss || (s.run_initialized && cut.map_id > 0 && cut.map_id != s.run_map_id)
+    if held {
+        if trash_pending_count(s.state_dir.clone()) >= MAX_PENDING_TRASH {
+            std.sys.Stdio.eprintln("trash skipped: pending trash queue is full (${MAX_PENDING_TRASH})")
+            return
+        }
+        if gz.len() > MAX_GZIP_BYTES {
+            std.sys.Stdio.eprintln("trash is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+            return
+        }
+        let key = "${cut.map_id}-${cut.start_offset}-${cut.end_offset}"
+        let h = HeldTrash {
+            key: key.clone(),
+            gz_path: trash_held_gz_path(s.state_dir.clone(), key.clone()),
+            meta_path: trash_held_meta_path(s.state_dir.clone(), key.clone()),
+            start_ms: true_start,
+            end_ms: true_end,
+            map_id: cut.map_id,
+            fingerprint,
+            roster,
+            raw_size: cut.size,
+            gzip_size: gz.len(),
+            start_offset: cut.start_offset,
+            end_offset: cut.end_offset,
+            damage: cut.damage,
+            ended_boss,
+        }
+        let wrote = try {
+            trash_held_write(s.state_dir.clone(), key.clone(), gz.view_of(), h, ended_boss)?
+            true
+        } catch {
+            AppError { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            warn("could not save held trash stretch locally")
+        }
+        return
+    }
+    let n = s.trash_next
+    s.trash_next += 1
+    if n > TRASH_NUMBER_LIMIT {
+        std.sys.Stdio.eprintln("trash $n cannot be uploaded: trash number limit is 999; kept locally")
+        let wrote_failed = write_failed_trash(s.state_dir.clone(), s.raid_id.clone(), n, gz)
+        if wrote_failed {
+            warn("saved trash locally at ${trash_failed_path(s.state_dir.clone(), s.raid_id.clone(), n)}")
+        }
+        return
+    }
+    if gz.len() > MAX_GZIP_BYTES {
+        std.sys.Stdio.eprintln("trash $n is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+        let wrote_failed = write_failed_trash(s.state_dir.clone(), s.raid_id.clone(), n, gz)
+        if wrote_failed {
+            warn("saved trash locally at ${trash_failed_path(s.state_dir.clone(), s.raid_id.clone(), n)}")
+        }
+        return
+    }
+    let pending_now = trash_pending_list(s.state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingTrash> = Vec.new()
+            empty
+        },
+    }
+    if pending_now.len() >= MAX_PENDING_TRASH {
+        std.sys.Stdio.eprintln("trash $n skipped: pending trash queue is full (${MAX_PENDING_TRASH})")
+        return
+    }
+    let meta = TrashMeta {
+        start_ms: true_start,
+        end_ms: true_end,
+        map_id: cut.map_id,
+        fingerprint,
+        roster,
+        raw_size: cut.size,
+    }
+    let wrote = try {
+        trash_pending_write(s.state_dir.clone(), s.raid_id.clone(), n, gz.view_of(), meta)?
+        true
+    } catch {
+        AppError { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        warn("could not save trash $n locally")
+    }
+}
+
+priv fn handle_trash_cut(mut s: Session, move cut: TrashCut) needs { std.sys.Host, std.sys.Clock } {
+    if s.pre_start_suppress {
+        return
+    }
+    enqueue_trash_for_raid(mut s, move cut, false)
+}
+
+priv fn drain_trash_cuts(mut s: Session) needs { std.sys.Host, std.sys.Clock } {
+    loop {
+        match trash_tracker_take_ready(mut s.trash) {
+            .Some(cut) => {
+                let is_boss = cut.ended_at_boss_start
+                if s.pre_start_suppress {
+                    // keep suppress semantics; drop pre-start completed cuts
+                } else if is_boss {
+                    enqueue_trash_for_raid(mut s, move cut, true)
+                } else {
+                    enqueue_trash_for_raid(mut s, move cut, false)
+                }
+            },
+            .None => { break },
+        }
+    }
+}
+
+priv fn assign_held_for_cut(mut s: Session, cut_map_id: u64) -> Vec<str> needs { std.sys.Host } {
+    let empty: Vec<str> = Vec.new()
+    let res_opt: Option<HeldAssignResult> = try {
+        .Some(trash_held_assign_and_drop(s.state_dir.clone(), s.raid_id.clone(), cut_map_id, s.trash_next)?)
+    } catch {
+        AppError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match res_opt {
+        .Some(res) => {
+            s.trash_next = res.next_n
+            res.remove_files
+        },
+        .None => {
+            warn("could not assign held trash stretches")
+            empty
+        },
+    }
+}
+
+priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if s.pre_start_suppress {
+        return
+    }
+    if cut.complete && finished_has(s, cut.start_ms, cut.start_id.clone()) {
+        apply_skipped_finished(mut s, cut)
+        cutter_renumber_active(mut s.cutter, s.next_pull)
+        save_session_state(mut s)?
+        return
+    }
+    let cut_n = cut.number
+    if !cut.complete {
+        std.sys.Stdio.eprintln("skipped incomplete pull $cut_n: no matching ENCOUNTER_END")
+        s.next_pull = cut_n + 1
+        s.last_pull_sec = now_secs()
+        // Held trash stays held until a complete boss cut in its run claims it;
+        // an incomplete boss never uploads or creates a report.
+        return
+    }
+    if cut.oversized {
+        std.sys.Stdio.eprintln("pull $cut_n is too big: exceeds the 32 MiB raw limit; not uploaded")
+        s.next_pull = cut_n + 1
+        s.last_pull_sec = now_secs()
+        return
+    }
+    let boss = cut.boss.clone()
+    let result = cut.result.clone()
+    let cut_map_id = cut.map_id
+    let cut_group_size = cut.group_size
+    let cut_copy = cut.copy.clone()
+    let cut_start_ms = cut.start_ms
+    let cut_end_ms = cut.end_ms
+    let cut_duration_ms = cut.duration_ms
+    let n = cut.number
+    let new_run = false
+    if s.run_initialized {
+        let is_raid = cut_group_size >= 10
+        if pull_starts_new_report(
+            s.run_map_id,
+            s.run_copy.clone(),
+            clone_strings(s.run_killed),
+            s.run_last_end_ms,
+            cut_map_id,
+            is_raid,
+            cut_copy.clone(),
+            boss.clone(),
+            cut_start_ms,
+            MAX_SESSION_GAP_MS,
+        ) {
+            new_run = true
+            if s.claimed {
+                previous_state_save(s.state_dir, session_state(s))?
+            }
+            let old_raid = s.raid_id.clone()
+            let old_key = s.edit_key.clone()
+            remember_key(mut s.raid_keys, old_raid.clone(), old_key.clone())
+            s.raid_keys = retain_pending_keys(s.state_dir, s.raid_keys)
+            s.raid_id = new_raid_id()?
+            s.edit_key = new_edit_key()?
+            s.claimed = false
+            s.next_pull = 1
+            s.run_initialized = false
+            s.run_map_id = 0
+            s.run_copy = ""
+            s.run_last_end_ms = 0
+            s.run_killed.clear()
+            s.finished = Vec.new()
+            s.trash_next = 1
+            s.trash_retry_key = ""
+            s.trash_retry_attempts = 0
+            s.trash_retry_next_sec = 0
+            s.trash_blocked_announced = ""
+            n = 1
+            send_ended_heartbeat_for(s, old_raid, old_key)
+            say("new run detected; starting a new report: ${report_url(s.base_url, s.raid_id)}")
+        }
+    }
+    // The finished pull is assigned to the active report before any queue or
+    // limit failure below, so its run identity is saved even if it cannot upload.
+    s.run_initialized = true
+    s.run_map_id = cut_map_id
+    if cut_copy.len() > 0 {
+        s.run_copy = cut_copy
+    }
+    if result == "kill" && !str_in_list(s.run_killed, boss) {
+        s.run_killed.push(boss.clone())
+    }
+    s.run_last_end_ms = if cut_end_ms > 0 { cut_end_ms } else { cut_start_ms + cut_duration_ms }
+    remember_finished(mut s, cut_start_ms, cut.start_id.clone())
+    note_session_report(mut s, s.raid_id.clone())
+    let held_remove = assign_held_for_cut(mut s, cut_map_id)
+    if new_run {
+        cutter_renumber_active(mut s.cutter, n + 1)
+    }
+    let duration_ms = cut.duration_ms
+    let raw = cut.raw
+    let fingerprint = sha256_hex(raw.view_of())
+    let roster = roster_header_for(raw.view_of())
+    let gz = std.compress.gzip.compress(raw.view_of())
+    if n > PULL_NUMBER_LIMIT {
+        std.sys.Stdio.eprintln("pull $n cannot be uploaded: pull number limit is 999; kept locally")
+        let p = save_failed(s.state_dir, s.raid_id, n, gz)?
+        warn("saved pull locally at $p")
+        s.next_pull = n + 1
+        s.last_pull_sec = now_secs()
+        save_session_state(mut s)?
+        trash_remove_held_files(held_remove)
+        return
+    }
+    if gz.len() > MAX_GZIP_BYTES {
+        std.sys.Stdio.eprintln("pull $n is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+        let p = save_failed(s.state_dir, s.raid_id, n, gz)?
+        warn("saved pull locally at $p")
+        s.next_pull = n + 1
+        s.last_pull_sec = now_secs()
+        save_session_state(mut s)?
+        trash_remove_held_files(held_remove)
+        return
+    }
+    ensure_pending_raid_dir(s.state_dir, s.raid_id)?
+    let dest = pending_path(s.state_dir, s.raid_id, n)
+    write_private_file(dest, gz)?
+    let meta_path = pending_meta_path(s.state_dir, s.raid_id, n)
+    let true_start = wall_ms_to_epoch_ms(cut_start_ms)
+    let true_end = wall_ms_to_epoch_ms(if cut_end_ms > 0 { cut_end_ms } else { cut_start_ms + duration_ms })
+    let meta = "result=${result}\nduration_ms=${duration_ms}\nend=1\nfingerprint=${fingerprint}\nboss_hex=${hex_encode_str(boss.clone())}\nstart_ms=${true_start}\nend_ms=${true_end}\nmap_id=${cut_map_id}\n"
+    if roster.len() > 0 {
+        meta.push("roster=${roster}\n")
+    }
+    write_private_file(meta_path, meta)?
+    s.next_pull = n + 1
+    s.last_pull_sec = now_secs()
+    save_session_state(mut s)?
+    trash_remove_held_files(held_remove)
+}
+
+priv fn close_active_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    while cutter_is_active(s.cutter) {
+        match cutter_finish(mut s.cutter, s.read_offset) {
+            .Some(cut) => handle_cut(mut s, cut)?,
+            .None => { break },
+        }
+    }
+    loop {
+        match cutter_take_ready(mut s.cutter) {
+            .Some(cut) => handle_cut(mut s, cut)?,
+            .None => { break },
+        }
+    }
+}
+
+priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let ev = event_name(line) ?? ""
+    if ev == "ZONE_CHANGE" {
+        match zone_change_inside(line) {
+            .Some(t) => {
+                let (inside, map_id, zone) = t
+                s.fb_seq += 1
+                s.fb_inside = inside
+                s.fb_map_id = map_id
+                s.fb_zone = zone
+                s.fb_at_ms = timestamp_ms(line)
+            },
+            .None => {},
+        }
+    }
+    trash_tracker_line(mut s.trash, line.clone(), start_abs, end_abs)
+    drain_trash_cuts(mut s)
+    match cutter_line(mut s.cutter, line, start_abs, end_abs) {
+        .Some(cut) => handle_cut(mut s, cut)?,
+        .None => {},
+    }
+    loop {
+        match cutter_take_ready(mut s.cutter) {
+            .Some(cut) => handle_cut(mut s, cut)?,
+            .None => { break },
+        }
+    }
+    match cutter_oldest_active_start(s.cutter) {
+        .Some(off) => { s.committed_offset = off },
+        .None => { s.committed_offset = end_abs },
+    }
+}
+
+priv fn process_complete_lines(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    loop {
+        let n = s.pending_buf.len()
+        if n == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(s.pending_buf.view_of(), 0, n, '\n')
+        if nl >= n {
+            break
+        }
+        let lend = nl
+        if lend > 0 && s.pending_buf.byte(lend - 1) == '\r' {
+            lend -= 1
+        }
+        let line = std.text.from_utf8_lossy(s.pending_buf.view_range(0, lend))
+        let line_start = s.read_offset - n
+        let line_end = line_start + nl + 1
+        s.pending_buf.consume(nl + 1)
+        handle_line(mut s, line, line_start, line_end)?
+    }
+}
+
+priv fn read_current_chunks(mut s: Session, limit_size: u64) needs { std.sys.Host } fails { std.sys.IoError, AppError } {
+    if !s.has_log || s.log_name.len() == 0 {
+        return
+    }
+    let path = std.path.join(s.logs_dir, s.log_name)
+    if limit_size <= s.read_offset {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let cur = s.read_offset
+    while cur < limit_size {
+        let remaining = limit_size - cur
+        let want = if remaining < MAX_READ_CHUNK { remaining } else { MAX_READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, cur, want, mut s.pending_buf)?
+        if got == 0 {
+            break
+        }
+        cur += got
+        s.read_offset = cur
+        process_complete_lines(mut s)?
+    }
+}
+
+priv fn read_to_eof(mut s: Session) needs { std.sys.Host } fails { std.sys.IoError, AppError } {
+    let path = std.path.join(s.logs_dir, s.log_name)
+    let st = std.sys.Fs.stat(path)?
+    if st.len > s.read_offset {
+        read_current_chunks(mut s, st.len)?
+    }
+}
+
+priv fn flush_trailing_partial(mut s: Session) needs { std.sys.Host } fails { std.sys.IoError, AppError } {
+    let n = s.pending_buf.len()
+    if n == 0 {
+        return
+    }
+    let end = n
+    if end > 0 && s.pending_buf.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    let line = std.text.from_utf8_lossy(s.pending_buf.view_range(0, end))
+    let line_start = s.read_offset - n
+    let line_end = s.read_offset
+    s.pending_buf.consume(n)
+    handle_line(mut s, line, line_start, line_end)?
+}
+
+priv fn rebuild_context_prefix(path: str, upto: u64, mut cutter: Cutter, mut trash: TrashTracker) needs { std.sys.Host } fails { std.sys.IoError } {
+    if upto == 0 {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK)
+    let cur = 0
+    while cur < upto {
+        let remaining = upto - cur
+        let want = if remaining < MAX_READ_CHUNK { remaining } else { MAX_READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, cur, want, mut buf)?
+        if got == 0 {
+            break
+        }
+        cur += got
+        loop {
+            let n = buf.len()
+            if n == 0 {
+                break
+            }
+            let nl = std.bytes.find_byte(buf.view_of(), 0, n, '\n')
+            if nl >= n {
+                break
+            }
+            let lend = nl
+            if lend > 0 && buf.byte(lend - 1) == '\r' {
+                lend -= 1
+            }
+            let line = std.text.from_utf8_lossy(buf.view_range(0, lend))
+            cutter_observe_only(mut cutter, line.clone())
+            trash_observe_only(mut trash, line)
+            buf.consume(nl + 1)
+        }
+    }
+}
+
+priv fn rebuild_trash_state_prefix(path: str, upto: u64, mut trash: TrashTracker) needs { std.sys.Host } fails { std.sys.IoError } {
+    if upto == 0 {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK + 4096)
+    let read_off: u64 = 0
+    while read_off < upto {
+        let remaining = upto - read_off
+        let want = if remaining < MAX_READ_CHUNK { remaining } else { MAX_READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, read_off, want, mut buf)?
+        if got == 0 {
+            break
+        }
+        read_off += got
+        loop {
+            let n = buf.len()
+            if n == 0 {
+                break
+            }
+            let nl = std.bytes.find_byte(buf.view_of(), 0, n, '\n')
+            if nl >= n {
+                break
+            }
+            let lend = nl
+            if lend > 0 && buf.byte(lend - 1) == '\r' {
+                lend -= 1
+            }
+            let line = std.text.from_utf8_lossy(buf.view_range(0, lend))
+            let line_start = read_off - n
+            let line_end = line_start + nl + 1
+            buf.consume(nl + 1)
+            trash_tracker_line(mut trash, line, line_start, line_end)
+            loop {
+                match trash_tracker_take_ready(mut trash) {
+                    .Some(_) => {},
+                    .None => { break },
+                }
+            }
+        }
+    }
+}
+
+priv fn init_log_growth(mut s: Session, path: str) needs { std.sys.Host } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match st_opt {
+        .Some(st) => {
+            s.last_seen_len = st.len
+            s.last_seen_mtime_ns = st.modified.ns
+            let mtime_sec: u64 = if st.modified.ns > 0 {
+                (st.modified.ns / 1000000000).to_u64()
+            } else {
+                0
+            }
+            let now = now_secs()
+            if st.len > 0 && mtime_sec > 0 && now >= mtime_sec && now - mtime_sec <= 600 {
+                s.last_growth_sec = mtime_sec
+            } else {
+                s.last_growth_sec = 0
+            }
+        },
+        .None => {
+            s.last_seen_len = 0
+            s.last_seen_mtime_ns = 0
+            s.last_growth_sec = 0
+        },
+    }
+}
+
+priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if trash_tracker_has_active(s.trash) {
+        trash_tracker_finish(mut s.trash, s.read_offset)
+        loop {
+            match trash_tracker_take_ready(mut s.trash) {
+                .Some(cut) => handle_trash_cut(mut s, move cut),
+                .None => { break },
+            }
+        }
+    }
+    s.trash = trash_tracker_new()
+    s.trash_active_offset = 0
+    s.trash_loaded = true
+    trash_active_cleanup(s.state_dir.clone(), s.raid_id.clone(), 0)
+    if cutter_is_active(s.cutter) {
+        close_active_pull(mut s)?
+    }
+    s.log_name = c.name.clone()
+    s.has_log = true
+    s.inode = c.inode
+    s.inode_hi = c.inode_hi
+    s.dev = c.dev
+    s.read_offset = 0
+    s.committed_offset = 0
+    s.head_hash = 0
+    s.last_growth_sec = 0
+    s.last_seen_len = 0
+    s.last_seen_mtime_ns = 0
+    s.cutter = cutter_new(true, s.next_pull)
+    s.pending_buf.clear()
+    s.pre_start_suppress = suppress
+    s.waiting_announced = false
+    if message.len() > 0 {
+        say(message)
+    }
+    let path = std.path.join(s.logs_dir, s.log_name)
+    s.head_hash = head_hash_of(path)?
+    read_to_eof(mut s)?
+    init_log_growth(mut s, path)
+    cutter_renumber_active(mut s.cutter, s.next_pull)
+    s.pre_start_suppress = false
+}
+
+priv fn clear_log_state(mut s: Session) {
+    s.has_log = false
+    s.log_name = ""
+    s.inode = 0
+    s.inode_hi = 0
+    s.dev = 0
+    s.read_offset = 0
+    s.committed_offset = 0
+    s.head_hash = 0
+    s.last_growth_sec = 0
+    s.last_seen_len = 0
+    s.last_seen_mtime_ns = 0
+    s.cutter = cutter_new(true, s.next_pull)
+    s.trash = trash_tracker_new()
+    s.trash_active_offset = 0
+    s.trash_loaded = true
+    s.pending_buf.clear()
+    s.pre_start_suppress = false
+}
+
+priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if s.from_start {
+        match select_newest_log(s.logs_dir)? {
+            .Some(c) => adopt_log(mut s, c, false, "following ${c.name}")?,
+            .None => clear_log_state(mut s),
+        }
+        save_session_state(mut s)?
+        return
+    }
+    if s.continuing_raid {
+        if s.has_log && s.log_name.len() > 0 {
+            let path = std.path.join(s.logs_dir, s.log_name)
+            let exists = std.sys.Fs.exists(path) ?? false
+            if exists {
+                let st = std.sys.Fs.stat(path)?
+                let head = head_hash_of(path)?
+                let identity_ok = st.kind is .File && st.inode == s.inode && st.inode_hi == s.inode_hi && st.dev == s.dev && st.len >= s.read_offset
+                let hash_ok = if s.read_offset == 0 || s.head_hash == 0 { true } else { head == s.head_hash }
+                if identity_ok && hash_ok {
+                    let resume_at = s.read_offset
+                    let cutter = cutter_new(true, s.next_pull)
+                    let trash = trash_tracker_new()
+                    rebuild_context_prefix(path, resume_at, mut cutter, mut trash)?
+                    s.cutter = cutter
+                    let loaded_active = if s.trash_legacy_resume {
+                        let replay = trash_tracker_new()
+                        rebuild_trash_state_prefix(path, resume_at, mut replay)?
+                        s.trash = replay
+                        false
+                    } else {
+                        let loaded = if s.trash_active_offset == resume_at && resume_at > 0 {
+                            trash_load_active(s.state_dir.clone(), s.raid_id.clone(), resume_at, mut trash)
+                        } else {
+                            false
+                        }
+                        s.trash = trash
+                        loaded
+                    }
+                    s.trash_loaded = true
+                    let keep_active = if loaded_active { resume_at } else { 0 }
+                    trash_active_cleanup(s.state_dir.clone(), s.raid_id.clone(), keep_active)
+                    trash_held_cleanup_before_offset(s.state_dir.clone(), resume_at)
+                    s.committed_offset = resume_at
+                    s.pending_buf.clear()
+                    s.pre_start_suppress = false
+                    s.waiting_announced = false
+                    init_log_growth(mut s, path)
+                    if resume_at > 0 {
+                        say("resuming ${s.log_name} at byte ${resume_at}")
+                    }
+                    save_session_state(mut s)?
+                    return
+                }
+                let choice = LogChoice {
+                    name: s.log_name.clone(),
+                    inode: st.inode,
+                    inode_hi: st.inode_hi,
+                    dev: st.dev,
+                    modified_ns: st.modified.ns,
+                    len: st.len,
+                }
+                adopt_log(mut s, choice, false, "restarting ${s.log_name} from the top")?
+                save_session_state(mut s)?
+                return
+            }
+        }
+        match select_newest_log(s.logs_dir)? {
+            .Some(c) => adopt_log(mut s, c, false, "following ${c.name}")?,
+            .None => clear_log_state(mut s),
+        }
+        save_session_state(mut s)?
+        return
+    }
+    match select_newest_log(s.logs_dir)? {
+        .Some(c) => {
+            let msg = "following ${c.name}"
+            adopt_log(mut s, c, true, msg)?
+        },
+        .None => clear_log_state(mut s),
+    }
+    save_session_state(mut s)?
+}
+
+priv fn move_one_failed(state_dir: str, raid_id: str, n: u64) -> str needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let root = failed_root(state_dir)
+    ensure_private_dir(root)?
+    let dest = failed_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(dest)? {
+        std.sys.Fs.remove(dest)?
+    }
+    let src = pending_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(src)? {
+        std.sys.Fs.rename(src, dest)?
+    }
+    let meta = pending_meta_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(meta)? {
+        std.sys.Fs.remove(meta)?
+    }
+    dest
+}
+
+enum UploadCall {
+    Outcome { out: CurlOutcome },
+    Aborted { detail: str, second_signal: bool },
+}
+
+priv fn run_upload_curl(
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    base_url: str,
+    cfg_path: str,
+    s: Session,
+    item: PendingItem,
+    meta: UploadMeta,
+    edit_key: str,
+    deadline_ms: u64,
+    presence_id: str,
+    presence_key: str,
+) -> UploadCall needs { std.sys.Host, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    write_curl_config_with_presence(cfg_path, edit_key, presence_key)?
+    let max_time: u64 = 60
+    if run.stopping {
+        let now = now_ms()
+        if now >= deadline_ms {
+            remove_quiet(cfg_path)
+            return .Aborted { detail: "shutdown grace expired", second_signal: false }
+        }
+        let remaining = deadline_ms - now
+        let secs = (remaining + 999) / 1000
+        max_time = if secs < 1 { 1 } else if secs > 60 { 60 } else { secs }
+    }
+    let spawned = try {
+        spawn_put(base_url, cfg_path, item.path, item.raid, item.n, meta, max_time, presence_id)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            remove_quiet(cfg_path)
+            return .Outcome { out: .Retryable { status: 0, detail: "could not run curl: ${std.sys.IoKind.message(kind)}", retry_after: .None } }
+        },
+    }
+    let child = spawned
+    let aborted = false
+    let second = false
+    let abort_detail = ""
+    while true {
+        let sig_rc = poll_watcher(mut run, w)
+        if sig_rc == 2 {
+            second = true
+            break
+        }
+        let waited: Option<std.sys.Exit> = try {
+            std.sys.IoChild.try_wait(mut child)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if waited is .Some(_) {
+            break
+        }
+        if run.stopping && now_ms() >= run.deadline_ms {
+            aborted = true
+            abort_detail = "shutdown grace expired"
+            break
+        }
+        std.time.sleep(std.time.millis(25))
+    }
+    if second || aborted {
+        std.sys.IoChild.abort(move child)
+        remove_quiet(cfg_path)
+        return .Aborted { detail: abort_detail, second_signal: second }
+    }
+    let out = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            remove_quiet(cfg_path)
+            return .Outcome { out: .Retryable { status: 0, detail: "could not read curl output: ${std.sys.IoKind.message(kind)}", retry_after: .None } }
+        },
+    }
+    remove_quiet(cfg_path)
+    .Outcome { out: outcome_from_output(out) }
+}
+
+priv fn schedule_retry(mut s: Session, key: str, was_same: bool, now: u64, retry_after: Option<u64>) -> u64 {
+    let attempts: u32 = if was_same { s.retry_attempts + 1 } else { 1 }
+    let shift: u64 = if attempts > 5 { 5 } else { attempts.to_u64() - 1 }
+    let one: u64 = 1
+    let delay: u64 = one << shift
+    let capped: u64 = if delay > 30 { 30 } else { delay }
+    let delay_sec = schedule_delay_sec(capped, retry_after)
+    s.retry_key = key.clone()
+    s.retry_attempts = attempts
+    s.retry_next_sec = now + delay_sec
+    delay_sec
+}
+
+priv fn upload_pending(
+    mut s: Session,
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    shutdown: bool,
+    mut presence: PresenceTracker,
+) -> u8 needs { std.sys.Host, std.sys.Clock } fails { AppError, std.sys.IoError } {
+    let items = pending_list(s.state_dir)?
+    if items.len() == 0 {
+        s.retry_key = ""
+        s.retry_attempts = 0
+        s.retry_next_sec = 0
+        s.blocked_announced = ""
+        return 0
+    }
+    let done: u64 = 0
+    let idx: u64 = 0
+    let cfg_path = std.path.join(s.state_dir, "curl.config")
+    while idx < items.len() {
+        if !shutdown && done >= MAX_UPLOADS_PER_TICK {
+            break
+        }
+        if run.stopping && now_ms() >= run.deadline_ms {
+            break
+        }
+        let item = items[idx]
+        let key = "${item.raid}/${item.n}"
+        let now = now_secs()
+        if !shutdown && key == s.retry_key && now < s.retry_next_sec {
+            return 0
+        }
+        let was_same = key == s.retry_key
+        let edit_key = match session_key_for(s, item.raid) {
+            .Some(k) => k,
+            .None => {
+                let dest = move_one_failed(s.state_dir, item.raid, item.n)?
+                std.sys.Stdio.eprintln("pull ${item.n} has no edit key; kept locally at $dest")
+                s.retry_key = ""
+                s.retry_attempts = 0
+                s.retry_next_sec = 0
+                done += 1
+                idx += 1
+                continue
+            },
+        }
+        let meta_path = pending_meta_path(s.state_dir, item.raid, item.n)
+        let meta_text: Option<str> = try {
+            .Some(std.sys.Fs.read_text(meta_path)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let meta_opt: Option<UploadMeta> = match meta_text {
+            .Some(text) => parse_pending_meta(text),
+            .None => .None,
+        }
+        let meta = match meta_opt {
+            .Some(m) => m,
+            .None => {
+                let dest = move_one_failed(s.state_dir, item.raid, item.n)?
+                std.sys.Stdio.eprintln("pull ${item.n} has no complete summary metadata; kept locally at $dest")
+                s.retry_key = ""
+                s.retry_attempts = 0
+                s.retry_next_sec = 0
+                done += 1
+                idx += 1
+                continue
+            },
+        }
+        let send_presence = presence.active && presence.report_raid == item.raid
+        let up_presence_id = if send_presence { presence.presence_id.clone() } else { "" }
+        let up_presence_key = if send_presence { presence.auth_key.clone() } else { "" }
+        let call = run_upload_curl(mut run, w, s.base_url, cfg_path, s, item, meta, edit_key, run.deadline_ms, up_presence_id, up_presence_key)?
+        match call {
+            .Aborted { detail, second_signal } => {
+                if second_signal {
+                    return 2
+                }
+                if shutdown {
+                    std.sys.Stdio.eprintln("upload of pull ${item.n} stopped ($detail); keeping it pending")
+                    return 0
+                }
+                // Deadline only applies while stopping.
+                std.sys.Stdio.eprintln("upload of pull ${item.n} stopped ($detail); keeping it pending")
+                return 0
+            },
+            .Outcome { out } => {
+                match out {
+                    .Success => {
+                        remove_quiet(item.path)
+                        remove_quiet(pending_meta_path(s.state_dir, item.raid, item.n))
+                        say("uploaded pull ${item.n}: ${report_url(s.base_url, item.raid)}")
+                        note_upload(mut run, item.raid)
+                        if meta.boss.len() > 0 && meta.end_ms > 0 {
+                            let rec_site = if s.site_url.len() > 0 { s.site_url.clone() } else { s.base_url.clone() }
+                            remember_report_fight(
+                                s.state_dir.clone(),
+                                item.raid.clone(),
+                                edit_key.clone(),
+                                rec_site,
+                                ReportFight {
+                                    pull: item.n,
+                                    boss: meta.boss.clone(),
+                                    start_ms: meta.start_ms,
+                                    end_ms: meta.end_ms,
+                                    result: meta.result.clone(),
+                                },
+                                meta.map_id,
+                            )
+                        }
+                        if item.raid == s.raid_id {
+                            presence_note_upload(mut presence, item.raid.clone(), s.edit_key.clone())
+                        }
+                        if item.raid == s.raid_id && !s.claimed {
+                            s.claimed = true
+                            let _ = previous_state_clear(s.state_dir) ?? ()
+                            save_session_state(mut s)?
+                        }
+                        prune_report_records(s.state_dir.clone(), now_secs())
+                        s.retry_key = ""
+                        s.retry_attempts = 0
+                        s.retry_next_sec = 0
+                        s.blocked_announced = ""
+                        done += 1
+                        idx += 1
+                        if !shutdown && run.stopping {
+                            return 0
+                        }
+                    },
+                    .Permanent { detail, .. } => {
+                        let dest = move_one_failed(s.state_dir, item.raid, item.n)?
+                        std.sys.Stdio.eprintln("pull ${item.n} rejected by server ($detail); kept locally at $dest")
+                        s.retry_key = ""
+                        s.retry_attempts = 0
+                        s.retry_next_sec = 0
+                        s.blocked_announced = ""
+                        done += 1
+                        idx += 1
+                    },
+                    .Blocked { detail, retry_after, .. } => {
+                        if s.blocked_announced != detail {
+                            s.blocked_announced = detail.clone()
+                            let advice = advice_for(detail)
+                            std.sys.Stdio.eprintln("error: pull ${item.n} cannot be uploaded ($detail); keeping it pending at ${item.path}; $advice")
+                        }
+                        if run.stopping {
+                            idx += 1
+                            continue
+                        }
+                        let delay = schedule_retry(mut s, key, was_same, now, retry_after)
+                        std.sys.Stdio.eprintln("retrying pull ${item.n} in ${delay}s")
+                        return 0
+                    },
+                    .Retryable { detail, retry_after, .. } => {
+                        if run.stopping {
+                            std.sys.Stdio.eprintln("upload of pull ${item.n} failed ($detail); keeping it pending")
+                            idx += 1
+                            continue
+                        }
+                        let delay = schedule_retry(mut s, key, was_same, now, retry_after)
+                        std.sys.Stdio.eprintln("upload of pull ${item.n} failed ($detail); retrying in ${delay}s")
+                        return 0
+                    },
+                }
+            },
+        }
+    }
+    0
+}
+
+priv fn pending_has_raid(items: Vec<PendingItem>, raid_id: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].raid == raid_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn report_claimed_for_trash(s: Session, raid_id: str) -> bool needs { std.sys.Fs } {
+    if raid_id == s.raid_id {
+        return s.claimed
+    }
+    let loaded: Option<ReportRecord> = try {
+        report_record_load(s.state_dir.clone(), raid_id.clone())?
+    } catch {
+        AppError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match loaded {
+        .Some(rec) => rec.fights.len() > 0,
+        .None => false,
+    }
+}
+
+priv fn schedule_trash_retry(mut s: Session, key: str, now: u64, retry_after: Option<u64>) -> u64 {
+    let was_same = key == s.trash_retry_key
+    let attempts: u32 = if was_same { s.trash_retry_attempts + 1 } else { 1 }
+    let shift: u64 = if attempts > 5 { 5 } else { attempts.to_u64() - 1 }
+    let one: u64 = 1
+    let delay: u64 = one << shift
+    let capped: u64 = if delay > 30 { 30 } else { delay }
+    let delay_sec = schedule_delay_sec(capped, retry_after)
+    s.trash_retry_key = key.clone()
+    s.trash_retry_attempts = attempts
+    s.trash_retry_next_sec = now + delay_sec
+    delay_sec
+}
+
+priv fn abort_trash_child(move child: Option<std.sys.IoChild>, cfg_path: str, data_path: str) needs { std.sys.Host } {
+    match child {
+        .Some(c) => {
+            std.sys.IoChild.abort(move c)
+            remove_quiet(cfg_path)
+            remove_quiet(data_path)
+        },
+        .None => {},
+    }
+}
+
+priv fn cancel_trash_child(move child: Option<std.sys.IoChild>, mut s: Session) needs { std.sys.Host } {
+    let cfg = s.trash_child_cfg.clone()
+    let data = s.trash_child_data.clone()
+    abort_trash_child(move child, cfg, data)
+    clear_trash_child(mut s)
+}
+
+priv fn start_trash_upload(mut s: Session) -> Option<std.sys.IoChild> needs { std.sys.Host, std.sys.Clock } {
+    if s.trash_disabled {
+        return .None
+    }
+    let items = trash_pending_list(s.state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingTrash> = Vec.new()
+            empty
+        },
+    }
+    if items.len() == 0 {
+        return .None
+    }
+    let pulls = pending_list(s.state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingItem> = Vec.new()
+            empty
+        },
+    }
+    let now = now_secs()
+    let i = 0
+    while i < items.len() {
+        let item = items[i]
+        let key = "${item.raid}/${item.n}"
+        if key == s.trash_retry_key && now < s.trash_retry_next_sec {
+            return .None
+        }
+        if pending_has_raid(pulls.clone(), item.raid.clone()) {
+            i += 1
+            continue
+        }
+        if !report_claimed_for_trash(s, item.raid.clone()) {
+            i += 1
+            continue
+        }
+        let edit_key = match session_key_for(s, item.raid.clone()) {
+            .Some(k) => k,
+            .None => {
+                let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                    AppError { .. } => "",
+                    std.sys.IoError { .. } => "",
+                }
+                if moved.len() > 0 {
+                    std.sys.Stdio.eprintln("trash ${item.n} has no edit key; kept locally at $moved")
+                }
+                i += 1
+                continue
+            },
+        }
+        let meta_opt = trash_pending_meta_load(s.state_dir.clone(), item.raid.clone(), item.n)
+        let meta = match meta_opt {
+            .Some(m) => m,
+            .None => {
+                let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                    AppError { .. } => "",
+                    std.sys.IoError { .. } => "",
+                }
+                if moved.len() > 0 {
+                    std.sys.Stdio.eprintln("trash ${item.n} has no complete summary metadata; kept locally at $moved")
+                }
+                i += 1
+                continue
+            },
+        }
+        let gz_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(item.path.clone(), MAX_GZIP_BYTES + 1)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let gz = match gz_opt {
+            .Some(v) => v,
+            .None => {
+                let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                    AppError { .. } => "",
+                    std.sys.IoError { .. } => "",
+                }
+                if moved.len() > 0 {
+                    std.sys.Stdio.eprintln("trash ${item.n} body missing; kept locally at $moved")
+                }
+                i += 1
+                continue
+            },
+        }
+        if gz.len() == 0 || gz.len() > MAX_GZIP_BYTES {
+            let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                AppError { .. } => "",
+                std.sys.IoError { .. } => "",
+            }
+            if gz.len() > MAX_GZIP_BYTES {
+                std.sys.Stdio.eprintln("trash ${item.n} is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+            }
+            if moved.len() > 0 {
+                warn("saved trash locally at $moved")
+            }
+            i += 1
+            continue
+        }
+        let cfg_path = temp_config_path() catch {
+            AppError { .. } => {
+                i += 1
+                continue
+            },
+        }
+        let data_path = "${cfg_path}.gz"
+        let wrote = try {
+            write_curl_config(cfg_path.clone(), edit_key.clone())?
+            write_private_file(data_path.clone(), gz.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            remove_quiet(cfg_path)
+            remove_quiet(data_path)
+            i += 1
+            continue
+        }
+        let child_opt: Option<std.sys.IoChild> = try {
+            .Some(spawn_put_trash(s.base_url.clone(), cfg_path.clone(), data_path.clone(), item.raid.clone(), item.n, meta.clone(), 30)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let child = match child_opt {
+            .Some(c) => c,
+            .None => {
+                remove_quiet(cfg_path)
+                remove_quiet(data_path)
+                let delay = schedule_trash_retry(mut s, key, now, .None)
+                std.sys.Stdio.eprintln("upload of trash ${item.n} could not start; retrying in ${delay}s")
+                return .None
+            },
+        }
+        s.trash_child_raid = item.raid.clone()
+        s.trash_child_n = item.n
+        s.trash_child_pending = item.path.clone()
+        s.trash_child_meta = meta
+        s.trash_child_cfg = cfg_path
+        s.trash_child_data = data_path
+        return .Some(child)
+    }
+    .None
+}
+
+priv fn clear_trash_child(mut s: Session) {
+    s.trash_child_raid = ""
+    s.trash_child_n = 0
+    s.trash_child_pending = ""
+    s.trash_child_cfg = ""
+    s.trash_child_data = ""
+    s.trash_child_meta = TrashMeta {
+        start_ms: 0,
+        end_ms: 0,
+        map_id: 0,
+        fingerprint: "",
+        roster: "",
+        raw_size: 0,
+    }
+}
+
+priv fn reap_trash_child(move child_opt: Option<std.sys.IoChild>, mut s: Session) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    match child_opt {
+        .Some(c) => {
+            let cc = c
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .None => .Some(cc),
+                .Some(_) => {
+                    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                        .Ok(std.sys.IoChild.close(move cc)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                    }
+                    let cfg_path = s.trash_child_cfg.clone()
+                    let data_path = s.trash_child_data.clone()
+                    remove_quiet(cfg_path)
+                    remove_quiet(data_path)
+                    let raid_id = s.trash_child_raid.clone()
+                    let n = s.trash_child_n
+                    let pending_path = s.trash_child_pending.clone()
+                    clear_trash_child(mut s)
+                    let out_opt: Option<std.sys.Output> = match closed {
+                        .Ok(out) => .Some(out),
+                        .Err(_) => .None,
+                    }
+                    let key = "${raid_id}/${n}"
+                    let now = now_secs()
+                    match out_opt {
+                        .Some(out) => {
+                            match trash_outcome_from_output(out) {
+                                .Success { .. } => {
+                                    remove_trash_pending(s.state_dir.clone(), raid_id.clone(), n)
+                                    say("uploaded trash ${n}: ${report_url(s.base_url.clone(), raid_id.clone())}")
+                                    if key == s.trash_retry_key {
+                                        s.trash_retry_key = ""
+                                        s.trash_retry_attempts = 0
+                                        s.trash_retry_next_sec = 0
+                                    }
+                                    s.trash_blocked_announced = ""
+                                },
+                                .Retryable { detail, retry_after, .. } => {
+                                    let delay = schedule_trash_retry(mut s, key, now, retry_after)
+                                    std.sys.Stdio.eprintln("upload of trash ${n} failed ($detail); retrying in ${delay}s")
+                                },
+                                .Blocked { detail, retry_after, .. } => {
+                                    if s.trash_blocked_announced != detail {
+                                        s.trash_blocked_announced = detail.clone()
+                                        let advice = advice_for(detail)
+                                        std.sys.Stdio.eprintln("error: trash ${n} cannot be uploaded ($detail); keeping it pending at $pending_path; $advice")
+                                    }
+                                    let delay = schedule_trash_retry(mut s, key, now, retry_after)
+                                    std.sys.Stdio.eprintln("retrying trash ${n} in ${delay}s")
+                                },
+                                .ConflictNoBoss { .. } => {
+                                    let delay = schedule_trash_retry(mut s, key, now, .None)
+                                    std.sys.Stdio.eprintln("trash ${n} is waiting for the report's first boss upload; retrying in ${delay}s")
+                                },
+                                .ConflictOther { detail } => {
+                                    let moved = move_trash_pending_to_failed(s.state_dir.clone(), raid_id.clone(), n) catch {
+                                        AppError { .. } => "",
+                                        std.sys.IoError { .. } => "",
+                                    }
+                                    if moved.len() > 0 {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept locally at $moved")
+                                    } else {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept pending")
+                                    }
+                                    if key == s.trash_retry_key {
+                                        s.trash_retry_key = ""
+                                        s.trash_retry_attempts = 0
+                                        s.trash_retry_next_sec = 0
+                                    }
+                                },
+                                .NotFound { .. } => {
+                                    s.trash_disabled = true
+                                    std.sys.Stdio.eprintln("trash uploads stopped: server returned 404 not found; restart to try again")
+                                    s.trash_retry_key = ""
+                                    s.trash_retry_attempts = 0
+                                    s.trash_retry_next_sec = 0
+                                },
+                                .Permanent { status, detail } => {
+                                    let moved = move_trash_pending_to_failed(s.state_dir.clone(), raid_id.clone(), n) catch {
+                                        AppError { .. } => "",
+                                        std.sys.IoError { .. } => "",
+                                    }
+                                    if status == 413 {
+                                        std.sys.Stdio.eprintln("trash ${n} is too big: server rejected it (413); kept locally at $moved")
+                                    } else if moved.len() > 0 {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept locally at $moved")
+                                    } else {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept locally")
+                                    }
+                                    if key == s.trash_retry_key {
+                                        s.trash_retry_key = ""
+                                        s.trash_retry_attempts = 0
+                                        s.trash_retry_next_sec = 0
+                                    }
+                                },
+                            }
+                        },
+                        .None => {
+                            let delay = schedule_trash_retry(mut s, key, now, .None)
+                            std.sys.Stdio.eprintln("upload of trash ${n} failed (could not read curl output); retrying in ${delay}s")
+                        },
+                    }
+                    .None
+                },
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        return 0
+    }
+    (ns / 1000000).to_u64()
+}
+
+priv fn poll_watcher(mut run: RunState, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Clock, std.sys.Signals } {
+    let got: Option<std.sys.Signal> = try {
+        std.sys.Signals.try_recv(w)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match got {
+        .Some(_) => {
+            run.signals += 1
+            if run.signals == 1 {
+                run.stopping = true
+                run.deadline_ms = now_ms() + SHUTDOWN_GRACE_MS
+                return 1
+            }
+            if run.signals >= 2 {
+                return 2
+            }
+            1
+        },
+        .None => 0,
+    }
+}
+
+priv fn sleep_interruptible(mut run: RunState, w: std.sys.SignalWatcher, total_ms: u64) -> u8 needs { std.sys.Clock, std.sys.Signals } {
+    let start = now_ms()
+    while now_ms() - start < total_ms {
+        let rc = poll_watcher(mut run, w)
+        if rc != 0 {
+            return rc
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    0
+}
+
+priv fn reap_heartbeat(move hb: Option<std.sys.IoChild>, cfg_path: str, mut s: Session) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    match hb {
+        .Some(c) => {
+            let cc = c
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .Some(_) => {
+                    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                        .Ok(std.sys.IoChild.close(move cc)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                    }
+                    match closed {
+                        .Ok(out) => {
+                            let ok = out.status is .Code { code: 0 }
+                            if !ok {
+                                s.last_heartbeat_sec = 0
+                            }
+                        },
+                        .Err(_) => {
+                            s.last_heartbeat_sec = 0
+                        },
+                    }
+                    remove_quiet(cfg_path)
+                    .None
+                },
+                .None => .Some(cc),
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn abort_heartbeat(move hb: Option<std.sys.IoChild>, cfg_path: str) needs { std.sys.Host } {
+    match hb {
+        .Some(c) => {
+            std.sys.IoChild.abort(move c)
+            remove_quiet(cfg_path)
+        },
+        .None => {},
+    }
+}
+
+priv fn reap_presence_child(
+    move ch: Option<std.sys.IoChild>,
+    cfg_path: str,
+    mut p: PresenceTracker,
+) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    match ch {
+        .Some(c) => {
+            let cc = c
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .Some(_) => {
+                    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                        .Ok(std.sys.IoChild.close(move cc)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                    }
+                    let http = match closed {
+                        .Ok(out) => presence_http_result(out),
+                        .Err(_) => PresenceHttpResult { ok: false, code: 0, retry_after_sec: .None },
+                    }
+                    remove_quiet(cfg_path)
+                    let kind = p.child_kind.clone()
+                    let sig = p.child_sig.clone()
+                    let now = now_secs()
+                    if kind == "put" {
+                        if presence_status_ok(http.code) {
+                            presence_mark_sent_ok(mut p, sig.clone(), now)
+                        } else if presence_status_blocked(http.code) {
+                            presence_mark_sent_blocked(mut p, sig.clone())
+                        } else {
+                            presence_mark_sent_failed(mut p, now, http.retry_after_sec)
+                        }
+                    } else if kind == "delete" {
+                        if !presence_status_ok(http.code) {
+                            presence_delete_failed(mut p, now, http.retry_after_sec)
+                        }
+                    }
+                    p.child_kind = ""
+                    p.child_sig = ""
+                    p.child_del_id = ""
+                    p.child_del_key = ""
+                    p.child_del_attempts = 0
+                    p.child_del_first_fail_sec = 0
+                    .None
+                },
+                .None => .Some(cc),
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn finish_presence_clears(
+    mut p: PresenceTracker,
+    s: Session,
+    cfg_path: str,
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    deadline_ms: u64,
+) -> u8 needs { std.sys.Host, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    loop {
+        let del_opt = presence_pop_delete(mut p)
+        let del = match del_opt {
+            .Some(v) => v,
+            .None => return 0,
+        }
+        if now_ms() >= deadline_ms {
+            presence_add_delete(mut p, del.id.clone(), del.key.clone())
+            return 0
+        }
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(spawn_presence_delete(s.base_url.clone(), cfg_path.clone(), del.id.clone(), del.key.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+        }
+        let child = match spawned {
+            .Ok(c) => c,
+            .Err(_) => {
+                remove_quiet(cfg_path.clone())
+                presence_add_delete(mut p, del.id.clone(), del.key.clone())
+                return 0
+            },
+        }
+        let cc = child
+        loop {
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .Some(_) => {
+                    let _closed = try {
+                        let _ = std.sys.IoChild.close(move cc)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    remove_quiet(cfg_path.clone())
+                    break
+                },
+                .None => {
+                    let sg = poll_watcher(mut run, w)
+                    if sg == 2 {
+                        std.sys.IoChild.abort(move cc)
+                        remove_quiet(cfg_path.clone())
+                        return 2
+                    }
+                    if now_ms() >= deadline_ms {
+                        std.sys.IoChild.abort(move cc)
+                        remove_quiet(cfg_path.clone())
+                        presence_add_delete(mut p, del.id.clone(), del.key.clone())
+                        return 0
+                    }
+                    std.time.sleep(std.time.millis(25))
+                },
+            }
+        }
+    }
+    0
+}
+
+priv fn abort_presence_child(move ch: Option<std.sys.IoChild>, cfg_path: str) needs { std.sys.Host } {
+    match ch {
+        .Some(c) => {
+            std.sys.IoChild.abort(move c)
+            remove_quiet(cfg_path)
+        },
+        .None => {},
+    }
+}
+
+priv fn start_heartbeat(s: Session, cfg_path: str, ended: bool) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(spawn_heartbeat(s.base_url, cfg_path, s.raid_id, s.edit_key, ended)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+    }
+    match spawned {
+        .Ok(c) => .Some(c),
+        .Err(_) => {
+            remove_quiet(cfg_path)
+            .None
+        },
+    }
+}
+
+priv fn finish_ended_heartbeat(
+    move hb: Option<std.sys.IoChild>,
+    cfg_path: str,
+    mut run: RunState,
+    w: std.sys.SignalWatcher,
+    end_deadline: u64,
+) -> u8 needs { std.sys.Host, std.sys.Clock, std.sys.Signals } {
+    match hb {
+        .None => 0,
+        .Some(c) => {
+            let cc = c
+            loop {
+                let waited: Option<std.sys.Exit> = try {
+                    std.sys.IoChild.try_wait(mut cc)?
+                } catch {
+                    std.sys.IoError { .. } => .Some(.Unknown),
+                }
+                match waited {
+                    .Some(_) => {
+                        let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                            .Ok(std.sys.IoChild.close(move cc)?)
+                        } catch {
+                            std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                        }
+                        match closed {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        remove_quiet(cfg_path)
+                        return 0
+                    },
+                    .None => {
+                        let sg = poll_watcher(mut run, w)
+                        if sg == 2 {
+                            std.sys.IoChild.abort(move cc)
+                            remove_quiet(cfg_path)
+                            return 2
+                        }
+                        if now_ms() >= end_deadline {
+                            std.sys.IoChild.abort(move cc)
+                            remove_quiet(cfg_path)
+                            return 0
+                        }
+                        std.time.sleep(std.time.millis(25))
+                    },
+                }
+            }
+            0
+        },
+    }
+}
+
+priv fn poll_file(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if !s.has_log || s.log_name.len() == 0 {
+        match select_newest_log(s.logs_dir)? {
+            .None => {
+                if !s.waiting_announced {
+                    say("waiting for a combat log in ${s.logs_dir}")
+                    s.waiting_announced = true
+                }
+                save_session_state(mut s)?
+                return
+            },
+            .Some(c) => {
+                adopt_log(mut s, c, false, "following ${c.name}")?
+                save_session_state(mut s)?
+                return
+            },
+        }
+    }
+    let path = std.path.join(s.logs_dir, s.log_name)
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    if st_opt is .None {
+        if cutter_is_active(s.cutter) {
+            close_active_pull(mut s)?
+        }
+        warn("${s.log_name} disappeared")
+        match select_newest_log(s.logs_dir)? {
+            .Some(c) => {
+                adopt_log(mut s, c, false, "following ${c.name}")?
+            },
+            .None => {
+                clear_log_state(mut s)
+            },
+        }
+        save_session_state(mut s)?
+        return
+    }
+    let .Some(st) = st_opt else {
+        return
+    }
+    let now_growth = now_secs()
+    if st.len > s.last_seen_len {
+        s.last_growth_sec = now_growth
+    }
+    s.last_seen_len = st.len
+    s.last_seen_mtime_ns = st.modified.ns
+    let cur_head = head_hash_of(path)?
+    let identity_changed = st.inode != s.inode || st.inode_hi != s.inode_hi || st.dev != s.dev
+    let truncated = st.len < s.read_offset
+    let head_changed = s.head_hash != 0 && cur_head != s.head_hash
+    if identity_changed || truncated || head_changed {
+        let reason = if identity_changed { "replaced" } else if truncated { "truncated" } else { "rewritten" }
+        warn("${s.log_name} $reason; restarting from the top")
+        let choice = LogChoice {
+            name: s.log_name.clone(),
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            dev: st.dev,
+            modified_ns: st.modified.ns,
+            len: st.len,
+        }
+        adopt_log(mut s, choice, false, "")?
+        save_session_state(mut s)?
+        return
+    }
+    if s.head_hash == 0 && cur_head != 0 {
+        s.head_hash = cur_head
+    }
+    match select_newest_log(s.logs_dir)? {
+        .Some(newest) => {
+            if newest.name != s.log_name {
+                say("newer log ${newest.name} found; finishing ${s.log_name}")
+                read_to_eof(mut s)?
+                flush_trailing_partial(mut s)?
+                if cutter_is_active(s.cutter) {
+                    close_active_pull(mut s)?
+                }
+                adopt_log(mut s, newest, false, "switching to ${newest.name}")?
+                save_session_state(mut s)?
+                return
+            }
+        },
+        .None => {},
+    }
+    read_to_eof(mut s)?
+    save_session_state(mut s)?
+}
+
+priv fn print_shutdown_summary(s: Session, run: RunState, pending_count: u64) needs { std.sys.Host } {
+    let total: u64 = 0
+    let active_count: u64 = 0
+    let i: u64 = 0
+    while i < run.uploads.len() {
+        total += run.uploads[i].count
+        if run.uploads[i].raid_id == s.raid_id {
+            active_count = run.uploads[i].count
+        }
+        i += 1
+    }
+    if total == 0 {
+        say("no boss fights were uploaded")
+    } else {
+        let noun = if total == 1 { "fight" } else { "fights" }
+        say("uploaded ${total} boss ${noun} this run")
+    }
+    if pending_count > 0 {
+        if pending_count == 1 {
+            say("1 fight is still waiting and will be uploaded next time")
+        } else {
+            say("${pending_count} fights are still waiting and will be uploaded next time")
+        }
+    }
+    if total > 0 && active_count == 0 {
+        say("no boss fights were uploaded to this report")
+    }
+    let printed: Vec<str> = Vec.new()
+    let si: u64 = 0
+    while si < s.reports.len() {
+        let r = s.reports[si]
+        if r != s.raid_id && !str_in_list(printed, r) {
+            printed.push(r.clone())
+            say("report: ${report_url(s.base_url, r)}")
+        }
+        si += 1
+    }
+    let j: u64 = 0
+    while j < run.uploads.len() {
+        let r = run.uploads[j]
+        if r.raid_id != s.raid_id && r.count > 0 && !str_in_list(printed, r.raid_id) {
+            printed.push(r.raid_id.clone())
+            say("report: ${report_url(s.base_url, r.raid_id)}")
+        }
+        j += 1
+    }
+    if active_count > 0 || str_in_list(s.reports, s.raid_id) {
+        say("report: ${report_url(s.base_url, s.raid_id)}")
+    }
+}
+
+priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    let lst = try {
+        std.sys.Fs.stat(args.logs_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail AppError { msg: "cannot access Logs directory $path: ${std.sys.IoKind.message(kind)}" },
+    }
+    if !(lst.kind is .Dir) {
+        fail AppError { msg: "Logs path is not a directory: ${args.logs_dir}" }
+    }
+    let w_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        .Ok(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Err(std.sys.IoError { kind, path: "" }),
+    }
+    let w = match w_res {
+        .Ok(watcher) => watcher,
+        .Err(e) => fail AppError { msg: "could not watch signals: ${std.sys.IoKind.message(e.kind)}" },
+    }
+    defer std.sys.Signals.close(move w)?
+    let s = session_init(args)?
+    let run = RunState {
+        stopping: false,
+        signals: 0,
+        deadline_ms: 0,
+        uploads: Vec.new(),
+    }
+    say_report(s.base_url, s.raid_id)
+    prepare_log(mut s)?
+    if s.trash_legacy_resume {
+        let site_read = read_site_trash(s.site_url.clone(), s.raid_id.clone())
+        if site_read.status == 200 {
+            s.trash_existing = site_read.trash
+            let first_free: u64 = 0
+            let cand: u64 = 1
+            while cand <= TRASH_NUMBER_LIMIT && first_free == 0 {
+                if !site_has_number(s.trash_existing.clone(), cand) {
+                    first_free = cand
+                }
+                cand += 1
+            }
+            if first_free > 0 {
+                s.trash_next = first_free
+            }
+        }
+        s.trash_legacy_resume = false
+        save_session_state(mut s)?
+    }
+    say_report(s.base_url, s.raid_id)
+    let loot_game_root = game_root_from_logs_dir(args.logs_dir.clone())
+    let loot_watcher = loot_watcher_new()
+    prune_report_records(s.state_dir.clone(), now_secs())
+    let first_loot_tick = true
+    let hb_cfg = std.path.join(s.state_dir, "heartbeat.config")
+    let hb_child: Option<std.sys.IoChild> = .None
+    let trash_child: Option<std.sys.IoChild> = .None
+    let presence_cfg = std.path.join(s.state_dir, "presence.config")
+    let presence_child: Option<std.sys.IoChild> = .None
+    let presence = presence_new(now_ms())
+    let fb_seen: u64 = 0
+    let hb_allowed_prev = true
+    while true {
+        let rc = poll_watcher(mut run, w)
+        if rc == 2 {
+            cancel_trash_child(move trash_child, mut s)
+            abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
+            return 130
+        }
+        if rc == 1 {
+            break
+        }
+        let _: () = try {
+            poll_file(mut s)?
+        } catch {
+            AppError { msg } => {
+                cancel_trash_child(move trash_child, mut s)
+                abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
+                fail AppError { msg }
+            },
+            std.sys.IoError { kind, path } => {
+                cancel_trash_child(move trash_child, mut s)
+                abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        let rc2 = poll_watcher(mut run, w)
+        if rc2 == 2 {
+            cancel_trash_child(move trash_child, mut s)
+            abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
+            return 130
+        }
+        if rc2 == 1 {
+            break
+        }
+        trash_child = reap_trash_child(move trash_child, mut s)
+        presence_sync_report(mut presence, s.raid_id.clone())
+        let up = try {
+            upload_pending(mut s, mut run, w, false, mut presence)?
+        } catch {
+            AppError { msg } => {
+                cancel_trash_child(move trash_child, mut s)
+                abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
+                fail AppError { msg }
+            },
+            std.sys.IoError { kind, path } => {
+                cancel_trash_child(move trash_child, mut s)
+                abort_heartbeat(move hb_child, hb_cfg)
+                abort_presence_child(move presence_child, presence_cfg.clone())
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if up == 2 {
+            cancel_trash_child(move trash_child, mut s)
+            abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
+            return 130
+        }
+        trash_child = match move trash_child {
+            .Some(c) => .Some(c),
+            .None => start_trash_upload(mut s),
+        }
+        let force_loot = first_loot_tick
+        first_loot_tick = false
+        let loot_root_arg: Option<str> = match loot_game_root {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
+        stream_loot_tick(
+            s.state_dir.clone(),
+            s.base_url.clone(),
+            s.site_url.clone(),
+            s.logs_dir.clone(),
+            loot_root_arg,
+            s.raid_id.clone(),
+            s.edit_key.clone(),
+            s.run_map_id,
+            mut loot_watcher,
+            force_loot,
+        )
+        let presence_events = addon_take_presences(mut loot_watcher.addon)
+        let pnow_ms = now_ms()
+        let pnow_sec = now_secs()
+        let latest_growth = presence_latest_growth(s.last_growth_sec, loot_watcher.addon.last_growth_sec)
+        let pi: u64 = 0
+        while pi < presence_events.len() {
+            let ev_fighting = presence_events[pi].state == "f"
+            let ev_alive = presence_sign_of_life(latest_growth, pnow_sec, ev_fighting)
+            let _res: Result<bool, AppError> = try {
+                .Ok(presence_accept_addon(mut presence, presence_events[pi], pnow_ms, ev_alive, s.raid_id.clone(), s.edit_key.clone())?)
+            } catch {
+                AppError { msg } => .Err(AppError { msg }),
+            }
+            pi += 1
+        }
+        if s.fb_seq != fb_seen {
+            fb_seen = s.fb_seq
+            let event_epoch = if s.fb_at_ms > 0 { wall_ms_to_epoch_ms(s.fb_at_ms) } else { 0 }
+            let age = if event_epoch > 0 && pnow_ms > event_epoch { pnow_ms - event_epoch } else if event_epoch > 0 { 0 } else { 999999999 }
+            let fb_apply = event_epoch > 0 && event_epoch <= pnow_ms + 120000 && age <= PRESENCE_STALE_ACCEPT_MS
+            if fb_apply {
+                let fb_alive = presence_sign_of_life(latest_growth, pnow_sec, false)
+                let _res: Result<bool, AppError> = try {
+                    .Ok(presence_apply_fallback(mut presence, s.fb_seq, s.fb_inside, s.fb_map_id, s.fb_zone.clone(), fb_alive, s.raid_id.clone(), s.edit_key.clone())?)
+                } catch {
+                    AppError { msg } => .Err(AppError { msg }),
+                }
+            }
+        }
+        let _fight_expired = presence_expire_fight(mut presence, pnow_ms)
+        let alive_now = presence_sign_of_life(latest_growth, pnow_sec, presence.state == "fighting")
+        let _life: Result<bool, AppError> = try {
+            .Ok(presence_tick_life(mut presence, alive_now, s.raid_id.clone(), s.edit_key.clone())?)
+        } catch {
+            AppError { msg } => .Err(AppError { msg }),
+        }
+        presence_sync_report(mut presence, s.raid_id.clone())
+        if run.stopping {
+            break
+        }
+        // Reap the single non-blocking presence request, if any.
+        presence_child = reap_presence_child(move presence_child, presence_cfg.clone(), mut presence)
+        presence_child = match move presence_child {
+            .Some(c) => .Some(c),
+            .None => presence_spawn_next(mut presence, s.base_url.clone(), presence_cfg.clone(), pnow_ms, pnow_sec),
+        }
+        let hb_allowed = !presence.presence_known || presence.known_inside
+        if hb_allowed_prev && !hb_allowed {
+            if s.claimed {
+                send_ended_heartbeat_for(s, s.raid_id.clone(), s.edit_key.clone())
+                s.last_heartbeat_sec = 0
+            }
+        }
+        hb_allowed_prev = hb_allowed
+        hb_child = reap_heartbeat(move hb_child, hb_cfg, mut s)
+        hb_child = match move hb_child {
+            .Some(c) => .Some(c),
+            .None => {
+                let now_hb = now_secs()
+                let growing = s.claimed && s.last_growth_sec > 0 && now_hb >= s.last_growth_sec && now_hb - s.last_growth_sec <= 600
+                if hb_allowed && growing && (s.last_heartbeat_sec == 0 || now_hb >= s.last_heartbeat_sec + 60) {
+                    let started = start_heartbeat(s, hb_cfg, false)
+                    if started is .Some(_) {
+                        s.last_heartbeat_sec = now_hb
+                    }
+                    started
+                } else {
+                    .None
+                }
+            },
+        }
+        let sl = sleep_interruptible(mut run, w, 1000)
+        if sl == 2 {
+            cancel_trash_child(move trash_child, mut s)
+            abort_heartbeat(move hb_child, hb_cfg)
+            abort_presence_child(move presence_child, presence_cfg.clone())
+            return 130
+        }
+        if sl == 1 {
+            break
+        }
+    }
+    cancel_trash_child(move trash_child, mut s)
+    abort_heartbeat(move hb_child, hb_cfg)
+    abort_presence_child(move presence_child, presence_cfg.clone())
+    presence_queue_clear(mut presence)
+    let pclear_deadline = now_ms() + 2000
+    let pclear_end = if run.deadline_ms > 0 && run.deadline_ms < pclear_deadline { run.deadline_ms } else { pclear_deadline }
+    let pclear = finish_presence_clears(mut presence, s, presence_cfg.clone(), mut run, w, pclear_end)
+    if pclear == 2 {
+        return 130
+    }
+    save_session_state(mut s)?
+    let ended_child: Option<std.sys.IoChild> = if s.claimed {
+        start_heartbeat(s, hb_cfg, true)
+    } else {
+        .None
+    }
+    let sc = try {
+        upload_pending(mut s, mut run, w, true, mut presence)?
+    } catch {
+        AppError { msg } => {
+            abort_heartbeat(move ended_child, hb_cfg)
+            fail AppError { msg }
+        },
+        std.sys.IoError { kind, path } => {
+            abort_heartbeat(move ended_child, hb_cfg)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    if sc == 2 {
+        abort_heartbeat(move ended_child, hb_cfg)
+        return 130
+    }
+    let loot_root_arg: Option<str> = match loot_game_root {
+        .Some(r) => .Some(r.clone()),
+        .None => .None,
+    }
+    stream_loot_tick(
+        s.state_dir.clone(),
+        s.base_url.clone(),
+        s.site_url.clone(),
+        s.logs_dir.clone(),
+        loot_root_arg,
+        s.raid_id.clone(),
+        s.edit_key.clone(),
+        s.run_map_id,
+        mut loot_watcher,
+        true,
+    )
+    // The ended heartbeat runs while pending fights drain; wait at most two
+    // seconds for it inside the existing shutdown grace.
+    let wait_until = now_ms() + 2000
+    let end_deadline = if run.deadline_ms > 0 && run.deadline_ms < wait_until { run.deadline_ms } else { wait_until }
+    let end_code = finish_ended_heartbeat(move ended_child, hb_cfg, mut run, w, end_deadline)
+    if end_code == 2 {
+        return 130
+    }
+    save_session_state(mut s)?
+    let pending_count = pending_list(s.state_dir)?.len()
+    print_shutdown_summary(s, run, pending_count)
+    if pending_count > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let raw_args = std.os.args()
+    let action = parse_cli(raw_args)
+    match action {
+        .Help { text } => {
+            let out = "${text}\n"
+            let _ = std.sys.Stdio.write_out(out) ?? ()
+            0
+        },
+        .Usage { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            2
+        },
+        .Stream { args } => {
+            let code = try {
+                run_stream(args)?
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
+        },
+        .Upload { file, url } => {
+            let code = try {
+                run_upload(file, url)?
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
+        },
+        .Loot { logs_dir, url } => {
+            let code = try {
+                let lst = try {
+                    std.sys.Fs.stat(logs_dir.clone())?
+                } catch {
+                    std.sys.IoError { kind, path } => fail AppError { msg: "cannot access Logs directory $path: ${std.sys.IoKind.message(kind)}" },
+                }
+                if !(lst.kind is .Dir) {
+                    fail AppError { msg: "Logs path is not a directory: $logs_dir" }
+                }
+                let game_root = game_root_from_logs_dir(logs_dir.clone()) ?? fail AppError { msg: "cannot find the game folder above $logs_dir" }
+                let state_dir = resolve_state_dir()?
+                loot_command(state_dir, url.clone(), url, logs_dir.clone(), game_root)
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
+        },
+        .Trash { input_path, url, dry_run } => {
+            let code = try {
+                run_trash_command(input_path, url, dry_run)?
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
+        },
+    }
+}

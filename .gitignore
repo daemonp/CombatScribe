@@ -21,3 +21,9 @@ Thumbs.db
 examples/
 todo
 /.claude/worktrees/
+
+# Generated deploy-time gear lookup table (from EverlookDB downloads; not committed)
+web/worker/public/gear-lookup.json
+web/worker/public/assets/gear-items.*.json
+web/worker/public/assets/gear-enchants.*.json
+web/worker/public/assets/gear-talents.*.json

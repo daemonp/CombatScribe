@@ -1,0 +1,280 @@
+namespace helper
+
+fn trash_ts(sec: u64) -> str {
+    let s = if sec < 10 { "0${sec}" } else { "${sec}" }
+    "11/16/2026 20:00:${s}.000"
+}
+
+fn trash_line(ts: str, event: str) -> str {
+    "${ts}  ${event}"
+}
+
+fn trash_damage(ts: str, src_name: str, dst_name: str, src_guid: str, dst_guid: str) -> str {
+    "${ts}  SWING_DAMAGE,${src_guid},\"${src_name}\",0x511,0x80000000,${dst_guid},\"${dst_name}\",0xa48,0x80,1,2,3"
+}
+
+fn trash_enemy_damage(ts: str, src_name: str, dst_name: str, src_guid: str, dst_guid: str) -> str {
+    "${ts}  SWING_DAMAGE,${src_guid},\"${src_name}\",0xa48,0x80,${dst_guid},\"${dst_name}\",0x511,0x80000000,1,2,3"
+}
+
+fn push_damage_lines(mut lines: Vec<str>, ts: str, count: u64, label: str) {
+    let i: u64 = 0
+    while i < count {
+        lines.push(trash_damage(ts.clone(), "Tester-Élara", "${label} Mob ${i}", "Player-1-0001", "Creature-0-1-77-2-3-${i}"))
+        i += 1
+    }
+}
+
+fn feed_trash_lines(mut t: TrashTracker, lines: Vec<str>, mut out: Vec<TrashCut>) -> u64 {
+    let off: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let end = off + line.len() + 1
+        trash_tracker_line(mut t, line, off, end)
+        off = end
+        loop {
+            match trash_tracker_take_ready(mut t) {
+                .Some(cut) => out.push(cut),
+                .None => { break },
+            }
+        }
+        i += 1
+    }
+    off
+}
+
+fn trash_cut_text(cut: TrashCut) -> str {
+    std.text.from_utf8_lossy(cut.body.view_of())
+}
+
+test "trash overlapping bosses: only lines after the last open encounter and before the next start" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Overlap Zone\",1"))
+    lines.push(trash_line(trash_ts(1), "ENCOUNTER_START,101,\"Alpha\",1,5,77"))
+    lines.push(trash_damage(trash_ts(2), "AlphaTarget", "Boss", "Player-1-0001", "Creature-0-1-77-2-3-0"))
+    lines.push(trash_line(trash_ts(3), "ENCOUNTER_START,102,\"Beta\",1,5,77"))
+    lines.push(trash_line(trash_ts(4), "ENCOUNTER_END,101,\"Alpha\",1,5,1,3000"))
+    let before_end = 0
+    let l: u64 = 0
+    while l < lines.len() {
+        before_end += lines[l].len() + 1
+        l += 1
+    }
+    let _ = before_end
+    let mut_lines: Vec<str> = lines
+    mut_lines.push(trash_line(trash_ts(6), "ENCOUNTER_END,102,\"Beta\",1,5,1,3000"))
+    push_damage_lines(mut mut_lines, trash_ts(7), 20, "Trash")
+    mut_lines.push(trash_line(trash_ts(8), "ENCOUNTER_START,103,\"Gamma\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, mut_lines, mut cuts)
+    assert cuts.len() == 1
+    let c = cuts[0]
+    assert c.damage == 20
+    assert c.map_id == 77
+    assert c.start_ms == timestamp_ms(trash_ts(6))
+    assert c.end_ms == timestamp_ms(trash_ts(8))
+    assert c.ended_at_boss_start
+    let text = trash_cut_text(c)
+    assert text.contains("Trash Mob 0")
+    assert text.contains("COMBAT_LOG_VERSION")
+    assert text.contains("ZONE_CHANGE,77")
+    assert !text.contains("ENCOUNTER_START")
+    assert !text.contains("ENCOUNTER_END")
+    assert !text.contains("AlphaTarget")
+}
+
+test "trash stretch start after boss END covers header duration drift" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Drift Zone\",1"))
+    lines.push(trash_line(trash_ts(1), "ENCOUNTER_START,150,\"Drift Boss\",1,5,77"))
+    lines.push(trash_line(trash_ts(5), "ENCOUNTER_END,150,\"Drift Boss\",1,5,1,5000"))
+    push_damage_lines(mut lines, trash_ts(6), 20, "AfterDrift")
+    lines.push(trash_line(trash_ts(7), "ENCOUNTER_START,151,\"Next Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert cuts[0].start_ms == timestamp_ms(trash_ts(1)) + 5000
+    assert cuts[0].start_ms > timestamp_ms(trash_ts(5))
+}
+
+test "trash leftover encounter without END stops swallowing trash after twenty minutes" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Stale Zone\",1"))
+    lines.push(trash_line(trash_ts(1), "ENCOUNTER_START,201,\"No End Boss\",1,5,77"))
+    lines.push(trash_damage(trash_ts(2), "Inside", "No End Boss", "Player-1-0001", "Creature-0-1-77-2-3-1"))
+    let ts_late = "11/16/2026 20:21:00.000"
+    push_damage_lines(mut lines, ts_late, 20, "AfterStale")
+    lines.push(trash_line("11/16/2026 20:22:00.000", "ENCOUNTER_START,202,\"Next Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    let c = cuts[0]
+    assert c.damage == 20
+    assert c.start_ms == timestamp_ms("11/16/2026 20:00:01.000") + 20 * 60 * 1000
+    assert trash_cut_text(c).contains("AfterStale Mob 0")
+    assert !trash_cut_text(c).contains("Inside")
+}
+
+test "trash reload mid-stretch keeps one stretch for the same map" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Reload Zone\",1"))
+    lines.push(trash_line(trash_ts(1), "ENCOUNTER_START,301,\"Boss One\",1,5,77"))
+    lines.push(trash_line(trash_ts(2), "ENCOUNTER_END,301,\"Boss One\",1,5,1,1000"))
+    push_damage_lines(mut lines, trash_ts(3), 20, "BeforeReload")
+    lines.push(trash_line(trash_ts(4), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(4), "ZONE_CHANGE,77,\"Reload Zone\",1"))
+    push_damage_lines(mut lines, trash_ts(5), 20, "AfterReload")
+    lines.push(trash_line(trash_ts(6), "ENCOUNTER_START,302,\"Boss Two\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    let c = cuts[0]
+    assert c.damage == 40
+    assert c.start_ms == timestamp_ms(trash_ts(2))
+    assert c.end_ms == timestamp_ms(trash_ts(6))
+    assert trash_cut_text(c).contains("BeforeReload Mob 0")
+    assert trash_cut_text(c).contains("AfterReload Mob 0")
+}
+
+test "trash re-entry with zero difficulty stays inside an instance map" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Reentry Zone\",0"))
+    push_damage_lines(mut lines, trash_ts(1), 20, "Reentry")
+    lines.push(trash_line(trash_ts(2), "ENCOUNTER_START,601,\"Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert cuts[0].damage == 20
+    assert cuts[0].map_id == 77
+}
+
+test "trash encounter map marks inside when zone change carried zero map" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,0,\"Zero Map Zone\",0"))
+    lines.push(trash_line(trash_ts(1), "ENCOUNTER_START,701,\"Boss One\",1,5,88"))
+    lines.push(trash_line(trash_ts(2), "ENCOUNTER_END,701,\"Boss One\",1,5,1,1000"))
+    push_damage_lines(mut lines, trash_ts(3), 20, "AfterBoss")
+    lines.push(trash_line(trash_ts(4), "ENCOUNTER_START,702,\"Boss Two\",1,5,88"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert cuts[0].damage == 20
+    assert cuts[0].map_id == 88
+}
+
+test "trash graveyard run keeps stretch over short outside and omits outside lines" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Grave Zone\",1"))
+    push_damage_lines(mut lines, trash_ts(1), 20, "InsideOne")
+    lines.push(trash_line(trash_ts(10), "ZONE_CHANGE,0,\"Searing Gorge\",0"))
+    let outside_line = trash_damage(trash_ts(20), "Tester", "OutsideMob", "Player-1-0001", "Creature-0-1-0-2-3-9")
+    lines.push(outside_line)
+    lines.push(trash_line("11/16/2026 20:04:00.000", "ZONE_CHANGE,77,\"Grave Zone\",1"))
+    push_damage_lines(mut lines, "11/16/2026 20:05:00.000", 20, "InsideTwo")
+    lines.push(trash_line("11/16/2026 20:06:00.000", "ENCOUNTER_START,401,\"Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    let c = cuts[0]
+    assert c.damage == 40
+    assert c.start_ms == timestamp_ms(trash_ts(0))
+    assert c.end_ms == timestamp_ms("11/16/2026 20:06:00.000")
+    assert trash_cut_text(c).contains("InsideOne Mob 0")
+    assert trash_cut_text(c).contains("InsideTwo Mob 0")
+    assert !trash_cut_text(c).contains("OutsideMob")
+}
+
+test "trash ten minutes outside ends stretch and re-entry starts a new one" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Long Outside\",1"))
+    push_damage_lines(mut lines, trash_ts(1), 20, "FirstStretch")
+    lines.push(trash_line(trash_ts(10), "ZONE_CHANGE,0,\"Searing Gorge\",0"))
+    lines.push(trash_line("11/16/2026 20:21:00.000", "ZONE_CHANGE,77,\"Long Outside\",1"))
+    push_damage_lines(mut lines, "11/16/2026 20:22:00.000", 20, "SecondStretch")
+    lines.push(trash_line("11/16/2026 20:23:00.000", "ENCOUNTER_START,501,\"Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 2
+    let a = cuts[0]
+    let b = cuts[1]
+    assert a.damage == 20 && trash_cut_text(a).contains("FirstStretch Mob 0") && !trash_cut_text(a).contains("SecondStretch")
+    assert a.end_ms == timestamp_ms(trash_ts(10)) + 10 * 60 * 1000
+    assert b.damage == 20 && trash_cut_text(b).contains("SecondStretch Mob 0") && !trash_cut_text(b).contains("FirstStretch")
+    assert b.start_ms == timestamp_ms("11/16/2026 20:21:00.000")
+    assert b.end_ms == timestamp_ms("11/16/2026 20:23:00.000")
+}
+
+test "trash damage counts use GUID flags not names and accept accented names" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Accent Zone\",1"))
+    let i: u64 = 0
+    while i < 20 {
+        if i % 2 == 0 {
+            lines.push(trash_damage(trash_ts(1), "Élara", "Enemy", "Player-1-0001", "Creature-0-1-77-2-3-1"))
+        } else {
+            lines.push(trash_enemy_damage(trash_ts(1), "Enemy", "Élara", "Creature-0-1-77-2-3-1", "Player-1-0001"))
+        }
+        i += 1
+    }
+    lines.push(trash_line(trash_ts(2), "ENCOUNTER_START,601,\"Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert cuts[0].damage == 20
+    assert trash_cut_text(cuts[0]).contains("Élara")
+}
+
+test "trash stretches with fewer than twenty damage events are dropped" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Drop Zone\",1"))
+    push_damage_lines(mut lines, trash_ts(1), 19, "TooLittle")
+    lines.push(trash_line(trash_ts(2), "ENCOUNTER_START,701,\"Boss One\",1,5,77"))
+    lines.push(trash_line(trash_ts(3), "ENCOUNTER_END,701,\"Boss One\",1,5,1,1000"))
+    push_damage_lines(mut lines, trash_ts(4), 20, "Enough")
+    lines.push(trash_line(trash_ts(5), "ENCOUNTER_START,702,\"Boss Two\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert trash_cut_text(cuts[0]).contains("Enough Mob 0")
+    assert !trash_cut_text(cuts[0]).contains("TooLittle")
+}
+
+test "trash ends stretch on different instance map and starts new map stretch" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Map A\",1"))
+    push_damage_lines(mut lines, trash_ts(1), 20, "MapA")
+    lines.push(trash_line(trash_ts(2), "ZONE_CHANGE,88,\"Map B\",1"))
+    push_damage_lines(mut lines, trash_ts(3), 20, "MapB")
+    lines.push(trash_line(trash_ts(4), "ENCOUNTER_START,801,\"Boss B\",1,5,88"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 2
+    assert cuts[0].map_id == 77 && cuts[1].map_id == 88
+    assert cuts[0].end_ms == timestamp_ms(trash_ts(2))
+    assert cuts[1].start_ms == timestamp_ms(trash_ts(2))
+    assert trash_cut_text(cuts[0]).contains("MapA Mob 0") && !trash_cut_text(cuts[0]).contains("MapB")
+    assert trash_cut_text(cuts[1]).contains("MapB Mob 0") && !trash_cut_text(cuts[1]).contains("MapA")
+}

@@ -1,0 +1,835 @@
+namespace helper
+
+pub struct UploadMeta {
+    pub result: str,
+    pub duration_ms: u64,
+    pub fingerprint: str,
+    pub roster: str,
+    pub boss: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub map_id: u64,
+}
+
+pub enum CurlOutcome {
+    Success,
+    Retryable { status: u64, detail: str, retry_after: Option<u64> },
+    Blocked { status: u64, detail: str, retry_after: Option<u64> },
+    Permanent { status: u64, detail: str },
+}
+
+pub struct ParsedResponse {
+    pub code: u64,
+    pub body: str,
+    pub retry_after_sec: Option<u64>,
+}
+
+pub fn parse_pending_meta(text: str) -> Option<UploadMeta> {
+    let meta_result = ""
+    let meta_duration = ""
+    let meta_end = ""
+    let meta_fp = ""
+    let meta_roster = ""
+    let meta_boss_hex = ""
+    let meta_start_ms = ""
+    let meta_end_ms = ""
+    let meta_map_id = ""
+    for mline in text.split("\n") {
+        if mline.len() == 0 {
+            continue
+        }
+        let eq = find_byte_from(mline, 0, '=') ?? continue
+        let mkey: str = mline[0..eq]
+        let mval: str = mline[eq + 1..mline.len()]
+        if mkey == "result" {
+            meta_result = mval.clone()
+        } else if mkey == "duration_ms" {
+            meta_duration = mval.clone()
+        } else if mkey == "end" {
+            meta_end = mval.clone()
+        } else if mkey == "fingerprint" {
+            meta_fp = mval.clone()
+        } else if mkey == "roster" {
+            meta_roster = mval.clone()
+        } else if mkey == "boss_hex" {
+            meta_boss_hex = mval.clone()
+        } else if mkey == "start_ms" {
+            meta_start_ms = mval.clone()
+        } else if mkey == "end_ms" {
+            meta_end_ms = mval.clone()
+        } else if mkey == "map_id" {
+            meta_map_id = mval.clone()
+        }
+    }
+    let result_ok = meta_result == "kill" || meta_result == "wipe"
+    let duration_ok = match parse_u64_text(meta_duration) {
+        .Some(v) => v <= 86400000,
+        .None => false,
+    }
+    if result_ok && duration_ok && meta_end == "1" && validate_hex64(meta_fp) {
+        let boss = hex_decode_str(meta_boss_hex) ?? ""
+        return .Some(UploadMeta {
+            result: meta_result,
+            duration_ms: parse_u64_text(meta_duration) ?? 0,
+            fingerprint: meta_fp,
+            roster: meta_roster,
+            boss,
+            start_ms: parse_u64_text(meta_start_ms) ?? 0,
+            end_ms: parse_u64_text(meta_end_ms) ?? 0,
+            map_id: parse_u64_text(meta_map_id) ?? 0,
+        })
+    }
+    .None
+}
+
+pub fn clean_snippet(s: str, limit: u64) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && is_space_byte(s.byte(start)) {
+        start += 1
+    }
+    let end = n
+    while end > start && is_space_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    if end - start > limit {
+        end = start + limit
+    }
+    let out = std.bytes.Bytes.with_capacity(limit + 1)
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push_byte(' ')
+        } else if b >= 0x20 && b != 0x7f {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn write_curl_config(path: str, key: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cfg = "header = \"X-Edit-Key: $key\"\n"
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384)?
+    std.sys.Fs.write_all(fd, cfg)?
+}
+
+pub fn write_curl_config_with_presence(path: str, key: str, presence_key: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cfg = "header = \"X-Edit-Key: $key\"\n"
+    if presence_key.len() > 0 {
+        cfg.push("header = \"X-Presence-Key: $presence_key\"\n")
+    }
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384)?
+    std.sys.Fs.write_all(fd, cfg)?
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Host } {
+    let res: Result<(), std.sys.IoError> = try {
+        if (std.sys.Fs.exists(path) ?? false) {
+            std.sys.Fs.remove(path)?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: p } => .Err(std.sys.IoError { kind, path: p }),
+    }
+    if res is .Err(_) {
+        std.sys.Stdio.eprintln("warning: could not remove temporary file")
+    }
+}
+
+pub fn temp_config_path() -> str needs { std.sys.Host } fails { AppError } {
+    let dir = "/tmp"
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => {
+            if v.len() > 0 {
+                dir = v.clone()
+            }
+        },
+        .None => {},
+    }
+    let nonce = random_hex32()?
+    "$dir/combatscribe-live-$nonce.config"
+}
+
+pub fn spawn_put(
+    base_url: str,
+    cfg_path: str,
+    data_path: str,
+    raid_id: str,
+    n: u64,
+    meta: UploadMeta,
+    max_time_sec: u64,
+    presence_id: str,
+) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "PUT")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/gzip")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Pull-Result: ${meta.result}")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Pull-Duration-Ms: ${meta.duration_ms}")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Pull-End: 1")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Pull-Fingerprint: ${meta.fingerprint}")
+    if meta.roster.len() > 0 {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Pull-Roster: ${meta.roster}")
+    }
+    if presence_id.len() > 0 {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Presence-Id: ${presence_id}")
+    }
+    let data_arg = "@${data_path}"
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, data_arg)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "${max_time_sec}")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/raids/${raid_id}/pulls/${n}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_put_loot(
+    base_url: str,
+    cfg_path: str,
+    data_path: str,
+    raid_id: str,
+    edit_key: str,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "PUT")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    let data_arg = "@${data_path}"
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, data_arg)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "2")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "8")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/raids/${raid_id}/loot"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_check(base_url: str, fingerprint: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/sessions/check?fp=${fingerprint}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_heartbeat(
+    base_url: str,
+    cfg_path: str,
+    raid_id: str,
+    edit_key: str,
+    ended: bool,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let body = if ended { "{\"state\":\"ended\"}" } else { "{\"state\":\"live\"}" }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, body)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    let url = "${base_url}/api/raids/${raid_id}/heartbeat"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_presence_put(
+    base_url: str,
+    cfg_path: str,
+    presence_id: str,
+    edit_key: str,
+    body: str,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "PUT")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, body)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/presence/${presence_id}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_presence_delete(
+    base_url: str,
+    cfg_path: str,
+    presence_id: str,
+    edit_key: str,
+) -> std.sys.IoChild needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    write_curl_config(cfg_path, edit_key)?
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "DELETE")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/presence/${presence_id}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub struct PresenceHttpResult {
+    pub ok: bool,
+    pub code: u64,
+    pub retry_after_sec: Option<u64>,
+}
+
+/// Classifies a presence curl response by its HTTP status line, not curl exit
+/// code, so 403/429/503 are never mistaken for a successful send.
+pub fn presence_http_result(out: std.sys.Output) -> PresenceHttpResult {
+    let exit_ok = false
+    match out.status {
+        .Code { code } => {
+            if code == 0 { exit_ok = true }
+        },
+        .Signal { .. } => {},
+        .Unknown => {},
+    }
+    if !exit_ok {
+        return PresenceHttpResult { ok: false, code: 0, retry_after_sec: .None }
+    }
+    let parsed = parse_response(out.stdout)
+    match parsed {
+        .Some(p) => {
+            if p.code >= 200 && p.code < 300 {
+                PresenceHttpResult { ok: true, code: p.code, retry_after_sec: p.retry_after_sec }
+            } else {
+                PresenceHttpResult { ok: false, code: p.code, retry_after_sec: p.retry_after_sec }
+            }
+        },
+        .None => PresenceHttpResult { ok: false, code: 0, retry_after_sec: .None },
+    }
+}
+
+fn find_substr(haystack: str, needle: str) -> Option<u64> {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 {
+        return .Some(0)
+    }
+    if m > n {
+        return .None
+    }
+    let last = n - m
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let ok = true
+        while j < m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            c = c + 32
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn contains_ci(haystack: str, needle: str) -> bool {
+    let h = lower_ascii(haystack)
+    let n = lower_ascii(needle)
+    match find_substr(h, n) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn advice_for(detail: str) -> str {
+    if contains_ci(detail, "closed") {
+        return "public uploads are closed; try again later"
+    }
+    if contains_ci(detail, "limit") || contains_ci(detail, "quota") || contains_ci(detail, "too many") {
+        return "server limit reached; try again later"
+    }
+    "the server rejected this raid's edit key; start a new report (helper stream without --resume) for future pulls"
+}
+
+fn extract_json_error(body: str) -> str {
+    let key_pos = find_substr(body, "\"error\"") ?? return ""
+    let i = key_pos + 7
+    let n = body.len()
+    while i < n && is_space_byte(body.byte(i)) {
+        i += 1
+    }
+    if i >= n || body.byte(i) != ':' {
+        return ""
+    }
+    i += 1
+    while i < n && is_space_byte(body.byte(i)) {
+        i += 1
+    }
+    if i >= n || body.byte(i) != '"' {
+        return ""
+    }
+    i += 1
+    let out = std.bytes.Bytes.with_capacity(128)
+    while i < n {
+        let c = body.byte(i)
+        if c == '"' {
+            return out.to_str() ?? ""
+        }
+        if c == '\\' && i + 1 < n {
+            i += 1
+            let e = body.byte(i)
+            if e == 'n' {
+                out.push_byte(' ')
+            } else if e == 'r' || e == 't' {
+                out.push_byte(' ')
+            } else if e == '"' || e == '\\' || e == '/' {
+                out.push_byte(e)
+            } else if e == 'u' {
+                // Skip a four-hex escape, keeping a replacement byte.
+                out.push_byte('?')
+                i += 4
+            } else {
+                out.push_byte(e)
+            }
+            i += 1
+            continue
+        }
+        if c >= 0x20 {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    ""
+}
+
+fn find_byte_from_simple(s: str, needle: u8) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_response(stdout: str) -> Option<ParsedResponse> {
+    let header_end: u64 = 0
+    let sep_len: u64 = 0
+    match find_substr(stdout, "\r\n\r\n") {
+        .Some(p) => {
+            header_end = p
+            sep_len = 4
+        },
+        .None => match find_substr(stdout, "\n\n") {
+            .Some(p) => {
+                header_end = p
+                sep_len = 2
+            },
+            .None => return .None,
+        },
+    }
+    let head: str = stdout[0..header_end]
+    let body: str = stdout[header_end + sep_len..stdout.len()]
+    let nl = match find_byte_from_simple(head, '\n') {
+        .Some(p) => p,
+        .None => head.len(),
+    }
+    let line_end = nl
+    if line_end > 0 && head.byte(line_end - 1) == '\r' {
+        line_end -= 1
+    }
+    let status_line: str = head[0..line_end]
+    let code: u64 = 0
+    let i: u64 = 0
+    while i < status_line.len() && status_line.byte(i) != ' ' {
+        i += 1
+    }
+    while i < status_line.len() && status_line.byte(i) == ' ' {
+        i += 1
+    }
+    if i < status_line.len() && status_line.byte(i) >= '0' && status_line.byte(i) <= '9' {
+        let start = i
+        while i < status_line.len() && status_line.byte(i) >= '0' && status_line.byte(i) <= '9' {
+            i += 1
+        }
+        let digits: str = status_line[start..i].clone()
+        code = parse_u64_text(digits) ?? 0
+    }
+    if code < 100 || code > 599 {
+        return .None
+    }
+    let retry_after: Option<u64> = .None
+    let pos = if nl < head.len() { nl + 1 } else { head.len() }
+    while pos < head.len() {
+        let next_nl = match find_byte_from_simple(head[pos..head.len()], '\n') {
+            .Some(rel) => pos + rel,
+            .None => head.len(),
+        }
+        let lend = next_nl
+        if lend > pos && head.byte(lend - 1) == '\r' {
+            lend -= 1
+        }
+        let line: str = head[pos..lend]
+        match find_byte_from_simple(line, ':') {
+            .Some(colon) => {
+                let name: str = line[0..colon].clone()
+                let raw_val: str = line[colon + 1..line.len()].clone()
+                let val = trim_text(raw_val)
+                if eq_ascii_ci(trim_text(name), "retry-after") {
+                    retry_after = parse_u64_text(val)
+                }
+            },
+            .None => {},
+        }
+        pos = if next_nl < head.len() { next_nl + 1 } else { head.len() }
+    }
+    .Some(ParsedResponse { code, body: body.clone(), retry_after_sec: retry_after })
+}
+
+pub fn outcome_from_output(out: std.sys.Output) -> CurlOutcome {
+    let exit_ok = false
+    let exit_text = ""
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                exit_ok = true
+            } else {
+                exit_text = "exit code ${code}"
+            }
+        },
+        .Signal { number } => {
+            exit_text = "signal ${number}"
+        },
+        .Unknown => {
+            exit_text = "unknown exit"
+        },
+    }
+    if !exit_ok {
+        return .Retryable {
+            status: 0,
+            detail: "curl failed ($exit_text)",
+            retry_after: .None,
+        }
+    }
+    let parsed = match parse_response(out.stdout) {
+        .Some(p) => p,
+        .None => return .Retryable {
+            status: 0,
+            detail: "invalid response from server",
+            retry_after: .None,
+        },
+    }
+    let code = parsed.code
+    if code >= 200 && code < 300 {
+        return .Success
+    }
+    let reason = extract_json_error(parsed.body)
+    let snippet = if reason.len() == 0 { clean_snippet(parsed.body, 200) } else { reason }
+    let detail = if snippet.len() > 0 { "HTTP ${code}: $snippet" } else { "HTTP ${code}" }
+    if code == 401 || code == 403 {
+        return .Blocked { status: code, detail, retry_after: parsed.retry_after_sec }
+    }
+    if code == 429 || code >= 500 {
+        return .Retryable { status: code, detail, retry_after: parsed.retry_after_sec }
+    }
+    .Permanent { status: code, detail }
+}
+
+pub fn parse_duplicate_raid(stdout: str) -> Option<str> {
+    let parsed = parse_response(stdout)?
+    if parsed.code != 200 {
+        return .None
+    }
+    if find_substr(parsed.body, "\"duplicate\":true") is .None {
+        return .None
+    }
+    let key = "\"raidId\":\""
+    let pos = find_substr(parsed.body, key) ?? return .None
+    let start = pos + key.len()
+    if start + 32 > parsed.body.len() {
+        return .None
+    }
+    let raid: str = parsed.body[start..start + 32]
+    if !validate_raid_id(raid) {
+        return .None
+    }
+    .Some(raid.clone())
+}
+
+pub fn schedule_delay_sec(base: u64, retry_after: Option<u64>) -> u64 {
+    let delay = base
+    match retry_after {
+        .Some(sec) => {
+            if sec > delay {
+                delay = sec
+            }
+        },
+        .None => {},
+    }
+    if delay > 600 {
+        delay = 600
+    }
+    delay
+}
+
+pub fn spawn_put_trash(
+    base_url: str,
+    cfg_path: str,
+    data_path: str,
+    raid_id: str,
+    n: u64,
+    meta: TrashMeta,
+    max_time_sec: u64,
+) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--request")
+    std.sys.arg(mut cmd, "PUT")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Content-Type: application/gzip")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "Expect:")
+    if meta.roster.len() > 0 {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "X-Pull-Roster: ${meta.roster}")
+    }
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Trash-Start-Ms: ${meta.start_ms}")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Trash-End-Ms: ${meta.end_ms}")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Trash-Map: ${meta.map_id}")
+    std.sys.arg(mut cmd, "--header")
+    std.sys.arg(mut cmd, "X-Trash-Fingerprint: ${meta.fingerprint}")
+    let data_arg = "@${data_path}"
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, data_arg)
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "${max_time_sec}")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/raids/${raid_id}/trash/${n}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub fn spawn_get_raid(base_url: str, raid_id: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--disable")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--include")
+    let url = "${base_url}/api/raids/${raid_id}"
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    std.sys.spawn_io(cmd, opts)?
+}
+
+pub enum TrashOutcome {
+    Success { status: u64 },
+    Retryable { status: u64, detail: str, retry_after: Option<u64> },
+    Blocked { status: u64, detail: str, retry_after: Option<u64> },
+    ConflictNoBoss { detail: str },
+    ConflictOther { detail: str },
+    NotFound { detail: str },
+    Permanent { status: u64, detail: str },
+}
+
+pub fn trash_outcome_from_output(out: std.sys.Output) -> TrashOutcome {
+    let exit_ok = false
+    let exit_text = ""
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                exit_ok = true
+            } else {
+                exit_text = "exit code ${code}"
+            }
+        },
+        .Signal { number } => {
+            exit_text = "signal ${number}"
+        },
+        .Unknown => {
+            exit_text = "unknown exit"
+        },
+    }
+    if !exit_ok {
+        return .Retryable {
+            status: 0,
+            detail: "curl failed ($exit_text)",
+            retry_after: .None,
+        }
+    }
+    let parsed = match parse_response(out.stdout) {
+        .Some(p) => p,
+        .None => return .Retryable {
+            status: 0,
+            detail: "invalid response from server",
+            retry_after: .None,
+        },
+    }
+    let code = parsed.code
+    if code >= 200 && code < 300 {
+        return .Success { status: code }
+    }
+    let reason = extract_json_error(parsed.body)
+    let snippet = if reason.len() == 0 { clean_snippet(parsed.body, 200) } else { reason }
+    let detail = if snippet.len() > 0 { "HTTP ${code}: $snippet" } else { "HTTP ${code}" }
+    if code == 401 || code == 403 {
+        return .Blocked { status: code, detail, retry_after: parsed.retry_after_sec }
+    }
+    if code == 409 {
+        if contains_ci(parsed.body, "boss") || contains_ci(parsed.body, "not claimed") || contains_ci(parsed.body, "claim") {
+            return .ConflictNoBoss { detail }
+        }
+        return .ConflictOther { detail }
+    }
+    if code == 404 {
+        return .NotFound { detail }
+    }
+    if code == 429 || code >= 500 {
+        return .Retryable { status: code, detail, retry_after: parsed.retry_after_sec }
+    }
+    .Permanent { status: code, detail }
+}

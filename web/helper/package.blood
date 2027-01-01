@@ -1,0 +1,6 @@
+Package {
+    name: "combatscribe-helper"
+    version: "0.1.0"
+    entry: "helper.main"
+    src: "src"
+}

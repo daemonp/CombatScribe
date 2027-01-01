@@ -1,0 +1,5 @@
+## Interface: 16001
+## Title: CombatScribeLive
+## Notes: Records group loot rolls and unrolled loot for the CombatScribe live helper.
+## SavedVariables: CombatScribeLiveDB
+CombatScribeLive.lua

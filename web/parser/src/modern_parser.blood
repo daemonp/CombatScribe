@@ -1,0 +1,2031 @@
+namespace combat_scribe
+
+pub const ADVANCED_SUFFIXES: [str; 7] = [
+    "DAMAGE",
+    "DAMAGE_LANDED",
+    "HEAL",
+    "CAST_SUCCESS",
+    "ENERGIZE",
+    "DRAIN",
+    "LEECH",
+]
+pub const ADVANCED_LEN: u64 = 19
+pub const HOSTILE: u32 = 0x40
+pub const CONTROL_PLAYER: u32 = 0x100
+
+@derive(Default)
+priv struct Units {
+    names: Map<str, str>
+    pet_owner: Map<str, str>
+}
+
+priv fn copy_str(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+priv fn display_name_view(guid: str, name: str) -> str {
+    if !guid.starts_with("Player-") {
+        return copy_str(name)
+    }
+    let len = name.len()
+    let hyphens: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if name.byte(i) == '-' {
+            hyphens += 1
+        }
+        i += 1
+    }
+    if hyphens <= 1 {
+        return copy_str(name)
+    }
+    if hyphens == 2 {
+        let j: u64 = 0
+        while j < len {
+            if name.byte(j) == '-' {
+                break
+            }
+            j += 1
+        }
+        let out = ""
+        out.push(name[..j])
+        return out
+    }
+    let out = ""
+    let cut = hyphens - 2
+    let seen: u64 = 0
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < len {
+        if name.byte(k) == '-' {
+            if seen == cut {
+                break
+            }
+            if seen > 0 {
+                out.push(" ")
+            }
+            out.push(name[start..k])
+            seen += 1
+            start = k + 1
+        }
+        k += 1
+    }
+    if seen > 0 {
+        out.push(" ")
+    }
+    out.push(name[start..k])
+    out
+}
+
+priv fn split_line_views(line: view str) -> Option<(f64, Vec<view str>)> {
+    let bytes: [u8] = line
+    let pair = parse_timestamp_fast(bytes) ?? return .None
+    let ts = pair.0
+    let end = pair.1
+    let tail: view str = line[end..]
+    let sep = std.text.find_sub_in(tail, 0, tail.len(), "  ") ?? return .None
+    .Some((ts, split_csv_views(line[end + sep + 2..])))
+}
+
+priv fn split_csv_views(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity<view str>(32)
+    let start: u64 = 0
+    let depth: i32 = 0
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if (b == '[' || b == '(') && !quoted {
+            depth += 1
+        } else if (b == ']' || b == ')') && !quoted {
+            depth -= 1
+        } else if b == ',' && !quoted && depth <= 0 {
+            let part: view str = s[start..i]
+            let u: view str = unquote_view(part)
+            out.push(move u)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last: view str = s[start..]
+    let v: view str = unquote_view(last)
+    out.push(move v)
+    out
+}
+
+priv fn unquote_view(f: view str) -> view str from { f } {
+    if f.starts_with("\"") {
+        let inner: view str = f[1..]
+        if inner.len() > 0 && inner.ends_with("\"") {
+            let cut: view str = inner[..inner.len() - 1]
+            return cut
+        }
+    }
+    f
+}
+
+priv fn Units.actor(u: Units, guid: str, name: str) -> (str, bool) {
+    match u.pet_owner.get_view_str(guid) {
+        .Some(owner) => {
+            match u.names.get_view_str(owner) {
+                .Some(owner_name) => {
+                    return (owner_name.to_owned(), true)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    (display_name_view(guid, name), false)
+}
+
+priv fn is_guid(s: str) -> bool {
+    if s == NULL_GUID {
+        return true
+    }
+    if s.len() == 0 || !s.contains("-") {
+        return false
+    }
+    std.text.is_ascii_alpha(s.byte(0))
+}
+
+priv fn num(s: str) -> u64 {
+    let v: i64 = std.num.parse_i64(s) ?? 0
+    if v > 0 {
+        v.to_u64()
+    } else {
+        0
+    }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    try {
+        .Some(std.num.parse_u32(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn school_name(mask: str) -> Option<str> {
+    match mask {
+        "1" => .Some("Physical"),
+        "2" => .Some("Holy"),
+        "4" => .Some("Fire"),
+        "8" => .Some("Nature"),
+        "16" => .Some("Frost"),
+        "32" => .Some("Shadow"),
+        "64" => .Some("Arcane"),
+        _ => .None,
+    }
+}
+
+priv fn split_event(ev: str) -> Option<(u64, view str)> {
+    if ev.starts_with("SWING_") {
+        return .Some((0, ev[6..]))
+    }
+    if ev.starts_with("ENVIRONMENTAL_") {
+        return .Some((0, ev[14..]))
+    }
+    if ev.starts_with("SPELL_PERIODIC_") {
+        return .Some((3, ev[15..]))
+    }
+    if ev.starts_with("SPELL_BUILDING_") {
+        return .Some((3, ev[15..]))
+    }
+    if ev.starts_with("SPELL_") {
+        return .Some((3, ev[6..]))
+    }
+    if ev.starts_with("RANGE_") {
+        return .Some((3, ev[6..]))
+    }
+    if ev == "DAMAGE_SHIELD" || ev == "DAMAGE_SPLIT" {
+        return .Some((3, "DAMAGE"))
+    }
+    if ev == "DAMAGE_SHIELD_MISSED" {
+        return .Some((3, "MISSED"))
+    }
+    .None
+}
+
+priv fn is_advanced_suffix(suffix: str) -> bool {
+    for s in ADVANCED_SUFFIXES {
+        if s == suffix {
+            return true
+        }
+    }
+    false
+}
+
+priv fn combatant_gear(f: [view str]) -> Option<(Vec<Option<GearSlot>>, Option<u32>)> {
+    let upper = std.u64.saturating_sub(f.len(), 2)
+    let t_opt: Option<u64> = .None
+    if upper > 22 {
+        for k in 22..upper {
+            if f[k].starts_with("[") && f[k + 1].starts_with("(") && f[k + 2].starts_with("[")
+            {
+                t_opt = .Some(k)
+                break
+            }
+        }
+    }
+    let t = match t_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let list_raw = f[t + 2]
+    if !list_raw.starts_with("[") || !list_raw.ends_with("]") || list_raw.len() < 2 {
+        return .None
+    }
+    let list: view str = list_raw[1..list_raw.len() - 1]
+    let entries = split_csv(list)
+    let gear: Vec<Option<GearSlot>> = Vec.with_capacity<Option<GearSlot>>(entries.len())
+    let ilvls: Vec<u32> = Vec.new()
+    for slot in 0..entries.len() {
+        let entry: view str = entries[slot]
+        let inner_opt: Option<view str> = if entry.starts_with("(")
+            && entry.ends_with(")")
+            && entry.len() >= 2
+        {
+            .Some(entry[1..entry.len() - 1])
+        } else {
+            .None
+        }
+        let fields: Vec<str> = match inner_opt {
+            .Some(inner) => split_csv(inner),
+            .None => Vec.new(),
+        }
+        let item_id: u32 = if fields.len() > 0 {
+            std.num.parse_u32(fields[0]) ?? 0
+        } else {
+            0
+        }
+        if item_id == 0 {
+            gear.push(.None)
+            continue
+        }
+        let ilvl: u32 = if fields.len() > 1 {
+            std.num.parse_u32(fields[1]) ?? 0
+        } else {
+            0
+        }
+        if ilvl > 0 && slot != 3 && slot != 18 {
+            ilvls.push(ilvl)
+        }
+        let enchant_id: u32 = if fields.len() > 2 {
+            let e = fields[2]
+            let trimmed = std.text.trim_matches(e, "()")
+            let parts = trimmed.split(",")
+            let first = parts[0]
+            std.num.parse_u32(first) ?? 0
+        } else {
+            0
+        }
+        gear.push(.Some(GearSlot {
+            item_id,
+            enchant_id,
+            suffix_id: 0,
+            raw: entry.to_owned(),
+        }))
+    }
+    let avg: Option<u32> = if ilvls.len() > 0 {
+        let sum: u32 = 0
+        for v in ilvls {
+            sum += v
+        }
+        .Some(sum / ilvls.len().to_u32())
+    } else {
+        .None
+    }
+    .Some((gear, avg))
+}
+
+priv fn is_unit_event_views(f: [view str]) -> bool {
+    f.len() >= 9 && f[3].starts_with("0x") && f[7].starts_with("0x")
+}
+
+priv fn is_combat_event_views(f: [view str]) -> bool {
+    if !is_unit_event_views(f) {
+        return false
+    }
+    let ev = f[0]
+    let hostile_kind = ev.ends_with("_DAMAGE")
+        || ev.ends_with("_MISSED")
+        || ev == "DAMAGE_SHIELD"
+        || ev == "SPELL_CAST_SUCCESS"
+    if !hostile_kind || ev == "ENVIRONMENTAL_DAMAGE" {
+        return false
+    }
+    let sfl = flags(f[3])
+    let dfl = flags(f[7])
+    (is_affiliated(sfl) && is_foe_npc(dfl)) || (is_foe_npc(sfl) && is_affiliated(dfl))
+}
+
+priv fn consumable_category(spell_id: u32, spell: str) -> Option<ConsumableCategory> {
+    match classify(spell) {
+        .Some(c) => {
+            if c != .Other {
+                return .Some(c)
+            }
+        }
+        .None => {}
+    }
+    let kind = match consumable_kind(spell_id) {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    match classify_buff(spell) {
+        .Some(c) => .Some(c),
+        .None => match kind {
+            .Potion => .Some(.Potion),
+            .FlaskOrElixir => {
+                if spell.starts_with("Flask") {
+                    .Some(.Flask)
+                } else {
+                    .Some(.Elixir)
+                }
+            }
+            .Food => .Some(.Food),
+        },
+    }
+}
+
+priv fn push_consumable(
+    mut data: LogData,
+    ts: f64,
+    player: view str,
+    spell: view str,
+    category: ConsumableCategory,
+) {
+    let total = data.consumables.len()
+    let idx = total
+    let checked: u64 = 0
+    let duplicate = false
+    while idx > 0 && checked < 8 {
+        idx -= 1
+        let c = data.consumables[idx]
+        if c.player == player && c.consumable == spell && ts - c.timestamp < 2.0 {
+            duplicate = true
+            break
+        }
+        checked += 1
+    }
+    if !duplicate {
+        data.consumables.push(ConsumableUse {
+            timestamp: ts,
+            player: player.to_owned(),
+            consumable: spell.to_owned(),
+            category,
+        })
+    }
+}
+
+priv fn register_unit(
+    guid: view str,
+    name: view str,
+    fl: u32,
+    mut data: LogData,
+    mut units: Units,
+) {
+    if fl & T_PLAYER != 0 && !units.names.contains_str(guid) {
+        units.names.insert(guid.to_owned(), display_name_view(guid, name))
+    }
+    if fl & T_PLAYER != 0 && is_affiliated(fl) {
+        match units.names.get_view_str(guid) {
+            .Some(display) => {
+                if !data.all_combatants.contains_str(display) {
+                    data.all_combatants.insert_str_view(
+                        display,
+                        Combatant {
+                            class: "",
+                            race: "",
+                            guild: .None,
+                            gear: Vec.new(),
+                            talent_summary: .None,
+                            guid: .Some(guid.to_owned()),
+                            pet_name: .None,
+                            item_level: .None,
+                        },
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn update_buff_stats(
+    mut data: LogData,
+    player: str,
+    spell: view str,
+    removed: bool,
+    ts: f64,
+) {
+    let oi = data.buffs.ensure_str(player, Map.new())
+    let outer = data.buffs.values_view_mut()
+    let ii = outer[oi].ensure_str(spell, BuffStats.default())
+    let inner = outer[oi].values_view_mut()
+    if removed {
+        inner[ii].fades += 1
+        inner[ii].last_fade = .Some(ts)
+    } else {
+        inner[ii].gains += 1
+        if inner[ii].first_gain.is_none() {
+            inner[ii].first_gain = .Some(ts)
+        }
+    }
+}
+
+
+pub const WORLD_BUFF_COUNT: u32 = 8
+
+// World buff aura ids seen in Forever logs (plus sourced variants not seen in
+// the sample logs): each group maps to its canonical id and one bit.
+pub fn world_buff_group(spell_id: u32) -> Option<u32> {
+    match spell_id {
+        22888 | 1304452 => .Some(0),
+        460939 | 460940 | 1304678 => .Some(1),
+        16609 | 1304594 => .Some(2),
+        15366 => .Some(3),
+        22817 | 1304759 => .Some(4),
+        22818 | 1304753 => .Some(5),
+        22820 | 1304751 => .Some(6),
+        24426 => .Some(7),
+        _ => .None,
+    }
+}
+
+pub fn world_buff_id(group: u32) -> u32 {
+    match group {
+        0 => 22888,
+        1 => 460939,
+        2 => 16609,
+        3 => 15366,
+        4 => 22817,
+        5 => 22818,
+        6 => 22820,
+        7 => 24426,
+        _ => 0,
+    }
+}
+
+pub fn world_buff_bit_for_group(group: u32) -> u32 {
+    let b: u32 = 1
+    let i: u32 = 0
+    while i < group {
+        b = b * 2
+        i += 1
+    }
+    b
+}
+
+pub fn world_buff_bit(spell_id: u32) -> u32 {
+    match world_buff_group(spell_id) {
+        .Some(g) => world_buff_bit_for_group(g),
+        .None => 0,
+    }
+}
+
+pub fn world_buff_ids_from_mask(mask: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let g: u32 = 0
+    while g < WORLD_BUFF_COUNT {
+        if mask & world_buff_bit_for_group(g) != 0 {
+            out.push(world_buff_id(g))
+        }
+        g += 1
+    }
+    out
+}
+
+pub struct LoadoutGearSlot {
+    pub item_id: u32
+    pub item_level: u32
+    pub enchant_id: u32
+    pub temp_enchant_id: u32
+    pub bonus_ids: Vec<u32>
+}
+
+pub struct LoadoutTalent {
+    pub node_id: u32
+    pub entry_id: u32
+    pub rank: u32
+}
+
+pub struct LoadoutLoss {
+    pub buff_id: u32
+    pub timestamp: f64
+    pub reason: u8
+}
+
+@derive(Default)
+pub struct LoadoutSnapshot {
+    pub spec_id: Option<u32>
+    pub gear: Vec<Option<LoadoutGearSlot>>
+    pub talents: Vec<LoadoutTalent>
+    pub aura_ids: Vec<u32>
+    pub wb_mask: u32
+    pub wb_initial_mask: u32
+    pub losses: Vec<LoadoutLoss>
+}
+
+pub struct PlayerLoadout {
+    pub name: str
+    pub class: str
+    pub known: bool
+    pub spec_id: Option<u32>
+    pub gear: Vec<Option<LoadoutGearSlot>>
+    pub talents: Vec<LoadoutTalent>
+    pub aura_ids: Vec<u32>
+    pub world_buffs: Vec<u32>
+    pub losses: Vec<LoadoutLoss>
+}
+
+pub struct LoadoutExtras {
+    pub players: Vec<PlayerLoadout>
+}
+
+priv fn vec_has_u32(v: Vec<u32>, x: u32) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == x {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn bracket_inner_owned(raw: view str) -> Option<str> {
+    if raw.len() < 2 || !raw.starts_with("[") || !raw.ends_with("]") {
+        return .None
+    }
+    let inner: view str = raw[1..raw.len() - 1]
+    .Some(inner.to_owned())
+}
+
+priv fn parse_paren_numbers(raw: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if raw.len() < 2 || !raw.starts_with("(") || !raw.ends_with(")") {
+        return out
+    }
+    let inner: view str = raw[1..raw.len() - 1]
+    if inner.len() == 0 {
+        return out
+    }
+    let parts = split_csv(inner)
+    let i: u64 = 0
+    while i < parts.len() {
+        match parse_u32_opt(parts[i]) {
+            .Some(v) => out.push(v),
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_gear_entry(entry: str) -> Option<LoadoutGearSlot> {
+    if entry.len() < 2 || !entry.starts_with("(") || !entry.ends_with(")") {
+        return .None
+    }
+    let fields = split_csv(entry[1..entry.len() - 1])
+    if fields.len() < 3 {
+        return .None
+    }
+    let item_id: u32 = parse_u32_opt(fields[0]) ?? 0
+    if item_id == 0 {
+        return .None
+    }
+    let item_level: u32 = parse_u32_opt(fields[1]) ?? 0
+    let ench = parse_paren_numbers(fields[2])
+    let enchant_id: u32 = 0
+    let temp_enchant_id: u32 = 0
+    if ench.len() > 0 {
+        enchant_id = ench[0]
+    }
+    if ench.len() > 1 {
+        temp_enchant_id = ench[1]
+    }
+    let bonus_ids: Vec<u32> = Vec.new()
+    if fields.len() > 3 {
+        let bonus_raw = parse_paren_numbers(fields[3])
+        let j: u64 = 0
+        while j < bonus_raw.len() {
+            if bonus_raw[j] != 0 {
+                bonus_ids.push(bonus_raw[j])
+            }
+            j += 1
+        }
+    }
+    .Some(LoadoutGearSlot {
+        item_id,
+        item_level,
+        enchant_id,
+        temp_enchant_id,
+        bonus_ids,
+    })
+}
+
+priv fn parse_gear_bracket_snapshot(raw: view str) -> Option<Vec<Option<LoadoutGearSlot>>> {
+    let inner = match bracket_inner_owned(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out: Vec<Option<LoadoutGearSlot>> = Vec.new()
+    if inner.len() == 0 {
+        return .Some(out)
+    }
+    let entries = split_csv(inner)
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(parse_gear_entry(entries[i]))
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_talent_bracket_snapshot(raw: view str) -> Option<Vec<LoadoutTalent>> {
+    let inner = match bracket_inner_owned(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out: Vec<LoadoutTalent> = Vec.new()
+    if inner.len() == 0 {
+        return .Some(out)
+    }
+    let entries = split_csv(inner)
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if entry.len() >= 2 && entry.starts_with("(") && entry.ends_with(")") {
+            let parts = split_csv(entry[1..entry.len() - 1])
+            if parts.len() == 3 {
+                match (parse_u32_opt(parts[0]), parse_u32_opt(parts[1]), parse_u32_opt(parts[2])) {
+                    (.Some(node_id), .Some(entry_id), .Some(rank)) => {
+                        out.push(LoadoutTalent { node_id, entry_id, rank })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_aura_bracket_snapshot(raw: view str) -> Option<Vec<u32>> {
+    let inner = match bracket_inner_owned(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out: Vec<u32> = Vec.new()
+    if inner.len() == 0 {
+        return .Some(out)
+    }
+    let parts = split_csv(inner)
+    if parts.len() < 3 {
+        return .Some(out)
+    }
+    let i: u64 = 0
+    while i + 2 < parts.len() {
+        match parse_u32_opt(parts[i + 1]) {
+            .Some(v) => {
+                if v > 0 && !vec_has_u32(out, v) {
+                    out.push(v)
+                }
+            }
+            .None => {}
+        }
+        i += 3
+    }
+    .Some(out)
+}
+
+priv fn parse_loadout_snapshot(f: [view str]) -> Option<LoadoutSnapshot> {
+    let upper = std.u64.saturating_sub(f.len(), 2)
+    let t_opt: Option<u64> = .None
+    if upper > 22 {
+        let k: u64 = 22
+        while k < upper {
+            if f[k].starts_with("[") && f[k + 1].starts_with("(") && f[k + 2].starts_with("[") {
+                t_opt = .Some(k)
+                break
+            }
+            k += 1
+        }
+    }
+    let t = match t_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if t < 1 || f.len() <= t + 3 {
+        return .None
+    }
+    let spec_id = parse_u32_opt(f[t - 1])
+    let talents = match parse_talent_bracket_snapshot(f[t]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let gear = match parse_gear_bracket_snapshot(f[t + 2]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let aura_ids = match parse_aura_bracket_snapshot(f[t + 3]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let wb_mask: u32 = 0
+    let ai: u64 = 0
+    while ai < aura_ids.len() {
+        wb_mask = wb_mask | world_buff_bit(aura_ids[ai])
+        ai += 1
+    }
+    .Some(LoadoutSnapshot {
+        spec_id,
+        gear,
+        talents,
+        aura_ids,
+        wb_mask,
+        wb_initial_mask: wb_mask,
+        losses: Vec.new(),
+    })
+}
+
+priv fn loadout_wb_apply(mut cursor: ParseCursor, guid: str, spell_id: u32, ts: f64) {
+    let bit = world_buff_bit(spell_id)
+    if bit == 0 {
+        return
+    }
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let bid = world_buff_id(world_buff_group(spell_id) ?? 0)
+            let vs = cursor.loadouts.values_view_mut()
+            vs[li].wb_mask = vs[li].wb_mask | bit
+            let n = vs[li].losses.len()
+            let i: u64 = 0
+            while i < n {
+                let loss_bid = vs[li].losses[i].buff_id
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_bid == bid && loss_reason < 9 && ts - loss_ts <= 0.05 && loss_ts - ts <= 0.05 {
+                    vs[li].losses[i].reason = 9
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn loadout_wb_remove(mut cursor: ParseCursor, guid: str, spell_id: u32, ts: f64) {
+    let bit = world_buff_bit(spell_id)
+    if bit == 0 {
+        return
+    }
+    let bid = world_buff_id(world_buff_group(spell_id) ?? 0)
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = cursor.loadouts.values_view_mut()
+            if vs[li].wb_mask & bit != 0 {
+                vs[li].wb_mask = vs[li].wb_mask - bit
+                vs[li].losses.push(LoadoutLoss { buff_id: bid, timestamp: ts, reason: 0 })
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn loadout_wb_dispel(mut cursor: ParseCursor, guid: str, aura_spell_id: u32, ts: f64) {
+    let bit = world_buff_bit(aura_spell_id)
+    if bit == 0 {
+        return
+    }
+    let bid = world_buff_id(world_buff_group(aura_spell_id) ?? 0)
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = cursor.loadouts.values_view_mut()
+            let n = vs[li].losses.len()
+            let found = false
+            let i: u64 = 0
+            while i < n {
+                let loss_bid = vs[li].losses[i].buff_id
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_bid == bid && loss_reason == 0 && ts - loss_ts <= 2.0 && loss_ts - ts <= 2.0 {
+                    vs[li].losses[i].reason = 3
+                    found = true
+                }
+                i += 1
+            }
+            if vs[li].wb_mask & bit != 0 {
+                vs[li].wb_mask = vs[li].wb_mask - bit
+                if !found {
+                    vs[li].losses.push(LoadoutLoss { buff_id: bid, timestamp: ts, reason: 3 })
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn loadout_wb_death(mut cursor: ParseCursor, guid: str, ts: f64) {
+    match cursor.loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = cursor.loadouts.values_view_mut()
+            let n = vs[li].losses.len()
+            let i: u64 = 0
+            while i < n {
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_reason == 0 && ts - loss_ts <= 2.0 && loss_ts - ts <= 0.5 {
+                    vs[li].losses[i].reason = 1
+                }
+                i += 1
+            }
+            let g: u32 = 0
+            while g < WORLD_BUFF_COUNT {
+                let bit = world_buff_bit_for_group(g)
+                if vs[li].wb_mask & bit != 0 {
+                    vs[li].wb_mask = vs[li].wb_mask - bit
+                    // No real log showed a world buff still active at a death
+                    // without an explicit removal line: the apparent cases had
+                    // been removed at an earlier death. Do not claim the death
+                    // caused the loss; emit unknown until evidence says more.
+                    vs[li].losses.push(LoadoutLoss {
+                        buff_id: world_buff_id(g),
+                        timestamp: ts,
+                        reason: 0,
+                    })
+                }
+                g += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn build_loadout_extras(data: LogData, loadouts: Map<str, LoadoutSnapshot>) -> LoadoutExtras {
+    let players: Vec<PlayerLoadout> = Vec.new()
+    let keys = data.combatants.keys()
+    let i: u64 = 0
+    while i < keys.len() {
+        let name = keys[i]
+        let class = match data.combatants.get_view_str(name) {
+            .Some(c) => c.class.clone(),
+            .None => ""
+        }
+        let known = false
+        let spec_id: Option<u32> = .None
+        let gear: Vec<Option<LoadoutGearSlot>> = Vec.new()
+        let talents: Vec<LoadoutTalent> = Vec.new()
+        let aura_ids: Vec<u32> = Vec.new()
+        let world_buffs: Vec<u32> = Vec.new()
+        let losses: Vec<LoadoutLoss> = Vec.new()
+        match data.combatants.get_view_str(name) {
+            .Some(c) => {
+                match c.guid {
+                    .Some(guid) => {
+                        match loadouts.get_view_str(guid) {
+                            .Some(s) => {
+                                known = true
+                                spec_id = s.spec_id
+                                let owned = s.to_owned()
+                                let _ = std.mem.replace(mut gear, owned.gear)
+                                let _ = std.mem.replace(mut talents, owned.talents)
+                                let _ = std.mem.replace(mut aura_ids, owned.aura_ids)
+                                let wbs = world_buff_ids_from_mask(owned.wb_initial_mask)
+                                let _ = std.mem.replace(mut world_buffs, wbs)
+                                let li: u64 = 0
+                                while li < owned.losses.len() {
+                                    let loss = owned.losses[li]
+                                    if loss.reason != 9 {
+                                        losses.push(LoadoutLoss {
+                                            buff_id: loss.buff_id,
+                                            timestamp: loss.timestamp,
+                                            reason: loss.reason,
+                                        })
+                                    }
+                                    li += 1
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        players.push(PlayerLoadout {
+            name: name.clone(),
+            class,
+            known,
+            spec_id,
+            gear,
+            talents,
+            aura_ids,
+            world_buffs,
+            losses,
+        })
+        i += 1
+    }
+    LoadoutExtras { players }
+}
+
+
+pub const PRIEST_SPEC_ID: u32 = 1487
+
+priv fn find_guid_for_player(units: Units, player: str) -> Option<str> {
+    let keys = units.names.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let guid = keys[i]
+        match units.names.get_view_str(guid) {
+            .Some(name) => {
+                if name == player {
+                    return .Some(guid.clone())
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn player_is_priest(
+    data: LogData,
+    units: Units,
+    loadouts: Map<str, LoadoutSnapshot>,
+    player: str,
+) -> bool {
+    match data.all_combatants.get_view_str(player) {
+        .Some(c) => {
+            if std.text.eq_ignore_ascii_case(c.class, "PRIEST") {
+                return true
+            }
+        }
+        .None => {}
+    }
+    match find_guid_for_player(units, player) {
+        .Some(guid) => {
+            match loadouts.get_view_str(guid) {
+                .Some(snap) => {
+                    match snap.spec_id {
+                        .Some(id) => if id == PRIEST_SPEC_ID { return true },
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn has_resurrection_between(data: LogData, player: str, start: f64, end: f64) -> bool {
+    let i: u64 = 0
+    while i < data.resurrects.len() {
+        let r = data.resurrects[i]
+        if r.target == player && r.timestamp > start && r.timestamp <= end {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_death_between(
+    deaths: [DeathEvent],
+    player: str,
+    start: f64,
+    end: f64,
+    exclude: u64,
+) -> bool {
+    let i: u64 = 0
+    while i < deaths.len() {
+        if i != exclude {
+            let d = deaths[i]
+            if d.player == player && d.timestamp >= start && d.timestamp <= end {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn find_mass_aura_burst(
+    removals: Map<str, Vec<(f64, u32)>>,
+    player: str,
+    lo: f64,
+    hi: f64,
+) -> Option<f64> {
+    let events: Vec<(f64, u32)> = Vec.new()
+    match removals.get_view_str(player) {
+        .Some(list) => {
+            let i: u64 = 0
+            while i < list.len() {
+                let e = list[i]
+                if e.0 >= lo - 1.0 && e.0 <= hi + 1.0 {
+                    events.push((e.0, e.1))
+                }
+                i += 1
+            }
+        }
+        .None => return .None
+    }
+    if events.len() < 3 {
+        return .None
+    }
+    events.sort_by({ a, b => compare_f64_total(a.0, b.0) })
+    let start: u64 = 0
+    while start < events.len() {
+        let mut_end: u64 = start + 1
+        while mut_end < events.len() && events[mut_end].0 - events[mut_end - 1].0 <= 0.5 {
+            mut_end += 1
+        }
+        if mut_end - start >= 3 {
+            let ids: Vec<u32> = Vec.new()
+            let mut_i = start
+            while mut_i < mut_end {
+                let sid = events[mut_i].1
+                let found = false
+                let u: u64 = 0
+                while u < ids.len() {
+                    if ids[u] == sid {
+                        found = true
+                        break
+                    }
+                    u += 1
+                }
+                if !found {
+                    ids.push(sid)
+                }
+                mut_i += 1
+            }
+            if ids.len() >= 3 {
+                let best_ts = events[start].0
+                let best_count: u64 = 0
+                let mut_k = start
+                while mut_k < mut_end {
+                    let ts = events[mut_k].0
+                    let cnt: u64 = 0
+                    let q = start
+                    while q < mut_end {
+                        if events[q].0 == ts {
+                            cnt += 1
+                        }
+                        q += 1
+                    }
+                    if cnt > best_count {
+                        best_count = cnt
+                        best_ts = ts
+                    }
+                    mut_k += 1
+                }
+                if best_ts >= lo && best_ts <= hi {
+                    return .Some(best_ts)
+                }
+            }
+        }
+        start = mut_end
+    }
+    .None
+}
+
+priv fn record_aura_removal(
+    mut removals: Map<str, Vec<(f64, u32)>>,
+    player: str,
+    ts: f64,
+    spell_id: u32,
+) {
+    if spell_id == 0 {
+        return
+    }
+    let idx = removals.ensure_str(player, Vec.new())
+    let outer = removals.values_view_mut()
+    outer[idx].push((ts, spell_id))
+}
+
+priv fn last_damage_before(
+    entries: [LogEntry],
+    player: str,
+    ts: f64,
+) -> (Option<str>, Option<str>, Option<u64>) {
+    let killer: Option<str> = .None
+    let blow: Option<str> = .None
+    let amount: Option<u64> = .None
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i] {
+            .Damage { timestamp, target, source, spell, amount: amt, .. } => {
+                if target == player && timestamp <= ts {
+                    killer = .Some(source.clone())
+                    blow = .Some(spell.clone())
+                    amount = .Some(amt)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    (killer, blow, amount)
+}
+
+priv fn loadout_mark_death_at(
+    mut loadouts: Map<str, LoadoutSnapshot>,
+    player: str,
+    units: Units,
+    ts: f64,
+) {
+    let guid = match find_guid_for_player(units, player) {
+        .Some(g) => g,
+        .None => return,
+    }
+    match loadouts.index_of_str_opt(guid) {
+        .Some(li) => {
+            let vs = loadouts.values_view_mut()
+            let n = vs[li].losses.len()
+            let i: u64 = 0
+            while i < n {
+                let loss_reason = vs[li].losses[i].reason
+                let loss_ts = vs[li].losses[i].timestamp
+                if loss_reason == 0 && ts - loss_ts <= 2.0 && loss_ts - ts <= 0.5 {
+                    vs[li].losses[i].reason = 1
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn correct_deaths(
+    mut data: LogData,
+    units: Units,
+    mut loadouts: Map<str, LoadoutSnapshot>,
+    removals: Map<str, Vec<(f64, u32)>>,
+) {
+    let old_deaths = std.mem.take(mut data.deaths)
+    if old_deaths.len() == 0 {
+        return
+    }
+    let entries = std.mem.take(mut data.entries)
+    let actions: Vec<u8> = Vec.with_capacity<u8>(old_deaths.len())
+    let new_times: Vec<f64> = Vec.with_capacity<f64>(old_deaths.len())
+    let i: u64 = 0
+    while i < old_deaths.len() {
+        let d = old_deaths[i]
+        let ts = d.timestamp
+        let player = d.player
+        let action: u8 = 0
+        let new_ts = ts
+        if player_is_priest(data, units, loadouts, player) {
+            let prev_i: Option<u64> = .None
+            let j = i
+            while j > 0 {
+                j -= 1
+                if old_deaths[j].player == player {
+                    prev_i = .Some(j)
+                    break
+                }
+            }
+            let handled = false
+            match prev_i {
+                .Some(pi) => {
+                    let prev = old_deaths[pi]
+                    let gap = ts - prev.timestamp
+                    if gap >= 14.0 && gap <= 16.5 && actions[pi] == 0
+                        && !has_resurrection_between(data, player, prev.timestamp, ts)
+                    {
+                        match find_mass_aura_burst(removals, player, prev.timestamp - 1.0, prev.timestamp + 1.0) {
+                            .Some(_) => {
+                                action = 1
+                                handled = true
+                                loadout_mark_death_at(mut loadouts, player, units, prev.timestamp)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if !handled {
+                match find_mass_aura_burst(removals, player, ts - 16.5, ts - 14.0) {
+                    .Some(burst_ts) => {
+                        if !has_resurrection_between(data, player, burst_ts, ts)
+                            && !has_death_between(old_deaths, player, burst_ts - 1.0, ts, i)
+                        {
+                            action = 2
+                            new_ts = burst_ts
+                            loadout_mark_death_at(mut loadouts, player, units, burst_ts)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        actions.push(action)
+        new_times.push(new_ts)
+        i += 1
+    }
+
+    let deaths_out: Vec<DeathEvent> = Vec.with_capacity<DeathEvent>(old_deaths.len())
+    let di: u64 = 0
+    while di < old_deaths.len() {
+        let a = actions[di]
+        let d = old_deaths[di]
+        if a == 0 {
+            deaths_out.push(DeathEvent {
+                timestamp: d.timestamp,
+                player: d.player.clone(),
+                killer: match d.killer {
+                    .Some(k) => .Some(k.clone()),
+                    .None => .None
+                },
+                killing_blow: match d.killing_blow {
+                    .Some(k) => .Some(k.clone()),
+                    .None => .None
+                },
+                damage_amount: d.damage_amount,
+            })
+        } else if a == 2 {
+            let nt = new_times[di]
+            let (killer, blow, amount) = last_damage_before(entries, d.player, nt)
+            deaths_out.push(DeathEvent {
+                timestamp: nt,
+                player: d.player.clone(),
+                killer,
+                killing_blow: blow,
+                damage_amount: amount,
+            })
+        }
+        di += 1
+    }
+    deaths_out.sort_by({ a, b => compare_f64_total(a.timestamp, b.timestamp) })
+    data.deaths = deaths_out
+
+    let base_entries: Vec<LogEntry> = Vec.with_capacity<LogEntry>(entries.len())
+    let moved: Vec<LogEntry> = Vec.new()
+    let death_idx: u64 = 0
+    let ei: u64 = 0
+    while ei < entries.len() {
+        match entries[ei] {
+            .Death { timestamp, player } => {
+                if death_idx < actions.len() {
+                    let a = actions[death_idx]
+                    let nt = new_times[death_idx]
+                    if a == 0 {
+                        base_entries.push(LogEntry.Death { timestamp, player: player.clone() })
+                    } else if a == 2 {
+                        moved.push(LogEntry.Death { timestamp: nt, player: player.clone() })
+                    }
+                    death_idx += 1
+                } else {
+                    base_entries.push(LogEntry.Death { timestamp, player: player.clone() })
+                }
+            }
+            _ => {
+                base_entries.push(entries[ei].clone())
+            }
+        }
+        ei += 1
+    }
+    if moved.len() == 0 {
+        data.entries = base_entries
+    } else {
+        moved.sort_by({ a, b => compare_f64_total(a.timestamp(), b.timestamp()) })
+        let merged: Vec<LogEntry> = Vec.with_capacity<LogEntry>(base_entries.len() + moved.len())
+        let bi: u64 = 0
+        let mi: u64 = 0
+        while bi < base_entries.len() || mi < moved.len() {
+            if mi >= moved.len()
+                || (bi < base_entries.len() && base_entries[bi].timestamp() <= moved[mi].timestamp())
+            {
+                merged.push(base_entries[bi].clone())
+                bi += 1
+            } else {
+                merged.push(moved[mi].clone())
+                mi += 1
+            }
+        }
+        data.entries = merged
+    }
+}
+
+pub struct ParseCursor {
+    data: LogData
+    state: ParseState
+    units: Units
+    last_combat: Option<f64>
+    open_encounters: u32
+    gear_by_guid: Map<str, (Vec<Option<GearSlot>>, Option<u32>)>
+    loadouts: Map<str, LoadoutSnapshot>
+    aura_removals: Map<str, Vec<(f64, u32)>>
+    modern_checked: bool
+}
+
+pub fn parse_begin() -> ParseCursor {
+    ParseCursor {
+        data: LogData.default(),
+        state: ParseState.default(),
+        units: Units.default(),
+        last_combat: .None,
+        open_encounters: 0,
+        gear_by_guid: Map.new(),
+        loadouts: Map.new(),
+        aura_removals: Map.new(),
+        modern_checked: false,
+    }
+}
+
+pub fn ParseCursor.feed_line(mut cursor: ParseCursor, line: str) {
+    if !cursor.modern_checked {
+        let first = line.trim()
+        if !first.is_empty() {
+            cursor.data.modern = timestamp_year(first) is .Some(_)
+            cursor.modern_checked = true
+        }
+    }
+    let trimmed: view str = line.trim_view()
+    let .Some(pair) = split_line_views(trimmed) else {
+        return
+    }
+    let ts = pair.0
+    let f = pair.1
+    if cursor.data.start_time.is_none() {
+        cursor.data.start_time = .Some(ts)
+    }
+    cursor.data.end_time = .Some(ts)
+
+    let idle_limit = if cursor.open_encounters > 0 {
+        ENCOUNTER_IDLE_SECS
+    } else {
+        FIGHT_GAP_SECS
+    }
+    if cursor.state.in_combat && f[0] != "ENCOUNTER_END" {
+        match cursor.last_combat {
+            .Some(last) => {
+                if ts - last > idle_limit {
+                    end_combat(last, mut cursor.data, mut cursor.state)
+                    cursor.open_encounters = 0
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let ev_meta: view str = f[0]
+    match ev_meta {
+        "ZONE_CHANGE" if f.len() >= 3 => {
+            let zone = std.text.lower(f[2])
+            cursor.data.zone_name = zone.clone()
+            cursor.state.current_zone = .Some(zone)
+            return
+        }
+        "ENCOUNTER_START" if f.len() >= 3 => {
+            if cursor.open_encounters > 0 && cursor.state.in_combat {
+                cursor.open_encounters += 1
+                cursor.last_combat = .Some(ts)
+                return
+            }
+            if cursor.state.in_combat {
+                let last = cursor.last_combat ?? ts
+                end_combat(last, mut cursor.data, mut cursor.state)
+            }
+            start_combat(ts, mut cursor.state)
+            cursor.state.current_boss = .Some(f[2].to_owned())
+            cursor.state.log_encounter = true
+            cursor.open_encounters = 1
+            cursor.last_combat = .Some(ts)
+            return
+        }
+        "COMBATANT_INFO" if f.len() > 2 => {
+            match combatant_gear(f) {
+                .Some(gear) => {
+                    cursor.gear_by_guid.insert(f[1].to_owned(), gear)
+                }
+                .None => {}
+            }
+            match parse_loadout_snapshot(f) {
+                .Some(snap) => {
+                    cursor.loadouts.insert(f[1].to_owned(), snap)
+                }
+                .None => {}
+            }
+            return
+        }
+        "ENCOUNTER_END" if f.len() >= 6 => {
+            cursor.open_encounters = std.u32.saturating_sub(cursor.open_encounters, 1)
+            cursor.last_combat = .Some(ts)
+            if cursor.open_encounters > 0 {
+                return
+            }
+            cursor.state.current_boss_killed = f[5] == "1"
+            end_combat(ts, mut cursor.data, mut cursor.state)
+            return
+        }
+        _ => {}
+    }
+
+    if !is_unit_event_views(f) {
+        return
+    }
+
+    let src: view str = f[1]
+    let sname: view str = f[2]
+    let sfl = flags(f[3])
+    let dst: view str = f[5]
+    let dname: view str = f[6]
+    let dfl = flags(f[7])
+
+    register_unit(src, sname, sfl, mut cursor.data, mut cursor.units)
+    register_unit(dst, dname, dfl, mut cursor.data, mut cursor.units)
+
+    if is_combat_event_views(f) {
+        if !cursor.state.in_combat {
+            start_combat(ts, mut cursor.state)
+        }
+        cursor.last_combat = .Some(ts)
+    }
+
+    let ev: view str = f[0]
+    if ev == "UNIT_DIED" {
+        let is_player = dfl & T_PLAYER != 0
+        // The last field is 1 for Feign Death, 0 for a real death.
+        let is_feign = f.len() >= 10 && f[9] == "1"
+        if is_player && !is_feign {
+            loadout_wb_death(mut cursor, dst, ts)
+        }
+        if !is_feign && dfl & T_PET_OR_GUARDIAN == 0 && (!is_player || is_affiliated(dfl)) {
+            handle_unit_died(
+                display_name_view(dst, dname),
+                is_player,
+                ts,
+                mut cursor.data,
+                mut cursor.state,
+            )
+        }
+        return
+    }
+    if ev == "SPELL_SUMMON" {
+        let owner: str = match cursor.units.pet_owner.get_view_str(src) {
+            .Some(o) => o.to_owned(),
+            .None => src.to_owned(),
+        }
+        match cursor.units.names.get_view_str(owner) {
+            .Some(owner_name) => {
+                cursor.data.pet_owners.insert(dname.to_owned(), owner_name.to_owned())
+            }
+            .None => {}
+        }
+        cursor.units.pet_owner.insert(dst.to_owned(), owner)
+        return
+    }
+
+    let .Some(se) = split_event(ev) else {
+        return
+    }
+    let plen = se.0
+    let suffix = se.1
+    let base_spell: view str = if plen == 3 && f.len() >= 12 {
+        f[10]
+    } else {
+        "Auto Attack"
+    }
+    let i: u64 = 9 + plen
+    let target_hp: Option<(u64, u64)> = .None
+    if is_advanced_suffix(suffix) && f.len() >= i + ADVANCED_LEN && is_guid(f[i]) {
+        if f[i] == dst {
+            target_hp = .Some((num(f[i + 2]), num(f[i + 3])))
+        }
+        if sfl & T_PET_OR_GUARDIAN != 0 && f[i] == src && f[i + 1] != NULL_GUID {
+            if !cursor.units.pet_owner.contains_str(src) {
+                cursor.units.pet_owner.insert(src.to_owned(), f[i + 1].to_owned())
+            }
+        }
+        i += ADVANCED_LEN
+    }
+    let env_mode = ev.starts_with("ENVIRONMENTAL_") && f.len() > i
+    let env_spell: str = if env_mode {
+        let s = format_zone_name(std.text.lower(f[i]))
+        i += 1
+        s
+    } else {
+        ""
+    }
+    let spell_name: view str = if env_mode {
+        let v: view str = env_spell
+        v
+    } else {
+        base_spell
+    }
+    let rest: [view str] = f[i..]
+    let pvp = sfl & CONTROL_PLAYER != 0
+        && dfl & CONTROL_PLAYER != 0
+        && ((sfl | dfl) & HOSTILE != 0)
+
+    match suffix {
+        "DAMAGE" if rest.len() >= 10 && !pvp => {
+            let actor_pair: (str, bool) = if ev.starts_with("ENVIRONMENTAL_") {
+                ("Environment", false)
+            } else {
+                cursor.units.actor(src, sname)
+            }
+            let source = actor_pair.0
+            let is_pet = actor_pair.1
+            let target = cursor.units.actor(dst, dname).0
+            let spell: str = if ev.starts_with("SPELL_PERIODIC_") {
+                "${spell_name} (dot)"
+            } else {
+                spell_name.to_owned()
+            }
+            let amount = num(rest[0])
+            let raw_amount: Option<u64> = .Some(num(rest[1]))
+            let resisted = num(rest[4])
+            let blocked = num(rest[5])
+            let absorbed = num(rest[6])
+            record_damage(
+                mut cursor.data,
+                mut cursor.state.health_deficit,
+                mut cursor.state.last_damage,
+                DamageEvent {
+                    timestamp: ts,
+                    source,
+                    target,
+                    spell,
+                    amount,
+                    raw_amount,
+                    absorbed,
+                    resisted,
+                    blocked,
+                    is_crit: rest[7] == "1",
+                    is_glancing: rest[8] == "1",
+                    is_crushing: rest[9] == "1",
+                    school: school_name(rest[3]),
+                    is_pet_spell: is_pet,
+                    is_fully_resisted: amount == 0 && resisted > 0,
+                    is_fully_absorbed: amount == 0 && absorbed > 0,
+                    is_fully_blocked: amount == 0 && blocked > 0,
+                    target_hp,
+                },
+            )
+            if cursor.state.in_combat
+                && !cursor.state.log_encounter
+                && !has_known_boss(cursor.state.current_boss)
+            {
+                detect_boss_from_combat("", cursor.data, mut cursor.state)
+            }
+            track_encounter_active(cursor.data, mut cursor.state)
+        }
+        "HEAL" if rest.len() >= 5 => {
+            let source = cursor.units.actor(src, sname).0
+            let target = cursor.units.actor(dst, dname).0
+            let spell: str = if ev.starts_with("SPELL_PERIODIC_") {
+                "${spell_name} (hot)"
+            } else {
+                spell_name.to_owned()
+            }
+            let amount = num(rest[0])
+            let overheal = std.num.min(num(rest[2]), amount)
+            let effective_heal = amount - overheal
+            let is_crit = rest[4] == "1"
+            if cursor.data.all_combatants.contains_str(target) {
+                add_healing(
+                    mut cursor.data,
+                    source,
+                    spell,
+                    amount,
+                    effective_heal,
+                    overheal,
+                    is_crit,
+                )
+                let ti = ensure_stats(mut cursor.data, target)
+                let stats = cursor.data.player_stats.values_view_mut()
+                stats[ti].accumulate_healing_taken(
+                    source,
+                    spell,
+                    amount,
+                    effective_heal,
+                    overheal,
+                    is_crit,
+                )
+            }
+            cursor.data.entries.push(LogEntry.Healing {
+                timestamp: ts,
+                source,
+                target,
+                spell,
+                amount,
+                effective_heal,
+                overheal,
+                is_crit,
+                target_hp,
+            })
+            track_encounter_active(cursor.data, mut cursor.state)
+        }
+        "MISSED" if rest.len() > 0 && !pvp => {
+            let attacker = cursor.units.actor(src, sname).0
+            let defender = cursor.units.actor(dst, dname).0
+            let def_known = cursor.data.all_combatants.contains_str(defender)
+            let att_known = cursor.data.all_combatants.contains_str(attacker)
+            let player_opt: Option<str> = .None
+            let kind_opt: Option<AvoidanceKind> = .None
+            if def_known {
+                let kind: Option<AvoidanceKind> = match rest[0] {
+                    "DODGE" => .Some(.Dodge),
+                    "PARRY" => .Some(.Parry),
+                    "BLOCK" => .Some(.FullBlock),
+                    "RESIST" => .Some(.FullResist),
+                    "ABSORB" => .Some(.FullAbsorb),
+                    "MISS" => {
+                        if !att_known {
+                            .Some(.Miss)
+                        } else {
+                            .None
+                        }
+                    }
+                    _ => .None,
+                }
+                match kind {
+                    .Some(k) => {
+                        player_opt = .Some(defender.clone())
+                        kind_opt = .Some(k)
+                    }
+                    .None => {}
+                }
+            } else if att_known && rest[0] == "MISS" {
+                player_opt = .Some(attacker.clone())
+                kind_opt = .Some(.OffensiveMiss)
+            }
+            match kind_opt {
+                .Some(kind) => {
+                    let player = match player_opt {
+                        .Some(p) => p,
+                        .None => "",
+                    }
+                    let ai = cursor.data.avoidance.ensure_str(player, AvoidanceStats.default())
+                    let av = cursor.data.avoidance.values_view_mut()
+                    av[ai].record(kind)
+                    let pi = ensure_stats(mut cursor.data, player)
+                    let stats = cursor.data.player_stats.values_view_mut()
+                    stats[pi].accumulate_avoidance(kind)
+                    cursor.data.entries.push(LogEntry.Avoidance {
+                        timestamp: ts,
+                        attacker,
+                        defender,
+                        kind,
+                    })
+                }
+                .None => {}
+            }
+        }
+        "AURA_APPLIED" | "AURA_APPLIED_DOSE" | "AURA_REMOVED" => {
+            if suffix == "AURA_REMOVED" && dst.starts_with("Player-") && f.len() > 9 {
+                let removal_spell_id: u32 = parse_u32_opt(f[9]) ?? 0
+                record_aura_removal(
+                    mut cursor.aura_removals,
+                    display_name_view(dst, dname),
+                    ts,
+                    removal_spell_id,
+                )
+            }
+            let player = cursor.units.actor(dst, dname).0
+            if dfl & T_PLAYER == 0 || !cursor.data.all_combatants.contains_str(player) {
+                return
+            }
+            if suffix == "AURA_APPLIED" && src == dst {
+                match parse_u32_opt(f[9]) {
+                    .Some(spell_id) => {
+                        match consumable_category(spell_id, spell_name) {
+                            .Some(category) => {
+                                push_consumable(
+                                    mut cursor.data,
+                                    ts,
+                                    player,
+                                    spell_name,
+                                    category,
+                                )
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let loadout_spell_id: u32 = parse_u32_opt(f[9]) ?? 0
+            if suffix == "AURA_REMOVED" {
+                loadout_wb_remove(mut cursor, dst, loadout_spell_id, ts)
+            } else {
+                loadout_wb_apply(mut cursor, dst, loadout_spell_id, ts)
+            }
+            if suffix == "AURA_REMOVED" {
+                update_buff_stats(mut cursor.data, player, spell_name, true, ts)
+                cursor.data.entries.push(LogEntry.AuraFade {
+                    timestamp: ts,
+                    player,
+                    aura: spell_name.to_owned(),
+                })
+            } else {
+                update_buff_stats(mut cursor.data, player, spell_name, false, ts)
+                let stacks: u32 = if rest.len() > 1 {
+                    std.num.parse_u32(rest[1]) ?? 1
+                } else {
+                    1
+                }
+                cursor.data.entries.push(LogEntry.AuraGain {
+                    timestamp: ts,
+                    player,
+                    aura: spell_name.to_owned(),
+                    stacks,
+                })
+            }
+        }
+        "CAST_SUCCESS" | "CAST_START" => {
+            let spell_id: u32 = std.num.parse_u32(f[9]) ?? 0
+            if suffix == "CAST_SUCCESS" && sfl & T_PLAYER != 0 {
+                match cursor.units.names.get_view_str(src) {
+                    .Some(player) => {
+                        if cursor.data.all_combatants.contains_str(player) {
+                            match consumable_category(spell_id, spell_name) {
+                                .Some(category) => {
+                                    push_consumable(
+                                        mut cursor.data,
+                                        ts,
+                                        player,
+                                        spell_name,
+                                        category,
+                                    )
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            match class_for_spell_id(spell_id) {
+                .Some(class) => {
+                    match cursor.units.names.get_view_str(src) {
+                        .Some(name) => {
+                            match cursor.data.all_combatants.index_of_str_opt(name) {
+                                .Some(ci) => {
+                                    let cs = cursor.data.all_combatants.values_view_mut()
+                                    if cs[ci].class.is_empty() {
+                                        let _ = std.mem.replace(mut cs[ci].class, class)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        "ABSORBED" if f.len() >= 19 && !pvp => {
+            let a = f.len() - 10
+            let caster = cursor.units.actor(f[a], f[a + 1]).0
+            let target = cursor.units.actor(dst, dname).0
+            let spell = f[a + 5].to_owned()
+            let amount = num(f[a + 7])
+            if amount == 0 {
+                return
+            }
+            if cursor.data.all_combatants.contains_str(target) {
+                add_healing(mut cursor.data, caster, spell, amount, amount, 0, false)
+                let ti = ensure_stats(mut cursor.data, target)
+                let stats = cursor.data.player_stats.values_view_mut()
+                stats[ti].accumulate_healing_taken(
+                    caster,
+                    spell,
+                    amount,
+                    amount,
+                    0,
+                    false,
+                )
+            }
+            cursor.data.entries.push(LogEntry.Healing {
+                timestamp: ts,
+                source: caster,
+                target,
+                spell,
+                amount,
+                effective_heal: amount,
+                overheal: 0,
+                is_crit: false,
+                target_hp: .None,
+            })
+        }
+        "DISPEL" | "STOLEN" | "INTERRUPT" if rest.len() >= 2 => {
+            if suffix != "INTERRUPT" && f.len() > 12 {
+                let aura_id: u32 = parse_u32_opt(f[12]) ?? 0
+                loadout_wb_dispel(mut cursor, dst, aura_id, ts)
+            }
+            let caster = cursor.units.actor(src, sname).0
+            let target = cursor.units.actor(dst, dname).0
+            let spell = rest[1].to_owned()
+            if suffix == "INTERRUPT" {
+                if !cursor.data.all_combatants.contains_str(caster) {
+                    return
+                }
+                cursor.data.interrupts.push(InterruptEvent {
+                    timestamp: ts,
+                    caster: caster.clone(),
+                    target: target.clone(),
+                    spell: spell.clone(),
+                })
+                cursor.data.entries.push(LogEntry.Interrupt {
+                    timestamp: ts,
+                    caster,
+                    target,
+                    spell,
+                })
+            } else {
+                cursor.data.dispels.push(DispelEvent {
+                    timestamp: ts,
+                    caster: caster.clone(),
+                    target: target.clone(),
+                    spell: spell.clone(),
+                })
+                cursor.data.entries.push(LogEntry.Dispel {
+                    timestamp: ts,
+                    caster,
+                    target,
+                    spell,
+                })
+            }
+        }
+        "RESURRECT" => {
+            let caster = cursor.units.actor(src, sname).0
+            let target = cursor.units.actor(dst, dname).0
+            cursor.data.resurrects.push(ResurrectEvent {
+                timestamp: ts,
+                caster: caster.clone(),
+                target: target.clone(),
+                spell: spell_name.to_owned(),
+            })
+            cursor.data.entries.push(LogEntry.Resurrect {
+                timestamp: ts,
+                caster,
+                target,
+                spell: spell_name.to_owned(),
+            })
+        }
+        "DAMAGE_LANDED" => {
+            match target_hp {
+                .Some(hp) => {
+                    if cursor.data.entries.try_pop() is .Some(entry) {
+                        match move entry {
+                            .Damage {
+                                timestamp,
+                                source,
+                                target,
+                                spell,
+                                amount,
+                                raw_amount,
+                                absorbed,
+                                resisted,
+                                blocked,
+                                is_crit,
+                                is_glancing,
+                                is_crushing,
+                                school,
+                                is_pet_spell,
+                                is_fully_resisted,
+                                is_fully_absorbed,
+                                is_fully_blocked,
+                                target_hp,
+                            } => {
+                                let new_hp = target_hp
+                                if target_hp is .None
+                                    && std.f64.abs(timestamp - ts) < 0.001
+                                    && target == cursor.units.actor(dst, dname).0
+                                {
+                                    new_hp = .Some(hp)
+                                }
+                                cursor.data.entries.push(LogEntry.Damage {
+                                    timestamp,
+                                    source,
+                                    target,
+                                    spell,
+                                    amount,
+                                    raw_amount,
+                                    absorbed,
+                                    resisted,
+                                    blocked,
+                                    is_crit,
+                                    is_glancing,
+                                    is_crushing,
+                                    school,
+                                    is_pet_spell,
+                                    is_fully_resisted,
+                                    is_fully_absorbed,
+                                    is_fully_blocked,
+                                    target_hp: new_hp,
+                                })
+                            }
+                            other => cursor.data.entries.push(other),
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn ParseCursor.finish_with_loadouts(move cursor: ParseCursor) -> (LogData, LoadoutExtras) {
+    if cursor.state.in_combat {
+        let lc = cursor.last_combat ?? 0.0
+        end_combat(lc, mut cursor.data, mut cursor.state)
+    }
+    let gear_entries = cursor.gear_by_guid.into_entries()
+    for item in move gear_entries {
+        let guid = item.0
+        let gear_pair = item.1
+        match cursor.units.names.get_view_str(guid) {
+            .Some(name) => {
+                match cursor.data.all_combatants.index_of_str_opt(name) {
+                    .Some(ci) => {
+                        let cs = cursor.data.all_combatants.values_view_mut()
+                        let _ = std.mem.replace(mut cs[ci].gear, gear_pair.0)
+                        cs[ci].item_level = gear_pair.1
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let has_logged = false
+    for enc in cursor.data.encounters {
+        if enc.logged {
+            has_logged = true
+        }
+    }
+    correct_deaths(mut cursor.data, cursor.units, mut cursor.loadouts, cursor.aura_removals)
+    post_process(mut cursor.data)
+    if !has_logged {
+        let segments = live_trash_segments(cursor.data)
+        if !segments.is_empty() {
+            let start = segments[0].0
+            let end = segments[segments.len() - 1].1
+            let fighting = live_trash_fighting_duration(segments)
+            let zone_opt: Option<str> = if cursor.data.zone_name.len() > 0 {
+                .Some(cursor.data.zone_name.clone())
+            } else {
+                .None
+            }
+            let death_count: u32 = 0
+            for d in cursor.data.deaths {
+                if d.timestamp >= start && d.timestamp <= end {
+                    death_count += 1
+                }
+            }
+            let trash: Vec<Encounter> = Vec.new()
+            trash.push(Encounter {
+                name: .None,
+                start,
+                end,
+                duration: fighting,
+                is_boss: false,
+                is_kill: false,
+                zone: zone_opt,
+                attempt: .None,
+                player_deaths: death_count,
+                active_players: 0,
+                logged: false,
+            })
+            cursor.data.encounters = trash
+        }
+    }
+    let bounds = build_timestamp_bounds(cursor.data.entries)
+    cursor.data.prefix_max_ts = bounds.0
+    cursor.data.suffix_min_ts = bounds.1
+    cursor.data.aura_start_states = build_aura_start_states(cursor.data)
+    let extras = build_loadout_extras(cursor.data, cursor.loadouts)
+    (cursor.data, extras)
+}
+
+pub fn ParseCursor.finish(move cursor: ParseCursor) -> LogData {
+    let pair = cursor.finish_with_loadouts()
+    pair.0
+}
+
+pub fn parse_log(lines: [str]) -> LogData {
+    let cursor = parse_begin()
+    for line in lines {
+        cursor.feed_line(line)
+    }
+    cursor.finish()
+}

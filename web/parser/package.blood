@@ -1,0 +1,9 @@
+Package {
+    name: "scribe-parser"
+    version: "0.1.0"
+    entry: "combat_scribe.scribe_root"
+    src: "src"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["scribe_*"] }
+}

@@ -1,0 +1,1123 @@
+namespace helper
+
+const MAX_ADDON_SV_BYTES: u64 = 4 * 1024 * 1024
+const MAX_ADDON_LOG_READ: u64 = 16 * 1024 * 1024
+const MAX_ADDON_LINE_BYTES: u64 = 128 * 1024
+const MAX_ADDON_PART_HEX: u64 = 256
+const MAX_ADDON_PAYLOAD: u64 = 256 * 1024
+const MAX_ADDON_PARTS: u64 = 512
+const MAX_ADDON_ACTIVE_MSGS: u64 = 64
+const MAX_ADDON_RECORDS: u64 = 4000
+
+struct AddonMsgBuf {
+    sid: str,
+    seq: u64,
+    total: u64,
+    chk: str,
+    parts: Vec<str>,
+    have: Vec<bool>,
+    got: u64,
+}
+
+fn clone_addon_msg(m: AddonMsgBuf) -> AddonMsgBuf {
+    let parts: Vec<str> = Vec.new()
+    let have: Vec<bool> = Vec.new()
+    let i: u64 = 0
+    while i < m.parts.len() {
+        parts.push(m.parts[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < m.have.len() {
+        have.push(m.have[j])
+        j += 1
+    }
+    AddonMsgBuf {
+        sid: m.sid.clone(),
+        seq: m.seq,
+        total: m.total,
+        chk: m.chk.clone(),
+        parts,
+        have,
+        got: m.got,
+    }
+}
+
+pub struct AddonFileCache {
+    pub path: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub has_sig: bool,
+    pub ok: bool,
+    pub last_try_sec: u64,
+}
+
+fn clone_addon_file_cache(c: AddonFileCache) -> AddonFileCache {
+    AddonFileCache {
+        path: c.path.clone(),
+        size: c.size,
+        mtime_ns: c.mtime_ns,
+        has_sig: c.has_sig,
+        ok: c.ok,
+        last_try_sec: c.last_try_sec,
+    }
+}
+
+pub struct AddonWatcher {
+    pub records: Vec<AddonRecord>,
+    pub presences: Vec<AddonPresence>,
+    pub pending_presences: Vec<AddonPresence>,
+    pub presence_seen: Vec<str>,
+    pub msgs: Vec<AddonMsgBuf>,
+    pub log_path: str,
+    pub log_has_sig: bool,
+    pub log_offset: u64,
+    pub log_size: u64,
+    pub log_inode: u64,
+    pub log_inode_hi: u64,
+    pub log_dev: u64,
+    pub log_head_hash: u64,
+    pub log_partial: std.bytes.Bytes,
+    pub log_exists: bool,
+    pub log_skipped_prefix: bool,
+    pub last_growth_sec: u64,
+    pub files: Vec<AddonFileCache>,
+}
+
+pub fn addon_watcher_new() -> AddonWatcher {
+    AddonWatcher {
+        records: Vec.new(),
+        presences: Vec.new(),
+        pending_presences: Vec.new(),
+        presence_seen: Vec.new(),
+        msgs: Vec.new(),
+        log_path: "",
+        log_has_sig: false,
+        log_offset: 0,
+        log_size: 0,
+        log_inode: 0,
+        log_inode_hi: 0,
+        log_dev: 0,
+        log_head_hash: 0,
+        log_partial: std.bytes.Bytes.new(),
+        log_exists: false,
+        log_skipped_prefix: false,
+        last_growth_sec: 0,
+        files: Vec.new(),
+    }
+}
+
+fn clone_addon_record(r: AddonRecord) -> AddonRecord {
+    AddonRecord {
+        sid: r.sid.clone(),
+        key: r.key.clone(),
+        unrolled: r.unrolled,
+        map_id: r.map_id,
+        visit_id: r.visit_id,
+        item: clone_loot_item(r.item),
+    }
+}
+
+pub fn clone_addon_records(records: Vec<AddonRecord>) -> Vec<AddonRecord> {
+    let out: Vec<AddonRecord> = Vec.new()
+    let i: u64 = 0
+    while i < records.len() {
+        out.push(clone_addon_record(records[i]))
+        i += 1
+    }
+    out
+}
+
+pub fn addon_watcher_records(w: AddonWatcher) -> Vec<AddonRecord> {
+    clone_addon_records(w.records)
+}
+
+pub fn addon_watcher_has_sources(w: AddonWatcher) -> bool {
+    w.log_exists || w.files.len() > 0 || w.records.len() > 0
+}
+
+fn split_char(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == delim {
+            let part: str = s[start..i]
+            out.push(part.clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: str = s[start..n]
+    out.push(tail.clone())
+    out
+}
+
+fn find_text_in(haystack: str, needle: str) -> Option<u64> {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 {
+        return .Some(0)
+    }
+    if m > n {
+        return .None
+    }
+    let i: u64 = 0
+    while i + m <= n {
+        let j: u64 = 0
+        let ok = true
+        while j < m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn is_lower_hex(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn is_hex_any(s: str) -> bool {
+    if s.len() == 0 || s.len() % 2 != 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn valid_session_id(s: str) -> bool {
+    s.len() == 16 && is_lower_hex(s)
+}
+
+fn valid_record_key(s: str) -> bool {
+    if s.len() == 0 || s.len() > 32 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn valid_class_text(s: str) -> bool {
+    s == "warrior" || s == "paladin" || s == "hunter" || s == "rogue" || s == "priest" || s == "shaman" || s == "mage" || s == "warlock" || s == "druid"
+}
+
+fn valid_choice_text(s: str) -> bool {
+    s == "need" || s == "greed" || s == "de" || s == "pass"
+}
+
+/// Checksum used by the addon lines: djb2's 5381/33 loop modulo 2^32.
+pub fn addon_checksum_text(s: str) -> u64 {
+    let h: u64 = 5381
+    let i: u64 = 0
+    while i < s.len() {
+        h = (h * 33 + s.byte(i).to_u64()) % 4294967296
+        i += 1
+    }
+    h
+}
+
+pub fn addon_checksum_hex(s: str) -> str {
+    let h = addon_checksum_text(s)
+    let digits: str = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 28
+    while true {
+        let nib = (h >> shift) & 15
+        out.push(digits[nib..nib + 1])
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
+}
+
+pub fn parse_addon_record(line: str) -> Option<AddonRecord> {
+    if !line.starts_with("R|") {
+        return .None
+    }
+    let f = split_char(line, '|')
+    let new_format = f.len() == 13
+    if f.len() != 11 && !new_format {
+        return .None
+    }
+    if f[0] != "R" || !valid_session_id(f[1]) || !valid_record_key(f[2]) {
+        return .None
+    }
+    let unrolled = false
+    if f[3] == "r" {
+        unrolled = false
+    } else if f[3] == "l" {
+        unrolled = true
+    } else {
+        return .None
+    }
+    let id = parse_u64_text(f[4]) ?? return .None
+    if id < 1 || id > 1000000000 {
+        return .None
+    }
+    if !is_hex_any(f[5]) {
+        return .None
+    }
+    let name = hex_decode_str(f[5]) ?? return .None
+    if !is_valid_loot_name(name) {
+        return .None
+    }
+    let quality = parse_u64_text(f[6]) ?? return .None
+    if quality > 6 {
+        return .None
+    }
+    let roll_at_ms = parse_u64_text(f[7]) ?? return .None
+    if roll_at_ms == 0 || roll_at_ms > 4102444800000 {
+        return .None
+    }
+    let roll_id = parse_u64_text(f[8]) ?? return .None
+    if roll_id > 1000000000 {
+        return .None
+    }
+    if unrolled && roll_id != 0 {
+        return .None
+    }
+    let mut_map_id: u64 = 0
+    let mut_visit_id: u64 = 0
+    if new_format {
+        mut_map_id = parse_u64_text(f[9]) ?? return .None
+        mut_visit_id = parse_u64_text(f[10]) ?? return .None
+        if mut_map_id < 1 || mut_map_id > 1000000000 || mut_visit_id < 1 || mut_visit_id > 1000000000 {
+            return .None
+        }
+    }
+    let winner_idx: u64 = if new_format { 11 } else { 9 }
+    let players_idx: u64 = if new_format { 12 } else { 10 }
+    let mut_winner = ""
+    let mut_has_winner = false
+    if f[winner_idx].len() > 0 {
+        if !is_hex_any(f[winner_idx]) {
+            return .None
+        }
+        let w = hex_decode_str(f[winner_idx]) ?? return .None
+        if !is_valid_loot_name(w) {
+            return .None
+        }
+        mut_winner = w.clone()
+        mut_has_winner = true
+    }
+    if unrolled && !mut_has_winner {
+        return .None
+    }
+    let ps: Vec<LootPlayer> = Vec.new()
+    if f[players_idx].len() > 0 {
+        if unrolled {
+            return .None
+        }
+        let tokens = split_char(f[players_idx], ';')
+        if tokens.len() > 40 {
+            return .None
+        }
+        let ti: u64 = 0
+        while ti < tokens.len() {
+            let token = tokens[ti]
+            let tf = split_char(token, ':')
+            if tf.len() != 4 || !is_hex_any(tf[0]) {
+                return .None
+            }
+            let pname = hex_decode_str(tf[0]) ?? return .None
+            if !is_valid_loot_name(pname) {
+                return .None
+            }
+            let cls = tf[1].clone()
+            if cls.len() > 0 && !valid_class_text(cls) {
+                return .None
+            }
+            let choice = tf[2].clone()
+            if choice.len() > 0 && !valid_choice_text(choice) {
+                return .None
+            }
+            if tf[3].len() == 0 {
+                let has_roll = false
+                let existing: u64 = 0
+                let found = false
+                while existing < ps.len() {
+                    if ps[existing].name == pname {
+                        found = true
+                        break
+                    }
+                    existing += 1
+                }
+                if found {
+                    let prev = ps[existing]
+                    let merged = merge_player(prev, LootPlayer {
+                        name: pname.clone(),
+                        cls: cls.clone(),
+                        has_class: cls.len() > 0,
+                        choice: choice.clone(),
+                        has_choice: choice.len() > 0,
+                        roll: 0,
+                        has_roll,
+                    })
+                    ps[existing] = merged
+                } else {
+                    ps.push(LootPlayer {
+                        name: pname.clone(),
+                        cls: cls.clone(),
+                        has_class: cls.len() > 0,
+                        choice: choice.clone(),
+                        has_choice: choice.len() > 0,
+                        roll: 0,
+                        has_roll,
+                    })
+                }
+            } else {
+                let roll = parse_u64_text(tf[3]) ?? return .None
+                if roll < 1 || roll > 100 {
+                    return .None
+                }
+                let existing: u64 = 0
+                let found = false
+                while existing < ps.len() {
+                    if ps[existing].name == pname {
+                        found = true
+                        break
+                    }
+                    existing += 1
+                }
+                let incoming_p = LootPlayer {
+                    name: pname.clone(),
+                    cls: cls.clone(),
+                    has_class: cls.len() > 0,
+                    choice: choice.clone(),
+                    has_choice: choice.len() > 0,
+                    roll,
+                    has_roll: true,
+                }
+                if found {
+                    ps[existing] = merge_player(ps[existing], incoming_p)
+                } else {
+                    ps.push(incoming_p)
+                }
+            }
+            ti += 1
+        }
+    }
+    .Some(AddonRecord {
+        sid: f[1].clone(),
+        key: f[2].clone(),
+        unrolled,
+        map_id: mut_map_id,
+        visit_id: mut_visit_id,
+        item: LootItem {
+            id,
+            name: name.clone(),
+            quality,
+            roll_at_ms,
+            pull: 0,
+            has_pull: false,
+            winner: mut_winner.clone(),
+            has_winner: mut_has_winner,
+            roll_id,
+            roll_ord: 0,
+            source: "",
+            has_source: false,
+            players: ps,
+        },
+    })
+}
+
+fn record_sig(r: AddonRecord) -> str {
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < r.item.players.len() {
+        names.push(r.item.players[i].name.clone())
+        i += 1
+    }
+    names.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let out = "${r.sid}|${r.key}|${r.unrolled}|${r.map_id}|${r.visit_id}|${r.item.id}|${r.item.name}|${r.item.quality}|${r.item.roll_at_ms}|${r.item.roll_id}|${r.item.has_winner}|${r.item.winner}|"
+    let pi: u64 = 0
+    while pi < names.len() {
+        let name = names[pi]
+        let j: u64 = 0
+        while j < r.item.players.len() {
+            let p = r.item.players[j]
+            if p.name == name {
+                out.push("${p.name}:${p.has_class}:${p.cls}:${p.has_choice}:${p.choice}:${p.has_roll}:${p.roll};")
+                break
+            }
+            j += 1
+        }
+        pi += 1
+    }
+    out
+}
+
+fn merge_addon_records(mut records: Vec<AddonRecord>, incoming: AddonRecord) -> bool {
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].sid == incoming.sid && records[i].key == incoming.key {
+            let old_sig = record_sig(records[i])
+            let target = clone_loot_item(records[i].item)
+            let merged_item = merge_loot_item(target, clone_loot_item(incoming.item))
+            let merged = AddonRecord {
+                sid: records[i].sid.clone(),
+                key: records[i].key.clone(),
+                unrolled: records[i].unrolled && incoming.unrolled,
+                map_id: if records[i].map_id > 0 { records[i].map_id } else { incoming.map_id },
+                visit_id: if records[i].visit_id > 0 { records[i].visit_id } else { incoming.visit_id },
+                item: merged_item,
+            }
+            let new_sig = record_sig(merged)
+            records[i] = merged
+            return old_sig != new_sig
+        }
+        i += 1
+    }
+    if records.len() >= MAX_ADDON_RECORDS {
+        let kept: Vec<AddonRecord> = Vec.new()
+        let start = records.len() - (MAX_ADDON_RECORDS - 1)
+        let k = start
+        while k < records.len() {
+            kept.push(clone_addon_record(records[k]))
+            k += 1
+        }
+        records = kept
+    }
+    records.push(clone_addon_record(incoming))
+    true
+}
+
+fn merge_record_list(mut records: Vec<AddonRecord>, incoming: AddonRecord) -> bool {
+    merge_addon_records(mut records, incoming)
+}
+
+fn apply_addon_payload(mut w: AddonWatcher, payload: str) -> bool {
+    let changed = false
+    for raw_line in payload.split("\n") {
+        if raw_line.len() == 0 {
+            continue
+        }
+        if raw_line.starts_with("P|") {
+            match parse_addon_presence(raw_line) {
+                .Some(p) => {
+                    if add_presence_record(mut w, p) {
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            continue
+        }
+        match parse_addon_record(raw_line) {
+            .Some(rec) => {
+                if merge_record_list(mut w.records, rec) {
+                    changed = true
+                }
+            },
+            .None => {},
+        }
+    }
+    changed
+}
+
+fn valid_presence_text(s: str) -> bool {
+    if s.len() > 256 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn decode_presence_hex(s: str, max_len: u64) -> Option<str> {
+    if s.len() == 0 {
+        return .Some("")
+    }
+    if !is_hex_any(s) || s.len() / 2 > max_len {
+        return .None
+    }
+    let text = hex_decode_str(s) ?? return .None
+    if !valid_presence_text(text) {
+        return .None
+    }
+    .Some(text)
+}
+
+pub fn parse_addon_presence(line: str) -> Option<AddonPresence> {
+    if !line.starts_with("P|") {
+        return .None
+    }
+    let f = split_char(line, '|')
+    if f.len() != 12 || f[0] != "P" {
+        return .None
+    }
+    if !valid_session_id(f[1]) || !valid_record_key(f[2]) {
+        return .None
+    }
+    let state = f[3].clone()
+    if state != "w" && state != "n" && state != "f" && state != "o" {
+        return .None
+    }
+    let map_id = parse_u64_text(f[4]) ?? return .None
+    let visit_id = parse_u64_text(f[5]) ?? return .None
+    if state == "o" {
+        if map_id > 1000000 || visit_id > 1000000000 {
+            return .None
+        }
+    } else {
+        if map_id < 1 || map_id > 1000000 || visit_id < 1 || visit_id > 1000000000 {
+            return .None
+        }
+    }
+    let zone = decode_presence_hex(f[6], 256) ?? return .None
+    let at_ms = parse_u64_text(f[7]) ?? return .None
+    if at_ms == 0 || at_ms > 4102444800000 {
+        return .None
+    }
+    let enc_id = parse_u64_text(f[8]) ?? return .None
+    if enc_id > 1000000000 {
+        return .None
+    }
+    let enc_name = decode_presence_hex(f[9], 256) ?? return .None
+    let fight_start_ms = parse_u64_text(f[10]) ?? return .None
+    if fight_start_ms > 4102444800000 {
+        return .None
+    }
+    if state != "f" && (enc_id != 0 || enc_name.len() != 0 || fight_start_ms != 0) {
+        return .None
+    }
+    let roster: Vec<PresenceMember> = Vec.new()
+    if f[11].len() > 0 {
+        let tokens = split_char(f[11], ';')
+        if tokens.len() > 40 {
+            return .None
+        }
+        let ti: u64 = 0
+        while ti < tokens.len() {
+            let token = tokens[ti]
+            let tf = split_char(token, ':')
+            if tf.len() != 2 || tf[0].len() == 0 || !is_hex_any(tf[0]) {
+                return .None
+            }
+            let name = hex_decode_str(tf[0]) ?? return .None
+            if !is_valid_loot_name(name) || name.len() > 64 {
+                return .None
+            }
+            let cls = tf[1].clone()
+            if !valid_class_text(cls) {
+                return .None
+            }
+            let mut_duplicate = false
+            let ri: u64 = 0
+            while ri < roster.len() {
+                if roster[ri].name == name {
+                    mut_duplicate = true
+                    break
+                }
+                ri += 1
+            }
+            if !mut_duplicate {
+                roster.push(PresenceMember { name, cls })
+            }
+            ti += 1
+        }
+    }
+    .Some(AddonPresence {
+        sid: f[1].clone(),
+        key: f[2].clone(),
+        state,
+        map_id,
+        visit_id,
+        zone,
+        at_ms,
+        enc_id,
+        enc_name,
+        fight_start_ms,
+        roster,
+    })
+}
+
+pub fn addon_take_presences(mut w: AddonWatcher) -> Vec<AddonPresence> {
+    let out: Vec<AddonPresence> = Vec.new()
+    let i: u64 = 0
+    while i < w.pending_presences.len() {
+        out.push(clone_addon_presence(w.pending_presences[i]))
+        i += 1
+    }
+    w.pending_presences.clear()
+    out
+}
+
+fn add_presence_record(mut w: AddonWatcher, rec: AddonPresence) -> bool {
+    let dedupe = "${rec.sid}:${rec.key}"
+    let i: u64 = 0
+    while i < w.presence_seen.len() {
+        if w.presence_seen[i] == dedupe {
+            return false
+        }
+        i += 1
+    }
+    if w.presence_seen.len() >= 2048 {
+        let kept: Vec<str> = Vec.new()
+        let start = w.presence_seen.len() - 1024
+        let k = start
+        while k < w.presence_seen.len() {
+            kept.push(w.presence_seen[k].clone())
+            k += 1
+        }
+        w.presence_seen = kept
+    }
+    w.presence_seen.push(dedupe)
+    if w.presences.len() >= 256 {
+        let kept: Vec<AddonPresence> = Vec.new()
+        let start = w.presences.len() - 127
+        let k = start
+        while k < w.presences.len() {
+            kept.push(clone_addon_presence(w.presences[k]))
+            k += 1
+        }
+        w.presences = kept
+    }
+    w.presences.push(clone_addon_presence(rec))
+    w.pending_presences.push(clone_addon_presence(rec))
+    true
+}
+
+fn process_addon_tag_line(mut w: AddonWatcher, line: str) -> bool {
+    let pos_opt = find_text_in(line, "CSL1|")
+    let .Some(pos) = pos_opt else { return false }
+    let tag_slice: str = line[pos..line.len()]
+    let tag_line = tag_slice.clone()
+    let f = split_char(tag_line, '|')
+    if f.len() != 6 || f[0] != "CSL1" {
+        return false
+    }
+    if !valid_session_id(f[1]) {
+        return false
+    }
+    let seq = parse_u64_text(f[2]) ?? return false
+    if seq == 0 {
+        return false
+    }
+    let pt = split_char(f[3], '/')
+    if pt.len() != 2 {
+        return false
+    }
+    let part = parse_u64_text(pt[0]) ?? return false
+    let total = parse_u64_text(pt[1]) ?? return false
+    if part < 1 || total < 1 || part > total || total > MAX_ADDON_PARTS {
+        return false
+    }
+    if f[4].len() != 8 || !is_lower_hex(f[4]) {
+        return false
+    }
+    if f[5].len() == 0 || f[5].len() > MAX_ADDON_PART_HEX || !is_hex_any(f[5]) {
+        return false
+    }
+    let mut_found_idx: u64 = 999999
+    let i: u64 = 0
+    while i < w.msgs.len() {
+        if w.msgs[i].sid == f[1] && w.msgs[i].seq == seq {
+            mut_found_idx = i
+            break
+        }
+        i += 1
+    }
+    if mut_found_idx == 999999 {
+        if w.msgs.len() >= MAX_ADDON_ACTIVE_MSGS {
+            w.msgs = Vec.new()
+        }
+        let parts: Vec<str> = Vec.new()
+        let have: Vec<bool> = Vec.new()
+        let k: u64 = 0
+        while k < total {
+            parts.push("")
+            have.push(false)
+            k += 1
+        }
+        w.msgs.push(AddonMsgBuf {
+            sid: f[1].clone(),
+            seq,
+            total,
+            chk: f[4].clone(),
+            parts,
+            have,
+            got: 0,
+        })
+        mut_found_idx = w.msgs.len() - 1
+    }
+    let msg = clone_addon_msg(w.msgs[mut_found_idx])
+    if msg.total != total || msg.chk != f[4] {
+        return false
+    }
+    let pidx = part - 1
+    if msg.have[pidx] {
+        if msg.parts[pidx] == f[5] {
+            return false
+        }
+        // Conflicting duplicate part: discard the whole message.
+        let keep: Vec<AddonMsgBuf> = Vec.new()
+        let mi: u64 = 0
+        while mi < w.msgs.len() {
+            if mi != mut_found_idx {
+                keep.push(clone_addon_msg(w.msgs[mi]))
+            }
+            mi += 1
+        }
+        w.msgs = keep
+        return false
+    }
+    msg.parts[pidx] = f[5].clone()
+    msg.have[pidx] = true
+    msg.got += 1
+    w.msgs[mut_found_idx] = msg
+    if w.msgs[mut_found_idx].got < w.msgs[mut_found_idx].total {
+        return false
+    }
+    let assembled = ""
+    let pi: u64 = 0
+    let cur_msg = clone_addon_msg(w.msgs[mut_found_idx])
+    while pi < cur_msg.total {
+        assembled.push(cur_msg.parts[pi].clone())
+        pi += 1
+    }
+    // Drop the completed message buffer before parsing.
+    let keep: Vec<AddonMsgBuf> = Vec.new()
+    let mi: u64 = 0
+    while mi < w.msgs.len() {
+        if mi != mut_found_idx {
+            keep.push(clone_addon_msg(w.msgs[mi]))
+        }
+        mi += 1
+    }
+    w.msgs = keep
+    if assembled.len() > MAX_ADDON_PAYLOAD * 2 {
+        return false
+    }
+    let payload_opt = hex_decode_str(assembled)
+    let .Some(payload) = payload_opt else { return false }
+    if addon_checksum_hex(payload) != cur_msg.chk {
+        return false
+    }
+    apply_addon_payload(mut w, payload)
+}
+
+/// Processes one complete General.log line (test/helper entry point).
+pub fn addon_process_line(mut w: AddonWatcher, line: str) -> bool {
+    if !line.contains("CSL1|") {
+        return false
+    }
+    process_addon_tag_line(mut w, line)
+}
+
+fn process_addon_lines(mut w: AddonWatcher) -> bool {
+    let changed = false
+    loop {
+        let n = w.log_partial.len()
+        if n == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(w.log_partial.view_of(), 0, n, '\n')
+        if nl >= n {
+            if n > MAX_ADDON_LINE_BYTES {
+                w.log_partial.clear()
+            }
+            break
+        }
+        let lend = nl
+        if lend > 0 && w.log_partial.byte(lend - 1) == '\r' {
+            lend -= 1
+        }
+        let line = std.text.from_utf8_lossy(w.log_partial.view_range(0, lend))
+        w.log_partial.consume(nl + 1)
+        if line.contains("CSL1|") {
+            if process_addon_tag_line(mut w, line) {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+fn head_hash_of_file(path: str) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let _got = std.sys.Fs.read_at(fd, 0, 256, mut buf) catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    fnv1a(buf.view_of())
+}
+
+fn refresh_addon_log(mut w: AddonWatcher, logs_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(logs_dir.clone(), "General.log")
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = st_opt else {
+        w.log_exists = false
+        w.log_has_sig = false
+        w.log_offset = 0
+        w.log_size = 0
+        w.log_partial.clear()
+        w.msgs = Vec.new()
+        w.last_growth_sec = 0
+        return false
+    }
+    if !(st.kind is .File) {
+        w.log_exists = false
+        w.log_has_sig = false
+        w.log_partial.clear()
+        w.last_growth_sec = 0
+        return false
+    }
+    let head = head_hash_of_file(path.clone())
+    let first_look = !w.log_has_sig || w.log_path != path
+    let same = w.log_has_sig && w.log_path == path && w.log_inode == st.inode && w.log_inode_hi == st.inode_hi && w.log_dev == st.dev && w.log_head_hash == head && st.len >= w.log_offset
+    let mtime_sec: u64 = if st.modified.ns > 0 {
+        (st.modified.ns / 1000000000).to_u64()
+    } else {
+        0
+    }
+    if !same {
+        w.last_growth_sec = if st.len > 0 { mtime_sec } else { 0 }
+        w.log_path = path.clone()
+        w.log_inode = st.inode
+        w.log_inode_hi = st.inode_hi
+        w.log_dev = st.dev
+        w.log_head_hash = head
+        w.log_has_sig = true
+        w.log_exists = true
+        w.log_partial.clear()
+        w.msgs = Vec.new()
+        w.log_offset = 0
+        // On the first look at a very large existing log, start near its end;
+        // the first partial line is ignored until its newline.
+        if first_look && st.len > MAX_ADDON_LOG_READ {
+            w.log_offset = st.len - MAX_ADDON_LOG_READ
+            w.log_skipped_prefix = true
+        }
+    }
+    w.log_exists = true
+    if same && st.len > w.log_size && st.len > 0 {
+        w.last_growth_sec = now_secs()
+    }
+    w.log_size = st.len
+    if st.len <= w.log_offset {
+        return false
+    }
+    let changed = false
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let cur = w.log_offset
+    let end = st.len
+    let chunk: u64 = 262144
+    while cur < end {
+        let remaining = end - cur
+        let want = if remaining < chunk { remaining } else { chunk }
+        let got = try {
+            std.sys.Fs.read_at(fd, cur, want, mut w.log_partial)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if got == 0 {
+            break
+        }
+        cur += got
+        w.log_offset = cur
+        if process_addon_lines(mut w) {
+            changed = true
+        }
+    }
+    changed
+}
+
+fn read_text_bounded(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try {
+        let st = std.sys.Fs.stat(path.clone())?
+        if !(st.kind is .File) || st.len > limit {
+            .None
+        } else {
+            let bytes = std.sys.Fs.read_regular_bounded(path.clone(), limit + 1)?
+            .Some(std.text.from_utf8_lossy(bytes.view_of()))
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    res
+}
+
+fn refresh_addon_sv(mut w: AddonWatcher, game_root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let paths = list_saved_files(game_root.clone(), "CombatScribeLive.lua")
+    let now = now_secs()
+    let changed = false
+    let next_files: Vec<AddonFileCache> = Vec.new()
+    let pi: u64 = 0
+    while pi < paths.len() {
+        let path = paths[pi].clone()
+        pi += 1
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(st) = st_opt else { continue }
+        if !(st.kind is .File) {
+            continue
+        }
+        let old_opt: Option<AddonFileCache> = .None
+        let oi: u64 = 0
+        while oi < w.files.len() {
+            if w.files[oi].path == path {
+                old_opt = .Some(clone_addon_file_cache(w.files[oi]))
+                break
+            }
+            oi += 1
+        }
+        let same_sig = match old_opt {
+            .Some(old) => old.has_sig && old.size == st.len && old.mtime_ns == st.modified.ns,
+            .None => false,
+        }
+        if same_sig {
+            let old = match old_opt {
+                .Some(v) => v,
+                .None => AddonFileCache { path: path.clone(), size: st.len, mtime_ns: st.modified.ns, has_sig: true, ok: false, last_try_sec: 0 },
+            }
+            if old.ok {
+                next_files.push(old)
+                continue
+            }
+            if now >= old.last_try_sec && now - old.last_try_sec < 30 {
+                next_files.push(old)
+                continue
+            }
+            let text_opt = read_text_bounded(path.clone(), MAX_ADDON_SV_BYTES)
+            match text_opt {
+                .Some(text) => match parse_addon_saved(text) {
+                    .Some(lines) => {
+                        let li: u64 = 0
+                        while li < lines.len() {
+                            match parse_addon_record(lines[li]) {
+                                .Some(rec) => {
+                                    if merge_record_list(mut w.records, rec) {
+                                        changed = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                            li += 1
+                        }
+                        old.ok = true
+                        old.last_try_sec = now
+                        next_files.push(old)
+                    },
+                    .None => {
+                        old.last_try_sec = now
+                        next_files.push(old)
+                    },
+                },
+                .None => {
+                    old.last_try_sec = now
+                    next_files.push(old)
+                },
+            }
+            continue
+        }
+        let text_opt = read_text_bounded(path.clone(), MAX_ADDON_SV_BYTES)
+        let ok = match text_opt {
+            .Some(text) => match parse_addon_saved(text) {
+                .Some(lines) => {
+                    let li: u64 = 0
+                    while li < lines.len() {
+                        match parse_addon_record(lines[li]) {
+                            .Some(rec) => {
+                                if merge_record_list(mut w.records, rec) {
+                                    changed = true
+                                }
+                            },
+                            .None => {},
+                        }
+                        li += 1
+                    }
+                    true
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+        next_files.push(AddonFileCache {
+            path: path.clone(),
+            size: st.len,
+            mtime_ns: st.modified.ns,
+            has_sig: true,
+            ok,
+            last_try_sec: now,
+        })
+    }
+    w.files = next_files
+    changed
+}
+
+/// Reads new General.log lines and changed CombatScribeLive SavedVariables files.
+/// Returns true when any loot record was added or changed.
+pub fn refresh_addon_watcher(mut w: AddonWatcher, game_root: str, logs_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let log_changed = refresh_addon_log(mut w, logs_dir)
+    let sv_changed = refresh_addon_sv(mut w, game_root)
+    log_changed || sv_changed
+}
+
+/// One-shot reader for upload/loot commands: reads existing General.log and
+/// all CombatScribeLive SavedVariables files under the game folder.
+pub fn load_addon_records(game_root: str, logs_dir: str) -> Vec<AddonRecord> needs { std.sys.Fs, std.sys.Clock } {
+    let w = addon_watcher_new()
+    let _ = refresh_addon_watcher(mut w, game_root, logs_dir)
+    addon_watcher_records(w)
+}

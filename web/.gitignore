@@ -1,0 +1,25 @@
+# Local dependencies and Wrangler state
+node_modules/
+.wrangler/
+
+# Local Worker config and secrets. wrangler.example.jsonc is the tracked template.
+worker/wrangler.jsonc
+worker/.dev.vars
+worker/.dev.vars.*
+!worker/.dev.vars.example
+
+# Build output and local toolchain caches
+parser/.blood/
+helper/.blood/
+.blood/
+parser/out/*
+!parser/out/scribe_parser.wasm
+helper/out/
+*.log
+
+# The repository root ignores Markdown, text and zip files. Keep the web
+# docs, licences and parser test fixtures tracked.
+!*.md
+!**/*.md
+!**/*.txt
+!**/*.zip

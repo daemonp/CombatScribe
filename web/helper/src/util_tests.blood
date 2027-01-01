@@ -1,0 +1,62 @@
+namespace helper
+
+test "event name ignores timestamp" {
+    let line = "11/14/2026 16:39:42.3271  ENCOUNTER_START,2749,\"Boss\",1"
+    assert event_name(line) is .Some(ev) && ev == "ENCOUNTER_START"
+}
+
+test "event name is none without comma" {
+    assert event_name("not a log line") is .None
+    assert event_name("") is .None
+}
+
+test "csv fields respect quotes and commas" {
+    let line = "t  SPELL_SUMMON,Player-1,\"Name, With Comma\",0x1,0x2,Pet-9,\"Pet, II\",0x3,0x4,883,\"Call Pet\",0x1"
+    assert nth_field(line, 5) is .Some(g) && g == "Pet-9"
+    assert nth_field(line, 6) is .Some(n) && n == "\"Pet, II\""
+    assert nth_field(line, 99) is .None
+}
+
+test "url validation requires https off localhost" {
+    assert validate_url("https://example.test") is .None
+    assert validate_url("http://127.0.0.1:8787") is .None
+    assert validate_url("http://localhost:8787") is .None
+    assert validate_url("http://LOCALHOST:8787/") is .None
+    assert validate_url("http://example.test") is .Some(_)
+    assert validate_url("ftp://example.test") is .Some(_)
+    assert validate_url("http://user@localhost:8787") is .Some(_)
+    assert validate_url("https://example.test?a=b") is .Some(_)
+    assert validate_url("http://127.0.0.1:8787/base/") is .None
+}
+
+test "url trailing slash trim" {
+    assert trim_trailing_slashes("http://127.0.0.1:8787///") == "http://127.0.0.1:8787"
+    assert trim_trailing_slashes("https://example.test/base/") == "https://example.test/base"
+}
+
+test "raid id shape" {
+    assert validate_raid_id("0123456789abcdef0123456789abcdef")
+    assert !validate_raid_id("0123456789ABCDEF0123456789abcdef")
+    assert !validate_raid_id("0123456789abcdef0123456789abcde")
+    assert !validate_raid_id("g123456789abcdef0123456789abcdef")
+}
+
+test "hex round trip" {
+    let e = hex_encode_str("WoWCombatLog-1.txt")
+    assert hex_decode_str(e) is .Some(s) && s == "WoWCombatLog-1.txt"
+    assert hex_decode_str("zz") is .None
+}
+
+test "fnv is stable" {
+    assert fnv1a(b"") == 14695981039346656037
+    assert fnv1a(b"a") != fnv1a(b"b")
+}
+
+test "unquote_csv and json_escape preserve non-ASCII UTF-8 bytes" {
+    let zone = "\"Élan Зачарованный 魔法 달빛\""
+    assert unquote_csv(zone.clone()) == "Élan Зачарованный 魔法 달빛"
+    assert unquote_csv("\"A\"\"B\"") == "A\"B"
+    let text = "Élara \"quoted\"\\Иван\n김철\t张三"
+    let escaped = json_escape(text.clone())
+    assert escaped == "Élara \\\"quoted\\\"\\\\Иван\\n김철\\t张三"
+}

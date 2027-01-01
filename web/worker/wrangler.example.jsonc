@@ -1,0 +1,55 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "combatscribe-live",
+  "main": "src/index.ts",
+  // Hashed report/home scripts, styles, parser worker and wasm live in public/.
+  "assets": {
+    "directory": "./public"
+  },
+  "compatibility_date": "2026-12-28",
+  // Replace with your Cloudflare account id when deploying.
+  "account_id": "REPLACE_WITH_YOUR_CLOUDFLARE_ACCOUNT_ID",
+  "workers_dev": true,
+  // Add a custom domain here for deployment, e.g.
+  // "routes": [{ "pattern": "raids.example.com", "custom_domain": true }],
+  "preview_urls": false,
+  // Short edge cache for session/raid list JSON responses (15 s) on any
+  // hostname, including workers.dev; writes purge it.
+  "cache": {
+    "enabled": true
+  },
+  "observability": {
+    "enabled": false,
+    "logs": { "enabled": false }
+  },
+  "r2_buckets": [
+    {
+      "binding": "LOGS",
+      // Create this R2 bucket in your own account and use the same name here.
+      "bucket_name": "combatscribe-dev-logs"
+    }
+  ],
+  "vars": {
+    // Set to "false" to close uploads and serve the site read-only.
+    "PUBLIC_UPLOADS": "true"
+  },
+  "ratelimits": [
+    {
+      "name": "RATE_CREATE",
+      // Pick unique namespace ids in your account (positive integers).
+      "namespace_id": "1001",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "RATE_UPLOAD",
+      "namespace_id": "1002",
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ],
+  "dev": {
+    "ip": "127.0.0.1",
+    "host": "127.0.0.1",
+    "port": 8787,
+    "inspector_port": 9229
+  }
+}

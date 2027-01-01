@@ -1,0 +1,685 @@
+namespace helper
+
+pub struct SiteTrash {
+    pub n: u64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub size: u64,
+}
+
+pub struct SiteTrashRead {
+    pub status: u64,
+    pub error: str,
+    pub trash: Vec<SiteTrash>,
+}
+
+pub enum TrashSendResult {
+    Success,
+    NotFound { detail: str },
+    ConflictNoBoss { detail: str },
+    Failed { fatal: bool, detail: str },
+}
+
+const TRASH_FILL_LIVE_MS: u64 = 2 * 60 * 1000
+const TRASH_FILL_BOSS_RECENT_MS: u64 = 15 * 60 * 1000
+
+pub struct StreamReservation {
+    pub matches: bool,
+    pub next: u64,
+    pub log_offset: u64,
+}
+
+fn trash_find_sub(string: str, needle: str) -> Option<u64> {
+    let n = string.len()
+    let m = needle.len()
+    if m == 0 {
+        return .Some(0)
+    }
+    if m > n {
+        return .None
+    }
+    let last = n - m
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let ok = true
+        while j < m {
+            if string.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn json_u64(obj: str, key: str) -> Option<u64> {
+    let quoted = "\"${key}\""
+    let pos = trash_find_sub(obj, quoted) ?? return .None
+    let n = obj.len()
+    let i0 = pos + quoted.len()
+    let i = i0
+    while i < n && is_space_byte(obj.byte(i)) {
+        i += 1
+    }
+    if i >= n || obj.byte(i) != ':' {
+        return .None
+    }
+    i += 1
+    let mut_i = i
+    while mut_i < n && is_space_byte(obj.byte(mut_i)) {
+        mut_i += 1
+    }
+    let start = mut_i
+    while mut_i < n && obj.byte(mut_i) >= '0' && obj.byte(mut_i) <= '9' {
+        mut_i += 1
+    }
+    if mut_i == start {
+        return .None
+    }
+    let digits: str = obj[start..mut_i]
+    parse_u64_text(digits)
+}
+
+fn parse_site_trash_object(obj: str) -> Option<SiteTrash> {
+    let n = json_u64(obj, "n") ?? return .None
+    let start_ms = json_u64(obj, "startMs") ?? 0
+    let end_ms = json_u64(obj, "endMs") ?? 0
+    let size = json_u64(obj, "size") ?? 0
+    .Some(SiteTrash { n, start_ms, end_ms, size })
+}
+
+pub fn parse_site_trash(body: str) -> Vec<SiteTrash> {
+    let out: Vec<SiteTrash> = Vec.new()
+    let key_pos = trash_find_sub(body, "\"trash\"") ?? return out
+    let n = body.len()
+    let i = key_pos + 7
+    let colon = find_byte_from(body, i, ':') ?? return out
+    let lb = find_byte_from(body, colon + 1, '[') ?? return out
+    let mut_i = lb + 1
+    let depth: u64 = 0
+    let obj_start: u64 = 0
+    let in_str = false
+    while mut_i < n {
+        let b = body.byte(mut_i)
+        if in_str {
+            if b == '\\' && mut_i + 1 < n {
+                mut_i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            mut_i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '{' {
+            if depth == 0 {
+                obj_start = mut_i
+            }
+            depth += 1
+        } else if b == '}' {
+            if depth > 0 {
+                depth -= 1
+                if depth == 0 {
+                    let obj: str = body[obj_start..mut_i + 1]
+                    match parse_site_trash_object(obj) {
+                        .Some(st) => out.push(st),
+                        .None => {},
+                    }
+                }
+            }
+        } else if b == ']' && depth == 0 {
+            break
+        }
+        mut_i += 1
+    }
+    out
+}
+
+pub fn read_site_trash(base_url: str, raid_id: str) -> SiteTrashRead needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
+    let empty: Vec<SiteTrash> = Vec.new()
+    let spawned = try {
+        spawn_get_raid(base_url.clone(), raid_id.clone())?
+    } catch {
+        std.sys.IoError { .. } => return SiteTrashRead { status: 0, error: "could not run curl", trash: empty },
+    }
+    let out = try {
+        std.sys.IoChild.close(move spawned)?
+    } catch {
+        std.sys.IoError { .. } => return SiteTrashRead { status: 0, error: "could not read response", trash: empty },
+    }
+    let parsed = match parse_response(out.stdout) {
+        .Some(p) => p,
+        .None => return SiteTrashRead { status: 0, error: "invalid response from server", trash: empty },
+    }
+    if parsed.code != 200 {
+        let detail = if parsed.body.len() > 0 { clean_snippet(parsed.body, 120) } else { "HTTP ${parsed.code}".clone() }
+        return SiteTrashRead { status: parsed.code, error: detail, trash: empty }
+    }
+    let items = parse_site_trash(parsed.body)
+    SiteTrashRead { status: 200, error: "", trash: items }
+}
+
+fn trash_retry_delay_ms(attempt: u32, retry_after: Option<u64>) -> u64 {
+    let delay: u64 = 500
+    let i: u32 = 0
+    while i < attempt {
+        delay = delay * 2
+        if delay > 5000 {
+            delay = 5000
+        }
+        i += 1
+    }
+    match retry_after {
+        .Some(sec) => {
+            let ra = sec * 1000
+            if ra > delay {
+                delay = if ra > 60000 { 60000 } else { ra }
+            }
+        },
+        .None => {},
+    }
+    delay
+}
+
+pub fn trash_send_blob(
+    base_url: str,
+    raid_id: str,
+    n: u64,
+    edit_key: str,
+    meta: TrashMeta,
+    gz: [u8],
+) -> TrashSendResult needs { std.sys.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let attempt: u32 = 0
+    while true {
+        let cfg_path = temp_config_path() catch {
+            AppError { .. } => return .Failed { fatal: false, detail: "could not create temp config".clone() },
+        }
+        let data_path = "${cfg_path}.gz"
+        let wrote = try {
+            write_curl_config(cfg_path.clone(), edit_key.clone())?
+            write_private_file(data_path.clone(), gz)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            remove_quiet(cfg_path)
+            remove_quiet(data_path)
+            return .Failed { fatal: false, detail: "could not write temp upload".clone() }
+        }
+        let child_opt: Option<std.sys.IoChild> = try {
+            .Some(spawn_put_trash(base_url.clone(), cfg_path.clone(), data_path.clone(), raid_id.clone(), n, meta.clone(), 60)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let outcome_opt: Option<TrashOutcome> = match child_opt {
+            .Some(child) => {
+                let out_opt: Option<std.sys.Output> = try {
+                    .Some(std.sys.IoChild.close(move child)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match out_opt {
+                    .Some(out) => .Some(trash_outcome_from_output(out)),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+        remove_quiet(cfg_path)
+        remove_quiet(data_path)
+        match outcome_opt {
+            .Some(outcome) => match outcome {
+                .Success { .. } => return .Success,
+                .NotFound { detail } => return .NotFound { detail },
+                .ConflictNoBoss { detail } => return .ConflictNoBoss { detail },
+                .Blocked { detail, .. } => return .Failed { fatal: true, detail },
+                .ConflictOther { detail } => return .Failed { fatal: false, detail },
+                .Permanent { detail, .. } => return .Failed { fatal: false, detail },
+                .Retryable { detail, retry_after, .. } => {
+                    if attempt >= UPLOAD_MAX_RETRIES {
+                        return .Failed { fatal: false, detail }
+                    }
+                    let delay = trash_retry_delay_ms(attempt, retry_after)
+                    let secs = (delay + 999) / 1000
+                    std.sys.Stdio.eprintln("upload of trash ${n} failed ($detail); retrying in ${secs}s")
+                    std.time.sleep(std.time.millis(delay.to_i64()))
+                    attempt += 1
+                },
+            },
+            .None => {
+                if attempt >= UPLOAD_MAX_RETRIES {
+                    return .Failed { fatal: false, detail: "could not read curl output".clone() }
+                }
+                let delay = trash_retry_delay_ms(attempt, .None)
+                let secs = (delay + 999) / 1000
+                std.sys.Stdio.eprintln("upload of trash ${n} failed (could not read curl output); retrying in ${secs}s")
+                std.time.sleep(std.time.millis(delay.to_i64()))
+                attempt += 1
+            },
+        }
+    }
+    .Failed { fatal: false, detail: "trash upload loop ended".clone() }
+}
+
+fn choose_trash_log(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = st_opt else { return .None }
+    if st.kind is .File {
+        return .Some(path.clone())
+    }
+    if !(st.kind is .Dir) {
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let best = ""
+    let best_ns: i64 = 0
+    let have = false
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if (e.kind is .File) && e.name.starts_with("WoWCombatLog") && e.name.ends_with(".txt") {
+            let p = std.path.join(path.clone(), e.name.clone())
+            let s_opt: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.stat(p.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match s_opt {
+                .Some(s) => {
+                    let better = !have || s.modified.ns > best_ns || (s.modified.ns == best_ns && e.name > best)
+                    if better {
+                        best = p
+                        best_ns = s.modified.ns
+                        have = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        i += 1
+    }
+    if have { .Some(best) } else { .None }
+}
+
+pub fn trash_covered(site: Vec<SiteTrash>, start_ms: u64, end_ms: u64) -> bool {
+    let i: u64 = 0
+    while i < site.len() {
+        let s = site[i]
+        if s.start_ms > 0 && s.end_ms >= s.start_ms && start_ms >= s.start_ms && end_ms <= s.end_ms {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn trash_interval_overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if a_end <= a_start || b_end <= b_start {
+        return false
+    }
+    a_start < b_end && b_start < a_end
+}
+
+pub fn trash_overlaps(site: Vec<SiteTrash>, start_ms: u64, end_ms: u64) -> bool {
+    let i: u64 = 0
+    while i < site.len() {
+        let s = site[i]
+        if s.start_ms > 0 && s.end_ms > s.start_ms &&
+            trash_interval_overlaps(start_ms, end_ms, s.start_ms, s.end_ms) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn site_has_number(site: Vec<SiteTrash>, n: u64) -> bool {
+    let i: u64 = 0
+    while i < site.len() {
+        if site[i].n == n {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn u64_list_has(items: Vec<u64>, n: u64) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == n {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn site_max_number(site: Vec<SiteTrash>) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < site.len() {
+        if site[i].n > best {
+            best = site[i].n
+        }
+        i += 1
+    }
+    best
+}
+
+fn stream_reservation(state_dir: str, rec: ReportRecord, base_url: str) -> StreamReservation needs { std.sys.Fs } {
+    let empty = StreamReservation { matches: false, next: 1, log_offset: 0 }
+    let loaded: Option<State> = try {
+        state_load(state_dir.clone())?
+    } catch {
+        AppError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match loaded {
+        .Some(st) => {
+            if st.raid_id == rec.raid_id && st.edit_key == rec.edit_key && st.site_url == base_url {
+                return StreamReservation { matches: true, next: st.trash_next, log_offset: st.log_offset }
+            }
+            empty
+        },
+        .None => empty,
+    }
+}
+
+fn pending_numbers_for_raid(state_dir: str, raid_id: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = Vec.new()
+    let items = trash_pending_list(state_dir) catch {
+        std.sys.IoError { .. } => {
+            let none: Vec<PendingTrash> = Vec.new()
+            none
+        },
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].raid == raid_id {
+            out.push(items[i].n)
+        }
+        i += 1
+    }
+    out
+}
+
+fn site_matches_cut_positions(site: Vec<SiteTrash>, cuts: Vec<TrashCut>) -> bool needs { std.sys.Clock } {
+    let si: u64 = 0
+    while si < site.len() {
+        let st = site[si]
+        if st.start_ms > 0 && st.end_ms > st.start_ms {
+            let matched: u64 = 0
+            let ci: u64 = 0
+            while ci < cuts.len() {
+                let cs = wall_ms_to_epoch_ms(cuts[ci].start_ms)
+                let ce = wall_ms_to_epoch_ms(cuts[ci].end_ms)
+                if trash_interval_overlaps(cs, ce, st.start_ms, st.end_ms) {
+                    matched = ci + 1
+                    break
+                }
+                ci += 1
+            }
+            if matched == 0 || matched != st.n {
+                return false
+            }
+        }
+        si += 1
+    }
+    true
+}
+
+fn choose_free_slot(
+    site: Vec<SiteTrash>,
+    pending: Vec<u64>,
+    used_extra: Vec<u64>,
+    total_cuts: u64,
+    reservation: StreamReservation,
+) -> Option<u64> {
+    let site_max = site_max_number(site.clone())
+    let guess_next = if site_max < TRASH_NUMBER_LIMIT { site_max + 1 } else { 0 }
+    let mut_n = TRASH_NUMBER_LIMIT
+    loop {
+        if mut_n <= total_cuts || mut_n == 0 {
+            return .None
+        }
+        let taken = site_has_number(site.clone(), mut_n) || u64_list_has(pending.clone(), mut_n) ||
+            u64_list_has(used_extra.clone(), mut_n) ||
+            (reservation.matches && mut_n == reservation.next) ||
+            (guess_next > 0 && mut_n == guess_next)
+        if !taken {
+            return .Some(mut_n)
+        }
+        mut_n -= 1
+    }
+    .None
+}
+
+pub fn run_trash_command(input_path: str, base_url: str, dry_run: bool) -> u8 needs { std.sys.Host, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { AppError, std.sys.IoError } {
+    let log_path = match choose_trash_log(input_path.clone()) {
+        .Some(p) => p,
+        .None => fail AppError { msg: "cannot access log file or Logs directory: $input_path" },
+    }
+    let stat_before = std.sys.Fs.stat(log_path.clone())?
+    let scanned = scan_upload_log(log_path.clone())?
+    let stat_after = std.sys.Fs.stat(log_path.clone())?
+    let now = now_ms()
+    let changed_during_scan = stat_before.len != stat_after.len || stat_before.modified.ns != stat_after.modified.ns
+    let last_line_epoch = if scanned.last_line_ms > 0 { wall_ms_to_epoch_ms(scanned.last_line_ms) } else { 0 }
+    let content_recent = last_line_epoch > 0 && now >= last_line_epoch && now - last_line_epoch <= TRASH_FILL_LIVE_MS
+    let log_live = content_recent || changed_during_scan
+    let boss_end_epoch = if scanned.latest_boss_end_ms > 0 { wall_ms_to_epoch_ms(scanned.latest_boss_end_ms) } else { 0 }
+    let boss_recent = boss_end_epoch > 0 && now >= boss_end_epoch && now - boss_end_epoch <= TRASH_FILL_BOSS_RECENT_MS
+    let recent_boss_inside = boss_recent && scanned.inside_at_end
+    let pulls = scanned.pulls
+    let cuts = scanned.trash
+    if pulls.len() == 0 {
+        say("no complete boss pulls found; nothing to do")
+        return 0
+    }
+    let sessions = group_sessions(pulls.clone(), MAX_SESSION_GAP_MS)
+    let per_session = assign_trash_to_sessions(pulls.clone(), sessions.clone(), cuts)
+    let state_dir = resolve_state_dir()?
+    let all_records = list_report_records(state_dir.clone())
+    let record_idx: Vec<u64> = Vec.new()
+    let ri: u64 = 0
+    while ri < all_records.len() {
+        let r = all_records[ri]
+        if r.site_url == base_url && r.fights.len() > 0 {
+            record_idx.push(ri)
+        }
+        ri += 1
+    }
+    if record_idx.len() == 0 {
+        say("no recent reports for this site; trash skipped")
+        return 0
+    }
+    let failures: u64 = 0
+    let uploaded: u64 = 0
+    let stop_all = false
+    let si: u64 = 0
+    while si < sessions.len() && !stop_all {
+        let sess = sessions[si]
+        let best_rec: Option<u64> = .None
+        let best_count: u64 = 0
+        let rj: u64 = 0
+        while rj < record_idx.len() {
+            let rec = all_records[record_idx[rj]]
+            let count: u64 = 0
+            let pj: u64 = 0
+            while pj < sess.pull_indices.len() {
+                let pi = sess.pull_indices[pj]
+                let true_start = wall_ms_to_epoch_ms(pulls[pi].start_ms)
+                let fj: u64 = 0
+                while fj < rec.fights.len() {
+                    if rec.fights[fj].start_ms == true_start {
+                        count += 1
+                    }
+                    fj += 1
+                }
+                pj += 1
+            }
+            if count > 0 && (best_rec is .None || count > best_count) {
+                best_rec = .Some(rj)
+                best_count = count
+            }
+            rj += 1
+        }
+        let .Some(rec_idx) = best_rec else {
+            si += 1
+            continue
+        }
+        let rec = all_records[record_idx[rec_idx]]
+        let link = report_url(base_url.clone(), rec.raid_id.clone())
+        let site_read = read_site_trash(base_url.clone(), rec.raid_id.clone())
+        if site_read.status != 200 {
+            if site_read.status == 404 {
+                say("trash for ${link}: report not found on server; skipped")
+            } else {
+                std.sys.Stdio.eprintln("error: trash for ${link}: could not read server trash list (${site_read.error})")
+                failures += 1
+            }
+            si += 1
+            continue
+        }
+        let session_cuts = per_session[si]
+        let reservation = stream_reservation(state_dir.clone(), rec, base_url.clone())
+        let pending_nums = pending_numbers_for_raid(state_dir.clone(), rec.raid_id.clone())
+        let numbered_aligned = site_matches_cut_positions(site_read.trash.clone(), session_cuts.clone())
+        let used_extra: Vec<u64> = Vec.new()
+        let ci: u64 = 0
+        let report_failed = false
+        while ci < session_cuts.len() && !stop_all && !report_failed {
+            let cut = session_cuts[ci]
+            let preferred = ci + 1
+            let true_start = wall_ms_to_epoch_ms(cut.start_ms)
+            let true_end = wall_ms_to_epoch_ms(cut.end_ms)
+            if cut.open_at_eof && log_live {
+                say("trash ${preferred} for ${link}: trailing stretch skipped: log is still being written (left for stream)")
+                ci += 1
+                continue
+            }
+            if cut.open_at_eof && recent_boss_inside {
+                say("trash ${preferred} for ${link}: trailing stretch skipped: last boss was recent and player is still inside (left for stream)")
+                ci += 1
+                continue
+            }
+            let covered = trash_covered(site_read.trash.clone(), true_start, true_end)
+            if covered {
+                if dry_run {
+                    say("trash ${preferred} for ${link}: already present")
+                }
+                ci += 1
+                continue
+            }
+            if trash_overlaps(site_read.trash.clone(), true_start, true_end) {
+                say("trash ${preferred} for ${link}: overlaps existing stretch on site; skipped")
+                ci += 1
+                continue
+            }
+            let site_taken = site_has_number(site_read.trash.clone(), preferred)
+            let pending_taken = u64_list_has(pending_nums.clone(), preferred)
+            let stream_passed = reservation.matches && preferred == reservation.next &&
+                ((!numbered_aligned) || (reservation.log_offset > 0 && cut.end_offset <= reservation.log_offset))
+            let mut_n = preferred
+            if site_taken || pending_taken || stream_passed {
+                match choose_free_slot(site_read.trash.clone(), pending_nums.clone(), used_extra.clone(), session_cuts.len(), reservation) {
+                    .Some(slot) => {
+                        mut_n = slot
+                        used_extra.push(slot)
+                    },
+                    .None => {
+                        std.sys.Stdio.eprintln("trash ${preferred} for ${link}: no free trash number; skipped")
+                        failures += 1
+                        ci += 1
+                        continue
+                    },
+                }
+            }
+            let n = mut_n
+            if n > TRASH_NUMBER_LIMIT {
+                std.sys.Stdio.eprintln("trash ${n} for ${link}: trash number limit is 999; skipped")
+                failures += 1
+                ci += 1
+                continue
+            }
+            let body_view = cut.body.view_of()
+            let gz = std.compress.gzip.compress(body_view)
+            if gz.len() > MAX_GZIP_BYTES {
+                std.sys.Stdio.eprintln("trash ${n} for ${link}: compressed size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+                failures += 1
+                ci += 1
+                continue
+            }
+            if dry_run {
+                say("trash ${n} for ${link}: would upload raw=${cut.size} gzip=${gz.len()} damage=${cut.damage} startMs=${true_start} endMs=${true_end}")
+                ci += 1
+                continue
+            }
+            let meta = TrashMeta {
+                start_ms: true_start,
+                end_ms: true_end,
+                map_id: cut.map_id,
+                fingerprint: sha256_hex(body_view),
+                roster: roster_header_for(body_view),
+                raw_size: cut.size,
+            }
+            match trash_send_blob(base_url.clone(), rec.raid_id.clone(), n, rec.edit_key.clone(), meta, gz) {
+                .Success => {
+                    uploaded += 1
+                    say("uploaded trash ${n}: ${link}")
+                },
+                .NotFound { .. } => {
+                    std.sys.Stdio.eprintln("trash uploads stopped: server returned 404 not found; restart to try again")
+                    stop_all = true
+                    failures += 1
+                },
+                .ConflictNoBoss { detail } => {
+                    std.sys.Stdio.eprintln("error: trash ${n} for ${link} rejected ($detail); report has no boss upload yet")
+                    failures += 1
+                    report_failed = true
+                },
+                .Failed { fatal, detail } => {
+                    failures += 1
+                    if fatal {
+                        let advice = advice_for(detail.clone())
+                        std.sys.Stdio.eprintln("error: trash ${n} for ${link} cannot be uploaded ($detail); $advice")
+                        report_failed = true
+                    } else {
+                        std.sys.Stdio.eprintln("trash ${n} for ${link} rejected by server ($detail)")
+                    }
+                },
+            }
+            ci += 1
+        }
+        si += 1
+    }
+    if dry_run {
+        return if failures > 0 { 1 } else { 0 }
+    }
+    if failures > 0 {
+        return 1
+    }
+    if uploaded > 0 {
+        say("uploaded ${uploaded} trash stretch(es)")
+    }
+    0
+}

@@ -1,0 +1,757 @@
+namespace helper
+
+fn test_hex_name(s: str) -> str {
+    hex_encode_str(s)
+}
+
+fn test_record_line(sid: str, key: str, unrolled: bool, id: u64, name: str, quality: u64, roll_at: u64, roll_id: u64, winner: str, players: str) -> str {
+    let w = if winner.len() > 0 { test_hex_name(winner) } else { "" }
+    let line = "R|${sid}|${key}|${if unrolled { "l" } else { "r" }}|${id}|${test_hex_name(name)}|${quality}|${roll_at}|${roll_id}|101|1|${w}|${players}"
+    line
+}
+
+fn test_addon_rec(sid: str, key: str, unrolled: bool, id: u64, name: str, quality: u64, roll_at: u64, roll_id: u64, winner: str, players: Vec<LootPlayer>) -> AddonRecord {
+    test_addon_rec_at(sid, key, unrolled, id, name, quality, roll_at, roll_id, winner, players, 101, 1)
+}
+
+fn test_addon_rec_at(sid: str, key: str, unrolled: bool, id: u64, name: str, quality: u64, roll_at: u64, roll_id: u64, winner: str, players: Vec<LootPlayer>, map_id: u64, visit_id: u64) -> AddonRecord {
+    let ps: Vec<LootPlayer> = Vec.new()
+    let pi: u64 = 0
+    while pi < players.len() {
+        ps.push(clone_loot_player(players[pi]))
+        pi += 1
+    }
+    AddonRecord {
+        sid: sid.clone(),
+        key: key.clone(),
+        unrolled,
+        map_id,
+        visit_id,
+        item: LootItem {
+            id,
+            name: name.clone(),
+            quality,
+            roll_at_ms: roll_at,
+            pull: 0,
+            has_pull: false,
+            winner: winner.clone(),
+            has_winner: winner.len() > 0,
+            roll_id,
+            roll_ord: 0,
+            source: "",
+            has_source: false,
+            players: ps,
+        },
+    }
+}
+
+fn test_player_line(name: str, cls: str, choice: str, roll: u64) -> str {
+    let r = if roll > 0 { "${roll}" } else { "" }
+    "${test_hex_name(name)}:${cls}:${choice}:${r}"
+}
+
+fn test_tag_lines(sid: str, seq: u64, payload: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let chk = addon_checksum_hex(payload)
+    let total = if payload.len() == 0 { 1 } else { (payload.len() + 79) / 80 }
+    let part: u64 = 1
+    while part <= total {
+        let start = (part - 1) * 80
+        let end = if start + 80 > payload.len() { payload.len() } else { start + 80 }
+        let chunk: str = payload[start..end]
+        let line = "CSL1|${sid}|${seq}|${part}/${total}|${chk}|${hex_encode_str(chunk.clone())}"
+        out.push(line)
+        part += 1
+    }
+    out
+}
+
+test "addon checksum and record parser accept valid rolls and unrolled loot" {
+    assert addon_checksum_hex("hello") == "0f923099"
+    let sid = "0123456789abcdef"
+    let line = test_record_line(sid, "r7", false, 1001, "Rare Ring", 3, 1700000000000, 7, "Alice", "416c696365:mage:need:91;426f62:warrior:pass:")
+    let rec = parse_addon_record(line) ?? fail AppError { msg: "record parse failed" }
+    assert rec.sid == sid
+    assert rec.key == "r7"
+    assert !rec.unrolled
+    assert rec.item.id == 1001
+    assert rec.item.name == "Rare Ring"
+    assert rec.item.quality == 3
+    assert rec.item.roll_at_ms == 1700000000000
+    assert rec.item.roll_id == 7
+    assert rec.map_id == 101
+    assert rec.visit_id == 1
+    assert rec.item.winner == "Alice"
+    assert rec.item.players.len() == 2
+    assert rec.item.players[0].name == "Alice"
+    assert rec.item.players[0].cls == "mage"
+    assert rec.item.players[0].choice == "need"
+    assert rec.item.players[0].roll == 91
+    assert rec.item.players[1].name == "Bob"
+    assert rec.item.players[1].has_roll == false
+
+    let loot_line = test_record_line(sid, "u1", true, 1002, "Received Cloak", 4, 1700000001000, 0, "Bob", "")
+    let loot = parse_addon_record(loot_line) ?? fail AppError { msg: "loot parse failed" }
+    assert loot.unrolled
+    assert loot.item.winner == "Bob"
+    assert loot.item.roll_id == 0
+    assert loot.item.players.len() == 0
+    assert loot.item.pull == 0
+    assert !loot.item.has_pull
+}
+
+test "addon record parser rejects malformed or hostile fields" {
+    let sid = "0123456789abcdef"
+    let good = test_record_line(sid, "r1", false, 1001, "Ring", 3, 1700000000000, 1, "Alice", "416c696365:mage:need:91")
+    assert parse_addon_record(good) is .Some(_)
+    let cases: Vec<str> = Vec.new()
+    cases.push(good.replace("R|", "X|"))
+    cases.push("R|short|r1|r|1001|52696e67|3|1700000000000|1||416c696365:mage:need:91")
+    cases.push(test_record_line(sid, "bad key", false, 1001, "Ring", 3, 1700000000000, 1, "Alice", "416c696365:mage:need:91"))
+    cases.push(test_record_line(sid, "r1", false, 0, "Ring", 3, 1700000000000, 1, "Alice", "416c696365:mage:need:91"))
+    cases.push(test_record_line(sid, "r1", false, 1001, "Bad\u{1}Name", 3, 1700000000000, 1, "Alice", "416c696365:mage:need:91"))
+    cases.push(test_record_line(sid, "r1", false, 1001, "Ring", 7, 1700000000000, 1, "Alice", "416c696365:mage:need:91"))
+    cases.push(test_record_line(sid, "r1", false, 1001, "Ring", 3, 0, 1, "Alice", "416c696365:mage:need:91"))
+    cases.push(test_record_line(sid, "u1", true, 1001, "Ring", 3, 1700000000000, 5, "Alice", ""))
+    cases.push(test_record_line(sid, "u1", true, 1001, "Ring", 3, 1700000000000, 0, "", ""))
+    cases.push(test_record_line(sid, "u1", true, 1001, "Ring", 3, 1700000000000, 0, "Alice", "416c696365:mage:need:91"))
+    cases.push(test_record_line(sid, "r1", false, 1001, "Ring", 3, 1700000000000, 1, "Alice", "416c696365:mage:weird:91"))
+    cases.push(test_record_line(sid, "r1", false, 1001, "Ring", 3, 1700000000000, 1, "Alice", "416c696365:mage:need:101"))
+    cases.push(test_record_line(sid, "r1", false, 1001, "Ring", 3, 1700000000000, 1, "Alice", "zz:mage:need:91"))
+    let i: u64 = 0
+    while i < cases.len() {
+        assert parse_addon_record(cases[i]) is .None
+        i += 1
+    }
+}
+
+test "addon saved variables parser reads recent strings only and tolerates other addons" {
+    let lua = "-- comment\nOtherAddonDB = { [\"recent\"] = { \"R|not|ours\" } }\nCombatScribeLiveDB = {\n[\"format\"] = 1,\n[\"recent\"] = {\n\"R|0123456789abcdef|r1|r|1|52696e67|3|1700000000000|1|416c696365|416c696365:mage:need:91\",\n[\"2\"] = \"R|0123456789abcdef|u1|l|2|436c6f616b|4|1700000001000|0|426f62|\",\n},\n}\n"
+    let lines = parse_addon_saved(lua) ?? fail AppError { msg: "saved parse failed" }
+    assert lines.len() == 2
+    assert parse_addon_record(lines[0]) is .Some(_)
+    assert parse_addon_record(lines[1]) is .Some(_)
+    assert parse_addon_saved("CombatScribeLiveDB = { [\"recent\"] = { \"unterminated").is_none()
+    assert parse_addon_saved("nonsense").is_none()
+}
+
+test "addon tag lines reassemble split parts, validate checksum and ignore filler" {
+    let w = addon_watcher_new()
+    let sid = "0123456789abcdef"
+    let p1 = test_player_line("Alice", "mage", "need", 91)
+    let p2 = test_player_line("Long Player Name", "warrior", "greed", 42)
+    let mut_players = p1
+    let i: u64 = 0
+    while i < 12 {
+        mut_players.push(";")
+        mut_players.push(p2.clone())
+        i += 1
+    }
+    let line = test_record_line(sid, "r3", false, 1003, "Split Item", 4, 1700000002000, 3, "Alice", mut_players)
+    let lines = test_tag_lines(sid, 9, line)
+    assert lines.len() > 1
+    // Out of order parts still assemble; filler and missing-year prefixes are fine.
+    let j: u64 = lines.len()
+    while j > 0 {
+        j -= 1
+        let prefixed = "12/30 11:01:21.230  [N][Lua] ${lines[j]}"
+        if j == 0 {
+            assert addon_process_line(mut w, prefixed)
+        } else {
+            assert !addon_process_line(mut w, prefixed)
+        }
+        assert w.records.len() == if j == 0 { 1 } else { 0 }
+    }
+    assert !addon_process_line(mut w, "CSLPAD ........................................")
+    assert w.records.len() == 1
+    assert w.records[0].item.name == "Split Item"
+    assert w.records[0].item.players.len() == 2
+
+    // Wrong checksum is rejected.
+    let bad = lines[0].replace("|000", "|fff")
+    let w2 = addon_watcher_new()
+    assert !addon_process_line(mut w2, bad)
+    assert w2.records.len() == 0
+
+    // Duplicate part line is ignored rather than double-applied.
+    let w3 = addon_watcher_new()
+    let k: u64 = 0
+    while k < lines.len() {
+        addon_process_line(mut w3, lines[k])
+        k += 1
+    }
+    assert w3.records.len() == 1
+    assert !addon_process_line(mut w3, lines[0])
+}
+
+
+test "addon record parser accepts the older 11-field record with no map or visit" {
+    let old = "R|0123456789abcdef|r1|r|1001|52696e67|3|1700000000000|1|416c696365|416c696365:mage:need:91"
+    let rec = parse_addon_record(old) ?? fail AppError { msg: "old record parse failed" }
+    assert rec.map_id == 0
+    assert rec.visit_id == 0
+    assert rec.item.winner == "Alice"
+    assert rec.item.players.len() == 1
+}
+
+test "addon record updates merge players and replacement of same session key" {
+    let w = addon_watcher_new()
+    let sid = "abcdef0123456789"
+    let l1 = test_record_line(sid, "r5", false, 2001, "Update Ring", 3, 1700000003000, 5, "", "416c696365:mage:need:")
+    let lines1 = test_tag_lines(sid, 1, l1)
+    let li1: u64 = 0
+    while li1 < lines1.len() {
+        addon_process_line(mut w, lines1[li1])
+        li1 += 1
+    }
+    assert w.records.len() == 1
+    assert !w.records[0].item.has_winner
+    let l2 = test_record_line(sid, "r5", false, 2001, "Update Ring", 3, 1700000003000, 5, "Alice", "416c696365:mage:need:91;426f62:warrior:pass:")
+    let lines2 = test_tag_lines(sid, 2, l2)
+    let li2: u64 = 0
+    while li2 < lines2.len() {
+        addon_process_line(mut w, lines2[li2])
+        li2 += 1
+    }
+    assert w.records.len() == 1
+    assert w.records[0].item.winner == "Alice"
+    assert w.records[0].item.players.len() == 2
+    assert w.records[0].item.players[0].roll == 91
+    // Re-sending the identical record reports no change.
+    let first2 = lines2[0]
+    assert !addon_process_line(mut w, first2)
+}
+
+fn test_addon_report(raid_id: str, fight_end_ms: u64) -> ReportRecord {
+    test_addon_report_map(raid_id, fight_end_ms, 101)
+}
+
+fn test_addon_report_map(raid_id: str, fight_end_ms: u64, map_id: u64) -> ReportRecord {
+    let f: Vec<ReportFight> = Vec.new()
+    f.push(ReportFight { pull: 1, boss: "Boss One".clone(), start_ms: fight_end_ms - 60000, end_ms: fight_end_ms, result: "kill".clone() })
+    ReportRecord {
+        raid_id: raid_id.clone(),
+        edit_key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        site_url: "http://127.0.0.1:8787".clone(),
+        loot_hash: "".clone(),
+        map_id,
+        fights: f,
+    }
+}
+
+test "addon matching uses kill window, trash nearest active report and pending source" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let rep = test_addon_report("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", t + 60000)
+    reports.push(rep)
+    let players: Vec<LootPlayer> = Vec.new()
+    let record = test_addon_rec("0123456789abcdef", "r1", false, 3001, "Boss Addon Drop", 4, t + 63000, 1, "Alice", players)
+    let addon: Vec<AddonRecord> = Vec.new()
+    addon.push(record)
+    // Trash far after the last kill still goes to the nearest report.
+    let trash = test_addon_rec("0123456789abcdef", "u2", true, 3002, "Trash Addon Drop", 2, t + 300000, 0, "Bob", Vec.new())
+    addon.push(trash)
+    let matched = match_loot_with_addon(reports.clone(), Vec.new(), addon, Vec.new(), "")
+    let j = matched[0].json
+    assert j.contains("\"name\":\"Boss Addon Drop\"")
+    assert j.contains("\"pull\":1")
+    assert j.contains("\"name\":\"Trash Addon Drop\"")
+    assert j.contains("\"winner\":\"Bob\"")
+    assert count_report_items(j) == 2
+
+    // A pending kill is sent now with its boss as source and no pull; once the
+    // real fight is recorded the same item moves to the pull with no source.
+    let t2 = t + 600000
+    let reports2: Vec<ReportRecord> = Vec.new()
+    reports2.push(test_addon_report("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", t + 60000))
+    let pending: Vec<PendingKill> = Vec.new()
+    pending.push(PendingKill { boss: "Pending Boss".clone(), end_ms: t2, raid_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(), map_id: 101 })
+    let rec2 = test_addon_rec("0123456789abcdef", "r2", false, 3003, "Pending Addon Drop", 3, t2 + 2000, 2, "Alice", Vec.new())
+    let addon2: Vec<AddonRecord> = Vec.new()
+    addon2.push(rec2)
+    let before = match_loot_with_addon(reports2.clone(), Vec.new(), addon2.clone(), pending.clone(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert before[0].json.contains("\"source\":\"Pending Boss\"")
+    assert before[0].json.contains("\"pull\":null")
+    let reports3: Vec<ReportRecord> = Vec.new()
+    let fights: Vec<ReportFight> = Vec.new()
+    fights.push(ReportFight { pull: 1, boss: "Boss One".clone(), start_ms: t - 60000, end_ms: t + 60000, result: "kill".clone() })
+    fights.push(ReportFight { pull: 2, boss: "Pending Boss".clone(), start_ms: t2 - 60000, end_ms: t2, result: "kill".clone() })
+    reports3.push(ReportRecord { raid_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(), edit_key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(), site_url: "http://127.0.0.1:8787".clone(), loot_hash: "".clone(), map_id: 101, fights })
+    let after = match_loot_with_addon(reports3.clone(), Vec.new(), addon2, Vec.new(), "")
+    assert after[0].json.contains("\"pull\":2")
+    assert after[0].json.contains("\"source\":null")
+    assert count_report_items(after[0].json) == 1
+}
+
+test "addon and OneForAll same drop appear once with OneForAll identity; repeated roll ids in another session stay apart" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    let rep1 = test_addon_report("11111111111111111111111111111111", t + 60000)
+    reports.push(rep1)
+    let rep2 = test_addon_report("22222222222222222222222222222222", t + 3600000)
+    reports.push(rep2)
+    let ps_a: Vec<LootPlayer> = Vec.new()
+    ps_a.push(LootPlayer { name: "Alice".clone(), cls: "mage".clone(), has_class: true, choice: "need".clone(), has_choice: true, roll: 90, has_roll: true })
+    let rolls: Vec<LootRoll> = Vec.new()
+    rolls.push(LootRoll { id: 4001, name: "Shared Drop".clone(), quality: 3, roll_at_ms: t + 62000, winner: "Alice".clone(), has_winner: true, roll_id: 5, done: true, players: ps_a.clone() })
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(LootRun { t0_ms: t, last_ms: t + 120000, ts_ms: t, t1_ms: t + 120000, has_ts: true, clk: true, key: "dungeon".clone(), kills: Vec.new(), rolls: Vec.new() })
+    // Build a matching run with Boss One kill and the roll at kill + 2s.
+    let kills: Vec<RunKill> = Vec.new()
+    kills.push(RunKill { name: "Boss One".clone(), duration_ms: 0 })
+    runs[0].kills = kills
+    runs[0].rolls = rolls
+    // Addon has the same roll 1s later, plus a second session with the same
+    // roll id an hour later.
+    let addon: Vec<AddonRecord> = Vec.new()
+    addon.push(test_addon_rec("0123456789abcdef", "r5", false, 4001, "Shared Drop", 3, t + 63000, 5, "Alice", ps_a.clone()))
+    let ps_b: Vec<LootPlayer> = Vec.new()
+    ps_b.push(LootPlayer { name: "Bob".clone(), cls: "warrior".clone(), has_class: true, choice: "need".clone(), has_choice: true, roll: 77, has_roll: true })
+    addon.push(test_addon_rec("fedcba9876543210", "r5", false, 4002, "Later Drop", 3, t + 3620000, 5, "Bob", ps_b))
+    let matched = match_loot_with_addon(reports, runs, addon, Vec.new(), "")
+    let j1 = matched[0].json
+    assert count_report_items(j1) == 1
+    assert j1.contains("\"rollAt\":${t + 62000}")
+    assert j1.contains("\"name\":\"Shared Drop\"")
+    assert j1.contains("\"winner\":\"Alice\"")
+    let j2 = matched[1].json
+    assert count_report_items(j2) == 1
+    assert j2.contains("\"name\":\"Later Drop\"")
+    assert j2.contains("\"winner\":\"Bob\"")
+}
+
+fn test_lp_named(name: str, cls: str, choice: str, roll: u64) -> LootPlayer {
+    LootPlayer {
+        name: name.clone(),
+        cls: cls.clone(),
+        has_class: cls.len() > 0,
+        choice: choice.clone(),
+        has_choice: choice.len() > 0,
+        roll,
+        has_roll: roll > 0,
+    }
+}
+
+test "helper merges own-name variants only when unique full name and agreeing choice/roll" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    reports.push(test_addon_report_map("11111111111111111111111111111111", t + 60000, 101))
+    let ps_ofa: Vec<LootPlayer> = Vec.new()
+    ps_ofa.push(test_lp_named("Alice", "mage", "need", 90))
+    ps_ofa.push(test_lp_named("Bob", "warrior", "greed", 42))
+    let rolls: Vec<LootRoll> = Vec.new()
+    rolls.push(LootRoll { id: 9101, name: "Variant Ring".clone(), quality: 3, roll_at_ms: t + 62000, winner: "Alice Smith".clone(), has_winner: true, roll_id: 7, done: true, players: ps_ofa.clone() })
+    let run = LootRun { t0_ms: t, last_ms: t + 120000, ts_ms: t, t1_ms: t + 120000, has_ts: true, clk: true, key: "dungeon".clone(), kills: Vec.new(), rolls: Vec.new() }
+    let kills: Vec<RunKill> = Vec.new()
+    kills.push(RunKill { name: "Boss One".clone(), duration_ms: 0 })
+    let mut_run = run
+    mut_run.kills = kills
+    mut_run.rolls = rolls
+    let runs: Vec<LootRun> = Vec.new()
+    runs.push(mut_run)
+    let ps_addon: Vec<LootPlayer> = Vec.new()
+    ps_addon.push(test_lp_named("Alice Smith", "mage", "need", 90))
+    ps_addon.push(test_lp_named("Bob", "warrior", "greed", 42))
+    let addon: Vec<AddonRecord> = Vec.new()
+    addon.push(test_addon_rec("0123456789abcdef", "r7", false, 9101, "Variant Ring", 3, t + 63000, 7, "Alice Smith", ps_addon))
+    let matched = match_loot_with_addon(reports.clone(), runs.clone(), addon, Vec.new(), "")
+    let j = matched[0].json
+    assert count_report_items(j) == 1
+    assert j.contains("\"name\":\"Alice Smith\"")
+    assert !j.contains("\"name\":\"Alice\"")
+    assert j.contains("\"name\":\"Bob\"")
+
+    // Two full names sharing the first word: the bare name is not merged.
+    let reports2: Vec<ReportRecord> = Vec.new()
+    reports2.push(test_addon_report_map("22222222222222222222222222222222", t + 60000, 101))
+    let ps_bare: Vec<LootPlayer> = Vec.new()
+    ps_bare.push(test_lp_named("Tester", "mage", "need", 90))
+    ps_bare.push(test_lp_named("Tester Main", "mage", "need", 90))
+    ps_bare.push(test_lp_named("Tester Other", "warrior", "greed", 20))
+    let addon2: Vec<AddonRecord> = Vec.new()
+    addon2.push(test_addon_rec("0123456789abcdef", "r8", false, 9102, "Namesake Ring", 3, t + 62000, 8, "Tester Main", ps_bare))
+    let matched2 = match_loot_with_addon(reports2.clone(), Vec.new(), addon2, Vec.new(), "")
+    let j2 = matched2[0].json
+    assert j2.contains("\"name\":\"Tester\"")
+    assert j2.contains("\"name\":\"Tester Main\"")
+    assert j2.contains("\"name\":\"Tester Other\"")
+
+    // Conflicting choice or roll keeps both entries.
+    let ps_conflict: Vec<LootPlayer> = Vec.new()
+    ps_conflict.push(test_lp_named("Tester", "mage", "greed", 90))
+    ps_conflict.push(test_lp_named("Tester Main", "mage", "need", 90))
+    let addon3: Vec<AddonRecord> = Vec.new()
+    addon3.push(test_addon_rec("0123456789abcdef", "r9", false, 9103, "Conflict Ring", 3, t + 62000, 9, "Tester Main", ps_conflict))
+    let matched3 = match_loot_with_addon(reports2, Vec.new(), addon3, Vec.new(), "")
+    let j3 = matched3[0].json
+    assert j3.contains("\"name\":\"Tester\"")
+    assert j3.contains("\"name\":\"Tester Main\"")
+}
+
+test "addon matching requires the report map and run time, splits same-map runs and drops strays" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    reports.push(test_addon_report_map("11111111111111111111111111111111", t + 60000, 101))
+    reports.push(test_addon_report_map("22222222222222222222222222222222", t + 3600000 + 60000, 101))
+    let addon: Vec<AddonRecord> = Vec.new()
+    // Run 1 after its last fight.
+    addon.push(test_addon_rec_at("0123456789abcdef", "r1", false, 9201, "Run One Drop", 3, t + 60000 + 120000, 1, "Alice", Vec.new(), 101, 1))
+    // Run 2 before/after its fight.
+    addon.push(test_addon_rec_at("0123456789abcdef", "r2", false, 9202, "Run Two Drop", 3, t + 3600000 + 60000 + 120000, 2, "Alice", Vec.new(), 101, 2))
+    // Questing after run 1 outside the 15 minute margin but before run 2's margin.
+    addon.push(test_addon_rec_at("0123456789abcdef", "r3", false, 9203, "After Run Stray", 3, t + 60000 + 16 * 60000, 3, "Alice", Vec.new(), 101, 1))
+    // Another dungeon's map between the runs: no matching report, so dropped.
+    addon.push(test_addon_rec_at("0123456789abcdef", "r4", false, 9204, "Other Dungeon Drop", 3, t + 3600000 + 60000, 4, "Alice", Vec.new(), 202, 3))
+    // Same visit as an explicitly matched kill follows that report even outside the time margin.
+    addon.push(test_addon_rec_at("0123456789abcdef", "r5", false, 9205, "Visit Explicit Drop", 3, t + 3600000 + 62000, 5, "Alice", Vec.new(), 101, 9))
+    addon.push(test_addon_rec_at("0123456789abcdef", "r6", false, 9206, "Visit Far Drop", 3, t + 9000000, 6, "Alice", Vec.new(), 101, 9))
+    let matched = match_loot_with_addon(reports, Vec.new(), addon, Vec.new(), "")
+    let j1 = matched[0].json
+    let j2 = matched[1].json
+    assert j1.contains("\"name\":\"Run One Drop\"")
+    assert !j1.contains("\"name\":\"Run Two Drop\"")
+    assert !j1.contains("\"name\":\"After Run Stray\"")
+    assert !j1.contains("\"name\":\"Other Dungeon Drop\"")
+    assert !j1.contains("\"name\":\"Visit Explicit Drop\"")
+    assert !j1.contains("\"name\":\"Visit Far Drop\"")
+    assert j2.contains("\"name\":\"Run Two Drop\"")
+    assert j2.contains("\"name\":\"Visit Explicit Drop\"")
+    assert j2.contains("\"name\":\"Visit Far Drop\"")
+    assert !j2.contains("\"name\":\"Other Dungeon Drop\"")
+    assert count_report_items(j1) == 1
+    assert count_report_items(j2) == 3
+}
+
+test "addon matching maps a different map between same-dungeon runs and requires pending map" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    reports.push(test_addon_report_map("11111111111111111111111111111111", t + 60000, 101))
+    reports.push(test_addon_report_map("22222222222222222222222222222222", t + 600000, 202))
+    reports.push(test_addon_report_map("33333333333333333333333333333333", t + 1200000, 101))
+    let addon: Vec<AddonRecord> = Vec.new()
+    addon.push(test_addon_rec_at("0123456789abcdef", "r1", false, 9301, "Dungeon One A", 3, t + 60000 + 120000, 1, "Alice", Vec.new(), 101, 1))
+    addon.push(test_addon_rec_at("0123456789abcdef", "r2", false, 9302, "Dungeon Two Drop", 3, t + 600000 + 120000, 2, "Alice", Vec.new(), 202, 2))
+    addon.push(test_addon_rec_at("0123456789abcdef", "r3", false, 9303, "Dungeon One B", 3, t + 1200000 + 120000, 3, "Alice", Vec.new(), 101, 3))
+    let matched = match_loot_with_addon(reports.clone(), Vec.new(), addon, Vec.new(), "")
+    assert matched[0].json.contains("\"name\":\"Dungeon One A\"")
+    assert !matched[0].json.contains("Dungeon Two Drop")
+    assert matched[1].json.contains("\"name\":\"Dungeon Two Drop\"")
+    assert matched[2].json.contains("\"name\":\"Dungeon One B\"")
+
+    // Pending kill with another map does not attach to the wrong report.
+    let pending: Vec<PendingKill> = Vec.new()
+    pending.push(PendingKill { boss: "Wrong Map Boss".clone(), end_ms: t + 3000000, raid_id: "33333333333333333333333333333333".clone(), map_id: 202 })
+    let addon2: Vec<AddonRecord> = Vec.new()
+    addon2.push(test_addon_rec_at("0123456789abcdef", "r4", false, 9304, "Wrong Pending Map", 3, t + 3002000, 4, "Alice", Vec.new(), 101, 4))
+    let matched2 = match_loot_with_addon(reports, Vec.new(), addon2, pending, "")
+    assert !matched2[2].json.contains("Wrong Pending Map")
+}
+
+fn test_presence_line(sid: str, key: str, state: str, map_id: u64, visit_id: u64, zone: str, at_ms: u64, enc_id: u64, enc_name: str, fight_start_ms: u64, roster: str) -> str {
+    "P|${sid}|${key}|${state}|${map_id}|${visit_id}|${test_hex_name(zone)}|${at_ms}|${enc_id}|${test_hex_name(enc_name)}|${fight_start_ms}|${roster}"
+}
+
+fn test_presence(state: str, map_id: u64, visit_id: u64, at_ms: u64, roster: Vec<PresenceMember>) -> AddonPresence {
+    AddonPresence {
+        sid: "0123456789abcdef",
+        key: "p1",
+        state: state.clone(),
+        map_id,
+        visit_id,
+        zone: "Test Instance",
+        at_ms,
+        enc_id: 0,
+        enc_name: "",
+        fight_start_ms: 0,
+        roster: clone_presence_roster(roster),
+    }
+}
+
+test "presence record parser accepts locator records and rejects malformed ones" {
+    let sid = "0123456789abcdef"
+    let roster = "${test_hex_name("Alice")}:warrior;${test_hex_name("Bob")}:priest"
+    let line = test_presence_line(sid, "p1", "f", 51, 3, "Test Instance", 1700000000000, 77, "Boss One", 1700000000500, roster)
+    let rec = parse_addon_presence(line) ?? fail AppError { msg: "presence parse failed" }
+    assert rec.sid == sid
+    assert rec.key == "p1"
+    assert rec.state == "f"
+    assert rec.map_id == 51
+    assert rec.visit_id == 3
+    assert rec.zone == "Test Instance"
+    assert rec.at_ms == 1700000000000
+    assert rec.enc_id == 77
+    assert rec.enc_name == "Boss One"
+    assert rec.fight_start_ms == 1700000000500
+    assert rec.roster.len() == 2
+    assert rec.roster[0].name == "Alice"
+    assert rec.roster[0].cls == "warrior"
+    assert rec.roster[1].name == "Bob"
+    assert rec.roster[1].cls == "priest"
+    let leave = test_presence_line(sid, "p2", "o", 0, 0, "", 1700000001000, 0, "", 0, "")
+    let gone = parse_addon_presence(leave) ?? fail AppError { msg: "leave parse failed" }
+    assert gone.state == "o"
+    assert gone.map_id == 0
+    let cases: Vec<str> = Vec.new()
+    cases.push(line.replace("P|", "R|"))
+    cases.push(test_presence_line(sid, "p1", "x", 51, 3, "Zone", 1700000000000, 0, "", 0, ""))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 1700000000000, 9, "", 0, ""))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 0, 0, "", 0, ""))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 1700000000000, 0, "", 0, "zz:warrior"))
+    cases.push(test_presence_line(sid, "p1", "w", 51, 3, "Zone", 1700000000000, 0, "", 0, "416c696365:necromancer"))
+    let i: u64 = 0
+    while i < cases.len() {
+        assert parse_addon_presence(cases[i]).is_none()
+        i += 1
+    }
+}
+
+test "legacy loot payload path ignores P presence lines while new helper reads them" {
+    let sid = "0123456789abcdef"
+    let line = test_presence_line(sid, "p1", "w", 51, 1, "Test Instance", 1700000000000, 0, "", 0, "")
+    // 911a451 only called parse_addon_record on each payload line.
+    assert parse_addon_record(line).is_none()
+    let frames = test_tag_lines(sid, 1, line)
+    let w = addon_watcher_new()
+    let i: u64 = 0
+    while i < frames.len() {
+        let _ = addon_process_line(mut w, frames[i])
+        i += 1
+    }
+    assert w.records.len() == 0
+    assert w.presences.len() == 1
+    assert w.pending_presences.len() == 1
+    let taken = addon_take_presences(mut w)
+    assert taken.len() == 1
+    assert taken[0].state == "w"
+    assert addon_take_presences(mut w).len() == 0
+    // A payload mixing loot and presence keeps both paths separate.
+    let rline = test_record_line(sid, "r1", false, 1001, "Ring", 3, 1700000000000, 1, "Alice", "416c696365:mage:need:91")
+    let globals = "${rline}\n${line}"
+    let mixed = test_tag_lines(sid, 2, globals)
+    let w2 = addon_watcher_new()
+    let j: u64 = 0
+    while j < mixed.len() {
+        let _ = addon_process_line(mut w2, mixed[j])
+        j += 1
+    }
+    assert w2.records.len() == 1
+    assert w2.presences.len() == 1
+}
+
+test "presence age rule accepts newest inside under 4h and rejects older or future lines" {
+    let roster: Vec<PresenceMember> = Vec.new()
+    let now: u64 = 2000000000000
+    let too_old = test_presence("w", 51, 1, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(too_old, now)
+    let too_old_outside = test_presence("o", 0, 0, now - PRESENCE_STALE_ACCEPT_MS - 1, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(too_old_outside, now)
+    let inside_3h = test_presence("w", 51, 1, now - 3 * 60 * 60 * 1000, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(inside_3h, now)
+    let inside_20m = test_presence("w", 51, 1, now - 20 * 60 * 1000, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(inside_20m, now)
+    let outside_recent = test_presence("o", 0, 0, now - 5000, clone_presence_roster(roster.clone()))
+    assert presence_should_accept(outside_recent, now)
+    let future = test_presence("w", 51, 1, now + 200000, clone_presence_roster(roster.clone()))
+    assert !presence_should_accept(future, now)
+}
+
+test "presence sign of life uses 10 minutes and 20 while fighting" {
+    let now: u64 = 100000
+    assert !presence_sign_of_life(0, now, false)
+    assert presence_sign_of_life(now - PRESENCE_LIFE_SEC, now, false)
+    assert !presence_sign_of_life(now - PRESENCE_LIFE_SEC - 1, now, false)
+    assert presence_sign_of_life(now - PRESENCE_LIFE_FIGHTING_SEC, now, true)
+    assert !presence_sign_of_life(now - PRESENCE_LIFE_FIGHTING_SEC - 1, now, true)
+    assert presence_latest_growth(100, 200) == 200
+    assert presence_latest_growth(300, 200) == 300
+}
+
+test "presence retry respects backoff, Retry-After, 400/403 block and delete drop" {
+    assert presence_status_ok(200)
+    assert presence_status_ok(204)
+    assert !presence_status_ok(400)
+    assert !presence_status_ok(403)
+    assert !presence_status_ok(429)
+    assert !presence_status_ok(503)
+    assert presence_status_blocked(400)
+    assert presence_status_blocked(403)
+    assert !presence_status_blocked(429)
+    assert !presence_status_blocked(503)
+    assert presence_backoff_sec(1, .None) == 5
+    assert presence_backoff_sec(2, .None) == 10
+    assert presence_backoff_sec(3, .None) == 20
+    assert presence_backoff_sec(4, .None) == 40
+    assert presence_backoff_sec(5, .None) == 60
+    assert presence_backoff_sec(7, .None) == 60
+    assert presence_backoff_sec(1, .Some(17)) == 17
+    assert presence_backoff_sec(1, .Some(2)) == 5
+    let p = presence_new(1000)
+    p.active = true
+    p.presence_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    p.auth_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    p.report_raid = "cccccccccccccccccccccccccccccccc"
+    p.map_id = 51
+    p.visit_id = 1
+    let sig0 = presence_visible_sig(p)
+    assert presence_should_send(p, 100)
+    presence_mark_sent_failed(mut p, 100, .None)
+    assert p.retry_after_sec == 105
+    // Visible state changes must still wait for retry time.
+    p.zone = "Changed Zone"
+    assert !presence_should_send(p, 104)
+    assert presence_should_send(p, 105)
+    presence_mark_sent_failed(mut p, 105, .None)
+    assert p.retry_after_sec == 115
+    presence_mark_sent_failed(mut p, 115, .None)
+    assert p.retry_after_sec == 135
+    presence_mark_sent_failed(mut p, 135, .None)
+    assert p.retry_after_sec == 175
+    presence_mark_sent_failed(mut p, 175, .None)
+    assert p.retry_after_sec == 235
+    presence_mark_sent_failed(mut p, 235, .Some(300))
+    assert p.retry_after_sec == 535
+    // 400/403 stop until the visible state changes, then try once.
+    let sig1 = presence_visible_sig(p)
+    presence_mark_sent_blocked(mut p, sig1.clone())
+    p.retry_after_sec = 0
+    assert !presence_should_send(p, 9999)
+    p.zone = "Another Zone"
+    assert presence_should_send(p, 9999)
+    let sig2 = presence_visible_sig(p)
+    presence_mark_sent_ok(mut p, sig2.clone(), 9999)
+    assert p.retry_attempts == 0
+    assert p.blocked_sig.len() == 0
+    // Failed deletes retry with backoff and are dropped after 3 minutes.
+    let d = presence_new(1000)
+    presence_delete_retry(mut d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 0, 0, 100, .None)
+    assert d.deletes.len() == 1
+    assert d.deletes[0].attempts == 1
+    assert d.deletes[0].next_try_sec == 105
+    assert d.deletes[0].first_fail_sec == 100
+    presence_delete_retry(mut d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1, 100, 105, .Some(17))
+    assert d.deletes.len() == 2
+    assert d.deletes[1].attempts == 2
+    assert d.deletes[1].next_try_sec == 122
+    presence_delete_retry(mut d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2, 100, 280, .None)
+    assert d.deletes.len() == 2
+}
+
+test "presence JSON body has only allowed fields, escapes names and keeps the 60s keepalive" {
+    let roster: Vec<PresenceMember> = Vec.new()
+    roster.push(PresenceMember { name: "A\"<>&Name", cls: "mage" })
+    let p = presence_new(1000)
+    assert !p.active
+    p.active = true
+    p.source = "log"
+    p.presence_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    p.auth_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    p.report_raid = "cccccccccccccccccccccccccccccccc"
+    p.map_id = 51
+    p.visit_id = 1
+    p.zone = "Shadowfang \"Keep\""
+    p.state = "waiting"
+    p.roster = clone_presence_roster(roster.clone())
+    let body = presence_body_json(p, 2000)
+    assert body.contains("\"map\":51")
+    assert body.contains("\"zone\":\"Shadowfang \\\"Keep\\\"\"")
+    assert body.contains("\"state\":\"waiting\"")
+    assert body.contains("\"fightMs\":0")
+    assert body.contains("\"uploaded\":false")
+    assert !body.contains("at\"")
+    assert body.contains("A\\\"<>&Name")
+    assert presence_should_send(p, 0)
+    let sig = presence_visible_sig(p)
+    presence_mark_sent_ok(mut p, sig.clone(), 100)
+    assert !presence_should_send(p, 159)
+    assert presence_should_send(p, 160)
+}
+
+test "presence fallback parses ZONE_CHANGE map, name and difficulty id" {
+    let inside = "11/20/2026 20:00:01.000-7  ZONE_CHANGE,3004,\"The Venomous Abyss\",16"
+    let (ok1, map1, zone1) = zone_change_inside(inside) ?? fail AppError { msg: "inside parse failed" }
+    assert ok1
+    assert map1 == 3004
+    assert zone1 == "The Venomous Abyss"
+    let outside = "11/20/2026 22:58:27.3961  ZONE_CHANGE,0,\"Silverpine Forest\",0"
+    let (ok2, map2, zone2) = zone_change_inside(outside) ?? fail AppError { msg: "outside parse failed" }
+    assert !ok2
+    assert map2 == 0
+    assert zone2 == ""
+    let empty_name = "11/20/2026 20:00:01.000  ZONE_CHANGE,33,\"\",1"
+    let (ok3, map3, zone3) = zone_change_inside(empty_name) ?? fail AppError { msg: "empty name parse failed" }
+    assert ok3
+    assert map3 == 33
+    assert zone3 == ""
+    assert zone_change_inside("11/20/2026 20:00:01.000  SWING_DAMAGE,1,2,3").is_none()
+}
+
+test "presence JSON body keeps accents, Cyrillic, Korean and Chinese intact" {
+    let roster: Vec<PresenceMember> = Vec.new()
+    roster.push(PresenceMember { name: "Élara".clone(), cls: "mage" })
+    roster.push(PresenceMember { name: "Иван".clone(), cls: "warrior" })
+    roster.push(PresenceMember { name: "김철".clone(), cls: "priest" })
+    roster.push(PresenceMember { name: "张三".clone(), cls: "rogue" })
+    let p = presence_new(1000)
+    p.active = true
+    p.report_raid = "cccccccccccccccccccccccccccccccc"
+    p.map_id = 51
+    p.visit_id = 1
+    p.zone = "Élan Зачарованный 魔法 森林 달빛".clone()
+    p.state = "fighting"
+    p.boss = "Boss Élan Иван 김철 张三".clone()
+    p.encounter_id = 7
+    p.fight_start_ms = 1000
+    p.roster = clone_presence_roster(roster.clone())
+    let body = presence_body_json(p, 2000)
+    assert body.contains("Élan Зачарованный 魔法 森林 달빛")
+    assert body.contains("Boss Élan Иван 김철 张三")
+    assert body.contains("\"Élara\"")
+    assert body.contains("\"Иван\"")
+    assert body.contains("\"김철\"")
+    assert body.contains("\"张三\"")
+}
+
+test "presence life action timeline idles when logs stop and revives on growth" {
+    assert presence_life_action(false, false, true) == 0
+    assert presence_life_action(true, true, true) == 0
+    assert presence_life_action(true, true, false) == 1
+    assert presence_life_action(true, false, false) == 0
+    assert presence_life_action(true, false, true) == 2
+}
+
+test "leftover fighting presence ages out to waiting instead of fighting for hours" {
+    let now: u64 = 2000000000000
+    let p = presence_new(now)
+    p.state = "fighting"
+    p.boss = "Long Boss".clone()
+    p.encounter_id = 9
+    p.fight_start_ms = now - PRESENCE_FIGHT_STALE_MS
+    assert !presence_expire_fight(mut p, now)
+    assert p.state == "fighting"
+    assert presence_expire_fight(mut p, now + 1)
+    assert p.state == "waiting"
+    assert p.boss == ""
+    assert p.encounter_id == 0
+    assert p.fight_start_ms == 0
+}
+
+test "addon loot JSON keeps accented, Cyrillic, Korean and Chinese names" {
+    let t = 1700000000000
+    let reports: Vec<ReportRecord> = Vec.new()
+    reports.push(test_addon_report_map("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", t + 60000, 101))
+    let players: Vec<LootPlayer> = Vec.new()
+    players.push(test_lp_named("Élara", "mage", "need", 91))
+    players.push(test_lp_named("Иван", "warrior", "greed", 42))
+    players.push(test_lp_named("김철", "priest", "pass", 0))
+    players.push(test_lp_named("张三", "rogue", "de", 77))
+    let addon: Vec<AddonRecord> = Vec.new()
+    addon.push(test_addon_rec("0123456789abcdef", "r1", false, 9301, "Кольцо 魔法 로그", 3, t + 63000, 1, "Élara", players))
+    let matched = match_loot_with_addon(reports, Vec.new(), addon, Vec.new(), "")
+    let j = matched[0].json
+    assert j.contains("\"name\":\"Кольцо 魔法 로그\"")
+    assert j.contains("\"name\":\"Élara\"")
+    assert j.contains("\"name\":\"Иван\"")
+    assert j.contains("\"name\":\"김철\"")
+    assert j.contains("\"name\":\"张三\"")
+    assert j.contains("\"winner\":\"Élara\"")
+}
