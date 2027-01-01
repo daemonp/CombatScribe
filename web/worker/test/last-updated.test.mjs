@@ -149,8 +149,9 @@ test("last updated: relative + viewer timezone clock, full time attrs, old date 
   assert.equal(info.tag, "TIME");
   assert.equal(info.datetime, twoMinAgo);
   assert.ok(info.title && info.title.length > 10, "full date/time title");
-  assert.ok(info.title.includes("2026"), info.title);
-  assert.ok(!info.timeText.includes("2026"), "today's visible time is clock only");
+  const twoMinYear = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric" }).format(new Date(twoMinAgo));
+  assert.ok(info.title.includes(twoMinYear), info.title);
+  assert.ok(!info.timeText.includes(twoMinYear), "today's visible time is clock only");
 
   // Another viewer timezone sees the same instant as a different local clock.
   await cdp.send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Tokyo" });
