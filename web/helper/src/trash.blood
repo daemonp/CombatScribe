@@ -145,31 +145,6 @@ pub fn trash_is_damage(line: str) -> bool {
         (combat_scribe.is_foe_npc(sfl) && combat_scribe.is_affiliated(dfl))
 }
 
-fn trash_clone_active(a: TrashActive) -> TrashActive {
-    let raw = std.bytes.Bytes.with_capacity(a.raw.len())
-    raw.push_bytes(a.raw.view_of())
-    TrashActive {
-        prefix: a.prefix.clone(),
-        prefix_len: a.prefix_len,
-        raw,
-        start_ms: a.start_ms,
-        end_ms: a.end_ms,
-        last_line_ms: a.last_line_ms,
-        start_offset: a.start_offset,
-        end_offset: a.end_offset,
-        map_id: a.map_id,
-        damage: a.damage,
-        dropped: a.dropped,
-    }
-}
-
-fn trash_clone_active_opt(a: Option<TrashActive>) -> Option<TrashActive> {
-    match a {
-        .Some(v) => .Some(trash_clone_active(v)),
-        .None => .None,
-    }
-}
-
 fn trash_cut_body(prefix: str, raw: std.bytes.Bytes) -> std.bytes.Bytes {
     let body = std.bytes.Bytes.with_capacity(prefix.len() + raw.len())
     body.push_str(prefix.clone())
@@ -201,6 +176,25 @@ fn trash_start(mut t: TrashTracker, start_ms: u64, line: str, line_offset: u64, 
     })
 }
 
+fn trash_emit_active(mut t: TrashTracker, move a: TrashActive, end_ms: u64, end_offset: u64, ended_boss: bool) {
+    if a.dropped || a.damage < TRASH_MIN_DAMAGE {
+        return
+    }
+    let body = trash_cut_body(a.prefix.clone(), a.raw)
+    let size = body.len()
+    trash_push_ready(mut t, move TrashCut {
+        start_ms: a.start_ms,
+        end_ms,
+        map_id: a.map_id,
+        damage: a.damage,
+        body,
+        size,
+        start_offset: a.start_offset,
+        end_offset,
+        ended_at_boss_start: ended_boss,
+    })
+}
+
 fn trash_close(mut t: TrashTracker, end_ms: u64, end_offset: u64, ended_boss: bool) {
     let taken = match move t.stretch {
         .Some(v) => v,
@@ -210,22 +204,7 @@ fn trash_close(mut t: TrashTracker, end_ms: u64, end_offset: u64, ended_boss: bo
         },
     }
     t.stretch = .None
-    if taken.dropped || taken.damage < TRASH_MIN_DAMAGE {
-        return
-    }
-    let body = trash_cut_body(taken.prefix.clone(), taken.raw)
-    let size = body.len()
-    trash_push_ready(mut t, move TrashCut {
-        start_ms: taken.start_ms,
-        end_ms,
-        map_id: taken.map_id,
-        damage: taken.damage,
-        body,
-        size,
-        start_offset: taken.start_offset,
-        end_offset,
-        ended_at_boss_start: ended_boss,
-    })
+    trash_emit_active(mut t, move taken, end_ms, end_offset, ended_boss)
 }
 
 fn trash_find_encounter(t: TrashTracker, end_id: str, end_name: str) -> Option<u64> {
@@ -294,14 +273,26 @@ fn trash_prune_stale(mut t: TrashTracker, now_ms: u64) -> u64 {
     if removed_any { cutoff_max } else { 0 }
 }
 
-fn trash_close_for_gap(mut t: TrashTracker, line_start: u64) {
-    let cur = trash_clone_active_opt(t.stretch)
-    let .Some(a) = cur else { return }
-    if a.last_line_ms > 0 && a.end_ms > 0 {
-        let end = a.end_ms
-        trash_close(mut t, end, line_start, false)
+fn trash_check_run_gap(mut t: TrashTracker, now_ms: u64, line_start: u64) {
+    if now_ms == 0 || t.stretch is .None {
+        return
+    }
+    let a = match move t.stretch {
+        .Some(v) => v,
+        .None => {
+            t.stretch = .None
+            return
+        },
+    }
+    t.stretch = .None
+    let last = if a.last_line_ms > 0 { a.last_line_ms } else { a.start_ms }
+    if last > 0 && now_ms > last && now_ms - last > MAX_SESSION_GAP_MS {
+        if a.last_line_ms > 0 && a.end_ms > 0 {
+            let end = a.end_ms
+            trash_emit_active(mut t, move a, end, line_start, false)
+        }
     } else {
-        t.stretch = .None
+        t.stretch = .Some(a)
     }
 }
 
@@ -315,95 +306,77 @@ fn trash_check_outside_timeout(mut t: TrashTracker, now_ms: u64, line_start: u64
     }
 }
 
-fn trash_check_run_gap(mut t: TrashTracker, now_ms: u64, line_start: u64) {
-    if now_ms == 0 || t.stretch is .None {
+fn trash_append_line(mut t: TrashTracker, line: str, ts: u64, line_start: u64, line_end: u64) {
+    if t.stretch is .None || !t.in_instance || t.active.len() > 0 || t.map_id == 0 {
         return
     }
-    let cur = trash_clone_active_opt(t.stretch)
-    let .Some(a) = cur else { return }
-    let last = if a.last_line_ms > 0 { a.last_line_ms } else { a.start_ms }
-    if last > 0 && now_ms > last && now_ms - last > MAX_SESSION_GAP_MS {
-        trash_close_for_gap(mut t, line_start)
+    let a = match move t.stretch {
+        .Some(v) => v,
+        .None => {
+            t.stretch = .None
+            return
+        },
     }
-}
-
-fn trash_start_split_tail(mut t: TrashTracker, line: str, line_start: u64, map_id: u64, ts: u64) {
-    let prefix = build_prefix(t.ctx, line)
-    let prefix_len = prefix.len()
-    t.stretch = .Some(TrashActive {
-        prefix,
-        prefix_len,
-        raw: std.bytes.Bytes.new(),
-        start_ms: ts,
-        end_ms: ts,
-        last_line_ms: 0,
-        start_offset: line_start,
-        end_offset: line_start,
-        map_id,
-        damage: 0,
-        dropped: false,
-    })
-}
-
-fn trash_split_before_line(mut t: TrashTracker, line: str, ts: u64, line_start: u64, line_end: u64, map_id: u64) -> bool {
-    let cur = trash_clone_active_opt(t.stretch)
-    let .Some(a) = cur else { return false }
+    t.stretch = .None
+    if a.dropped {
+        t.stretch = .Some(a)
+        return
+    }
     let add = line.len() + 1
     let body_size = a.prefix_len + a.raw.len()
     let gap = ts > 0 && a.last_line_ms > 0 && ts > a.last_line_ms && ts - a.last_line_ms >= TRASH_COMBAT_GAP_MS
     let near = body_size >= TRASH_SPLIT_TRIGGER
     let overflow = body_size + add > MAX_RAW_BYTES
-    if !overflow && !(near && gap) {
-        return false
-    }
-    if a.prefix_len + add > MAX_RAW_BYTES {
-        // A single line (plus prefix) cannot fit at all.
-        let b = a
-        b.dropped = true
+    if overflow || (near && gap) {
+        if a.prefix_len + add > MAX_RAW_BYTES || (a.raw.len() == 0 && overflow) {
+            let dropped = a
+            dropped.dropped = true
+            t.stretch = .Some(dropped)
+            return
+        }
+        if a.raw.len() > 0 {
+            let end = if a.last_line_ms > 0 { a.last_line_ms } else { a.end_ms }
+            trash_emit_active(mut t, move a, end, line_start, false)
+        }
+        let prefix = build_prefix(t.ctx, line)
+        let prefix_len = prefix.len()
+        let b = TrashActive {
+            prefix,
+            prefix_len,
+            raw: std.bytes.Bytes.new(),
+            start_ms: ts,
+            end_ms: ts,
+            last_line_ms: 0,
+            start_offset: line_start,
+            end_offset: line_start,
+            map_id: t.map_id,
+            damage: 0,
+            dropped: false,
+        }
+        b.raw.push_str(line.clone())
+        b.raw.push_byte('\n')
+        if ts > 0 {
+            b.end_ms = ts
+            b.last_line_ms = ts
+        }
+        if trash_is_damage(line) {
+            b.damage += 1
+        }
+        b.end_offset = line_end
         t.stretch = .Some(b)
-        return false
-    }
-    if a.raw.len() == 0 && overflow {
-        let b = a
-        b.dropped = true
-        t.stretch = .Some(b)
-        return false
-    }
-    if a.raw.len() > 0 {
-        let end = if a.last_line_ms > 0 { a.last_line_ms } else { a.end_ms }
-        trash_close(mut t, end, line_start, false)
-    } else {
-        t.stretch = .None
-    }
-    trash_start_split_tail(mut t, line, line_start, map_id, ts)
-    let _ = line_end
-    true
-}
-
-fn trash_append_line(mut t: TrashTracker, line: str, ts: u64, line_start: u64, line_end: u64) {
-    if t.stretch is .None || !t.in_instance || t.active.len() > 0 || t.map_id == 0 {
         return
     }
-    let .Some(a) = trash_clone_active_opt(t.stretch) else { return }
-    if a.dropped {
-        return
-    }
-    let _ = trash_split_before_line(mut t, line, ts, line_start, line_end, t.map_id)
-    let .Some(b) = trash_clone_active_opt(t.stretch) else { return }
-    if b.dropped {
-        return
-    }
-    b.raw.push_str(line.clone())
-    b.raw.push_byte('\n')
+    a.raw.push_str(line.clone())
+    a.raw.push_byte('\n')
     if ts > 0 {
-        b.end_ms = ts
-        b.last_line_ms = ts
+        a.end_ms = ts
+        a.last_line_ms = ts
     }
     if trash_is_damage(line) {
-        b.damage += 1
+        a.damage += 1
     }
-    b.end_offset = line_end
-    t.stretch = .Some(b)
+    a.end_offset = line_end
+    t.stretch = .Some(a)
 }
 
 /// Feeds one line to the independent trash tracker.
@@ -538,10 +511,19 @@ pub fn trash_tracker_line(mut t: TrashTracker, line: str, line_start: u64, line_
 
 
 pub fn trash_tracker_finish(mut t: TrashTracker, file_offset: u64) {
-    let cur = trash_clone_active_opt(t.stretch)
-    let .Some(a) = cur else { return }
+    if t.stretch is .None {
+        return
+    }
+    let a = match move t.stretch {
+        .Some(v) => v,
+        .None => {
+            t.stretch = .None
+            return
+        },
+    }
+    t.stretch = .None
     let end = if a.end_ms > 0 { a.end_ms } else { a.start_ms }
-    trash_close(mut t, end, file_offset, false)
+    trash_emit_active(mut t, move a, end, file_offset, false)
 }
 
 pub struct TrashMeta {
