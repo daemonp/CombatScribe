@@ -47,6 +47,7 @@ export const HOME_SCRIPT = String.raw`
     file: null,
     sessions: [],
     pulls: [],
+    trashes: [],
     selected: {},
     busy: false,
     cancelled: false,
@@ -900,6 +901,7 @@ export const HOME_SCRIPT = String.raw`
     state.file = null;
     state.sessions = [];
     state.pulls = [];
+    state.trashes = [];
     state.selected = {};
     state.upload = null;
     state.cancelled = false;
@@ -934,7 +936,12 @@ export const HOME_SCRIPT = String.raw`
 
   async function readPullBytes(file, p) {
     var ab = await file.slice(p.startOffset, p.endOffset).arrayBuffer();
-    return CslPullCut.buildRawPullBytes(p.prefix, new Uint8Array(ab));
+    return CslPullCut.buildRawPullBytes(p.prefix, new Uint8Array(ab), p.startOffset || 0, p.skipRanges || []);
+  }
+
+  async function readTrashBytes(file, t) {
+    var ab = await file.slice(t.startOffset, t.endOffset).arrayBuffer();
+    return CslPullCut.buildRawPullBytes(t.prefix, new Uint8Array(ab), t.startOffset || 0, t.skipRanges || []);
   }
 
   async function gzipBytes(bytes) {
@@ -964,6 +971,7 @@ export const HOME_SCRIPT = String.raw`
     fileNameEl.textContent = file.name;
     setUploadStatus("Reading " + file.name + " (" + fmtSize(file.size) + ") as a stream...", true);
     var pulls = [];
+    var trashes = [];
     var oversizedNotes = [];
     var cutter = CslPullCut.createCutter({
       onPull: function (p) {
@@ -982,6 +990,7 @@ export const HOME_SCRIPT = String.raw`
           prefix: p.prefix,
           startOffset: p.startOffset,
           endOffset: p.endOffset,
+          skipRanges: p.skipRanges || [],
           size: p.size
         };
         pulls.push(meta);
@@ -989,6 +998,24 @@ export const HOME_SCRIPT = String.raw`
       },
       onOversized: function (p) {
         addSkipNote(oversizedNotes, p, "larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
+      },
+      onTrash: function (t) {
+        trashes.push({
+          number: t.number,
+          startMs: t.startMs,
+          endMs: t.endMs,
+          mapId: t.mapId,
+          zone: t.zone,
+          prefix: t.prefix,
+          startOffset: t.startOffset,
+          endOffset: t.endOffset,
+          skipRanges: t.skipRanges || [],
+          size: t.size
+        });
+        t.bytes = null;
+      },
+      onTrashOversized: function (t) {
+        oversizedNotes.push("trash stretch " + (t && t.number ? "after " + t.number : "") + ": larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
       }
     });
     try {
@@ -1017,8 +1044,10 @@ export const HOME_SCRIPT = String.raw`
       return;
     }
     var sessions = CslPullCut.groupSessions(pulls, LIMITS.maxSessionGapMs);
+    CslPullCut.assignTrashToSessions(sessions, trashes);
     setSkipNotes(oversizedNotes);
     state.pulls = pulls;
+    state.trashes = trashes;
     if (sessions.length === 0) {
       setUploadStatus("", false);
       setUploadError("No boss pulls found. Only pulls with ENCOUNTER_START and ENCOUNTER_END are uploaded.");
@@ -1066,6 +1095,9 @@ export const HOME_SCRIPT = String.raw`
         meta.appendChild(el("span", s.wipes > 0 ? "wipe" : "wipe zero", s.wipes + (s.wipes === 1 ? " wipe" : " wipes")));
         meta.appendChild(el("span", "", fmtDuration(s.totalDurationMs) + " fight time"));
         meta.appendChild(el("span", "", s.pulls.length + (s.pulls.length === 1 ? " pull" : " pulls")));
+        if (s.trashes && s.trashes.length > 0) {
+          meta.appendChild(el("span", "", s.trashes.length + (s.trashes.length === 1 ? " trash stretch" : " trash stretches")));
+        }
         meta.appendChild(el("span", "", fmtSize(s.totalBytes)));
         main.appendChild(meta);
         main.appendChild(el("span", "upload-session-bosses", s.bosses.join(", ")));
@@ -1202,6 +1234,66 @@ export const HOME_SCRIPT = String.raw`
     }
   }
 
+  async function uploadTrashOne(u, n, gz, trash, fingerprint, rosterHeader) {
+    var attempt = 0;
+    var headers = {
+      "Content-Type": "application/gzip",
+      "X-Edit-Key": u.editKey,
+      "X-Trash-Start-Ms": String(Math.max(0, Math.floor(Number(trash && trash.startMs) || 0))),
+      "X-Trash-End-Ms": String(Math.max(0, Math.floor(Number(trash && trash.endMs) || 0))),
+      "X-Trash-Map": String(Math.max(0, Math.floor(Number(trash && trash.mapId) || 0))),
+      "X-Trash-Fingerprint": fingerprint
+    };
+    if (rosterHeader) headers["X-Pull-Roster"] = rosterHeader;
+    for (;;) {
+      if (state.cancelled) throw { cancelled: true };
+      var controller = new AbortController();
+      state.abort = controller;
+      var res = null;
+      var netErr = null;
+      try {
+        res = await fetch("/api/raids/" + u.raidId + "/trash/" + n, {
+          method: "PUT",
+          headers: headers,
+          body: gz,
+          signal: controller.signal
+        });
+      } catch (err) {
+        if (state.cancelled) throw { cancelled: true };
+        netErr = err;
+      }
+      state.abort = null;
+      if (res) {
+        if (res.status === 200 || res.status === 201) {
+          await res.text();
+          return;
+        }
+        var body = null;
+        try { body = await res.json(); } catch (e) { body = null; }
+        var msg = body && typeof body.error === "string" ? body.error : "Upload failed (HTTP " + res.status + ")";
+        if (res.status === 429 || res.status >= 500) {
+          if (attempt >= MAX_RETRIES) throw new Error(msg);
+          var wait = retryDelay(attempt, res.headers.get("Retry-After"));
+          attempt++;
+          setUploadStatus("Server busy (" + res.status + "), retrying in " + Math.ceil(wait / 1000) + "s...", true);
+          await sleep(wait);
+          continue;
+        }
+        throw new Error(msg);
+      }
+      if (netErr) {
+        if (attempt >= MAX_RETRIES) {
+          throw new Error("Network error while uploading. Check your connection and resume.");
+        }
+        var waitNet = retryDelay(attempt, null);
+        attempt++;
+        setUploadStatus("Network error, retrying in " + Math.ceil(waitNet / 1000) + "s...", true);
+        await sleep(waitNet);
+        continue;
+      }
+    }
+  }
+
   function addShareLink(s, raidId) {
     var li = el("li");
     li.appendChild(el("span", "", (s.zone || "Unknown zone") + ": "));
@@ -1236,7 +1328,7 @@ export const HOME_SCRIPT = String.raw`
       for (var i = 0; i < state.sessions.length; i++) {
         if (state.selected[i]) {
           var s = state.sessions[i];
-          s._upload = { raidId: null, editKey: null, nextPull: 0, uploaded: 0, done: false };
+          s._upload = { raidId: null, editKey: null, nextPull: 0, nextTrash: 0, uploaded: 0, done: false };
           selected.push(s);
         }
       }
@@ -1305,6 +1397,38 @@ export const HOME_SCRIPT = String.raw`
           uState.completed++;
           updateProgress(uState.completed, uState.total);
         }
+        // Trash is sent only after the report has at least its first boss.
+        var sessTrashes = Array.isArray(sess.trashes) ? sess.trashes : [];
+        for (var ti = u.nextTrash || 0; ti < sessTrashes.length; ti++) {
+          if (state.cancelled) throw { cancelled: true };
+          var trash = sessTrashes[ti];
+          setUploadStatus("Uploading " + (sess.zone || "session") + " · trash " + (ti + 1) + " of " + sessTrashes.length + " (overall " + (uState.completed + 1) + "/" + uState.total + ")", true);
+          var trashRaw = await readTrashBytes(state.file, trash);
+          if (state.cancelled) throw { cancelled: true };
+          if (trashRaw.length > MAX_RAW) {
+            addTrashSkipNoteToList(ti + 1, "larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
+            u.nextTrash = ti + 1;
+            continue;
+          }
+          var trashGz = await gzipBytes(trashRaw);
+          if (state.cancelled) throw { cancelled: true };
+          if (trashGz.length > MAX_GZIP) {
+            addTrashSkipNoteToList(ti + 1, "compressed size exceeds the " + LIMITS.maxGzipMib + " MiB limit, skipped");
+            u.nextTrash = ti + 1;
+            continue;
+          }
+          var trashFingerprint = await sha256HexBytes(trashRaw);
+          if (state.cancelled) throw { cancelled: true };
+          var trashRoster = [];
+          try {
+            trashRoster = await rosterFromRaw(trashRaw);
+          } catch (e) {
+            trashRoster = [];
+          }
+          if (state.cancelled) throw { cancelled: true };
+          await uploadTrashOne(u, ti + 1, trashGz, trash, trashFingerprint, encodeRosterHeader(trashRoster));
+          u.nextTrash = ti + 1;
+        }
         u.done = true;
         if (u.uploaded > 0) pendingShareLinks.push({ sess: sess, raidId: u.raidId });
       }
@@ -1346,6 +1470,14 @@ export const HOME_SCRIPT = String.raw`
     }
     var boss = pull && pull.boss ? " (" + pull.boss + ")" : "";
     notes.push("pull " + (pull && pull.number ? pull.number : "?") + boss + ": " + message);
+    setSkipNotes(notes);
+  }
+
+  function addTrashSkipNoteToList(n, message) {
+    var notes = [];
+    var spans = skipNotesEl.querySelectorAll("span");
+    for (var i = 0; i < spans.length; i++) notes.push(spans[i].textContent);
+    notes.push("trash " + n + ": " + message);
     setSkipNotes(notes);
   }
 

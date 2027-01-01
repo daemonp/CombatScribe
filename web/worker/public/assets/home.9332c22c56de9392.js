@@ -5,6 +5,12 @@ var CslPullCut = (function () {
   var MAX_GZIP_BYTES = 8388608;
   var MAX_SUMMONS = 64;
   var MAX_COMBATANTS = 256;
+  var MAX_ACTIVE_ENCOUNTERS = 16;
+  var ENCOUNTER_STALE_MS = 20 * 60 * 1000;
+  var TRASH_OUTSIDE_MS = 10 * 60 * 1000;
+  var TRASH_COMBAT_GAP_MS = 15 * 1000;
+  var TRASH_MIN_DAMAGE = 20;
+  var RUN_SPLIT_MS = 4 * 60 * 60 * 1000;
   var ENC = new TextEncoder();
   var DEC = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
@@ -247,174 +253,480 @@ var CslPullCut = (function () {
 
   // Cut pulls from a byte stream. onPull receives the exact helper raw pull
   // bytes and metadata; onOversized receives skipped oversized pull metadata.
+  function flagsInt(raw) {
+    if (raw === null || raw === undefined) return 0;
+    var s = String(raw).replace(/^0x/i, "");
+    if (s.length === 0) return 0;
+    var v = parseInt(s, 16);
+    return Number.isFinite(v) && v >= 0 ? v : 0;
+  }
+  function isAffiliatedFlag(f) {
+    return (f & 0x7) !== 0 && (f & (0x400 | 0x1000 | 0x2000)) !== 0;
+  }
+  function isFoeNpcFlag(f) {
+    return (f & 0x800) !== 0 && (f & 0x60) !== 0 && (f & 0x7) === 0;
+  }
+  function isTrashDamageLine(line, ev) {
+    if (ev === "ENVIRONMENTAL_DAMAGE" || ev === "SPELL_DAMAGE_LANDED" || ev === "SWING_DAMAGE_LANDED") return false;
+    if (!(ev.endsWith("_DAMAGE") || ev === "DAMAGE_SHIELD")) return false;
+    var sf = flagsInt(nthField(line, 3));
+    var df = flagsInt(nthField(line, 7));
+    return (isAffiliatedFlag(sf) && isFoeNpcFlag(df)) || (isFoeNpcFlag(sf) && isAffiliatedFlag(df));
+  }
+  function isCombatPulseEvent(ev) {
+    return ev.endsWith("_DAMAGE") || ev.endsWith("_HEAL") || ev.endsWith("_MISSED") ||
+      ev === "DAMAGE_SHIELD" || ev === "UNIT_DIED" || ev === "SPELL_CAST_SUCCESS";
+  }
+
   function createCutter(handlers) {
     var ctx = createContext();
-    var active = false;
-    var oversized = false;
-    var parts = [];
-    var totalBytes = 0;
-    var prefix = "";
-    var prefixBytes = 0;
-    var pull = null;
+    var active = [];
     var zoneName = "";
     var fileOffset = 0;
     var pending = new Uint8Array(0);
     var fileHasNonEmpty = false;
     var firstNonEmpty = "";
     var pullCount = 0;
+    var trashCount = 0;
+    var inside = false;
+    var insideMapId = 0;
+    var trash = null;
     var ended = false;
-    var guidCounts = new Map();
+    var lastCombatTs = 0;
 
-    function finishPull(endOffset) {
-      if (!active) return;
-      active = false;
-      var meta = pull;
-      var wasOversized = oversized || totalBytes > MAX_RAW_BYTES;
-      oversized = false;
-      var raw = wasOversized ? null : concatBytes(parts, totalBytes);
-      parts = [];
-      totalBytes = 0;
-      var p = prefix;
-      prefix = "";
-      prefixBytes = 0;
-      pull = null;
-      if (!meta) return;
+    function addSkip(p, start, end) {
+      if (!p || !p.skipRanges) return;
+      p.skipRanges.push({ start: start, end: end });
+    }
+
+    function addSkipToOthers(exceptIdx, start, end) {
+      for (var i = 0; i < active.length; i++) {
+        if (i !== exceptIdx) addSkip(active[i], start, end);
+      }
+    }
+
+    function finishActive(idx, endOffset) {
+      if (idx < 0 || idx >= active.length) return;
+      var meta = active[idx];
+      active.splice(idx, 1);
+      var wasOversized = meta.oversized || meta.totalBytes > MAX_RAW_BYTES;
+      var raw = null;
+      if (!wasOversized) raw = concatBytes(meta.parts, meta.totalBytes);
+      meta.parts = [];
       meta.endOffset = endOffset;
-      meta.prefix = p;
-      meta.copy = bestGuidCopy(guidCounts);
-      guidCounts = new Map();
+      meta.copy = bestGuidCopy(meta.guidCounts);
+      meta.guidCounts = new Map();
+      meta.bytes = raw;
+      meta.size = raw ? raw.length : 0;
+      pullCount++;
+      meta.number = pullCount;
       if (wasOversized) {
         if (handlers.onOversized) handlers.onOversized(meta);
         return;
       }
-      meta.bytes = raw;
-      meta.size = raw.length;
       if (handlers.onPull) handlers.onPull(meta);
+    }
+
+    function openTrash(startOffset, startMs, mapId, prefix) {
+      var trashPrefix = prefix || buildPrefix(ctx, firstNonEmpty || "");
+      trash = {
+        number: 0,
+        startOffset: startOffset,
+        endOffset: startOffset,
+        startMs: startMs,
+        endMs: startMs,
+        mapId: mapId || 0,
+        zone: zoneName,
+        prefix: trashPrefix,
+        prefixBytes: ENC.encode(trashPrefix).length,
+        parts: [],
+        totalBytes: 0,
+        skipRanges: [],
+        oversized: false,
+        damageCount: 0,
+        lastIncludedEnd: startOffset,
+        lastIncludedTs: startMs,
+        lastLineTs: startMs,
+        lastGap: null,
+        startedInside: true,
+      };
+      lastCombatTs = 0;
+    }
+
+    function finishTrash(endOffset, endMs) {
+      if (!trash) return;
+      var t = trash;
+      trash = null;
+      t.endOffset = endOffset !== undefined ? endOffset : t.lastIncludedEnd;
+      t.endMs = endMs !== undefined ? endMs : t.lastIncludedTs;
+      if (!(t.endMs >= t.startMs)) t.endMs = t.startMs;
+      var wasOversized = t.oversized || t.prefixBytes + t.totalBytes > MAX_RAW_BYTES;
+      if (wasOversized) {
+        if (handlers.onTrashOversized) handlers.onTrashOversized(t);
+        return;
+      }
+      if (t.damageCount < TRASH_MIN_DAMAGE) return;
+      var allParts = [ENC.encode(t.prefix)];
+      for (var ppi = 0; ppi < t.parts.length; ppi++) allParts.push(t.parts[ppi]);
+      var raw = concatBytes(allParts, t.prefixBytes + t.totalBytes);
+      t.parts = [];
+      t.bytes = raw;
+      t.size = raw.length;
+      trashCount++;
+      t.number = trashCount;
+      if (handlers.onTrash) handlers.onTrash(t);
+    }
+
+    function splitTrashAtGap() {
+      var gap = trash.lastGap;
+      if (!gap || gap.partsLen <= 0 || gap.partsLen >= trash.parts.length) return false;
+      var oldParts = [ENC.encode(trash.prefix)].concat(trash.parts.slice(0, gap.partsLen));
+      var oldBytes = gap.totalBytes;
+      var oldRaw = concatBytes(oldParts, trash.prefixBytes + oldBytes);
+      var oldEndMs = gap.prevTs;
+      var old = {
+        number: 0,
+        startOffset: trash.startOffset,
+        endOffset: gap.lineStart,
+        startMs: trash.startMs,
+        endMs: oldEndMs >= trash.startMs ? oldEndMs : trash.startMs,
+        mapId: trash.mapId,
+        zone: trash.zone,
+        prefix: trash.prefix,
+        skipRanges: trash.skipRanges.slice(),
+        damageCount: gap.damageCount,
+        bytes: oldRaw,
+        size: oldRaw.length,
+      };
+      if (old.damageCount >= TRASH_MIN_DAMAGE) {
+        trashCount++;
+        old.number = trashCount;
+        if (handlers.onTrash) handlers.onTrash(old);
+      }
+      trash.parts = trash.parts.slice(gap.partsLen);
+      trash.totalBytes -= oldBytes;
+      trash.damageCount -= gap.damageCount;
+      trash.startOffset = gap.lineStart;
+      trash.startMs = gap.ts;
+      trash.lastGap = null;
+      return true;
+    }
+
+    function appendTrashLine(line, lineStart, lineEnd, ev, tsMs) {
+      if (!trash || trash.oversized) return;
+      if (!inside) {
+        addSkip(trash, lineStart, lineEnd);
+        return;
+      }
+      if (trash.lastLineTs > 0 && tsMs > 0 && tsMs - trash.lastLineTs > RUN_SPLIT_MS) {
+        var lastEnd = trash.lastIncludedEnd;
+        var lastTs = trash.lastIncludedTs;
+        finishTrash(lastEnd, lastTs);
+        openTrash(lineStart, tsMs, insideMapId, buildPrefix(ctx, line));
+      }
+      if (!trash || trash.oversized) return;
+      if (trash.lastLineTs > 0 && tsMs > 0 && tsMs - trash.lastLineTs > TRASH_OUTSIDE_MS && !inside) {
+        var le = trash.lastIncludedEnd;
+        var lt = trash.lastIncludedTs;
+        finishTrash(le, lt);
+        return;
+      }
+      var lineBytes = ENC.encode(line + "\n");
+      var gapNow = tsMs > 0 && lastCombatTs > 0 && tsMs - lastCombatTs > TRASH_COMBAT_GAP_MS;
+      if (gapNow && trash.parts.length > 0) {
+        trash.lastGap = {
+          partsLen: trash.parts.length,
+          totalBytes: trash.totalBytes,
+          damageCount: trash.damageCount,
+          lineStart: lineStart,
+          ts: tsMs,
+          prevTs: trash.lastIncludedTs,
+        };
+      }
+      if (trash.prefixBytes + trash.totalBytes + lineBytes.length > MAX_RAW_BYTES) {
+        if (!splitTrashAtGap()) {
+          trash.oversized = true;
+          trash.parts = [];
+          trash.totalBytes = 0;
+          return;
+        }
+      }
+      if (trash.prefixBytes + trash.totalBytes + lineBytes.length > MAX_RAW_BYTES) {
+        trash.oversized = true;
+        trash.parts = [];
+        trash.totalBytes = 0;
+        return;
+      }
+      trash.parts.push(lineBytes);
+      trash.totalBytes += lineBytes.length;
+      trash.lastIncludedEnd = lineEnd;
+      trash.lastIncludedTs = tsMs > 0 ? tsMs : trash.lastIncludedTs;
+      trash.lastLineTs = tsMs > 0 ? tsMs : trash.lastLineTs;
+      if (isTrashDamageLine(line, ev)) trash.damageCount++;
+      if (isCombatPulseEvent(ev) && tsMs > 0) lastCombatTs = tsMs;
+    }
+
+    function findActive(endId, endName) {
+      if (endId.length > 0) {
+        for (var i = 0; i < active.length; i++) {
+          if (active[i].startId === endId) return i;
+        }
+        return -1;
+      }
+      if (endName.length > 0) {
+        var found = -1;
+        var matches = 0;
+        for (var j = 0; j < active.length; j++) {
+          if (active[j].boss === endName) { found = j; matches++; }
+        }
+        if (matches === 1) return found;
+      }
+      return -1;
+    }
+
+    function oldestActiveIndex() {
+      var best = 0;
+      for (var i = 1; i < active.length; i++) {
+        if (active[i].startOffset < active[best].startOffset) best = i;
+      }
+      return best;
+    }
+
+    function startActive(line, lineStart, lineEnd) {
+      var mapRaw = lastField(line).trim();
+      var mapId = /^[0-9]+$/.test(mapRaw) ? Number(mapRaw) : 0;
+      if (!Number.isSafeInteger(mapId) || mapId < 0) mapId = 0;
+      var groupRaw = nthField(line, 4);
+      var groupSize = groupRaw !== null && /^[0-9]+$/.test(groupRaw.trim()) ? Number(groupRaw.trim()) : 0;
+      if (!Number.isSafeInteger(groupSize) || groupSize < 0) groupSize = 0;
+      var prefix = buildPrefix(ctx, line);
+      var encLine = ENC.encode(line + "\n");
+      var p = {
+        startOffset: lineStart,
+        endOffset: lineEnd,
+        lastEnd: lineEnd,
+        startId: (nthField(line, 1) || "").trim(),
+        zone: zoneName,
+        boss: unquoteCsv(nthField(line, 2)),
+        result: "",
+        startMs: timestampMs(line),
+        endMs: 0,
+        durationMs: 0,
+        hasEnd: false,
+        complete: false,
+        mapId: mapId,
+        groupSize: groupSize,
+        copy: "",
+        prefix: prefix,
+        startMsRaw: timestampMs(line),
+        parts: [],
+        totalBytes: 0,
+        oversized: false,
+        guidCounts: new Map(),
+        skipRanges: [],
+        left: false,
+        lastGap: null,
+        lastLineTs: timestampMs(line),
+      };
+      var prefixBytes = ENC.encode(prefix).length;
+      if (prefixBytes + encLine.length > MAX_RAW_BYTES) {
+        p.oversized = true;
+      } else {
+        p.parts.push(ENC.encode(prefix));
+        p.parts.push(encLine);
+        p.totalBytes = prefixBytes + encLine.length;
+      }
+      active.push(p);
+    }
+
+    function appendActiveLine(p, line, lineStart, lineEnd) {
+      if (!p || p.oversized) return;
+      var lb = ENC.encode(line + "\n");
+      if (p.totalBytes + lb.length > MAX_RAW_BYTES) {
+        p.oversized = true;
+        p.parts = [];
+        p.totalBytes = 0;
+        return;
+      }
+      p.parts.push(lb);
+      p.totalBytes += lb.length;
+      p.lastEnd = lineEnd;
     }
 
     function appendLine(line, lineStart, lineEnd) {
       var ev = eventName(line) || "";
+      var tsMs = timestampMs(line);
+      var isZone = ev === "ZONE_CHANGE";
+
       if (ev === "ENCOUNTER_START") {
-        if (active) finishPull(lineStart);
-        active = true;
-        oversized = false;
-        parts = [];
-        totalBytes = 0;
-        prefix = buildPrefix(ctx, line);
-        prefixBytes = ENC.encode(prefix).length;
-        var encLine = ENC.encode(line + "\n");
-        var mapRaw = lastField(line).trim();
-        var mapId = /^[0-9]+$/.test(mapRaw) ? Number(mapRaw) : 0;
-        if (!Number.isSafeInteger(mapId) || mapId < 0) mapId = 0;
-        var groupRaw = nthField(line, 4);
-        var groupSize = groupRaw !== null && /^[0-9]+$/.test(groupRaw.trim()) ? Number(groupRaw.trim()) : 0;
-        if (!Number.isSafeInteger(groupSize) || groupSize < 0) groupSize = 0;
-        guidCounts = new Map();
-        pull = {
-          startOffset: lineStart,
-          endOffset: lineEnd,
-          lastEnd: lineEnd,
-          startId: (nthField(line, 1) || "").trim(),
-          zone: zoneName,
-          boss: unquoteCsv(nthField(line, 2)),
-          result: "",
-          startMs: timestampMs(line),
-          endMs: 0,
-          durationMs: 0,
-          hasEnd: false,
-          complete: false,
-          mapId: mapId,
-          groupSize: groupSize,
-          copy: "",
-          prefix: prefix,
-          prefixBytes: prefixBytes,
-        };
-        pullCount++;
-        pull.number = pullCount;
-        if (prefixBytes + encLine.length > MAX_RAW_BYTES) {
-          oversized = true;
-          parts = [];
-          totalBytes = 0;
-        } else {
-          parts = [ENC.encode(prefix)];
-          totalBytes = prefixBytes;
-          parts.push(encLine);
-          totalBytes += encLine.length;
+        finishTrash(lineStart, tsMs > 0 ? tsMs : (trash ? trash.lastIncludedTs : 0));
+        var startId = (nthField(line, 1) || "").trim();
+        var newStartMs = timestampMs(line);
+        var restart = true;
+        while (restart) {
+          restart = false;
+          var bestIdx = -1;
+          var bestOff = 0;
+          for (var ai = 0; ai < active.length; ai++) {
+            var sameId = startId.length > 0 && active[ai].startId === startId;
+            var stale = newStartMs > active[ai].startMs && newStartMs - active[ai].startMs > ENCOUNTER_STALE_MS;
+            var qualifies = sameId || active[ai].left || stale;
+            if (qualifies && (bestIdx < 0 || active[ai].startOffset < bestOff)) {
+              bestIdx = ai;
+              bestOff = active[ai].startOffset;
+            }
+          }
+          if (bestIdx >= 0) {
+            finishActive(bestIdx, lineStart);
+            restart = true;
+          }
         }
+        if (active.length >= MAX_ACTIVE_ENCOUNTERS) {
+          finishActive(oldestActiveIndex(), lineStart);
+        }
+        addSkipToOthers(-1, lineStart, lineEnd);
+        startActive(line, lineStart, lineEnd);
         return;
       }
-      if (active) {
-        if (!oversized && pull) scanGuidLine(line, pull.mapId || 0, guidCounts);
-        if (ev === "ENCOUNTER_END") {
-          if (!oversized) {
-            var endLineBytes = ENC.encode(line + "\n");
-            if (totalBytes + endLineBytes.length > MAX_RAW_BYTES) {
-              oversized = true;
-              parts = [];
-              totalBytes = 0;
+
+      if (isZone) {
+        var mapRawZ = nthField(line, 1);
+        var mapIdZ = mapRawZ !== null && /^[0-9]+$/.test(mapRawZ.trim()) ? Number(mapRawZ.trim()) : 0;
+        var diffRaw = nthField(line, 3);
+        var diffZ = diffRaw !== null && /^-?[0-9]+$/.test(diffRaw.trim()) ? Number(diffRaw.trim()) : 0;
+        var zn = unquoteCsv(nthField(line, 2) || "");
+        var insideZ = diffZ !== 0 && mapIdZ > 0;
+        if (insideZ && active.length > 0) {
+          var ai2 = 0;
+          while (ai2 < active.length) {
+            if (active[ai2].mapId > 0 && active[ai2].mapId !== mapIdZ) {
+              finishActive(ai2, lineStart);
             } else {
-              parts.push(endLineBytes);
-              totalBytes += endLineBytes.length;
+              ai2++;
             }
           }
-          var endId = (nthField(line, 1) || "").trim();
-          var startName = pull ? pull.boss : "";
-          var endName = unquoteCsv(nthField(line, 2));
-          var successRaw = nthField(line, 5);
-          var success = successRaw === null ? NaN : Number(successRaw.trim());
-          if (pull && !pull.hasEnd) {
-            var startFieldId = pull.startId;
-            var matchId = endId.length > 0 && endId === startFieldId;
-            var matchName = endId.length === 0 && endName.length > 0 && endName === startName;
-            if ((matchId || matchName) && (endName.length > 0 || startName.length > 0) && Number.isFinite(success)) {
-              var durRaw = nthField(line, 6);
-              var dur = durRaw === null ? NaN : Number(durRaw.trim());
-              if (!Number.isFinite(dur) || dur < 0) dur = 0;
-              var eMs = timestampMs(line);
-              if (dur === 0 && eMs > 0 && eMs >= pull.startMs) dur = eMs - pull.startMs;
-              pull.hasEnd = true;
-              pull.complete = true;
-              pull.result = success !== 0 ? "kill" : "wipe";
-              pull.durationMs = Math.floor(dur);
-              pull.endMs = eMs > 0 ? eMs : pull.startMs + pull.durationMs;
-            }
+          if (active.length === 0) {
+            observe(ctx, line, ev);
+            if (zn.length > 0) zoneName = zn;
+            inside = true;
+            insideMapId = mapIdZ;
+            if (trash && trash.mapId > 0 && trash.mapId !== mapIdZ) finishTrash(trash.lastIncludedEnd, trash.lastIncludedTs);
+            if (!trash) openTrash(lineStart, tsMs > 0 ? tsMs : timestampMs(line), mapIdZ, buildPrefix(ctx, line));
+            appendTrashLine(line, lineStart, lineEnd, ev, tsMs);
+            return;
           }
-          finishPull(lineEnd);
+        }
+        if (!insideZ) {
+          for (var li = 0; li < active.length; li++) active[li].left = true;
+        }
+        if (active.length > 0) {
+          for (var az = 0; az < active.length; az++) {
+            if (!active[az].oversized) scanGuidLine(line, active[az].mapId || 0, active[az].guidCounts);
+            appendActiveLine(active[az], line, lineStart, lineEnd);
+            active[az].lastLineTs = tsMs;
+          }
+          observe(ctx, line, ev);
+          if (zn.length > 0) zoneName = zn;
+          inside = insideZ;
+          insideMapId = insideZ ? mapIdZ : 0;
           return;
         }
-        if (!oversized) {
-          var lb = ENC.encode(line + "\n");
-          if (totalBytes + lb.length > MAX_RAW_BYTES) {
-            oversized = true;
-            parts = [];
-            totalBytes = 0;
-          } else {
-            parts.push(lb);
-            totalBytes += lb.length;
+        // No active boss encounters: trash rules.
+        if (insideZ) {
+          observe(ctx, line, ev);
+          if (zn.length > 0) zoneName = zn;
+          if (trash && trash.lastGap) trash.lastGap = null;
+          if (trash && trash.mapId > 0 && trash.mapId !== mapIdZ) {
+            var oldEndOff = trash.lastIncludedEnd;
+            var oldEndTs = trash.lastIncludedTs;
+            finishTrash(oldEndOff, oldEndTs);
+          } else if (trash && trash.outsideSinceMs > 0 && tsMs > 0 && tsMs - trash.outsideSinceMs > TRASH_OUTSIDE_MS) {
+            var oldEndOff2 = trash.lastIncludedEnd;
+            var oldEndTs2 = trash.lastIncludedTs;
+            finishTrash(oldEndOff2, oldEndTs2);
           }
+          inside = true;
+          insideMapId = mapIdZ;
+          if (trash) trash.outsideSinceMs = 0;
+          if (!trash) openTrash(lineStart, tsMs > 0 ? tsMs : timestampMs(line), mapIdZ, buildPrefix(ctx, line));
+          appendTrashLine(line, lineStart, lineEnd, ev, tsMs);
+          return;
         }
+        // Leaving the instance does not end a stretch; outside lines are skipped.
         observe(ctx, line, ev);
-        if (ev === "ZONE_CHANGE") {
-          var zf = nthField(line, 2);
-          if (zf !== null) {
-            var zn = unquoteCsv(zf);
-            if (zn.length > 0) {
-              zoneName = zn;
-              if (pull) pull.zone = zn;
-            }
-          }
+        if (zn.length > 0) zoneName = zn;
+        inside = false;
+        insideMapId = 0;
+        if (trash) {
+          if (!trash.outsideSinceMs) trash.outsideSinceMs = tsMs > 0 ? tsMs : 0;
+          addSkip(trash, lineStart, lineEnd);
+          trash.lastLineTs = tsMs > 0 ? tsMs : trash.lastLineTs;
         }
-        if (pull) pull.lastEnd = lineEnd;
         return;
       }
-      observe(ctx, line, ev);
-      if (ev === "ZONE_CHANGE") {
-        var zf2 = nthField(line, 2);
-        if (zf2 !== null) {
-          var zn2 = unquoteCsv(zf2);
-          if (zn2.length > 0) zoneName = zn2;
+
+      if (active.length > 0) {
+        if (ev === "ENCOUNTER_END") {
+          var endId = (nthField(line, 1) || "").trim();
+          var endName = unquoteCsv(nthField(line, 2) || "");
+          var idx = findActive(endId, endName);
+          if (idx < 0) {
+            addSkipToOthers(-1, lineStart, lineEnd);
+            return;
+          }
+          addSkipToOthers(idx, lineStart, lineEnd);
+          appendActiveLine(active[idx], line, lineStart, lineEnd);
+          var successRaw = nthField(line, 5);
+          var success = successRaw === null ? NaN : Number(successRaw.trim());
+          if (!active[idx].hasEnd && Number.isFinite(success)) {
+            var durRaw = nthField(line, 6);
+            var dur = durRaw === null ? NaN : Number(durRaw.trim());
+            if (!Number.isFinite(dur) || dur < 0) dur = 0;
+            var eMs = timestampMs(line);
+            if (dur === 0 && eMs > 0 && eMs >= active[idx].startMs) dur = eMs - active[idx].startMs;
+            active[idx].hasEnd = true;
+            active[idx].complete = true;
+            active[idx].result = success !== 0 ? "kill" : "wipe";
+            active[idx].durationMs = Math.floor(dur);
+            active[idx].endMs = eMs > 0 ? eMs : active[idx].startMs + active[idx].durationMs;
+          }
+          var endedMapId = active[idx].mapId || insideMapId;
+          var finishEnd = lineEnd;
+          finishActive(idx, finishEnd);
+          if (active.length === 0) {
+            var boundaryTs = tsMs > 0 ? tsMs : timestampMs(line);
+            var prefixAfter = buildPrefix(ctx, line);
+            if (endedMapId > 0) inside = true;
+            insideMapId = endedMapId || insideMapId;
+            openTrash(finishEnd, boundaryTs, endedMapId, prefixAfter);
+          }
+          return;
+        }
+        for (var k = 0; k < active.length; k++) {
+          if (!active[k].oversized) scanGuidLine(line, active[k].mapId || 0, active[k].guidCounts);
+          appendActiveLine(active[k], line, lineStart, lineEnd);
+          active[k].lastLineTs = tsMs;
+        }
+        observe(ctx, line, ev);
+        return;
+      }
+
+      // No active encounters and not a zone line.
+      if (trash) {
+        if (!inside) {
+          var lastEndOff = trash.lastIncludedEnd;
+          var lastEndTs = trash.lastIncludedTs;
+          if (trash.outsideSinceMs > 0 && tsMs > 0 && tsMs - trash.outsideSinceMs > TRASH_OUTSIDE_MS) {
+            finishTrash(lastEndOff, lastEndTs);
+          } else {
+            addSkip(trash, lineStart, lineEnd);
+            trash.lastLineTs = tsMs > 0 ? tsMs : trash.lastLineTs;
+          }
+        } else {
+          appendTrashLine(line, lineStart, lineEnd, ev, tsMs);
         }
       }
+      observe(ctx, line, ev);
     }
 
     function handleRawLine(bytes, lineStart, lineEnd, hasNewline) {
@@ -426,7 +738,6 @@ var CslPullCut = (function () {
         fileHasNonEmpty = true;
         firstNonEmpty = line;
       }
-      // The last line at EOF is still handled like the helper's flush.
       appendLine(line, lineStart, lineEnd);
       void hasNewline;
     }
@@ -467,7 +778,16 @@ var CslPullCut = (function () {
         handleRawLine(pending, lineStart, fileOffset, false);
         pending = new Uint8Array(0);
       }
-      if (active) finishPull(pull ? pull.lastEnd || pull.startOffset : fileOffset);
+      while (active.length > 0) {
+        var idx = oldestActiveIndex();
+        var lastEnd = active[idx].lastEnd || active[idx].lastOffset || fileOffset;
+        finishActive(idx, lastEnd);
+      }
+      if (trash) {
+        var tEndOff = trash.lastIncludedEnd > trash.startOffset ? trash.lastIncludedEnd : fileOffset;
+        var tEndTs = trash.lastIncludedTs >= trash.startMs ? trash.lastIncludedTs : trash.startMs;
+        finishTrash(tEndOff, tEndTs);
+      }
     }
 
     return {
@@ -505,9 +825,51 @@ var CslPullCut = (function () {
     return concatBytes(out, total);
   }
 
-  function buildRawPullBytes(prefix, sliceBytes) {
+  function lineSkipped(ranges, start, end) {
+    if (!Array.isArray(ranges)) return false;
+    for (var i = 0; i < ranges.length; i++) {
+      if (ranges[i].start <= start && ranges[i].end >= end) return true;
+    }
+    return false;
+  }
+
+  function normalizeSliceFiltered(sliceBytes, startOffset, skipRanges) {
+    var out = [];
+    var total = 0;
+    var start = 0;
+    for (var i = 0; i < sliceBytes.length; i++) {
+      if (sliceBytes[i] === 10) {
+        var len = i - start;
+        var lineStart = (startOffset || 0) + start;
+        var lineEnd = (startOffset || 0) + i + 1;
+        if (!lineSkipped(skipRanges, lineStart, lineEnd)) {
+          if (len > 0 && sliceBytes[i - 1] === 13) len--;
+          var line = DEC.decode(sliceBytes.subarray(start, start + len));
+          var enc = ENC.encode(line + "\n");
+          out.push(enc);
+          total += enc.length;
+        }
+        start = i + 1;
+      }
+    }
+    if (start < sliceBytes.length) {
+      var lineStart2 = (startOffset || 0) + start;
+      var lineEnd2 = (startOffset || 0) + sliceBytes.length;
+      if (!lineSkipped(skipRanges, lineStart2, lineEnd2)) {
+        var rem = sliceBytes.subarray(start);
+        if (rem.length > 0 && rem[rem.length - 1] === 13) rem = rem.subarray(0, rem.length - 1);
+        var last = DEC.decode(rem);
+        var lastEnc = ENC.encode(last + "\n");
+        out.push(lastEnc);
+        total += lastEnc.length;
+      }
+    }
+    return concatBytes(out, total);
+  }
+
+  function buildRawPullBytes(prefix, sliceBytes, startOffset, skipRanges) {
     var pb = ENC.encode(prefix);
-    var body = normalizeSlice(sliceBytes);
+    var body = skipRanges && skipRanges.length > 0 ? normalizeSliceFiltered(sliceBytes, startOffset || 0, skipRanges) : normalizeSlice(sliceBytes);
     var out = new Uint8Array(pb.length + body.length);
     out.set(pb, 0);
     out.set(body, pb.length);
@@ -592,6 +954,48 @@ var CslPullCut = (function () {
     return sessions;
   }
 
+  function assignTrashToSessions(sessions, trashes) {
+    for (var si = 0; si < sessions.length; si++) sessions[si].trashes = [];
+    if (!Array.isArray(trashes) || trashes.length === 0) return;
+    var bySession = [];
+    for (var ti = 0; ti < trashes.length; ti++) {
+      var t = trashes[ti];
+      var best = null;
+      var bestScore = Infinity;
+      var bestMapOk = false;
+      for (var sj = 0; sj < sessions.length; sj++) {
+        var s = sessions[sj];
+        var mapOk = false;
+        for (var pi = 0; pi < s.pulls.length; pi++) {
+          if (t.mapId > 0 && s.pulls[pi].mapId === t.mapId) { mapOk = true; break; }
+        }
+        if (t.mapId > 0 && !mapOk && bestMapOk) continue;
+        var sStart = s.startMs || 0;
+        var sEnd = s.endMs || sStart;
+        var dist = 0;
+        if (t.endMs <= sStart) dist = sStart - t.endMs;
+        else if (t.startMs >= sEnd) dist = t.startMs - sEnd;
+        var score = dist;
+        if (t.mapId > 0 && !mapOk) score += 1e12;
+        if (score < bestScore) {
+          bestScore = score;
+          best = s;
+          bestMapOk = mapOk;
+        }
+      }
+      if (best) {
+        best.trashes.push(t);
+      }
+    }
+    for (var sk = 0; sk < sessions.length; sk++) {
+      var tr = sessions[sk].trashes;
+      tr.sort(function (a, b) { return a.startMs - b.startMs || a.number - b.number; });
+      if (tr.length > 999) tr = tr.slice(0, 999);
+      sessions[sk].trashes = tr;
+      for (var n = 0; n < tr.length; n++) tr[n].n = n + 1;
+    }
+  }
+
   function isForeverFirstLine(line) {
     var trimmed = (line || "").replace(/^\s+/, "");
     if (!/^\s*\d{1,2}\/\d{1,2}\/\d{4}\s/.test(line || "")) return false;
@@ -615,7 +1019,9 @@ var CslPullCut = (function () {
     createCutter: createCutter,
     buildRawPullBytes: buildRawPullBytes,
     normalizeSlice: normalizeSlice,
+    normalizeSliceFiltered: normalizeSliceFiltered,
     groupSessions: groupSessions,
+    assignTrashToSessions: assignTrashToSessions,
     pullStartsNewReport: pullStartsNewReport,
     timestampMs: timestampMs,
     isForeverFirstLine: isForeverFirstLine,
@@ -669,6 +1075,7 @@ var CslPullCut = (function () {
     file: null,
     sessions: [],
     pulls: [],
+    trashes: [],
     selected: {},
     busy: false,
     cancelled: false,
@@ -1522,6 +1929,7 @@ var CslPullCut = (function () {
     state.file = null;
     state.sessions = [];
     state.pulls = [];
+    state.trashes = [];
     state.selected = {};
     state.upload = null;
     state.cancelled = false;
@@ -1556,7 +1964,12 @@ var CslPullCut = (function () {
 
   async function readPullBytes(file, p) {
     var ab = await file.slice(p.startOffset, p.endOffset).arrayBuffer();
-    return CslPullCut.buildRawPullBytes(p.prefix, new Uint8Array(ab));
+    return CslPullCut.buildRawPullBytes(p.prefix, new Uint8Array(ab), p.startOffset || 0, p.skipRanges || []);
+  }
+
+  async function readTrashBytes(file, t) {
+    var ab = await file.slice(t.startOffset, t.endOffset).arrayBuffer();
+    return CslPullCut.buildRawPullBytes(t.prefix, new Uint8Array(ab), t.startOffset || 0, t.skipRanges || []);
   }
 
   async function gzipBytes(bytes) {
@@ -1586,6 +1999,7 @@ var CslPullCut = (function () {
     fileNameEl.textContent = file.name;
     setUploadStatus("Reading " + file.name + " (" + fmtSize(file.size) + ") as a stream...", true);
     var pulls = [];
+    var trashes = [];
     var oversizedNotes = [];
     var cutter = CslPullCut.createCutter({
       onPull: function (p) {
@@ -1604,6 +2018,7 @@ var CslPullCut = (function () {
           prefix: p.prefix,
           startOffset: p.startOffset,
           endOffset: p.endOffset,
+          skipRanges: p.skipRanges || [],
           size: p.size
         };
         pulls.push(meta);
@@ -1611,6 +2026,24 @@ var CslPullCut = (function () {
       },
       onOversized: function (p) {
         addSkipNote(oversizedNotes, p, "larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
+      },
+      onTrash: function (t) {
+        trashes.push({
+          number: t.number,
+          startMs: t.startMs,
+          endMs: t.endMs,
+          mapId: t.mapId,
+          zone: t.zone,
+          prefix: t.prefix,
+          startOffset: t.startOffset,
+          endOffset: t.endOffset,
+          skipRanges: t.skipRanges || [],
+          size: t.size
+        });
+        t.bytes = null;
+      },
+      onTrashOversized: function (t) {
+        oversizedNotes.push("trash stretch " + (t && t.number ? "after " + t.number : "") + ": larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
       }
     });
     try {
@@ -1639,8 +2072,10 @@ var CslPullCut = (function () {
       return;
     }
     var sessions = CslPullCut.groupSessions(pulls, LIMITS.maxSessionGapMs);
+    CslPullCut.assignTrashToSessions(sessions, trashes);
     setSkipNotes(oversizedNotes);
     state.pulls = pulls;
+    state.trashes = trashes;
     if (sessions.length === 0) {
       setUploadStatus("", false);
       setUploadError("No boss pulls found. Only pulls with ENCOUNTER_START and ENCOUNTER_END are uploaded.");
@@ -1688,6 +2123,9 @@ var CslPullCut = (function () {
         meta.appendChild(el("span", s.wipes > 0 ? "wipe" : "wipe zero", s.wipes + (s.wipes === 1 ? " wipe" : " wipes")));
         meta.appendChild(el("span", "", fmtDuration(s.totalDurationMs) + " fight time"));
         meta.appendChild(el("span", "", s.pulls.length + (s.pulls.length === 1 ? " pull" : " pulls")));
+        if (s.trashes && s.trashes.length > 0) {
+          meta.appendChild(el("span", "", s.trashes.length + (s.trashes.length === 1 ? " trash stretch" : " trash stretches")));
+        }
         meta.appendChild(el("span", "", fmtSize(s.totalBytes)));
         main.appendChild(meta);
         main.appendChild(el("span", "upload-session-bosses", s.bosses.join(", ")));
@@ -1824,6 +2262,66 @@ var CslPullCut = (function () {
     }
   }
 
+  async function uploadTrashOne(u, n, gz, trash, fingerprint, rosterHeader) {
+    var attempt = 0;
+    var headers = {
+      "Content-Type": "application/gzip",
+      "X-Edit-Key": u.editKey,
+      "X-Trash-Start-Ms": String(Math.max(0, Math.floor(Number(trash && trash.startMs) || 0))),
+      "X-Trash-End-Ms": String(Math.max(0, Math.floor(Number(trash && trash.endMs) || 0))),
+      "X-Trash-Map": String(Math.max(0, Math.floor(Number(trash && trash.mapId) || 0))),
+      "X-Trash-Fingerprint": fingerprint
+    };
+    if (rosterHeader) headers["X-Pull-Roster"] = rosterHeader;
+    for (;;) {
+      if (state.cancelled) throw { cancelled: true };
+      var controller = new AbortController();
+      state.abort = controller;
+      var res = null;
+      var netErr = null;
+      try {
+        res = await fetch("/api/raids/" + u.raidId + "/trash/" + n, {
+          method: "PUT",
+          headers: headers,
+          body: gz,
+          signal: controller.signal
+        });
+      } catch (err) {
+        if (state.cancelled) throw { cancelled: true };
+        netErr = err;
+      }
+      state.abort = null;
+      if (res) {
+        if (res.status === 200 || res.status === 201) {
+          await res.text();
+          return;
+        }
+        var body = null;
+        try { body = await res.json(); } catch (e) { body = null; }
+        var msg = body && typeof body.error === "string" ? body.error : "Upload failed (HTTP " + res.status + ")";
+        if (res.status === 429 || res.status >= 500) {
+          if (attempt >= MAX_RETRIES) throw new Error(msg);
+          var wait = retryDelay(attempt, res.headers.get("Retry-After"));
+          attempt++;
+          setUploadStatus("Server busy (" + res.status + "), retrying in " + Math.ceil(wait / 1000) + "s...", true);
+          await sleep(wait);
+          continue;
+        }
+        throw new Error(msg);
+      }
+      if (netErr) {
+        if (attempt >= MAX_RETRIES) {
+          throw new Error("Network error while uploading. Check your connection and resume.");
+        }
+        var waitNet = retryDelay(attempt, null);
+        attempt++;
+        setUploadStatus("Network error, retrying in " + Math.ceil(waitNet / 1000) + "s...", true);
+        await sleep(waitNet);
+        continue;
+      }
+    }
+  }
+
   function addShareLink(s, raidId) {
     var li = el("li");
     li.appendChild(el("span", "", (s.zone || "Unknown zone") + ": "));
@@ -1858,7 +2356,7 @@ var CslPullCut = (function () {
       for (var i = 0; i < state.sessions.length; i++) {
         if (state.selected[i]) {
           var s = state.sessions[i];
-          s._upload = { raidId: null, editKey: null, nextPull: 0, uploaded: 0, done: false };
+          s._upload = { raidId: null, editKey: null, nextPull: 0, nextTrash: 0, uploaded: 0, done: false };
           selected.push(s);
         }
       }
@@ -1927,6 +2425,38 @@ var CslPullCut = (function () {
           uState.completed++;
           updateProgress(uState.completed, uState.total);
         }
+        // Trash is sent only after the report has at least its first boss.
+        var sessTrashes = Array.isArray(sess.trashes) ? sess.trashes : [];
+        for (var ti = u.nextTrash || 0; ti < sessTrashes.length; ti++) {
+          if (state.cancelled) throw { cancelled: true };
+          var trash = sessTrashes[ti];
+          setUploadStatus("Uploading " + (sess.zone || "session") + " · trash " + (ti + 1) + " of " + sessTrashes.length + " (overall " + (uState.completed + 1) + "/" + uState.total + ")", true);
+          var trashRaw = await readTrashBytes(state.file, trash);
+          if (state.cancelled) throw { cancelled: true };
+          if (trashRaw.length > MAX_RAW) {
+            addTrashSkipNoteToList(ti + 1, "larger than the " + LIMITS.maxRawMib + " MiB raw limit, skipped");
+            u.nextTrash = ti + 1;
+            continue;
+          }
+          var trashGz = await gzipBytes(trashRaw);
+          if (state.cancelled) throw { cancelled: true };
+          if (trashGz.length > MAX_GZIP) {
+            addTrashSkipNoteToList(ti + 1, "compressed size exceeds the " + LIMITS.maxGzipMib + " MiB limit, skipped");
+            u.nextTrash = ti + 1;
+            continue;
+          }
+          var trashFingerprint = await sha256HexBytes(trashRaw);
+          if (state.cancelled) throw { cancelled: true };
+          var trashRoster = [];
+          try {
+            trashRoster = await rosterFromRaw(trashRaw);
+          } catch (e) {
+            trashRoster = [];
+          }
+          if (state.cancelled) throw { cancelled: true };
+          await uploadTrashOne(u, ti + 1, trashGz, trash, trashFingerprint, encodeRosterHeader(trashRoster));
+          u.nextTrash = ti + 1;
+        }
         u.done = true;
         if (u.uploaded > 0) pendingShareLinks.push({ sess: sess, raidId: u.raidId });
       }
@@ -1968,6 +2498,14 @@ var CslPullCut = (function () {
     }
     var boss = pull && pull.boss ? " (" + pull.boss + ")" : "";
     notes.push("pull " + (pull && pull.number ? pull.number : "?") + boss + ": " + message);
+    setSkipNotes(notes);
+  }
+
+  function addTrashSkipNoteToList(n, message) {
+    var notes = [];
+    var spans = skipNotesEl.querySelectorAll("span");
+    for (var i = 0; i < spans.length; i++) notes.push(spans[i].textContent);
+    notes.push("trash " + n + ": " + message);
     setSkipNotes(notes);
   }
 

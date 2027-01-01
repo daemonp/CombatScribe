@@ -291,7 +291,7 @@ test("browser upload: preview, streaming, localStorage edit key, share links, pu
   assert.ok(preview.text.includes("1 kill"));
   assert.ok(preview.text.includes("16.9 KB"));
   const consent = await cdp.evaluate("document.querySelector('.notice.consent').textContent");
-  assert.ok(consent.includes("Only boss fights are uploaded, not trash."));
+  assert.ok(consent.includes("Boss fights and qualifying trash stretches are uploaded."));
   assert.ok(consent.includes("public session list"));
   assert.ok(consent.includes("character names"));
 

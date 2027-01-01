@@ -352,6 +352,32 @@ pull without a usable creature GUID keeps the last copy. It prints the report
 link after each upload, sends the pull summary headers, and keeps the built
 helper binary out of git.
 
+## Browser upload cutting: overlaps and trash
+
+The home page uploader reuses `worker/src/client/pullcut.ts`, which now follows
+the helper cutter's overlap rules (the helper fixes in `c33259c` and `6a820d3`):
+up to 16 encounters stay active together, each pull's raw body keeps every line
+logged while it is open except other encounters' `ENCOUNTER_START`/`END`
+lines, stale/same-id/left/map-change rules close active pulls, and pulls are
+numbered in END order (the first boss to end is pull 1). Start offsets, end
+offsets and skip ranges let the page rebuild the same raw bytes from the file
+slice without loading the whole log into memory.
+
+Browser uploads also cut trash stretches and send them after a session's boss
+pulls (so the report already has its first boss). A stretch runs from entering
+the instance or the last open encounter's END to the next `ENCOUNTER_START`.
+Leaving the instance does not end it, but a different instance map, a run split
+(over 4 hours or a map/session split), or more than 10 minutes outside ends it.
+Lines logged outside are left out of the raw bytes. A stretch is kept only
+when it has at least 20 damage events between a group member or pet and an
+enemy. Near the 32 MiB raw cap, the cutter splits at a combat gap (over 15
+seconds without combat) so both parts stay under the cap. The page uploads each
+session's stretches numbered 1.. in time order with `X-Trash-Start-Ms`,
+`X-Trash-End-Ms`, `X-Trash-Map`, `X-Trash-Fingerprint` and the same edit key
+and roster header as pulls; the upload preview lists the trash stretch count
+and the home page copy says boss fights and qualifying trash stretches are
+uploaded.
+
 ## Browser parsing, static assets and caching
 
 - The Worker does not parse logs or store parsed results. The report page

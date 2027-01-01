@@ -11,7 +11,7 @@ export const HOME_BODY = String.raw`
     <div class="upload-compact">
       <div class="upload-compact-text">
         <span class="upload-compact-title">Share a combat log</span>
-        <span class="upload-compact-hint">Only boss fights are uploaded, not trash.</span>
+        <span class="upload-compact-hint">Boss fights and qualifying trash stretches are uploaded.</span>
       </div>
       <button id="open-upload" class="btn primary" type="button" aria-expanded="false" aria-controls="upload-panel">Upload log</button>
     </div>
@@ -27,7 +27,7 @@ export const HOME_BODY = String.raw`
         <button id="close-upload" class="btn" type="button">Close</button>
       </div>
       <div class="notice consent">
-        <strong>Before you upload:</strong> Only boss fights are uploaded, not trash.
+        <strong>Before you upload:</strong> Boss fights and qualifying trash stretches are uploaded.
         Uploaded sessions appear in the public session list, and anyone with a report's link can see it, including character names.
       </div>
       <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-labelledby="drop-label drop-hint" aria-describedby="drop-hint">
