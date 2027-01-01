@@ -253,7 +253,7 @@ export const PARSER_RUNTIME_SCRIPT = String.raw`
 
   function cacheKeyFor(params) {
     var view = params.view || "main";
-    var extra = (view === "detail" || view === "events" || view === "deaths") ? ":" + (params.query || "") : "";
+    var extra = (view === "detail" || view === "events" || view === "deaths" || view === "window") ? ":" + (params.query || "") : "";
     return params.raidId + "/" + params.n + "/" + (params.etag || "") + "/" + CONFIG.version + "/" + view + extra;
   }
 
@@ -371,7 +371,7 @@ export const PARSER_RUNTIME_SCRIPT = String.raw`
   function enqueueWorker(params, key) {
     return new Promise(function (resolve, reject) {
       var view = params.view || "main";
-      var extra = (view === "detail" || view === "events" || view === "deaths") ? ":" + (params.query || "") : "";
+      var extra = (view === "detail" || view === "events" || view === "deaths" || view === "window") ? ":" + (params.query || "") : "";
       var job = {
         id: nextId++,
         key: key,

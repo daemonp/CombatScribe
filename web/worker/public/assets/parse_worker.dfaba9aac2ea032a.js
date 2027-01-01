@@ -442,6 +442,185 @@ function buildDeathsResponse(wasm, handle, query) {
     ',"deaths":[' + parts.join(",") + "]}";
 }
 
+function parseWindowRanges(raw) {
+  const ranges = [];
+  if (typeof raw !== "string" || raw.length === 0) return ranges;
+  const parts = raw.split(",");
+  for (let i = 0; i < parts.length; i++) {
+    const pair = parts[i].split(":");
+    if (pair.length !== 2) continue;
+    const a = Number(pair[0]);
+    const b = Number(pair[1]);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) continue;
+    ranges.push([a, b]);
+  }
+  return ranges;
+}
+
+// Aggregates the events inside excluded overlap windows so the page can
+// subtract the shared seconds from a later overlapping pull's overview data.
+function buildWindowDelta(wasm, handle, query) {
+  const params = new URLSearchParams(query || "");
+  const ranges = parseWindowRanges(params.get("ranges") || "");
+  let start = Number(params.get("start") || "0");
+  if (!Number.isFinite(start)) start = 0;
+  let players = [];
+  try {
+    const rawPlayers = params.get("players");
+    if (rawPlayers) players = JSON.parse(rawPlayers);
+  } catch (e) {
+    players = [];
+  }
+  const playerSet = new Set(Array.isArray(players) ? players : []);
+  const out = {
+    dmg: Object.create(null),
+    heal: Object.create(null),
+    healTaken: Object.create(null),
+    dmgTaken: Object.create(null),
+    deaths: [],
+    dispels: Object.create(null),
+    interrupts: Object.create(null),
+    resurrects: Object.create(null),
+    tl: { damage: Object.create(null), healing: Object.create(null), taken: Object.create(null) },
+  };
+  if (ranges.length === 0) return JSON.stringify(out);
+  const inRange = (ts) => {
+    for (let i = 0; i < ranges.length; i++) {
+      if (ts >= ranges[i][0] - 0.0006 && ts <= ranges[i][1] + 0.0006) return true;
+    }
+    return false;
+  };
+  const obj = (parent, key) => {
+    let v = parent[key];
+    if (!v) {
+      v = Object.create(null);
+      parent[key] = v;
+    }
+    return v;
+  };
+  const secOf = (ts) => {
+    const s = Math.floor(ts - start);
+    return s >= 0 ? s : 0;
+  };
+  const bumpTl = (bucket, sec, value) => {
+    const prev = bucket[sec] || 0;
+    bucket[sec] = prev + value;
+  };
+  iterateEvents(wasm, handle, function (line) {
+    let ev;
+    try { ev = JSON.parse(line); } catch (e) { return; }
+    const ts = Number(ev.ts);
+    if (!Number.isFinite(ts) || !inRange(ts)) return;
+    const type = ev.type;
+    if (type === "damage") {
+      const amount = Math.max(0, Number(ev.amount) || 0);
+      const source = typeof ev.source === "string" ? ev.source : "";
+      const target = typeof ev.target === "string" ? ev.target : "";
+      const spell = typeof ev.spell === "string" ? ev.spell : "";
+      const targetPlayer = playerSet.has(target) || (ev.targetPlayer === true && playerSet.size === 0);
+      const friendly = ev.friendly === true || (playerSet.has(source) && playerSet.has(target));
+      if (source) {
+        const p = obj(out.dmg, source);
+        const abMap = obj(p, friendly ? "fab" : "ab");
+        const ab = obj(abMap, spell);
+        ab.total = (ab.total || 0) + amount;
+        ab.hits = (ab.hits || 0) + 1;
+        if (ev.crit) {
+          ab.crits = (ab.crits || 0) + 1;
+          ab.critTotal = (ab.critTotal || 0) + amount;
+        }
+        p[friendly ? "friendly" : "total"] = (p[friendly ? "friendly" : "total"] || 0) + amount;
+      }
+      if (targetPlayer && target) {
+        const absorbed = Math.max(0, Number(ev.absorbed) || 0);
+        const resisted = Math.max(0, Number(ev.resisted) || 0);
+        const blocked = Math.max(0, Number(ev.blocked) || 0);
+        const rawAmount = Number(ev.rawAmount);
+        const explicit = amount + absorbed + resisted + blocked;
+        const armor = Number.isFinite(rawAmount) && rawAmount > explicit ? rawAmount - explicit : 0;
+        const p = obj(out.dmgTaken, target);
+        p.total = (p.total || 0) + amount;
+        p.armor = (p.armor || 0) + armor;
+        p.absorbed = (p.absorbed || 0) + absorbed;
+        p.resisted = (p.resisted || 0) + resisted;
+        p.blocked = (p.blocked || 0) + blocked;
+        p.hits = (p.hits || 0) + 1;
+        if (ev.crit) p.crits = (p.crits || 0) + 1;
+        if (ev.crushing) p.crushing = (p.crushing || 0) + 1;
+        if (blocked > 0 && amount > 0) p.partialBlocks = (p.partialBlocks || 0) + 1;
+        if (ev.fullyResisted || ev.fullyAbsorbed || ev.fullyBlocked) p.fullMit = (p.fullMit || 0) + 1;
+        if (ev.fullyResisted) p.fullResists = (p.fullResists || 0) + 1;
+        if (ev.fullyAbsorbed) p.fullAbsorbs = (p.fullAbsorbs || 0) + 1;
+        if (ev.fullyBlocked) p.fullBlocks = (p.fullBlocks || 0) + 1;
+        const by = obj(p, "by");
+        const bySrc = obj(by, source);
+        const row = obj(bySrc, spell);
+        row.total = (row.total || 0) + amount;
+        row.hits = (row.hits || 0) + 1;
+        if (ev.crit) { row.crits = (row.crits || 0) + 1; row.critTotal = (row.critTotal || 0) + amount; }
+        row.absorbed = (row.absorbed || 0) + absorbed;
+        row.resisted = (row.resisted || 0) + resisted;
+        row.blocked = (row.blocked || 0) + blocked;
+        row.armor = (row.armor || 0) + armor;
+        if (ev.crushing) row.crushing = (row.crushing || 0) + 1;
+        if (ev.glancing) row.glancing = (row.glancing || 0) + 1;
+      }
+      if (!friendly && source && playerSet.has(source) && !targetPlayer) {
+        bumpTl(out.tl.damage, secOf(ts), amount);
+      }
+      if (targetPlayer) bumpTl(out.tl.taken, secOf(ts), amount);
+      return;
+    }
+    if (type === "healing") {
+      const amount = Math.max(0, Number(ev.amount) || 0);
+      const effective = Math.max(0, Number(ev.effective) || 0);
+      const overheal = Math.max(0, Number(ev.overheal) || 0);
+      const source = typeof ev.source === "string" ? ev.source : "";
+      const target = typeof ev.target === "string" ? ev.target : "";
+      const spell = typeof ev.spell === "string" ? ev.spell : "";
+      if (!playerSet.has(target) && !(ev.targetPlayer === true && playerSet.size === 0)) return;
+      if (source) {
+        const p = obj(out.heal, source);
+        p.raw = (p.raw || 0) + amount;
+        p.eff = (p.eff || 0) + effective;
+        p.over = (p.over || 0) + overheal;
+        const abMap = obj(p, "ab");
+        const ab = obj(abMap, spell);
+        ab.raw = (ab.raw || 0) + amount;
+        ab.eff = (ab.eff || 0) + effective;
+        ab.over = (ab.over || 0) + overheal;
+        ab.hits = (ab.hits || 0) + 1;
+        if (ev.crit) { ab.crits = (ab.crits || 0) + 1; ab.critTotal = (ab.critTotal || 0) + amount; }
+      }
+      if (target) {
+        const p = obj(out.healTaken, target);
+        p.raw = (p.raw || 0) + amount;
+        p.eff = (p.eff || 0) + effective;
+        p.over = (p.over || 0) + overheal;
+      }
+      if (playerSet.has(source) && playerSet.has(target)) bumpTl(out.tl.healing, secOf(ts), effective);
+      return;
+    }
+    if (type === "death") {
+      if (typeof ev.player === "string") out.deaths.push({ player: ev.player, ts: ts });
+      return;
+    }
+    if (type === "dispel") {
+      if (typeof ev.source === "string") out.dispels[ev.source] = (out.dispels[ev.source] || 0) + 1;
+      return;
+    }
+    if (type === "interrupt") {
+      if (typeof ev.source === "string") out.interrupts[ev.source] = (out.interrupts[ev.source] || 0) + 1;
+      return;
+    }
+    if (type === "resurrect") {
+      if (typeof ev.source === "string") out.resurrects[ev.source] = (out.resurrects[ev.source] || 0) + 1;
+      return;
+    }
+  });
+  return JSON.stringify(out);
+}
+
 async function runJob(job) {
   const wasm = await loadWasm(job.wasmUrl);
   if (cancelled) throw cancelledError();
@@ -506,6 +685,10 @@ async function runJob(job) {
   }
   if (view === "events") {
     const data = buildEventsResponse(wasm, active.handle, job.query || "");
+    return { data: data, rawBytes: rawBytes };
+  }
+  if (view === "window") {
+    const data = buildWindowDelta(wasm, active.handle, job.query || "");
     return { data: data, rawBytes: rawBytes };
   }
   if (view === "deaths") {

@@ -478,6 +478,12 @@ helper binary out of git.
   stay boss-oriented: Gear shows the latest boss gear and world buffs, and
   Loot already groups boss drops plus the trailing "Trash and other" group.
   Old reports without trash show no switch and look unchanged.
+- **Overlapping boss pulls in Run overview.** When two uploaded boss pulls
+  overlap in wall time, each pull page stays unchanged, but Run overview
+  counts each shared second once across damage, healing, deaths, consumables,
+  utility timed counts and the combined timeline: the earlier pull owns the
+  shared window and the later pull's overview copy subtracts the events in
+  it. Normal non-overlapping reports are unchanged.
 - Hash links encode the view and non-default tab: `#overview` (Summary),
   `#overview/<tab>`, `#pull=N` (Damage & Healing), `#pull=N/<tab>`, and
   `#all`, `#kills`, `#wipes`, `#trash=N` (a trash stretch's own pages), `#<view>/<tab>`. Tab tokens are `summary`,

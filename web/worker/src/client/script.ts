@@ -129,6 +129,7 @@ export const REPORT_SCRIPT = String.raw`
     pulls: [],
     trash: [],
     overviewScope: "bosses",
+    overviewTrim: new Map(),
     etags: new Map(),
     meta: new Map(),
     parsed: new Map(),
@@ -3714,8 +3715,10 @@ export const REPORT_SCRIPT = String.raw`
     var parts = [state.overviewScope, ids.join(",")];
     for (var i = 0; i < ids.length; i++) {
       var n = ids[i];
-      if (state.parsed.has(n)) parts.push(n + ":p:" + (state.etags.get(n) || ""));
-      else if (state.failed.has(n)) {
+      if (state.parsed.has(n)) {
+        var trimEntry = state.overviewTrim.get(n);
+        parts.push(n + ":p:" + (state.etags.get(n) || "") + (trimEntry ? (trimEntry.loading ? ":tw" : ":td") : ""));
+      } else if (state.failed.has(n)) {
         var f = state.failed.get(n);
         parts.push(n + ":f:" + f.message + ":" + (f.permanent ? "1" : "0"));
       } else parts.push(n + ":l");
@@ -3753,7 +3756,7 @@ export const REPORT_SCRIPT = String.raw`
     for (var i = 0; i < ovIds.length; i++) {
       var n = ovIds[i];
       var trash = isTrashId(n);
-      var data = state.parsed.get(n);
+      var data = overviewDataFor(n);
       var fail = state.failed.get(n);
       if (data) {
         var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
@@ -6254,6 +6257,404 @@ export const REPORT_SCRIPT = String.raw`
     return null;
   }
 
+  function overviewTrimPending() {
+    var pending = 0;
+    state.overviewTrim.forEach(function (entry) {
+      if (entry && entry.loading) pending += 1;
+    });
+    return pending;
+  }
+
+  function overviewDataFor(id) {
+    if (!isTrashId(id) && state.overviewTrim.has(id)) {
+      var entry = state.overviewTrim.get(id);
+      if (entry && entry.data) return entry.data;
+    }
+    return state.parsed.get(id);
+  }
+
+  function overlapWindowsForPulls() {
+    var list = [];
+    for (var i = 0; i < state.pulls.length; i++) {
+      var n = state.pulls[i];
+      var data = state.parsed.get(n);
+      var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : null;
+      if (!enc) continue;
+      var start = Number(enc.start);
+      var end = Number(enc.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start + 0.001) continue;
+      list.push({ n: n, start: start, end: end });
+    }
+    list.sort(function (a, b) { return a.start - b.start || a.n - b.n; });
+    var prior = [];
+    var out = new Map();
+    for (var li = 0; li < list.length; li++) {
+      var item = list[li];
+      var overlaps = [];
+      for (var pi = 0; pi < prior.length; pi++) {
+        var s = Math.max(item.start, prior[pi].start);
+        var e = Math.min(item.end, prior[pi].end);
+        if (e > s + 0.001) overlaps.push([s, e]);
+      }
+      if (overlaps.length > 0) {
+        overlaps.sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; });
+        var merged = [];
+        for (var oi = 0; oi < overlaps.length; oi++) {
+          var cur = overlaps[oi];
+          if (merged.length > 0 && cur[0] <= merged[merged.length - 1][1] + 0.001) {
+            if (cur[1] > merged[merged.length - 1][1]) merged[merged.length - 1][1] = cur[1];
+          } else {
+            merged.push([cur[0], cur[1]]);
+          }
+        }
+        out.set(item.n, merged);
+      }
+      prior.push({ start: item.start, end: item.end });
+    }
+    return out;
+  }
+
+  function adjustDamageAbilityRows(list, deltas, petDelta) {
+    if (!Array.isArray(list)) return;
+    for (var spell in deltas) {
+      if (!Object.prototype.hasOwnProperty.call(deltas, spell)) continue;
+      var d = deltas[spell];
+      var idx = -1;
+      for (var i = 0; i < list.length; i++) {
+        if (Array.isArray(list[i]) && list[i][0] === spell) { idx = i; break; }
+      }
+      if (idx === -1) continue;
+      var row = list[idx];
+      row[1] = Math.max(0, nonNeg(row[1]) - nonNeg(d.total));
+      row[2] = Math.max(0, nonNeg(row[2]) - nonNeg(d.hits));
+      row[3] = Math.max(0, nonNeg(row[3]) - nonNeg(d.crits));
+      row[4] = Math.max(0, nonNeg(row[4]) - nonNeg(d.critTotal));
+      if (row[5] && petDelta !== null) petDelta.value += nonNeg(d.total);
+      if (row[1] <= 0 && row[2] <= 0) list.splice(idx, 1);
+    }
+  }
+
+  function adjustHealingAbilityRows(list, deltas) {
+    if (!Array.isArray(list)) return;
+    for (var spell in deltas) {
+      if (!Object.prototype.hasOwnProperty.call(deltas, spell)) continue;
+      var d = deltas[spell];
+      var idx = -1;
+      for (var i = 0; i < list.length; i++) {
+        if (Array.isArray(list[i]) && list[i][0] === spell) { idx = i; break; }
+      }
+      if (idx === -1) continue;
+      var row = list[idx];
+      row[1] = Math.max(0, nonNeg(row[1]) - nonNeg(d.raw));
+      row[2] = Math.max(0, nonNeg(row[2]) - nonNeg(d.eff));
+      row[3] = Math.max(0, nonNeg(row[3]) - nonNeg(d.over));
+      row[4] = Math.max(0, nonNeg(row[4]) - nonNeg(d.hits));
+      row[5] = Math.max(0, nonNeg(row[5]) - nonNeg(d.crits));
+      row[6] = Math.max(0, nonNeg(row[6]) - nonNeg(d.critTotal));
+      if (row[1] <= 0 && row[2] <= 0 && row[3] <= 0 && row[4] <= 0) list.splice(idx, 1);
+    }
+  }
+
+  function recalcMitigation(p) {
+    var m = p && p.mitigation && typeof p.mitigation === "object" ? p.mitigation : null;
+    if (!m) return;
+    var armor = nonNeg(m.armorMitigated), blocked = nonNeg(m.blocked), absorbed = nonNeg(m.absorbed), resisted = nonNeg(m.resisted);
+    var dt = nonNeg(m.damageTaken);
+    m.totalMitigated = armor + blocked + absorbed + resisted;
+    m.totalIncoming = dt + m.totalMitigated;
+    m.mitigationPct = m.totalIncoming > 0 ? (m.totalMitigated / m.totalIncoming) * 100 : 0;
+    var fullBlocks = nonNeg(m.fullBlocks), dodges = nonNeg(m.dodges), parries = nonNeg(m.parries), misses = nonNeg(m.misses);
+    var fullAbsorbs = nonNeg(m.fullAbsorbs), fullResists = nonNeg(m.fullResists);
+    m.totalBlocks = nonNeg(m.partialBlocks) + fullBlocks;
+    m.avoided = dodges + parries + misses;
+    m.totalSwings = nonNeg(m.landedHits) + m.avoided + fullBlocks + fullAbsorbs + fullResists;
+    m.avoidancePct = m.totalSwings > 0 ? (m.avoided / m.totalSwings) * 100 : 0;
+    m.blockPct = m.totalSwings > 0 ? (m.totalBlocks / m.totalSwings) * 100 : 0;
+    m.critPct = m.totalSwings > 0 ? (nonNeg(m.crits) / m.totalSwings) * 100 : 0;
+    m.crushPct = m.totalSwings > 0 ? (nonNeg(m.crushingHits) / m.totalSwings) * 100 : 0;
+  }
+
+  function applyOverlapTrim(original, delta, enc) {
+    var copy;
+    try { copy = JSON.parse(JSON.stringify(original)); } catch (e) { return original; }
+    if (!delta || typeof delta !== "object" || !copy) return copy;
+    var encStart = Number(enc.start) || 0;
+    var windows = Array.isArray(delta.__windows) ? delta.__windows : [];
+    var inExcluded = function (ts) {
+      for (var i = 0; i < windows.length; i++) {
+        if (ts >= windows[i][0] - 0.0006 && ts <= windows[i][1] + 0.0006) return true;
+      }
+      return false;
+    };
+    var players = Array.isArray(copy.players) ? copy.players : [];
+    var byName = new Map();
+    for (var pi = 0; pi < players.length; pi++) byName.set(players[pi].name, players[pi]);
+    var dmg = delta.dmg || {};
+    for (var src in dmg) {
+      if (!Object.prototype.hasOwnProperty.call(dmg, src)) continue;
+      var p = byName.get(src);
+      if (!p) continue;
+      var dd = dmg[src];
+      p.damage = Math.max(0, nonNeg(p.damage) - nonNeg(dd.total));
+      if (dd.friendly) p.friendlyDamage = Math.max(0, nonNeg(p.friendlyDamage) - nonNeg(dd.friendly));
+      var petDelta = { value: 0 };
+      adjustDamageAbilityRows(p.abilities, dd.ab || {}, petDelta);
+      adjustDamageAbilityRows(p.friendlyAbilities, dd.fab || {}, null);
+      if (petDelta.value > 0) p.petDamage = Math.max(0, nonNeg(p.petDamage) - petDelta.value);
+    }
+    var heal = delta.heal || {};
+    for (var hsrc in heal) {
+      if (!Object.prototype.hasOwnProperty.call(heal, hsrc)) continue;
+      var hp = byName.get(hsrc);
+      if (!hp) continue;
+      var hd = heal[hsrc];
+      hp.healing = Math.max(0, nonNeg(hp.healing) - nonNeg(hd.raw));
+      hp.effectiveHealing = Math.max(0, nonNeg(hp.effectiveHealing) - nonNeg(hd.eff));
+      hp.overhealing = Math.max(0, nonNeg(hp.overhealing) - nonNeg(hd.over));
+      adjustHealingAbilityRows(hp.healingAbilities, hd.ab || {});
+    }
+    var htk = delta.healTaken || {};
+    for (var tgt in htk) {
+      if (!Object.prototype.hasOwnProperty.call(htk, tgt)) continue;
+      var tp = byName.get(tgt);
+      if (!tp) continue;
+      var td = htk[tgt];
+      tp.healingTaken = Math.max(0, nonNeg(tp.healingTaken) - nonNeg(td.raw));
+      tp.effectiveHealingTaken = Math.max(0, nonNeg(tp.effectiveHealingTaken) - nonNeg(td.eff));
+      tp.overhealingTaken = Math.max(0, nonNeg(tp.overhealingTaken) - nonNeg(td.over));
+    }
+    var dtk = delta.dmgTaken || {};
+    for (var dtgt in dtk) {
+      if (!Object.prototype.hasOwnProperty.call(dtk, dtgt)) continue;
+      var dp = byName.get(dtgt);
+      if (!dp) continue;
+      var dt = dtk[dtgt];
+      dp.damageTaken = Math.max(0, nonNeg(dp.damageTaken) - nonNeg(dt.total));
+      var bySource = dt.by || {};
+      var takenBy = Array.isArray(dp.damageTakenBy) ? dp.damageTakenBy : [];
+      for (var sname in bySource) {
+        if (!Object.prototype.hasOwnProperty.call(bySource, sname)) continue;
+        var srcRows = null;
+        for (var si = 0; si < takenBy.length; si++) {
+          if (Array.isArray(takenBy[si]) && takenBy[si][0] === sname) { srcRows = takenBy[si]; break; }
+        }
+        if (!srcRows || !Array.isArray(srcRows[1])) continue;
+        var spells = bySource[sname];
+        for (var sp in spells) {
+          if (!Object.prototype.hasOwnProperty.call(spells, sp)) continue;
+          var sd = spells[sp];
+          for (var rj = 0; rj < srcRows[1].length; rj++) {
+            var row = srcRows[1][rj];
+            if (!Array.isArray(row) || row[0] !== sp) continue;
+            row[1] = Math.max(0, nonNeg(row[1]) - nonNeg(sd.total));
+            row[2] = Math.max(0, nonNeg(row[2]) - nonNeg(sd.hits));
+            row[3] = Math.max(0, nonNeg(row[3]) - nonNeg(sd.crits));
+            row[4] = Math.max(0, nonNeg(row[4]) - nonNeg(sd.critTotal));
+            row[5] = Math.max(0, nonNeg(row[5]) - nonNeg(sd.absorbed));
+            row[6] = Math.max(0, nonNeg(row[6]) - nonNeg(sd.resisted));
+            row[7] = Math.max(0, nonNeg(row[7]) - nonNeg(sd.blocked));
+            row[8] = Math.max(0, nonNeg(row[8]) - nonNeg(sd.crushing));
+            row[9] = Math.max(0, nonNeg(row[9]) - nonNeg(sd.glancing));
+            if (row[1] <= 0 && row[2] <= 0 && row[5] <= 0 && row[6] <= 0 && row[7] <= 0) srcRows[1].splice(rj, 1);
+            break;
+          }
+        }
+        if (srcRows[1].length === 0) {
+          takenBy.splice(takenBy.indexOf(srcRows), 1);
+        }
+      }
+      dp.damageTakenBy = takenBy;
+      if (dp.mitigation && typeof dp.mitigation === "object") {
+        var m = dp.mitigation;
+        m.damageTaken = Math.max(0, nonNeg(m.damageTaken) - nonNeg(dt.total));
+        m.armorMitigated = Math.max(0, nonNeg(m.armorMitigated) - nonNeg(dt.armor));
+        m.blocked = Math.max(0, nonNeg(m.blocked) - nonNeg(dt.blocked));
+        m.absorbed = Math.max(0, nonNeg(m.absorbed) - nonNeg(dt.absorbed));
+        m.resisted = Math.max(0, nonNeg(m.resisted) - nonNeg(dt.resisted));
+        m.landedHits = Math.max(0, nonNeg(m.landedHits) - Math.max(0, nonNeg(dt.hits) - nonNeg(dt.fullMit)));
+        m.crits = Math.max(0, nonNeg(m.crits) - nonNeg(dt.crits));
+        m.crushingHits = Math.max(0, nonNeg(m.crushingHits) - nonNeg(dt.crushing));
+        m.partialBlocks = Math.max(0, nonNeg(m.partialBlocks) - nonNeg(dt.partialBlocks));
+        m.fullBlocks = Math.max(0, nonNeg(m.fullBlocks) - nonNeg(dt.fullBlocks));
+        m.fullAbsorbs = Math.max(0, nonNeg(m.fullAbsorbs) - nonNeg(dt.fullAbsorbs));
+        m.fullResists = Math.max(0, nonNeg(m.fullResists) - nonNeg(dt.fullResists));
+        if (dp.avoidance && typeof dp.avoidance === "object") {
+          var av = dp.avoidance;
+          var avDelta = nonNeg(dt.fullResists) + nonNeg(dt.fullAbsorbs) + nonNeg(dt.fullBlocks);
+          av.fullResists = Math.max(0, nonNeg(av.fullResists) - nonNeg(dt.fullResists));
+          av.fullAbsorbs = Math.max(0, nonNeg(av.fullAbsorbs) - nonNeg(dt.fullAbsorbs));
+          av.fullBlocks = Math.max(0, nonNeg(av.fullBlocks) - nonNeg(dt.fullBlocks));
+          av.total = Math.max(0, nonNeg(av.total) - avDelta);
+        }
+        recalcMitigation(dp);
+      }
+    }
+    // Deaths: remove the shared-second copy and adjust utility/player counts.
+    var removedDeaths = delta.deaths || [];
+    if (removedDeaths.length > 0 && Array.isArray(copy.deaths)) {
+      var removedByPlayer = {};
+      copy.deaths = copy.deaths.filter(function (d) {
+        if (!d || typeof d.player !== "string") return false;
+        var absT = encStart + Number(d.t);
+        for (var ri = 0; ri < removedDeaths.length; ri++) {
+          var rem = removedDeaths[ri];
+          if (rem.player === d.player && Math.abs(Number(rem.ts) - absT) < 0.005) {
+            removedByPlayer[d.player] = (removedByPlayer[d.player] || 0) + 1;
+            return false;
+          }
+        }
+        return true;
+      });
+      for (var rp in removedByPlayer) {
+        if (!Object.prototype.hasOwnProperty.call(removedByPlayer, rp)) continue;
+        var pp = byName.get(rp);
+        if (pp) pp.deaths = Math.max(0, nonNeg(pp.deaths) - removedByPlayer[rp]);
+        if (copy.utility && Array.isArray(copy.utility.deaths)) {
+          for (var ui = 0; ui < copy.utility.deaths.length; ui++) {
+            var urow = copy.utility.deaths[ui];
+            if (Array.isArray(urow) && urow[0] === rp) {
+              urow[1] = Math.max(0, nonNeg(urow[1]) - removedByPlayer[rp]);
+              if (urow[1] <= 0) copy.utility.deaths.splice(ui, 1);
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (Array.isArray(copy.deaths)) {
+      for (var di = 0; di < copy.deaths.length; di++) {
+        var death = copy.deaths[di];
+        if (death && Array.isArray(death.recap)) {
+          death.recap = death.recap.filter(function (ev) {
+            if (!Array.isArray(ev)) return false;
+            return !inExcluded(encStart + Number(ev[0]));
+          });
+        }
+      }
+    }
+    // Consumables: drop uses in the shared seconds and rebuild the summary counts.
+    if (Array.isArray(copy.consumableUses)) {
+      var consCounts = new Map();
+      var keptUses = [];
+      for (var ci = 0; ci < copy.consumableUses.length; ci++) {
+        var use = copy.consumableUses[ci];
+        if (!Array.isArray(use)) continue;
+        if (inExcluded(encStart + Number(use[0]))) continue;
+        keptUses.push(use);
+        var ckey = String(use[1]) + "\u0000" + String(use[2]) + "\u0000" + String(use[3]);
+        consCounts.set(ckey, (consCounts.get(ckey) || 0) + 1);
+      }
+      copy.consumableUses = keptUses;
+      var consList = [];
+      consCounts.forEach(function (count, key) {
+        var parts = key.split("\u0000");
+        consList.push([parts[0], parts[1], parts[2], count]);
+      });
+      copy.consumables = consList;
+    }
+    // Timed utility lists and their count summaries.
+    var filterTimed = function (key, utilityKey) {
+      if (!Array.isArray(copy[key])) return;
+      var removed = {};
+      copy[key] = copy[key].filter(function (e) {
+        if (!Array.isArray(e)) return false;
+        if (inExcluded(encStart + Number(e[0]))) {
+          removed[e[1]] = (removed[e[1]] || 0) + 1;
+          return false;
+        }
+        return true;
+      });
+      if (!copy.utility || !Array.isArray(copy.utility[utilityKey])) return;
+      for (var nm in removed) {
+        if (!Object.prototype.hasOwnProperty.call(removed, nm)) continue;
+        for (var i = 0; i < copy.utility[utilityKey].length; i++) {
+          var row = copy.utility[utilityKey][i];
+          if (Array.isArray(row) && row[0] === nm) {
+            row[1] = Math.max(0, nonNeg(row[1]) - removed[nm]);
+            if (row[1] <= 0) copy.utility[utilityKey].splice(i, 1);
+            break;
+          }
+        }
+      }
+    };
+    filterTimed("interrupts", "interrupts");
+    filterTimed("dispels", "dispels");
+    filterTimed("resurrects", "resurrections");
+    // Main timeline buckets (raid damage/healing/taken per second).
+    if (copy.timeline && Array.isArray(copy.timeline.buckets) && delta.tl) {
+      var step = Math.max(1, Math.floor(toNum(copy.timeline.step) || 1));
+      var bucketDelta = function (srcMap) {
+        var out = {};
+        if (!srcMap || typeof srcMap !== "object") return out;
+        for (var sec in srcMap) {
+          if (!Object.prototype.hasOwnProperty.call(srcMap, sec)) continue;
+          var base = Math.floor((Number(sec) || 0) / step) * step;
+          out[base] = (out[base] || 0) + nonNeg(srcMap[sec]);
+        }
+        return out;
+      };
+      var bd = bucketDelta(delta.tl.damage);
+      var bh = bucketDelta(delta.tl.healing);
+      var bt = bucketDelta(delta.tl.taken);
+      for (var bi = 0; bi < copy.timeline.buckets.length; bi++) {
+        var bucket = copy.timeline.buckets[bi];
+        if (!Array.isArray(bucket)) continue;
+        var baseT = Number(bucket[0]) || 0;
+        if (bd[baseT]) bucket[1] = Math.max(0, nonNeg(bucket[1]) - bd[baseT]);
+        if (bh[baseT]) bucket[2] = Math.max(0, nonNeg(bucket[2]) - bh[baseT]);
+        if (bt[baseT]) bucket[3] = Math.max(0, nonNeg(bucket[3]) - bt[baseT]);
+      }
+    }
+    return copy;
+  }
+
+  function updateOverlapTrims() {
+    if (!isOverviewView() || state.overviewScope === "trash") return;
+    var desired = overlapWindowsForPulls();
+    var stale = [];
+    state.overviewTrim.forEach(function (entry, n) {
+      if (!desired.has(n)) stale.push(n);
+    });
+    for (var si = 0; si < stale.length; si++) state.overviewTrim.delete(stale[si]);
+    desired.forEach(function (windows, n) {
+      var sig = windows.map(function (w) { return w[0].toFixed(3) + "-" + w[1].toFixed(3); }).join(",");
+      var existing = state.overviewTrim.get(n);
+      if (existing && existing.sig === sig) return;
+      var original = state.parsed.get(n);
+      if (!original) return;
+      var enc = original.encounter && typeof original.encounter === "object" ? original.encounter : {};
+      var players = safePlayers(original).map(function (p) { return p.name; });
+      var ranges = windows.map(function (w) { return w[0] + ":" + w[1]; }).join(",");
+      var query = "ranges=" + encodeURIComponent(ranges) +
+        "&start=" + encodeURIComponent(String(enc.start)) +
+        "&players=" + encodeURIComponent(JSON.stringify(players));
+      var entry = { sig: sig, windows: windows, windowsJson: windows, loading: true, data: null, error: "" };
+      state.overviewTrim.set(n, entry);
+      (function (id, ent, orig, encObj, q) {
+        parseLazyRequest(id, "window", q).then(function (res) {
+          if (state.overviewTrim.get(id) !== ent) return;
+          var delta = res;
+          if (typeof delta === "string") {
+            try { delta = JSON.parse(delta); } catch (e) { delta = null; }
+          }
+          if (delta) delta.__windows = ent.windowsJson;
+          try { ent.data = delta ? applyOverlapTrim(orig, delta, encObj) : orig; }
+          catch (e) { ent.data = orig; }
+          ent.loading = false;
+          render();
+          pump();
+        }, function () {
+          if (state.overviewTrim.get(id) !== ent) return;
+          ent.data = orig;
+          ent.loading = false;
+          ent.error = "overlap";
+          render();
+          pump();
+        });
+      })(n, entry, original, enc, query);
+    });
+  }
+
   function overviewViewIds(scopeOverride) {
     var scope = scopeOverride || state.overviewScope;
     if (scope === "bosses") return state.pulls.slice();
@@ -6310,7 +6711,7 @@ export const REPORT_SCRIPT = String.raw`
     var ids = isOverviewView() ? overviewViewIds() : state.pulls;
     var out = [];
     for (var i = 0; i < ids.length; i++) {
-      var d = state.parsed.get(ids[i]);
+      var d = isOverviewView() ? overviewDataFor(ids[i]) : state.parsed.get(ids[i]);
       if (d) out.push({ n: ids[i], data: d });
     }
     return out;
@@ -6328,10 +6729,12 @@ export const REPORT_SCRIPT = String.raw`
       else if (state.failed.has(n) && state.failed.get(n).permanent) failedPerm += 1;
     }
     var resolved = loaded + failedPerm;
-    var complete = total > 0 && resolved === total;
+    var trimPending = scope !== "trash" ? overviewTrimPending() : 0;
+    var complete = total > 0 && resolved === total && trimPending === 0;
     var final = complete && failedPerm === 0;
     var text = "Loaded " + loaded + " of " + total;
     if (failedPerm > 0) text += " · " + failedPerm + " unavailable";
+    else if (resolved === total && trimPending > 0) text += " · resolving overlap";
     else if (!complete) text += " · loading";
     if (final) {
       if (scope === "bosses") text = "All " + total + (total === 1 ? " pull" : " pulls") + " loaded";
@@ -6633,6 +7036,7 @@ export const REPORT_SCRIPT = String.raw`
   }
 
   function renderOverview() {
+    updateOverlapTrims();
     var parsed = parsedPullsInOrder();
     var prog = overviewProgress();
     if (state.pulls.length === 0) {
@@ -8745,6 +9149,7 @@ export const REPORT_SCRIPT = String.raw`
 
   function forgetPullData(n) {
     if (window.CslParser) window.CslParser.cancelPull(raidId, n);
+    state.overviewTrim.delete(n);
     state.parsed.delete(n);
     state.failed.delete(n);
     state.lazy.delete(n);
