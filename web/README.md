@@ -34,10 +34,11 @@ Forever combat logs. Three pieces:
   and heartbeats from the browser and helper are refused and the home page
   shows "Public uploads are currently closed". Existing sessions stay listed
   and viewable.
-- **Uploads are public data.** Browser and helper uploads only include boss
-  fights, not trash, but uploaded pulls contain combat log text including
-  character names. Anyone with the report link or the session list can read
-  them. There is no sign-in, and `noindex` headers are not access control.
+- **Uploads are public data.** Browser and helper uploads can include boss
+  fights and trash stretches, and uploaded raw logs contain combat log text
+  including character names. Anyone with the report link or the session list
+  can read them. There is no sign-in, and `noindex` headers are not access
+  control.
 - **Loot is public too.** When the helper is given a game `Logs` folder with
   the CombatScribeLive addon (`General.log` and/or `SavedVariables`) or
   OneForAll SavedVariables as fallback, or when `helper loot` runs, it uploads
@@ -453,9 +454,33 @@ helper binary out of git.
   the usual tablist roles, arrow/Home/End keys and `aria-selected`/tabpanel
   wiring. Live updates keep the active tab, scroll position, open items and
   the selected Consumes view.
+- **Trash stretches.** A trash stretch is the log between bosses in one
+  dungeon run, with its own number space 1..999 per report, separate from
+  pull numbers. The fight rail shows trash entries in time order between the
+  bosses, visually quieter, named "Trash" with its duration; opening one
+  gives the usual Damage & Healing, Utility, Death Log, Timeline, Consumes,
+  Gear and Events pages (no Loot tab) and `#trash=N` links. Trash logs have no
+  encounter lines: the parser returns one stretch with `name: null`,
+  `boss: false`, `kill: false` and a fighting-time duration. Fighting time is
+  the sum of combat spans where consecutive combat events are no more than
+  15 seconds apart; gaps over 15 seconds without combat are excluded, and
+  DPS/HPS and the timeline use that fighting time instead of wall time. Pets,
+  feign death and Spirit of Redemption death correction use the same parser
+  paths as bosses.
+- **Run overview Bosses / Trash / All switch.** When a report has trash, the
+  overview shows a Bosses / Trash / All switch on Summary, Consumes, Deaths
+  and Utility. It defaults to Bosses and every Bosses number is the same as
+  before (test-covered). The choice is kept in the URL query as
+  `?scope=trash` or `?scope=all` (absent for Bosses). Trash raw logs are never
+  downloaded or parsed while the report stays in Bosses mode; switching to
+  Trash or All, or opening a trash page, fetches and parses the needed
+  stretches through the same capped browser worker and cache. Gear and Loot
+  stay boss-oriented: Gear shows the latest boss gear and world buffs, and
+  Loot already groups boss drops plus the trailing "Trash and other" group.
+  Old reports without trash show no switch and look unchanged.
 - Hash links encode the view and non-default tab: `#overview` (Summary),
   `#overview/<tab>`, `#pull=N` (Damage & Healing), `#pull=N/<tab>`, and
-  `#all`, `#kills`, `#wipes`, `#<view>/<tab>`. Tab tokens are `summary`,
+  `#all`, `#kills`, `#wipes`, `#trash=N` (a trash stretch's own pages), `#<view>/<tab>`. Tab tokens are `summary`,
   `meters`, `loot`, `consumes`, `gear`, `utility`, `deathlog` (alias
   `deaths`), `timeline` and `events`. Gear links may append `/player=<url-encoded name>`
   to open that player's row, for example `#pull=2/gear/player=Thraxx-Nebula-US`. Default tabs are omitted from the hash. Tab changes
@@ -464,9 +489,11 @@ helper binary out of git.
   open the matching overview tab.
 - `GET /api/raids/:raidId` returns per-fight list metadata (`pull`, `size`,
   `etag`, `uploaded`, `boss`, `zone`, `result`, `startMs`, `durationMs`),
-  each pull's `roster`, plus `now`, `heartbeatAt`, `heartbeatEnded` and
-  `live` for the report LIVE badge. It uses the same single raid list as the
-  session list; empty legacy metadata is shown as Unknown, never guessed.
+  each pull's `roster`, the `trash` stretches, plus `now`, `heartbeatAt`,
+  `heartbeatEnded` and `live` for the report LIVE badge. It uses the same
+  single raid list as the session list; empty legacy metadata is shown as
+  Unknown, never guessed. Trash entries do not change pull numbers, kills,
+  wipes or session-list counts.
 - `GET /api/raids/:raidId/pulls/:n/raw` streams the stored gzip bytes directly
   from R2 (no Worker decompression/recompression; `encodeBody: "manual"`,
   `Content-Type: application/gzip`, no `Content-Encoding`) with `ETag`/
@@ -482,6 +509,9 @@ Objects are stored in the `LOGS` bucket:
   optional anchor pointer).
 - `raids/<raidId>/pulls/<nnn>.txt.gz`: gzipped raw pull bytes plus summary
   metadata (`v`, `boss`, `zone`, `res`, `start`, `dur`, `end`, `fp`).
+- `raids/<raidId>/trash/<nnn>.txt.gz`: gzipped raw trash stretch bytes plus
+  metadata (`v`, `start`, `end`, `map`, `fp`, optional roster `r`); separate
+  numbering from pulls, listed in time order as `trash: [{n,startMs,endMs,size}]`.
 - `sessions/<invertedStart>-<raidId>.json`: session anchor with metadata used
   for the public list. Anchor metadata also carries the precomputed raid
   summary in `sum`: either compact summary JSON when it fits the 8000-byte
@@ -523,8 +553,8 @@ Objects are stored in the `LOGS` bucket:
   holder and merged as a union with the existing object; missing or shrunk
   addon data never removes items already stored.
 
-One `list` with prefix `raids/<raidId>/` returns pull metadata, `record.json`,
-rosters, `status.json` and loot version (etag) in a single Class A operation
+One `list` with prefix `raids/<raidId>/` returns pull and trash metadata,
+`record.json`, rosters, `status.json` and loot version (etag) in a single Class A operation
 (following R2 cursors with `include: ["customMetadata"]` for raids past 1000
 keys). `GET /api/raids/:raidId` uses the same single list and includes
 `lootVersion` (`null` or the loot object's etag); the session list response is
@@ -789,9 +819,28 @@ Success: `201` with `{"ok":true,"pull":n,"size":<stored bytes>,"etag":"\"<md5>\"
 
 Other routes:
 
-- `GET /api/raids/:raidId` -> `{"pulls":[{pull,size,etag,uploaded,boss,zone,result,startMs,durationMs,roster}],now,heartbeatAt,heartbeatEnded,live,lootVersion}`
-  sorted by pull number, cached for 15 seconds (bypass with `?fresh=<ms>`).
-  Unknown raids return an empty list.
+- `GET /api/raids/:raidId` -> `{"pulls":[{pull,size,etag,uploaded,boss,zone,result,startMs,durationMs,roster}],trash:[{n,startMs,endMs,size}],now,heartbeatAt,heartbeatEnded,live,lootVersion}`
+  pulls sorted by pull number, trash sorted by start time, cached for 15
+  seconds (bypass with `?fresh=<ms>`). Unknown raids return an empty list.
+- `PUT /api/raids/:raidId/trash/:n`: stores one trash stretch (n 1..999,
+  `raids/<raidId>/trash/<nnn>.txt.gz`). `X-Edit-Key` must match an existing
+  report that already has a boss upload (a fresh or pull-less report is 409,
+  a wrong key 403); the same upload rate limiter and anonymous daily/total
+  byte caps are used, with 413 over 8 MiB compressed. Required headers are
+  `X-Trash-Start-Ms`, `X-Trash-End-Ms` (non-negative ms with end >= start),
+  `X-Trash-Map` (non-negative integer) and `X-Trash-Fingerprint` (64 lowercase
+  hex sha256 of the uncompressed body); `X-Pull-Roster` is validated like a
+  pull roster. The body is gzip of the COMBAT_LOG_VERSION line plus the same
+  context prefix a pull gets, then the raw log lines without any
+  ENCOUNTER_START/END line. The Worker validates only the fixed 1 MiB prefix
+  (gzip, UTF-8, Forever first line, COMBAT_LOG_VERSION first line, no
+  encounter lines). Success is 200 `{"ok":true,"trash":n,"size":...,"etag":...}`;
+  sending the same n and fingerprint again is idempotent 200 with the stored
+  object, while the same n with another fingerprint is 409. Repeated
+  conditional-write failure is 503.
+- `GET /api/raids/:raidId/trash/:n/raw` streams the stored gzip bytes with the
+  same headers, ETag/304, 404 and 405 behaviour as a pull raw route.
+  `GET /api/raids/:raidId/trash/:n` returns 405 with `Allow: PUT`.
 - `PUT /api/raids/:raidId/loot`: `X-Edit-Key` required, JSON body per the
   stored shape above, strict validation and caps (256 KiB, 200 items, 40
   players), existing raid record only, upload rate limiter and anonymous
@@ -848,8 +897,11 @@ Other routes:
   avoids a raw-log copy in JS/wasm, but parser `LogData` grows with the pull;
   the worker keeps at most the active pull state (one fight), not all fights.
 - Upload validation only checks the fixed prefix; chunked uploads without
-  `Content-Length` buffer up to 8 MiB. The browser enforces full gzip/UTF-8/32
-  MiB limits when parsing.
+  `Content-Length` buffer up to 8 MiB. Trash uploads are buffered up to the
+  same 8 MiB compressed cap and only their 1 MiB prefix is validated. The
+  browser enforces full gzip/UTF-8/32 MiB limits when parsing pulls or trash.
+  Anonymous daily/total byte caps count stored trash gzip bytes too, and
+  unchanged duplicate trash uploads do not add usage.
 - IndexedDB cache is bounded (64 MiB, LRU) and fail-open; private windows or
   full storage simply disable persistent caching for that session.
 - Loot matching is heuristic: OneForAll keeps at most 100 runs/60 rolls per

@@ -39,6 +39,14 @@ export const REPORT_BODY = String.raw`
     </aside>
     <main class="main">
       <div id="summary" aria-label="Encounter summary"></div>
+      <div id="overview-scope-row" class="overview-scope-row" hidden>
+        <span class="rail-label">SHOW</span>
+        <div id="overview-scope" class="seg" role="group" aria-label="Overview fights">
+          <button type="button" data-overview-scope="bosses" aria-pressed="true">Bosses</button>
+          <button type="button" data-overview-scope="trash" aria-pressed="false">Trash</button>
+          <button type="button" data-overview-scope="all" aria-pressed="false">All</button>
+        </div>
+      </div>
       <div id="pull-loot" class="pull-loot" hidden></div>
 
       <div id="tab-summary" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-summary" hidden>

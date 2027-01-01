@@ -707,6 +707,14 @@ table.data td.ability { color: var(--text); overflow-wrap: anywhere; }
 }
 .seg button:hover { color: var(--text-strong); }
 .seg button[aria-pressed="true"] { color: var(--accent-text); }
+.overview-scope-row { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+.overview-scope-row .seg button { font-size: 12.5px; padding: 3px 6px; }
+#pulls button.rail-trash { min-height: 40px; opacity: 0.78; }
+#pulls button.rail-trash .pull-name { font-size: 13px; color: var(--text-secondary); }
+#pulls button.rail-trash[aria-current="true"] .pull-name { color: var(--text); }
+#pulls li.rail-trash-item { list-style: none; }
+.pull-link-trash { color: var(--text-secondary); }
+tr.overview-row-trash { opacity: 0.86; }
 .meter-cols {
   display: flex;
   align-items: center;

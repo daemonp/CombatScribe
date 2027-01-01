@@ -2,9 +2,9 @@
 (function () {
   "use strict";
   var CONFIG = {
-    wasmUrl: "/assets/scribe_parser.8824e27cbfbfe3b1.wasm",
+    wasmUrl: "/assets/scribe_parser.327ab412c7fcef9a.wasm",
     workerUrl: "/assets/parse_worker.6920654d39a1a15a.js",
-    version: "scribe-8824e27cbfbf-6920654d",
+    version: "scribe-327ab412c7fc-6920654d",
     maxRawBytes: 33554432,
     maxGzipBytes: 8388608,
     cacheLimitBytes: 67108864
@@ -512,6 +512,9 @@
   var railSessionMetaEl = document.getElementById("rail-session-meta");
   var pullsEl = document.getElementById("pulls");
   var summaryEl = document.getElementById("summary");
+  var overviewScopeRowEl = document.getElementById("overview-scope-row");
+  var overviewScopeEl = document.getElementById("overview-scope");
+  var overviewScopeButtons = overviewScopeEl ? Array.from(overviewScopeEl.querySelectorAll("button[data-overview-scope]")) : [];
   var lastUpdatedEl = document.getElementById("last-updated");
   var liveBadgeEl = document.getElementById("report-live-badge");
   var damageEl = document.getElementById("damage");
@@ -621,6 +624,8 @@
   var apiBase = "/api/raids/" + raidId;
   var state = {
     pulls: [],
+    trash: [],
+    overviewScope: "bosses",
     etags: new Map(),
     meta: new Map(),
     parsed: new Map(),
@@ -712,6 +717,12 @@
       namesError: ""
     }
   };
+  (function () {
+    try {
+      var sc = new URLSearchParams(location.search).get("scope");
+      if (sc === "trash" || sc === "all") state.overviewScope = sc;
+    } catch (e) { /* ignore */ }
+  })();
   var GROUPS = { all: "All Combat", kills: "All Kills", wipes: "All Wipes" };
   var TAB_LABELS = {
     summary: "Summary",
@@ -729,7 +740,8 @@
     all: ["meters", "timeline", "events"],
     kills: ["meters", "utility", "deathlog", "timeline", "consumes", "events"],
     wipes: ["meters", "utility", "deathlog", "timeline", "consumes", "events"],
-    pull: ["meters", "utility", "deathlog", "timeline", "consumes", "gear", "loot", "events"]
+    pull: ["meters", "utility", "deathlog", "timeline", "consumes", "gear", "loot", "events"],
+    trash: ["meters", "utility", "deathlog", "timeline", "consumes", "gear", "events"]
   };
   var MOVED_FROM_ALL = { loot: true, consumes: true, deathlog: true, utility: true };
   var pullNodes = new Map();
@@ -1223,9 +1235,16 @@
 
   // ── Selection, URL hash and pull navigation ─────────────────────────────
 
+  function isTrashId(view) { return typeof view === "number" && view < 0; }
+  function trashNumberFor(view) { return -view; }
+  function isKnownView(view) {
+    if (isTrashId(view)) return state.trash.indexOf(-view) !== -1;
+    return state.pulls.indexOf(view) !== -1;
+  }
   function viewKindFor(view) {
     if (view === null) return "overview";
     if (typeof view === "string") return GROUPS[view] ? view : "overview";
+    if (isTrashId(view)) return "trash";
     return "pull";
   }
 
@@ -1279,7 +1298,15 @@
     var h = location.hash || "";
     if (h.charAt(0) === "#") h = h.slice(1);
     if (!h) return { view: null, tab: null, player: null, legacyMoved: false };
-    var m = /^pull=(\d+)(?:\/([A-Za-z0-9_-]+))?(?:\/player=([^/]+))?$/.exec(h);
+    var m = /^trash=(\d+)(?:\/([A-Za-z0-9_-]+))?(?:\/player=([^/]+))?$/.exec(h);
+    if (m) {
+      var tn = Number(m[1]);
+      if (tn >= 1 && tn <= 999) {
+        return { view: -tn, tab: normalizeTabKey(m[2] || null), player: decodeHashPlayer(m[3]), legacyMoved: false };
+      }
+      return { view: null, tab: null, player: null, legacyMoved: false };
+    }
+    m = /^pull=(\d+)(?:\/([A-Za-z0-9_-]+))?(?:\/player=([^/]+))?$/.exec(h);
     if (m) {
       var n = Number(m[1]);
       if (n >= 1 && n <= 999) {
@@ -1301,7 +1328,7 @@
 
   function hashForState(view, tab, player) {
     var kind = viewKindFor(view);
-    var base = view === null ? "#overview" : (typeof view === "string" ? "#" + view : "#pull=" + view);
+    var base = view === null ? "#overview" : (typeof view === "string" ? "#" + view : (isTrashId(view) ? "#trash=" + (-view) : "#pull=" + view));
     var key = normalizeTabKey(tab);
     var out = (!key || key === defaultTabForKind(kind)) ? base : base + "/" + key;
     if (key === "gear" && player) out += "/player=" + encodeHashPlayer(player);
@@ -1349,7 +1376,7 @@
 
   function applyHashState(hs, fromHistory) {
     var view = hs.view;
-    if (typeof view === "number" && state.pulls.indexOf(view) === -1) view = null;
+    if (typeof view === "number" && !isKnownView(view)) view = null;
     if (typeof view === "string" && !GROUPS[view]) view = null;
     var kind = viewKindFor(view);
     var tab = resolveTab(kind, hs.tab);
@@ -1449,12 +1476,14 @@
   }
 
   function makePullNode(n) {
+    var isTrash = isTrashId(n);
     var li = document.createElement("li");
     var btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "rail-pull";
-    btn.setAttribute("data-pull", String(n));
-    var nameEl = el("span", "Loading encounter…", "pull-name");
+    btn.className = isTrash ? "rail-pull rail-trash" : "rail-pull";
+    if (isTrash) btn.setAttribute("data-trash", String(-n));
+    else btn.setAttribute("data-pull", String(n));
+    var nameEl = el("span", isTrash ? "Loading trash…" : "Loading encounter…", "pull-name");
     var metaEl = el("span", "", "pull-meta");
     var outcomeEl = el("span", "", "pull-outcome neutral");
     var attemptEl = el("span", "", "pull-attempt");
@@ -1467,7 +1496,7 @@
     btn.appendChild(nameEl);
     btn.appendChild(metaEl);
     btn.addEventListener("click", function () {
-      var isNewest = state.pulls.length > 0 && n === state.pulls[state.pulls.length - 1];
+      var isNewest = !isTrash && state.pulls.length > 0 && n === state.pulls[state.pulls.length - 1];
       selectView(n, isNewest, true);
     });
     li.appendChild(btn);
@@ -1475,15 +1504,75 @@
     return { li: li, btn: btn, nameEl: nameEl, metaEl: metaEl, outcomeEl: outcomeEl, attemptEl: attemptEl, durEl: durEl, deathsEl: deathsEl };
   }
 
+  function pullRailStartMs(n) {
+    var meta = state.meta.get(n);
+    if (meta && typeof meta.startMs === "number" && Number.isFinite(meta.startMs)) return meta.startMs;
+    var data = state.parsed.get(n);
+    var dataStart = data && data.encounter && typeof data.encounter === "object" ? Number(data.encounter.start) : NaN;
+    if (Number.isFinite(dataStart) && dataStart > 0) return dataStart * 1000;
+    return null;
+  }
+
+  function mergeBossAndTrashIds(bossIds, trashIds) {
+    var out = bossIds.slice();
+    var trash = [];
+    for (var j = 0; j < trashIds.length; j++) {
+      var id = trashIds[j];
+      trash.push({ id: id, t: pullRailStartMs(id), n: Math.abs(id) });
+    }
+    trash.sort(function (a, b) {
+      if (a.t !== null && b.t !== null && a.t !== b.t) return a.t - b.t;
+      if (a.t === null && b.t !== null) return 1;
+      if (a.t !== null && b.t === null) return -1;
+      return a.n - b.n;
+    });
+    for (var ti = 0; ti < trash.length; ti++) {
+      var te = trash[ti];
+      var pos = out.length;
+      if (te.t !== null) {
+        for (var i = 0; i < out.length; i++) {
+          if (isTrashId(out[i])) continue;
+          var bt = pullRailStartMs(out[i]);
+          if (bt !== null && bt > te.t) { pos = i; break; }
+        }
+      }
+      out.splice(pos, 0, te.id);
+    }
+    return out;
+  }
+
+  function railTimeOrder() {
+    var trashIds = [];
+    for (var i = 0; i < state.trash.length; i++) trashIds.push(-state.trash[i]);
+    return mergeBossAndTrashIds(state.pulls, trashIds);
+  }
+
   function updatePullNode(node, n) {
+    var isTrash = isTrashId(n);
     var data = state.parsed.get(n);
     var fail = state.failed.get(n);
-    node.li.className = "";
+    node.li.className = isTrash ? "rail-trash-item" : "";
     node.outcomeEl.hidden = false;
     node.outcomeEl.className = "pull-outcome neutral";
     node.attemptEl.textContent = "";
     node.durEl.textContent = "";
     node.deathsEl.textContent = "";
+    if (isTrash) {
+      node.outcomeEl.hidden = true;
+      node.outcomeEl.textContent = "";
+      var tmeta = state.meta.get(n);
+      node.nameEl.textContent = "Trash";
+      if (data) {
+        node.durEl.textContent = fmtDuration(durationOf(data));
+      } else if (fail) {
+        node.li.className = "rail-trash-item pull-failed";
+        node.attemptEl.textContent = fail.permanent ? "Parse failed" : "Retrying";
+      } else if (tmeta && typeof tmeta.startMs === "number" && typeof tmeta.endMs === "number") {
+        node.durEl.textContent = fmtDuration(Math.max(0, (tmeta.endMs - tmeta.startMs) / 1000));
+      }
+      node.btn.setAttribute("aria-current", n === state.selected ? "true" : "false");
+      return;
+    }
     if (data) {
       var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
       var name = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Encounter");
@@ -1605,6 +1694,7 @@
     if (railSessionTitleEl) railSessionTitleEl.textContent = railInfo.title;
     if (railSessionMetaEl) railSessionMetaEl.textContent = railInfo.meta;
     var present = new Set(state.pulls);
+    for (var ti = 0; ti < state.trash.length; ti++) present.add(-state.trash[ti]);
     var keys = Array.from(pullNodes.keys());
     for (var k = 0; k < keys.length; k++) {
       var old = keys[k];
@@ -1622,6 +1712,21 @@
         pullNodes.set(n, node);
       }
       updatePullNode(node, n);
+    }
+    var orderedIds = railTimeOrder();
+    for (var ri = 0; ri < orderedIds.length; ri++) {
+      var id = orderedIds[ri];
+      if (!isTrashId(id)) continue;
+      var tNode = pullNodes.get(id);
+      if (!tNode) {
+        tNode = makePullNode(id);
+        pullNodes.set(id, tNode);
+      }
+      updatePullNode(tNode, id);
+    }
+    for (var oi = 0; oi < orderedIds.length; oi++) {
+      var on = pullNodes.get(orderedIds[oi]);
+      if (on && on.li.parentNode === pullsEl) pullsEl.appendChild(on.li);
     }
     if (pullCountEl) pullCountEl.textContent = state.pulls.length > 0 ? String(state.pulls.length) : "";
   }
@@ -1652,6 +1757,7 @@
     }
     var deathsList = safeDeaths(data);
     var deathCount = Array.isArray(data.deaths) ? deathsList.length : playerDeaths;
+    var trashView = isTrashId(n) || enc.boss === false;
     var name = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Unknown encounter");
     var zone = cleanStr(enc.zone);
     var isKill = !!enc.kill;
@@ -1663,25 +1769,34 @@
     var top = el("div", "", "fight-head");
     var title = document.createElement("h1");
     title.className = "fight-title";
-    title.textContent = name;
+    title.textContent = trashView ? "Trash" : name;
     top.appendChild(title);
-    top.appendChild(el("span", outcome, "fight-meta " + (isKill ? "kill" : "wipe")));
+    if (!trashView) top.appendChild(el("span", outcome, "fight-meta " + (isKill ? "kill" : "wipe")));
     top.appendChild(el("span", fmtDuration(duration), "fight-meta"));
     top.appendChild(el("span", deathCount === 1 ? "1 death" : deathCount + " deaths", "fight-meta" + (deathCount > 0 ? " wipe" : "")));
     top.appendChild(el("span", String(players.length) + (players.length === 1 ? " player" : " players"), "fight-meta"));
     top.appendChild(el("span", "", "fight-spacer"));
-    var totalPulls = state.pulls.length || 1;
-    top.appendChild(el("span", "FIGHT " + n + " OF " + totalPulls, "fight-pos"));
+    if (trashView) {
+      var totalTrash = state.trash.length || 1;
+      top.appendChild(el("span", "TRASH " + (-n) + " OF " + totalTrash, "fight-pos"));
+    } else {
+      var totalPulls = state.pulls.length || 1;
+      top.appendChild(el("span", "FIGHT " + n + " OF " + totalPulls, "fight-pos"));
+    }
     hero.appendChild(top);
     var sub = el("div", "", "hero-sub");
     sub.appendChild(el("span", zone ? displayZoneText(zone) : "Unknown zone", "zone"));
-    var selectedAttempt = attemptForPull(n);
+    var selectedAttempt = trashView ? null : attemptForPull(n);
     if (selectedAttempt !== null) {
       sub.appendChild(el("span", "·", "sep"));
       sub.appendChild(el("span", "Attempt " + fmt(selectedAttempt)));
     }
     sub.appendChild(el("span", "·", "sep"));
-    sub.appendChild(el("span", "Pull " + n));
+    sub.appendChild(el("span", trashView ? "Trash " + (-n) : "Pull " + n));
+    if (trashView) {
+      sub.appendChild(el("span", "·", "sep"));
+      sub.appendChild(el("span", "Fighting time excludes gaps over 15s without combat"));
+    }
     hero.appendChild(sub);
 
     var stats = el("div", "", "stat-grid");
@@ -4073,7 +4188,8 @@
       entry.dot.setAttribute("visibility", "visible");
     }
     var parts = [];
-    parts.push(seg.boss + (seg.attempt !== null ? " · Attempt " + fmt(seg.attempt) : "") + " · " + seg.outcomeText + " · Pull " + seg.pull);
+    if (seg.trash) parts.push("Trash " + (-seg.pull));
+    else parts.push(seg.boss + (seg.attempt !== null ? " · Attempt " + fmt(seg.attempt) : "") + " · " + seg.outcomeText + " · Pull " + seg.pull);
     parts.push("Fight time " + fmtClock(p.t) + (p.width > 1 ? "–" + fmtClock(p.t + p.width) : ""));
     if (state.overviewVisibility.dps) parts.push("DPS " + fmtOne(p.dps));
     if (state.overviewVisibility.hps) parts.push("HPS " + fmtOne(p.hps));
@@ -4091,9 +4207,10 @@
   }
 
   function overviewTimelineSignature() {
-    var parts = [state.pulls.join(",")];
-    for (var i = 0; i < state.pulls.length; i++) {
-      var n = state.pulls[i];
+    var ids = overviewViewIds();
+    var parts = [state.overviewScope, ids.join(",")];
+    for (var i = 0; i < ids.length; i++) {
+      var n = ids[i];
       if (state.parsed.has(n)) parts.push(n + ":p:" + (state.etags.get(n) || ""));
       else if (state.failed.has(n)) {
         var f = state.failed.get(n);
@@ -4109,7 +4226,7 @@
   function renderOverviewTimeline() {
     if (!overviewTimelineChartEl) return;
     var sig = overviewTimelineSignature();
-    if (sig === state.overviewTimelineSig && (overviewTimelineChartEl.firstChild || state.pulls.length === 0)) {
+    if (sig === state.overviewTimelineSig && (overviewTimelineChartEl.firstChild || overviewViewIds().length === 0)) {
       updateOverviewHover();
       return;
     }
@@ -4129,16 +4246,18 @@
     overviewTimelineChartEl.removeAttribute("data-render-ms");
     state.overviewChartModel = null;
     var segments = [];
-    for (var i = 0; i < state.pulls.length; i++) {
-      var n = state.pulls[i];
+    var ovIds = overviewViewIds();
+    for (var i = 0; i < ovIds.length; i++) {
+      var n = ovIds[i];
+      var trash = isTrashId(n);
       var data = state.parsed.get(n);
       var fail = state.failed.get(n);
       if (data) {
         var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
-        var boss = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Unknown encounter");
-        var isBoss = enc.boss !== false;
-        var isKill = !!enc.kill;
-        var outcomeText = isKill ? "Kill" : (isBoss ? "Wipe" : "Encounter");
+        var boss = trash ? "Trash" : (cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Unknown encounter"));
+        var isBoss = !trash && enc.boss !== false;
+        var isKill = !trash && !!enc.kill;
+        var outcomeText = trash ? "" : (isKill ? "Kill" : (isBoss ? "Wipe" : "Encounter"));
         var duration = durationOf(data);
         var tl = data.timeline && typeof data.timeline === "object" ? data.timeline : null;
         var buckets = tl && Array.isArray(tl.buckets) ? tl.buckets : [];
@@ -4161,21 +4280,21 @@
         }
         var deaths = safeDeaths(data);
         segments.push({
-          pull: n, kind: "fight", boss: boss, isBoss: isBoss, isKill: isKill,
-          outcomeText: outcomeText, attempt: attemptForPull(n),
+          pull: n, kind: "fight", boss: boss, trash: trash, isBoss: isBoss, isKill: isKill,
+          outcomeText: outcomeText, attempt: trash ? null : attemptForPull(n),
           duration: duration, timeSpan: duration > 0 ? duration : Math.max(step, rawN, 1),
           step: step, rawN: rawN, points: points, deaths: deaths,
           x0: 0, x1: 0, width: 0
         });
       } else if (fail) {
         segments.push({
-          pull: n, kind: "failed", boss: "Pull " + n + " failed",
+          pull: n, kind: "failed", trash: trash, boss: trash ? "Trash " + (-n) + " failed" : "Pull " + n + " failed",
           outcomeText: "", attempt: null, duration: 0, timeSpan: 1, step: 1, rawN: 1,
           points: [], deaths: [], x0: 0, x1: 0, width: 0
         });
       } else {
         segments.push({
-          pull: n, kind: "loading", boss: "Loading pull " + n,
+          pull: n, kind: "loading", trash: trash, boss: trash ? "Loading trash " + (-n) : "Loading pull " + n,
           outcomeText: "", attempt: null, duration: 0, timeSpan: 1, step: 1, rawN: 1,
           points: [], deaths: [], x0: 0, x1: 0, width: 0
         });
@@ -4183,7 +4302,7 @@
     }
     if (segments.length === 0) {
       overviewTimelineSubEl.textContent = "";
-      overviewTimelineChartEl.appendChild(el("div", "No pulls uploaded yet.", "chart-empty"));
+      overviewTimelineChartEl.appendChild(el("div", state.overviewScope === "bosses" ? "No pulls uploaded yet." : "No trash stretches uploaded yet.", "chart-empty"));
       overviewTimelineCaptionIdle();
       state.overviewHover = null;
       overviewTimelineChartEl.setAttribute("data-detail-points", "0");
@@ -4398,9 +4517,9 @@
         band.setAttribute("tabindex", "0");
         band.setAttribute("role", "button");
         band.setAttribute("data-band-pull", String(bseg.pull));
-        var aria = "Pull " + bseg.pull + ": ";
+        var aria = (bseg.trash ? "Trash " + (-bseg.pull) : "Pull " + bseg.pull) + ": ";
         if (bseg.kind === "fight") {
-          aria += bseg.boss + (bseg.attempt !== null ? ", Attempt " + fmt(bseg.attempt) : "") + ", " + bseg.outcomeText;
+          aria += bseg.boss + (bseg.attempt !== null ? ", Attempt " + fmt(bseg.attempt) : "") + (bseg.outcomeText ? ", " + bseg.outcomeText : "");
         } else if (bseg.kind === "failed") {
           aria += "unavailable (failed to load)";
         } else {
@@ -4452,14 +4571,14 @@
         }
         band.addEventListener("click", function (ev) {
           ev.stopPropagation();
-          var isNewest = state.pulls.length > 0 && bseg.pull === state.pulls[state.pulls.length - 1];
+          var isNewest = !isTrashId(bseg.pull) && state.pulls.length > 0 && bseg.pull === state.pulls[state.pulls.length - 1];
           selectView(bseg.pull, isNewest, true);
         });
         band.addEventListener("keydown", function (ev) {
           if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
             ev.preventDefault();
             ev.stopPropagation();
-            var isNewest = state.pulls.length > 0 && bseg.pull === state.pulls[state.pulls.length - 1];
+            var isNewest = !isTrashId(bseg.pull) && state.pulls.length > 0 && bseg.pull === state.pulls[state.pulls.length - 1];
             selectView(bseg.pull, isNewest, true);
           }
         });
@@ -4513,7 +4632,8 @@
       else if (segments[cn].kind === "failed") failedSegments++;
       else loadingSegments++;
     }
-    var subParts = [fmt(segments.length) + (segments.length === 1 ? " pull" : " pulls")];
+    var unit = state.overviewScope === "bosses" ? [" pull", " pulls"] : (state.overviewScope === "trash" ? [" stretch", " stretches"] : [" fight", " fights"]);
+    var subParts = [fmt(segments.length) + (segments.length === 1 ? unit[0] : unit[1])];
     if (failedSegments > 0) subParts.push(fmt(failedSegments) + " failed");
     if (loadingSegments > 0) subParts.push(fmt(loadingSegments) + " loading");
     overviewTimelineSubEl.textContent = subParts.join(" · ");
@@ -4700,11 +4820,14 @@
   function parseLazyRequest(n, view, query) {
     var parser = window.CslParser;
     if (!parser) return Promise.reject(new Error("browser parser unavailable"));
+    var lazyUrl = isTrashId(n)
+      ? apiBase + "/trash/" + (-n) + "/raw?view=" + encodeURIComponent(view)
+      : apiBase + "/pulls/" + n + "/raw?view=" + encodeURIComponent(view);
     return parser.parseLazy({
       raidId: raidId,
       n: n,
       etag: state.etags.get(n) || "",
-      url: apiBase + "/pulls/" + n + "/raw?view=" + encodeURIComponent(view),
+      url: lazyUrl,
       view: view,
       query: query || "",
       priority: 0
@@ -5477,7 +5600,7 @@
     var anyOpen = false;
     for (var i = 0; i < players.length; i++) {
       if (players[i].known && gearIsOpen(players[i].name)) anyOpen = true;
-      buildGearPlayerRow(list, players[i], { idx: i, idPrefix: "pull" + n });
+      buildGearPlayerRow(list, players[i], { idx: i, idPrefix: isTrashId(n) ? "trash" + (-n) : "pull" + n });
     }
     if (players.length === 0) panel.appendChild(el("div", "Gear not recorded for any player in this pull.", "empty"));
     else panel.appendChild(list);
@@ -5487,6 +5610,7 @@
   }
 
   function pullLabelForGear(n) {
+    if (isTrashId(n)) return "Trash " + (-n);
     var data = state.parsed.get(n);
     var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : {};
     return cleanStr(enc.name) || pullDisplayLabel(n) || ("Pull " + n);
@@ -5522,7 +5646,7 @@
       appendGearCredit(gearBodyEl);
       return;
     }
-    var prog = overviewProgress();
+    var prog = overviewProgress("bosses");
     if (!prog.complete && !state.tabShownComplete["overview:gear"]) {
       gearBodyEl.appendChild(gearLoadingBox("Loading gear and world buffs...", prog.text));
       appendGearCredit(gearBodyEl);
@@ -6611,27 +6735,92 @@
     if (state.detailName !== null || detailDialog.open) closeDetail(true);
     if (!state.hashInitialized) return;
     var hs = parseHashState();
-    if (typeof hs.view === "number" && state.pulls.indexOf(hs.view) === -1) return;
+    if (typeof hs.view === "number" && !isKnownView(hs.view)) return;
     applyHashState(hs, true);
   });
 
   // ── Overview, tabs and extra pull views ────────────────────────────────
 
-  function parsedPullsInOrder() {
+  function overviewEntryTime(id) {
+    var meta = state.meta.get(id);
+    if (meta && typeof meta.startMs === "number" && Number.isFinite(meta.startMs)) return meta.startMs;
+    var data = state.parsed.get(id);
+    var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : null;
+    var encStart = enc ? Number(enc.start) : NaN;
+    if (Number.isFinite(encStart) && encStart > 0) return encStart * 1000;
+    return null;
+  }
+
+  function overviewViewIds(scopeOverride) {
+    var scope = scopeOverride || state.overviewScope;
+    if (scope === "bosses") return state.pulls.slice();
+    var trashIds = [];
+    for (var j = 0; j < state.trash.length; j++) trashIds.push(-state.trash[j]);
+    if (scope === "all") return mergeBossAndTrashIds(state.pulls, trashIds);
+    var entries = [];
+    for (var k = 0; k < trashIds.length; k++) {
+      entries.push({ id: trashIds[k], t: overviewEntryTime(trashIds[k]), n: Math.abs(trashIds[k]) });
+    }
+    entries.sort(function (a, b) {
+      if (a.t !== null && b.t !== null && a.t !== b.t) return a.t - b.t;
+      if (a.t === null && b.t !== null) return 1;
+      if (a.t !== null && b.t === null) return -1;
+      return a.n - b.n;
+    });
     var out = [];
-    for (var i = 0; i < state.pulls.length; i++) {
-      var d = state.parsed.get(state.pulls[i]);
-      if (d) out.push({ n: state.pulls[i], data: d });
+    for (var m = 0; m < entries.length; m++) out.push(entries[m].id);
+    return out;
+  }
+
+  function writeOverviewScopeToUrl() {
+    try {
+      var url = new URL(location.href);
+      if (state.overviewScope === "bosses") url.searchParams.delete("scope");
+      else url.searchParams.set("scope", state.overviewScope);
+      history.replaceState(null, "", url.pathname + url.search + url.hash);
+    } catch (e) { /* history unavailable */ }
+  }
+
+  function setOverviewScope(scope) {
+    if (scope !== "bosses" && scope !== "trash" && scope !== "all") return;
+    if (state.overviewScope === scope) return;
+    state.overviewScope = scope;
+    state.tabShownComplete = {};
+    state.overviewTimelineSig = "";
+    writeOverviewScopeToUrl();
+    render();
+    pump();
+  }
+
+  function updateOverviewScopeControl() {
+    if (!overviewScopeRowEl) return;
+    var show = isOverviewView() && state.trash.length > 0 &&
+      (state.tab === "summary" || state.tab === "consumes" || state.tab === "deathlog" || state.tab === "utility");
+    overviewScopeRowEl.hidden = !show;
+    for (var i = 0; i < overviewScopeButtons.length; i++) {
+      var btn = overviewScopeButtons[i];
+      btn.setAttribute("aria-pressed", btn.getAttribute("data-overview-scope") === state.overviewScope ? "true" : "false");
+    }
+  }
+
+  function parsedPullsInOrder() {
+    var ids = isOverviewView() ? overviewViewIds() : state.pulls;
+    var out = [];
+    for (var i = 0; i < ids.length; i++) {
+      var d = state.parsed.get(ids[i]);
+      if (d) out.push({ n: ids[i], data: d });
     }
     return out;
   }
 
-  function overviewProgress() {
-    var total = state.pulls.length;
+  function overviewProgress(scopeOverride) {
+    var scope = scopeOverride || state.overviewScope;
+    var ids = overviewViewIds(scope);
+    var total = ids.length;
     var loaded = 0;
     var failedPerm = 0;
     for (var i = 0; i < total; i++) {
-      var n = state.pulls[i];
+      var n = ids[i];
       if (state.parsed.has(n)) loaded += 1;
       else if (state.failed.has(n) && state.failed.get(n).permanent) failedPerm += 1;
     }
@@ -6641,7 +6830,11 @@
     var text = "Loaded " + loaded + " of " + total;
     if (failedPerm > 0) text += " · " + failedPerm + " unavailable";
     else if (!complete) text += " · loading";
-    if (final) text = "All " + total + (total === 1 ? " pull" : " pulls") + " loaded";
+    if (final) {
+      if (scope === "bosses") text = "All " + total + (total === 1 ? " pull" : " pulls") + " loaded";
+      else if (scope === "trash") text = "All " + total + (total === 1 ? " stretch" : " stretches") + " loaded";
+      else text = "All " + total + " loaded";
+    }
     return { total: total, loaded: loaded, failedPerm: failedPerm, complete: complete, final: final, text: text };
   }
 
@@ -6683,8 +6876,10 @@
       var data = parsed[i].data;
       var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
       fightTime += durationOf(data);
-      if (enc.kill) kills += 1;
-      else wipes += 1;
+      if (!isTrashId(parsed[i].n)) {
+        if (enc.kill) kills += 1;
+        else wipes += 1;
+      }
       var players = safePlayers(data);
       deathsTotal += Array.isArray(data.deaths) ? safeDeaths(data).length : 0;
       for (var j = 0; j < players.length; j++) {
@@ -6721,6 +6916,11 @@
     var kills = 0;
     var wipes = 0;
     var fightTime = 0;
+    var bossCount = 0;
+    var trashCount = 0;
+    var bossNums = [];
+    var trashNums = [];
+    var playerSet = new Set();
     for (var i = 0; i < parsed.length; i++) {
       var enc = parsed[i].data.encounter && typeof parsed[i].data.encounter === "object" ? parsed[i].data.encounter : {};
       var zone = cleanStr(enc.zone);
@@ -6730,8 +6930,17 @@
       if (Number.isFinite(st) && (earliest === null || st < earliest)) earliest = st;
       if (Number.isFinite(en) && (latest === null || en > latest)) latest = en;
       if (year === null && typeof enc.year === "number") year = enc.year;
-      if (enc.kill) kills += 1; else wipes += 1;
+      if (isTrashId(parsed[i].n)) {
+        trashCount += 1;
+        trashNums.push(-parsed[i].n);
+      } else {
+        bossCount += 1;
+        bossNums.push(parsed[i].n);
+        if (enc.kill) kills += 1; else wipes += 1;
+      }
       fightTime += durationOf(parsed[i].data);
+      var ps0 = safePlayers(parsed[i].data);
+      for (var p0 = 0; p0 < ps0.length; p0++) playerSet.add(ps0[p0].name);
     }
     if (earliest === null || latest === null) {
       earliest = 0; latest = 0;
@@ -6749,16 +6958,44 @@
       sub.appendChild(el("span", "·", "sep"));
       sub.appendChild(el("span", fmtTimeOfDay(earliest) + " – " + fmtTimeOfDay(latest)));
       sub.appendChild(el("span", "·", "sep"));
-      sub.appendChild(el("span", parsed.length === 1 ? "1 pull" : "Pulls " + parsed[0].n + " – " + parsed[parsed.length - 1].n));
+      if (state.overviewScope === "bosses") {
+        sub.appendChild(el("span", parsed.length === 1 ? "1 pull" : "Pulls " + parsed[0].n + " – " + parsed[parsed.length - 1].n));
+      } else if (state.overviewScope === "trash") {
+        sub.appendChild(el("span", trashCount === 1 ? "1 trash stretch" : "Trash " + Math.min.apply(null, trashNums) + " – " + Math.max.apply(null, trashNums)));
+      } else {
+        sub.appendChild(el("span", "Bosses " + bossCount + (trashCount > 0 ? " · Trash " + trashCount : "")));
+      }
+      if (state.overviewScope !== "bosses") {
+        sub.appendChild(el("span", "·", "sep"));
+        sub.appendChild(el("span", "Fighting time excludes gaps over 15s without combat"));
+      }
     }
     titleWrap.appendChild(sub);
     top.appendChild(titleWrap);
     hero.appendChild(top);
     var stats = el("div", "", "stat-grid");
-    stats.appendChild(statBlock("Kills", fmt(kills), ""));
-    stats.appendChild(statBlock("Wipes", fmt(wipes), ""));
-    stats.appendChild(statBlock("Pulls", fmt(prog.loaded) + " of " + fmt(prog.total), ""));
-    stats.appendChild(statBlock("Total fight time", fmtDuration(fightTime), ""));
+    var totalDeaths = 0;
+    for (var di = 0; di < parsed.length; di++) {
+      var dd = safeDeaths(parsed[di].data);
+      totalDeaths += Array.isArray(parsed[di].data.deaths) ? dd.length : 0;
+    }
+    if (state.overviewScope === "bosses") {
+      stats.appendChild(statBlock("Kills", fmt(kills), ""));
+      stats.appendChild(statBlock("Wipes", fmt(wipes), ""));
+      stats.appendChild(statBlock("Pulls", fmt(prog.loaded) + " of " + fmt(prog.total), ""));
+      stats.appendChild(statBlock("Total fight time", fmtDuration(fightTime), ""));
+    } else if (state.overviewScope === "trash") {
+      stats.appendChild(statBlock("Trash stretches", fmt(prog.loaded) + " of " + fmt(prog.total), ""));
+      stats.appendChild(statBlock("Deaths", fmt(totalDeaths), ""));
+      stats.appendChild(statBlock("Total fight time", fmtDuration(fightTime), ""));
+      stats.appendChild(statBlock("Players", fmt(playerSet.size), ""));
+    } else {
+      stats.appendChild(statBlock("Kills", fmt(kills), ""));
+      stats.appendChild(statBlock("Wipes", fmt(wipes), ""));
+      stats.appendChild(statBlock("Bosses", fmt(bossCount), ""));
+      stats.appendChild(statBlock("Trash", fmt(trashCount), ""));
+      stats.appendChild(statBlock("Total fight time", fmtDuration(fightTime), ""));
+    }
     hero.appendChild(stats);
     summaryEl.appendChild(hero);
   }
@@ -6767,8 +7004,10 @@
     overviewPullsEl.textContent = "";
     overviewProgressEl.textContent = prog.total === 0 ? "" : prog.text;
     overviewProgressEl.hidden = prog.final || prog.total === 0;
-    if (state.pulls.length === 0) {
-      overviewPullsEl.appendChild(el("div", "No pulls uploaded yet. This page checks for new pulls automatically.", "empty"));
+    var ids = overviewViewIds();
+    if (ids.length === 0) {
+      if (state.pulls.length === 0) overviewPullsEl.appendChild(el("div", "No pulls uploaded yet. This page checks for new pulls automatically.", "empty"));
+      else overviewPullsEl.appendChild(el("div", "No trash stretches uploaded yet.", "empty"));
       return;
     }
     var byNum = new Map();
@@ -6783,9 +7022,13 @@
       { label: "Deaths", cls: "num" }
     ];
     var rows = [];
-    for (var i = 0; i < state.pulls.length; i++) {
-      var n = state.pulls[i];
+    var rowIds = [];
+    var newestPull = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
+    for (var i = 0; i < ids.length; i++) {
+      var n = ids[i];
+      var trash = isTrashId(n);
       var data = byNum.get(n);
+      rowIds.push(n);
       if (data) {
         var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
         var players = safePlayers(data);
@@ -6793,41 +7036,52 @@
         var dmg = 0, eff = 0;
         for (var p = 0; p < players.length; p++) { dmg += players[p].damage; eff += players[p].effectiveHealing; }
         var deaths = Array.isArray(data.deaths) ? safeDeaths(data).length : players.reduce(function (a, pl) { return a + pl.deaths; }, 0);
-        var name = cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Encounter " + n);
-        var attempt = attemptForPull(n);
+        var name = trash ? "Trash" : (cleanStr(enc.name) || (enc.boss === false ? "Trash" : "Encounter " + n));
+        var attempt = trash ? null : attemptForPull(n);
         var nameBtn = document.createElement("button");
         nameBtn.type = "button";
-        nameBtn.className = "pull-link";
+        nameBtn.className = "pull-link" + (trash ? " pull-link-trash" : "");
         nameBtn.appendChild(el("span", name));
         if (attempt !== null) nameBtn.appendChild(el("span", "Attempt " + fmt(attempt), "pull-link-attempt"));
         (function (pullNumber) {
           nameBtn.addEventListener("click", function (ev) {
             ev.stopPropagation();
-            var newest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
-            selectView(pullNumber, pullNumber === newest, true);
+            var target = pullNumber;
+            var newest = !isTrashId(target) && state.pulls.length > 0 && target === state.pulls[state.pulls.length - 1];
+            selectView(target, newest, true);
           });
         })(n);
-        var result = enc.kill ? "Kill" : (enc.boss === false ? "Encounter" : "Wipe");
-        var resultNode = el("span", result, "outcome-text " + (enc.kill ? "kill" : (enc.boss === false ? "neutral" : "wipe")));
+        var result = trash ? "—" : (enc.kill ? "Kill" : (enc.boss === false ? "Encounter" : "Wipe"));
+        var resultNode = el("span", result, "outcome-text " + (trash ? "neutral" : (enc.kill ? "kill" : (enc.boss === false ? "neutral" : "wipe"))));
         rows.push([
-          String(n), nameBtn, resultNode, fmtDuration(duration),
+          trash ? "T" + (-n) : String(n), nameBtn, resultNode, fmtDuration(duration),
           fmtPerSecond(dmg, duration), fmtPerSecond(eff, duration), fmt(deaths)
         ]);
       } else if (state.failed.has(n)) {
         var fail = state.failed.get(n);
-        rows.push([String(n), fail.permanent ? "Unavailable (error)" : "Unavailable (retrying)", "—", "—", "—", "—", "—"]);
-      } else if (state.meta.has(n) && (state.meta.get(n).boss || state.meta.get(n).result || state.meta.get(n).durationMs !== null)) {
+        rows.push([trash ? "T" + (-n) : String(n), fail.permanent ? "Unavailable (error)" : "Unavailable (retrying)", "—", "—", "—", "—", "—"]);
+      } else if (state.meta.has(n)) {
         var mmeta = state.meta.get(n);
-        var mname = cleanStr(mmeta.boss) || ("Encounter " + n);
-        var mresult = mmeta.result === "kill" ? "Kill" : (mmeta.result === "wipe" ? "Wipe" : "Unknown");
-        var mresultNode = el("span", mresult, "outcome-text " + (mmeta.result === "kill" ? "kill" : (mmeta.result === "wipe" ? "wipe" : "neutral")));
-        rows.push([
-          String(n), mname, mresultNode,
-          mmeta.durationMs !== null ? fmtDuration(mmeta.durationMs / 1000) : "—",
-          "…", "…", "…"
-        ]);
+        if (trash) {
+          rows.push([
+            "T" + (-n), "Trash", el("span", "—", "outcome-text neutral"),
+            typeof mmeta.startMs === "number" && typeof mmeta.endMs === "number" ? fmtDuration(Math.max(0, (mmeta.endMs - mmeta.startMs) / 1000)) : "—",
+            "…", "…", "…"
+          ]);
+        } else if (mmeta.boss || mmeta.result || mmeta.durationMs !== null) {
+          var mname = cleanStr(mmeta.boss) || ("Encounter " + n);
+          var mresult = mmeta.result === "kill" ? "Kill" : (mmeta.result === "wipe" ? "Wipe" : "Unknown");
+          var mresultNode = el("span", mresult, "outcome-text " + (mmeta.result === "kill" ? "kill" : (mmeta.result === "wipe" ? "wipe" : "neutral")));
+          rows.push([
+            String(n), mname, mresultNode,
+            mmeta.durationMs !== null ? fmtDuration(mmeta.durationMs / 1000) : "—",
+            "…", "…", "…"
+          ]);
+        } else {
+          rows.push([String(n), "Loading encounter…", "…", "…", "…", "…", "…"]);
+        }
       } else {
-        rows.push([String(n), "Loading encounter…", "…", "…", "…", "…", "…"]);
+        rows.push([trash ? "T" + (-n) : String(n), trash ? "Loading trash…" : "Loading encounter…", "…", "…", "…", "…", "…"]);
       }
     }
     overviewPullsEl.appendChild(buildTable(columns, rows, "overview-table"));
@@ -6838,15 +7092,16 @@
         dlCells[dc].setAttribute("data-label", columns[dc].label);
       }
     }
-    for (var ri = 0; ri < trs.length && ri < state.pulls.length; ri++) {
+    for (var ri = 0; ri < trs.length && ri < rowIds.length; ri++) {
       (function (tr, pullNumber) {
         if (!byNum.has(pullNumber) && state.failed.has(pullNumber)) return;
-        tr.className = "overview-row-clickable";
+        if (isTrashId(pullNumber) && !byNum.has(pullNumber) && !state.meta.has(pullNumber)) return;
+        tr.className = "overview-row-clickable" + (isTrashId(pullNumber) ? " overview-row-trash" : "");
         tr.addEventListener("click", function () {
-          var newest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
-          selectView(pullNumber, pullNumber === newest, true);
+          var newest = !isTrashId(pullNumber) && newestPull !== null && pullNumber === newestPull;
+          selectView(pullNumber, newest, true);
         });
-      })(trs[ri], state.pulls[ri]);
+      })(trs[ri], rowIds[ri]);
     }
   }
 
@@ -8111,8 +8366,9 @@
       var n = parsed[pi].n;
       var data = parsed[pi].data;
       var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
-      var boss = cleanStr(enc.name) || "Encounter";
-      var attemptLabel = boss + " - " + (enc.kill ? "Kill" : "Wipe");
+      var trashEnc = isTrashId(n) || enc.boss === false;
+      var boss = trashEnc ? "Trash" : (cleanStr(enc.name) || "Encounter");
+      var attemptLabel = trashEnc ? (isTrashId(n) ? "Trash " + (-n) : "Trash") : boss + " - " + (enc.kill ? "Kill" : "Wipe");
       var deaths = safeDeaths(data);
       for (var i = 0; i < deaths.length; i++) {
         var d = deaths[i];
@@ -8169,7 +8425,7 @@
       var playerCell = el("span", "", "death-player-wrap");
       playerCell.appendChild(el("span", d.player, "death-player " + classCss(d.class || state.classes.get(d.player) || "")));
       var encLabel = d.encounter;
-      if (parsed.length > 1) encLabel += " (pull " + d.pull + ")";
+      if (parsed.length > 1 && d.pull > 0) encLabel += " (pull " + d.pull + ")";
       playerCell.appendChild(el("span", encLabel, "section-sub death-encounter"));
       var time = d.ts > 86400 ? fmtTimeOfDay(d.ts) : fmtClock(d.t);
       var killerCell = el("span", d.killer !== null ? d.killer : "Unknown");
@@ -8510,6 +8766,7 @@
   }
 
   function pullDisplayLabel(n) {
+    if (isTrashId(n)) return "Trash " + (-n);
     var data = state.parsed.get(n);
     var enc = data && data.encounter && typeof data.encounter === "object" ? data.encounter : null;
     var name = enc ? cleanStr(enc.name) : "";
@@ -8805,6 +9062,7 @@
       if (location.hash !== targetHash) syncHash(true);
     }
     var isOverview = isOverviewView();
+    updateOverviewScopeControl();
     pullViewEl.hidden = isOverview;
     if (!isOverview) clearOverviewTimelineHidden();
     updateLastUpdated();
@@ -8817,11 +9075,12 @@
       renderOverview();
       if (overviewProgress().complete) {
         state.tabShownComplete["overview:consumes"] = true;
-        state.tabShownComplete["overview:gear"] = true;
         state.tabShownComplete["overview:deathlog"] = true;
         state.tabShownComplete["overview:utility"] = true;
       }
+      if (overviewProgress("bosses").complete) state.tabShownComplete["overview:gear"] = true;
       renderTabs(null);
+      updateOverviewScopeControl();
       if (state.detailName !== null && detailDialog.open) {
         var overviewDetail = detailSource();
         if (overviewDetail && findPlayer(overviewDetail.players, state.detailName)) renderDetail();
@@ -8841,10 +9100,12 @@
       return;
     }
     var n = selectedPullNumber();
-    document.title = "Pull " + n + " — CombatScribe";
+    var trashView = isTrashId(n);
+    var viewLabel = trashView ? "Trash " + (-n) : "Pull " + n;
+    document.title = viewLabel + " — CombatScribe";
     if (state.failed.has(n)) {
       var fail = state.failed.get(n);
-      renderStatePanel("Pull " + n + ": " + fail.message + (fail.permanent ? "" : " (retrying)"), "", true);
+      renderStatePanel(viewLabel + ": " + fail.message + (fail.permanent ? "" : " (retrying)"), "", true);
       pullTabsEl.hidden = true;
       for (var fk in tabPanels) { if (Object.prototype.hasOwnProperty.call(tabPanels, fk)) tabPanels[fk].hidden = true; }
       clearPullPanels();
@@ -8855,6 +9116,8 @@
     if (!data) {
       if (state.capabilityError) {
         renderStatePanel("Could not parse pulls", state.capabilityError, true);
+      } else if (trashView) {
+        renderStatePanel("Parsing trash " + (-n) + "…", "Waiting for the worker to finish parsing this stretch.", false);
       } else {
         renderStatePanel("Parsing pull " + n + "…", "Waiting for the worker to finish parsing this pull.", false);
       }
@@ -8865,12 +9128,16 @@
       return;
     }
     var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
-    var bossName = cleanStr(enc.name) || "Encounter";
+    var bossName = cleanStr(enc.name) || (enc.boss === false || trashView ? "Trash" : "Encounter");
     var zoneName = cleanStr(enc.zone);
-    document.title = bossName + (zoneName ? " — " + zoneName : "") + " · Pull " + n + " — CombatScribe";
+    document.title = bossName + (zoneName ? " — " + zoneName : "") + " · " + viewLabel + " — CombatScribe";
     var players = safePlayers(data);
     renderSummary(data, n);
-    renderPullLoot(n);
+    if (trashView) {
+      if (pullLootEl) { pullLootEl.hidden = true; pullLootEl.textContent = ""; }
+    } else {
+      renderPullLoot(n);
+    }
     renderTabs(data);
     if (state.detailName !== null) {
       if (findPlayer(players, state.detailName)) renderDetail();
@@ -8996,20 +9263,20 @@
         raidId: raidId,
         n: n,
         etag: etag || "",
-        url: apiBase + "/pulls/" + n + "/raw",
+        url: isTrashId(n) ? apiBase + "/trash/" + (-n) + "/raw" : apiBase + "/pulls/" + n + "/raw",
         priority: state.selected === n ? 0 : 1
       });
     }
     promise
       .then(function (data) {
-        if (state.etags.get(n) !== etag || state.pulls.indexOf(n) === -1) return;
+        if (state.etags.get(n) !== etag || !isKnownView(n)) return;
         state.parsed.set(n, data);
         state.failed.delete(n);
         rebuildClasses();
       })
       .catch(function (err) {
         if (err && err.cancelled) return;
-        if (state.etags.get(n) !== etag || state.pulls.indexOf(n) === -1) return;
+        if (state.etags.get(n) !== etag || !isKnownView(n)) return;
         var status = err && err.status;
         var prev = state.failed.get(n);
         var attempts = prev && !prev.permanent ? prev.attempts + 1 : 1;
@@ -9061,6 +9328,12 @@
     var nextRetry = Infinity;
     var queue = [];
     if (typeof state.selected === "number") queue.push(state.selected);
+    if (state.overviewScope !== "bosses") {
+      for (var ti = 0; ti < state.trash.length; ti++) {
+        var tid = -state.trash[ti];
+        if (queue.indexOf(tid) === -1) queue.push(tid);
+      }
+    }
     for (var i = state.pulls.length - 1; i >= 0; i--) {
       if (state.pulls[i] !== state.selected) queue.push(state.pulls[i]);
     }
@@ -9086,7 +9359,7 @@
     var explicit = location.hash !== "";
     var hs = parseHashState();
     var view = hs.view;
-    if (typeof view === "number" && newList.indexOf(view) === -1) view = null;
+    if (typeof view === "number" && !isKnownView(view)) view = null;
     if (typeof view === "string" && !GROUPS[view]) view = null;
     var valid = typeof view === "number" || typeof view === "string";
     state.selected = view;
@@ -9098,7 +9371,25 @@
 
   function applyList(body) {
     var entries = [];
+    var trashEntries = [];
     var latestUploaded = null;
+    if (body && Array.isArray(body.trash)) {
+      for (var tri = 0; tri < body.trash.length; tri++) {
+        var te = body.trash[tri];
+        if (!te || !Number.isInteger(te.n) || te.n < 1 || te.n > 999) continue;
+        if (typeof te.startMs !== "number" || !Number.isFinite(te.startMs) || te.startMs < 0) continue;
+        if (typeof te.endMs !== "number" || !Number.isFinite(te.endMs) || te.endMs < te.startMs) continue;
+        var tsize = typeof te.size === "number" && Number.isFinite(te.size) && te.size >= 0 ? te.size : 0;
+        trashEntries.push({
+          n: te.n,
+          startMs: te.startMs,
+          endMs: te.endMs,
+          size: tsize,
+          etag: "trash:" + te.startMs + ":" + te.endMs + ":" + tsize
+        });
+      }
+    }
+    trashEntries.sort(function (a, b) { return a.n - b.n; });
     if (body && Array.isArray(body.pulls)) {
       for (var i = 0; i < body.pulls.length; i++) {
         var p = body.pulls[i];
@@ -9127,6 +9418,23 @@
     entries.sort(function (a, b) { return a.pull - b.pull; });
     var nextMeta = new Map();
     for (var mi = 0; mi < entries.length; mi++) nextMeta.set(entries[mi].pull, entries[mi]);
+    var newTrashList = trashEntries.map(function (e) { return e.n; });
+    for (var tmi = 0; tmi < trashEntries.length; tmi++) {
+      var tme = trashEntries[tmi];
+      nextMeta.set(-tme.n, {
+        pull: -tme.n,
+        etag: tme.etag,
+        uploadedMs: null,
+        boss: "Trash",
+        result: "",
+        startMs: tme.startMs,
+        endMs: tme.endMs,
+        durationMs: Math.max(0, tme.endMs - tme.startMs),
+        zone: "",
+        isTrash: true,
+        size: tme.size
+      });
+    }
     state.meta = nextMeta;
     var newList = entries.map(function (e) { return e.pull; });
     var prevNewest = state.pulls.length > 0 ? state.pulls[state.pulls.length - 1] : null;
@@ -9134,12 +9442,23 @@
     var prevSelected = state.selected;
     var present = new Set(newList);
     var changed = newList.length !== state.pulls.length || newList.some(function (v, i) { return v !== state.pulls[i]; });
+    var trashChanged = newTrashList.length !== state.trash.length || newTrashList.some(function (v, i) { return v !== state.trash[i]; });
+    if (trashChanged) changed = true;
 
     for (var r = 0; r < state.pulls.length; r++) {
       var old = state.pulls[r];
       if (!present.has(old)) {
         state.etags.delete(old);
         forgetPullData(old);
+        changed = true;
+      }
+    }
+    var presentTrash = new Set(newTrashList);
+    for (var tr = 0; tr < state.trash.length; tr++) {
+      var oldTrash = state.trash[tr];
+      if (!presentTrash.has(oldTrash)) {
+        state.etags.delete(-oldTrash);
+        forgetPullData(-oldTrash);
         changed = true;
       }
     }
@@ -9154,6 +9473,24 @@
         changed = true;
       }
     }
+    for (var tei = 0; tei < trashEntries.length; tei++) {
+      var tEntry = trashEntries[tei];
+      var tKey = -tEntry.n;
+      if (!state.etags.has(tKey)) {
+        state.etags.set(tKey, tEntry.etag);
+      } else if (state.etags.get(tKey) !== tEntry.etag) {
+        state.etags.set(tKey, tEntry.etag);
+        forgetPullData(tKey);
+        changed = true;
+      }
+    }
+    state.trash = newTrashList;
+    if (state.trash.length === 0 && state.overviewScope !== "bosses") {
+      state.overviewScope = "bosses";
+      state.tabShownComplete = {};
+      writeOverviewScopeToUrl();
+      changed = true;
+    }
     state.pulls = newList;
     if (newList.length === 0) state.lastUploadedMs = null;
     else if (latestUploaded !== null) state.lastUploadedMs = latestUploaded;
@@ -9165,7 +9502,7 @@
       applyInitialHash(newList);
       changed = true;
     } else {
-      if (typeof state.selected === "number" && newList.indexOf(state.selected) === -1) {
+      if (typeof state.selected === "number" && !isKnownView(state.selected)) {
         state.selected = null;
         changed = true;
       }
@@ -9558,6 +9895,14 @@
       var data = state.parsed.get(selectedPullNumber());
       if (data) renderMetersForSelection();
     }
+  }
+
+  for (var osb = 0; osb < overviewScopeButtons.length; osb++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        setOverviewScope(btn.getAttribute("data-overview-scope"));
+      });
+    })(overviewScopeButtons[osb]);
   }
 
   var healButtons = document.querySelectorAll("button[data-heal-mode]");
