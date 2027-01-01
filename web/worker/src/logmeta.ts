@@ -717,15 +717,14 @@ export async function validateTrashPrefix(compressed: Uint8Array): Promise<void>
   }
   const writer = decompressor.writable.getWriter();
   const reader = decompressor.readable.getReader();
-  let writeFailure: unknown = null;
   const writeDone = (async () => {
     try {
       for (let off = 0; off < compressed.length; off += 512) {
         await writer.write(compressed.subarray(off, Math.min(compressed.length, off + 512)));
       }
       await writer.close();
-    } catch (err) {
-      writeFailure = err;
+    } catch {
+      // Aborts on truncation and gzip writer failures are reported by the reader.
     }
   })();
   const chunks: Uint8Array[] = [];
@@ -752,9 +751,6 @@ export async function validateTrashPrefix(compressed: Uint8Array): Promise<void>
   } finally {
     await writeDone.catch(() => undefined);
     try { reader.releaseLock(); } catch { /* ignore */ }
-  }
-  if (writeFailure !== null && !(writeFailure instanceof Error && /abort/i.test(writeFailure.message))) {
-    // The reader usually reports the same failure first; this is a fallback.
   }
   const all = new Uint8Array(total);
   let offset = 0;

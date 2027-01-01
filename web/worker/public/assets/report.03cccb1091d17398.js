@@ -533,6 +533,8 @@
   var overviewTimelineChartEl = document.getElementById("overview-timeline-chart");
   var overviewTimelineReadoutEl = document.getElementById("overview-timeline-readout");
   var overviewTimelineLegendEl = document.getElementById("overview-timeline-legend");
+  var overviewTimelineNoteEl = document.getElementById("overview-timeline-note");
+  var overviewTimelineCaptionEl = document.getElementById("overview-timeline-caption");
   var overviewLegendButtons = Array.from(overviewTimelineLegendEl.querySelectorAll("button[data-overview-series]"));
   var healEffectiveBtn = document.getElementById("heal-effective");
   var healRawBtn = document.getElementById("heal-raw");
@@ -1241,6 +1243,30 @@
   function isKnownView(view) {
     if (isTrashId(view)) return state.trash.indexOf(-view) !== -1;
     return state.pulls.indexOf(view) !== -1;
+  }
+  function pullRefLabel(view) {
+    return isTrashId(view) ? "Trash " + (-view) : "Pull " + view;
+  }
+  function pullCompactLabel(view) {
+    return isTrashId(view) ? "T" + (-view) : "P" + view;
+  }
+  function isTrashContextView() {
+    return isTrashId(state.selected) || (isOverviewView() && state.overviewScope === "trash");
+  }
+  function isAllContextView() {
+    return isOverviewView() && state.overviewScope === "all";
+  }
+  function countParsedScopes(parsed) {
+    var boss = 0, trash = 0;
+    var list = Array.isArray(parsed) ? parsed : [];
+    for (var i = 0; i < list.length; i++) {
+      if (isTrashId(list[i].n)) trash++;
+      else boss++;
+    }
+    return { boss: boss, trash: trash };
+  }
+  function pluralWord(n, singular, plural) {
+    return fmt(n) + " " + (n === 1 ? singular : plural);
   }
   function viewKindFor(view) {
     if (view === null) return "overview";
@@ -3554,7 +3580,7 @@
 
   function dispelEventText(ev, combined) {
     var text = fmtClock(ev.t) + " · " + ev.caster + " dispels " + (ev.spell || "an effect") + " on " + ev.target;
-    if (combined && ev.pull !== null && ev.pull !== undefined) text = "Pull " + ev.pull + " · " + text;
+    if (combined && ev.pull !== null && ev.pull !== undefined) text = pullRefLabel(ev.pull) + " · " + text;
     return text;
   }
 
@@ -4032,6 +4058,41 @@
   var OVERVIEW_DRAW_BUDGET = 1600;
   var OVERVIEW_READOUT_IDLE = "Hover or focus the chart to read rates by fight. Activate a pull band to open that pull.";
 
+  function overviewTimelineCopy() {
+    if (state.overviewScope === "trash") {
+      return {
+        note: "Rates are per stretch · hover or use arrow keys",
+        caption: "Trash stretches only, time outside trash is not shown",
+        idle: "Hover or focus the chart to read rates by stretch. Activate a stretch band to open that stretch.",
+        aria: "Raid timeline chart. Trash stretches are laid end to end with time outside trash removed. Hover or use the left and right arrow keys to read rates by stretch, and activate a stretch band to open that stretch."
+      };
+    }
+    if (state.overviewScope === "all") {
+      return {
+        note: "Rates are per pull or stretch · hover or use arrow keys",
+        caption: "Boss fights and trash stretches, time outside them is not shown",
+        idle: "Hover or focus the chart to read rates by pull or stretch. Activate a band to open that pull or trash stretch.",
+        aria: "Raid timeline chart. Boss fights and trash stretches are laid end to end with time outside them removed. Hover or use the left and right arrow keys to read rates by pull or stretch, and activate a band to open that pull or trash stretch."
+      };
+    }
+    return {
+      note: "Rates are per pull · hover or use arrow keys",
+      caption: "Boss fights only, time between pulls is not shown",
+      idle: OVERVIEW_READOUT_IDLE,
+      aria: "Raid timeline chart. Boss fights are laid end to end with time between pulls removed. Hover or use the left and right arrow keys to read rates by fight, and activate a pull band to open it."
+    };
+  }
+
+  function updateOverviewTimelineCopy() {
+    var copy = overviewTimelineCopy();
+    if (overviewTimelineNoteEl) overviewTimelineNoteEl.textContent = copy.note;
+    if (overviewTimelineCaptionEl) overviewTimelineCaptionEl.textContent = copy.caption;
+    if (overviewTimelineReadoutEl && overviewTimelineReadoutEl.className.indexOf("idle") !== -1) {
+      overviewTimelineReadoutEl.textContent = copy.idle;
+    }
+    return copy;
+  }
+
   function overviewTruncate(text, maxChars) {
     var chars = Array.from(text);
     if (maxChars < 2) return "";
@@ -4128,7 +4189,8 @@
   }
 
   function overviewTimelineCaptionIdle() {
-    overviewTimelineReadoutEl.textContent = OVERVIEW_READOUT_IDLE;
+    var copy = overviewTimelineCopy();
+    overviewTimelineReadoutEl.textContent = copy.idle;
     overviewTimelineReadoutEl.className = "readout idle";
   }
 
@@ -4191,7 +4253,7 @@
     var parts = [];
     if (seg.trash) parts.push("Trash " + (-seg.pull));
     else parts.push(seg.boss + (seg.attempt !== null ? " · Attempt " + fmt(seg.attempt) : "") + " · " + seg.outcomeText + " · Pull " + seg.pull);
-    parts.push("Fight time " + fmtClock(p.t) + (p.width > 1 ? "–" + fmtClock(p.t + p.width) : ""));
+    parts.push((seg.trash ? "Stretch time " : "Fight time ") + fmtClock(p.t) + (p.width > 1 ? "–" + fmtClock(p.t + p.width) : ""));
     if (state.overviewVisibility.dps) parts.push("DPS " + fmtOne(p.dps));
     if (state.overviewVisibility.hps) parts.push("HPS " + fmtOne(p.hps));
     if (state.overviewVisibility.dtps) parts.push("DTPS " + fmtOne(p.dtps));
@@ -4228,6 +4290,7 @@
 
   function renderOverviewTimeline() {
     if (!overviewTimelineChartEl) return;
+    var timelineCopy = updateOverviewTimelineCopy();
     var sig = overviewTimelineSignature();
     if (sig === state.overviewTimelineSig && (overviewTimelineChartEl.firstChild || overviewViewIds().length === 0)) {
       updateOverviewHover();
@@ -4376,7 +4439,7 @@
     svg.setAttribute("viewBox", "0 0 " + w + " " + h);
     svg.setAttribute("role", "group");
     svg.setAttribute("tabindex", "0");
-    svg.setAttribute("aria-label", "Raid timeline chart. Boss fights are laid end to end with time between pulls removed. Hover or use the left and right arrow keys to read rates by fight, and activate a pull band to open it.");
+    svg.setAttribute("aria-label", timelineCopy.aria);
 
     for (var g = 0; g <= 4; g++) {
       var gy = plotTop + plotH - (g / 4) * plotH;
@@ -4635,8 +4698,21 @@
       else if (segments[cn].kind === "failed") failedSegments++;
       else loadingSegments++;
     }
-    var unit = state.overviewScope === "bosses" ? [" pull", " pulls"] : (state.overviewScope === "trash" ? [" stretch", " stretches"] : [" fight", " fights"]);
-    var subParts = [fmt(segments.length) + (segments.length === 1 ? unit[0] : unit[1])];
+    var subParts = [];
+    if (state.overviewScope === "bosses") {
+      subParts.push(pluralWord(segments.length, "pull", "pulls"));
+    } else if (state.overviewScope === "trash") {
+      subParts.push(pluralWord(segments.length, "stretch", "stretches"));
+    } else {
+      var bossSegs = 0, trashSegs = 0;
+      for (var uci = 0; uci < segments.length; uci++) {
+        if (segments[uci].trash) trashSegs++;
+        else bossSegs++;
+      }
+      if (bossSegs > 0) subParts.push(pluralWord(bossSegs, "pull", "pulls"));
+      if (trashSegs > 0) subParts.push(pluralWord(trashSegs, "trash stretch", "trash stretches"));
+      if (subParts.length === 0) subParts.push(pluralWord(segments.length, "pull or stretch", "pulls and stretches"));
+    }
     if (failedSegments > 0) subParts.push(fmt(failedSegments) + " failed");
     if (loadingSegments > 0) subParts.push(fmt(loadingSegments) + " loading");
     overviewTimelineSubEl.textContent = subParts.join(" · ");
@@ -6413,7 +6489,7 @@
     var rows = [];
     for (var ei = 0; ei < events.length; ei++) {
       var row = [];
-      if (pullCol) row.push(String(events[ei].pull));
+      if (pullCol) row.push(isTrashId(events[ei].pull) ? pullRefLabel(events[ei].pull) : String(events[ei].pull));
       row.push(fmtClock(events[ei].t), events[ei].spell, events[ei].target);
       rows.push(row);
     }
@@ -7370,7 +7446,9 @@
       }
       if (state.overviewScope !== "bosses") {
         sub.appendChild(el("span", "·", "sep"));
-        sub.appendChild(el("span", "Fighting time excludes gaps over 15s without combat"));
+        sub.appendChild(el("span", state.overviewScope === "trash"
+          ? "Fighting time excludes gaps over 15s without combat"
+          : "Trash fighting time excludes gaps over 15s without combat"));
       }
     }
     titleWrap.appendChild(sub);
@@ -7415,9 +7493,10 @@
     }
     var byNum = new Map();
     for (var pi = 0; pi < parsed.length; pi++) byNum.set(parsed[pi].n, parsed[pi].data);
+    var tableScope = state.overviewScope;
     var columns = [
-      { label: "Pull", cls: "num" },
-      { label: "Boss", cls: "ability" },
+      { label: tableScope === "bosses" ? "Pull" : "Ref", cls: "num" },
+      { label: tableScope === "bosses" ? "Boss" : (tableScope === "trash" ? "Stretch" : "Boss / Trash"), cls: "ability" },
       { label: "Result", cls: "" },
       { label: "Duration", cls: "num" },
       { label: "DPS", cls: "num" },
@@ -7444,6 +7523,10 @@
         var nameBtn = document.createElement("button");
         nameBtn.type = "button";
         nameBtn.className = "pull-link" + (trash ? " pull-link-trash" : "");
+        if (trash) {
+          nameBtn.setAttribute("data-trash", String(-n));
+          nameBtn.setAttribute("aria-label", "Open Trash " + (-n));
+        }
         nameBtn.appendChild(el("span", name));
         if (attempt !== null) nameBtn.appendChild(el("span", "Attempt " + fmt(attempt), "pull-link-attempt"));
         (function (pullNumber) {
@@ -7745,7 +7828,9 @@
     utilityBodyEl.textContent = "";
     var parsed = selectedParsedForMeters();
     if (parsed.length === 0) {
-      utilityBodyEl.appendChild(el("div", "No pull selected.", "empty panel"));
+      var noSel = isTrashId(selectedPullNumber()) ? "No stretch selected." :
+        (isTrashContextView() ? "No trash stretch selected." : (isAllContextView() ? "No pull or stretch selected." : "No pull selected."));
+      utilityBodyEl.appendChild(el("div", noSel, "empty panel"));
       return;
     }
     var scope = isOverviewView() || isGroupView() ? "combined" : "pull";
@@ -7855,15 +7940,26 @@
     bht.appendChild(el("span", fmt(u.buffs.size) + (u.buffs.size === 1 ? " player" : " players") + " · " + fmt(u.uniqueBuffs) + (u.uniqueBuffs === 1 ? " unique aura" : " unique auras"), "panel-sub"));
     bh.appendChild(bht);
     buffsWrap.appendChild(bh);
-    var partialBuff = "Partial data: only aura events inside this pull are available. Auras applied before the pull are missing, so uptimes can be lower than the full fight.";
+    var trashUtility = isTrashId(selectedPullNumber()) || isTrashContextView();
+    var allUtility = isAllContextView();
+    var partialBuff;
+    if (isTrashId(selectedPullNumber())) {
+      partialBuff = "Partial data: only aura events inside the trash stretch are available. Auras applied before the stretch are missing, so uptimes can be lower than the full stretch.";
+    } else if (isOverviewView() && state.overviewScope === "trash") {
+      partialBuff = "Partial data: only aura events inside each trash stretch are available. Auras applied before the stretch are missing, so uptimes can be lower than the full stretch.";
+    } else if (allUtility) {
+      partialBuff = "Partial data: only aura events inside each pull or trash stretch are available. Auras applied before them are missing, so uptimes can be lower than the full fight or stretch.";
+    } else {
+      partialBuff = "Partial data: only aura events inside this pull are available. Auras applied before the pull are missing, so uptimes can be lower than the full fight.";
+    }
     for (var pp2 = 0; pp2 < parsed.length; pp2++) {
       var pn = parsed[pp2].n;
       var pd = parsed[pp2].data;
-      if (pd.partial && typeof pd.partial.buffs === "string") partialBuff = "Partial data: " + pd.partial.buffs;
+      if (!trashUtility && !allUtility && pd.partial && typeof pd.partial.buffs === "string") partialBuff = "Partial data: " + pd.partial.buffs;
     }
     buffsWrap.appendChild(el("div", partialBuff, "note-banner"));
     if (buffRowsAll.length === 0) {
-      buffsWrap.appendChild(el("div", "No buffs recorded in this pull.", "empty"));
+      buffsWrap.appendChild(el("div", (trashUtility || allUtility) ? "No buffs recorded in this selection." : "No buffs recorded in this pull.", "empty"));
     } else {
       var byPlayerBuff = new Map();
       for (var bi = 0; bi < buffRowsAll.length; bi++) {
@@ -8040,7 +8136,7 @@
       var t = sorted[i];
       if (t.localT === null) continue;
       var clock = fmtClock(t.localT);
-      var label = combined ? "P" + t.pull + " " + clock : clock;
+      var label = combined ? pullCompactLabel(t.pull) + " " + clock : clock;
       if (label !== lastLabel) { parts.push(label); lastLabel = label; }
     }
     return parts.join(", ");
@@ -8528,7 +8624,15 @@
 
     var chartWrap = el("div", "", "cons-timeline-chart timeline-trackers");
     if (collection.combined) {
-      chartWrap.appendChild(el("div", "Fights are laid end to end on this axis; time between fights and trash are not shown. Food, flasks and other uses before a pull are missing.", "cons-combined-note"));
+      var combinedNote;
+      if (isOverviewView() && state.overviewScope === "trash") {
+        combinedNote = "Trash stretches are laid end to end on this axis; time outside trash is not shown. Food, flasks and other uses before a stretch are missing.";
+      } else if (isOverviewView() && state.overviewScope === "all") {
+        combinedNote = "Pulls and trash stretches are laid end to end on this axis; time outside them is not shown. Food, flasks and other uses before a pull or stretch are missing.";
+      } else {
+        combinedNote = "Fights are laid end to end on this axis; time between fights and trash are not shown. Food, flasks and other uses before a pull are missing.";
+      }
+      chartWrap.appendChild(el("div", combinedNote, "cons-combined-note"));
     }
     if (layout.groups.length === 0) {
       chartWrap.appendChild(el("div", "Select categories from the sidebar to view consumable usage on the timeline", "empty cons-timeline-empty"));
@@ -8620,7 +8724,7 @@
             barRect.setAttribute("data-category", group.category);
             barRect.setAttribute("data-item", bar.aura);
             barRect.setAttribute("data-pull", String(bar.pull));
-            var barText = (collection.combined ? "Pull " + bar.pull + " · " : "") +
+            var barText = (collection.combined ? pullRefLabel(bar.pull) + " · " : "") +
               fmtClock(bar.start) + " to " + fmtClock(bar.end) + " · " + bar.player + " · " + group.displayName + ": " + bar.aura;
             barRect.setAttribute("aria-label", barText);
             var btitle = svgEl("title");
@@ -8648,7 +8752,7 @@
             tick.setAttribute("data-category", group.category);
             tick.setAttribute("data-item", tickUse.item);
             tick.setAttribute("data-pull", String(tickUse.pull));
-            var tickText = (collection.combined ? "Pull " + tickUse.pull + " · " : "") +
+            var tickText = (collection.combined ? pullRefLabel(tickUse.pull) + " · " : "") +
               fmtClock(tickUse.t) + " · " + tickUse.player + " · " + group.displayName + ": " + tickUse.item;
             tick.setAttribute("aria-label", tickText);
             var ttitle = svgEl("title");
@@ -8719,16 +8823,31 @@
     var ht = el("div", "", "panel-head-text");
     ht.appendChild(el("h2", "CONSUMES"));
     var subText = fmt(uses.length) + (uses.length === 1 ? " use" : " uses");
-    if (collection.combined && collection.fights.length > 0) subText += " · combined across " + collection.fights.length + (collection.fights.length === 1 ? " fight" : " fights");
+    if (collection.combined && collection.fights.length > 0) {
+      if (isOverviewView() && state.overviewScope === "trash") {
+        var cCountsT = countParsedScopes(parsed);
+        subText += " · combined across " + pluralWord(cCountsT.trash, "trash stretch", "trash stretches");
+      } else if (isOverviewView() && state.overviewScope === "all") {
+        var cCountsA = countParsedScopes(parsed);
+        var acrossParts = [];
+        if (cCountsA.boss > 0) acrossParts.push(pluralWord(cCountsA.boss, "pull", "pulls"));
+        if (cCountsA.trash > 0) acrossParts.push(pluralWord(cCountsA.trash, "trash stretch", "trash stretches"));
+        subText += " · combined across " + acrossParts.join(" and ");
+      } else {
+        subText += " · combined across " + collection.fights.length + (collection.fights.length === 1 ? " fight" : " fights");
+      }
+    }
     ht.appendChild(el("span", subText, "panel-sub"));
     head.appendChild(ht);
     consumablesBodyEl.appendChild(head);
 
     var viewTabs = el("div", "", "cons-view-tabs");
+    var trashLabels = isTrashId(selectedPullNumber()) || (isOverviewView() && state.overviewScope === "trash");
+    var allLabels = isOverviewView() && state.overviewScope === "all";
     var modes = [
       ["overview", "Raid Overview"],
       ["breakdown", "Player Breakdown"],
-      ["matrix", "Encounter Matrix"],
+      ["matrix", trashLabels ? "Stretch Matrix" : (allLabels ? "Pull/Stretch Matrix" : "Encounter Matrix")],
       ["timeline", "Timeline"]
     ];
     for (var m = 0; m < modes.length; m++) {
@@ -8748,7 +8867,17 @@
     }
     consumablesBodyEl.appendChild(viewTabs);
 
-    consumablesBodyEl.appendChild(el("div", "Uses before the pull are missing: only consumable uses recorded inside the encounter are listed.", "note-banner cons-partial"));
+    var consPartialText;
+    if (isTrashId(selectedPullNumber())) {
+      consPartialText = "Uses before the trash stretch are missing: only consumable uses recorded inside the stretch are listed.";
+    } else if (isOverviewView() && state.overviewScope === "trash") {
+      consPartialText = "Uses before each trash stretch are missing: only consumable uses recorded inside the stretch are listed.";
+    } else if (isOverviewView() && state.overviewScope === "all") {
+      consPartialText = "Uses before each pull or trash stretch are missing: only consumable uses recorded inside them are listed.";
+    } else {
+      consPartialText = "Uses before the pull are missing: only consumable uses recorded inside the encounter are listed.";
+    }
+    consumablesBodyEl.appendChild(el("div", consPartialText, "note-banner cons-partial"));
     if (uses.length === 0) {
       consumablesBodyEl.appendChild(el("div", "No consumable usage recorded", "empty"));
       return;
@@ -8799,7 +8928,21 @@
     var head = el("div", "", "panel-head");
     var ht = el("div", "", "panel-head-text");
     ht.appendChild(el("h2", "DEATH LOG"));
-    ht.appendChild(el("span", deaths.length + (deaths.length === 1 ? " death" : " deaths") + " across " + parsed.length + (parsed.length === 1 ? " encounter" : " encounters"), "panel-sub"));
+    var dCounts = countParsedScopes(parsed);
+    var acrossText;
+    if (isTrashId(selectedPullNumber())) {
+      acrossText = pluralWord(1, "trash stretch", "trash stretches");
+    } else if (isOverviewView() && state.overviewScope === "trash") {
+      acrossText = pluralWord(dCounts.trash, "trash stretch", "trash stretches");
+    } else if (isOverviewView() && state.overviewScope === "all") {
+      var acrossPartsD = [];
+      if (dCounts.boss > 0) acrossPartsD.push(pluralWord(dCounts.boss, "pull", "pulls"));
+      if (dCounts.trash > 0) acrossPartsD.push(pluralWord(dCounts.trash, "trash stretch", "trash stretches"));
+      acrossText = acrossPartsD.join(" and ");
+    } else {
+      acrossText = parsed.length + (parsed.length === 1 ? " encounter" : " encounters");
+    }
+    ht.appendChild(el("span", deaths.length + (deaths.length === 1 ? " death" : " deaths") + " across " + acrossText, "panel-sub"));
     head.appendChild(ht);
     var tools = el("div", "", "meter-head-tools");
     var modes = [["player", "Player Deaths"], ["all", "All Deaths"]];

@@ -254,7 +254,7 @@ test("overview Bosses/Trash/All switch is lazy, persisted in the URL and drives 
   assert.match(await cdp.evaluate('document.getElementById("summary").textContent'), /56s/);
   // Deaths tab in Trash scope.
   await cdp.evaluate('document.querySelector("#tab-btn-deathlog").click(); true');
-  await cdp.waitFor('document.getElementById("deathlog-body").textContent.includes("1 death across 1 encounter")', { timeout: 10000 });
+  await cdp.waitFor('document.getElementById("deathlog-body").textContent.includes("1 death across 1 trash stretch")', { timeout: 10000 });
   assert.equal(await cdp.evaluate('document.getElementById("overview-scope-row").hidden'), false);
   // Consumes and utility tabs keep the switch too.
   await cdp.evaluate('document.querySelector("#tab-btn-consumes").click(); true');
@@ -271,7 +271,7 @@ test("overview Bosses/Trash/All switch is lazy, persisted in the URL and drives 
   const allUrl = new URL(await cdp.evaluate("location.href"));
   assert.equal(allUrl.searchParams.get("scope"), "all");
   const allTable = await cdp.evaluate('document.getElementById("overview-pulls").textContent');
-  assert.ok(allTable.indexOf("The Ashen Warden") < allTable.indexOf("Trash") && allTable.indexOf("Trash") < allTable.indexOf("Fenrus the Devourer"), allTable);
+  assert.ok(allTable.indexOf("The Ashen Warden") < allTable.indexOf("T1Trash") && allTable.indexOf("T1Trash") < allTable.indexOf("Fenrus the Devourer"), allTable);
   assert.match(await cdp.evaluate('document.getElementById("summary").textContent'), /Kills2Wipes0Bosses2Trash1/);
 
   // Reload with ?scope=all shows All selected and loads trash again.
@@ -291,5 +291,231 @@ test("overview Bosses/Trash/All switch is lazy, persisted in the URL and drives 
   assert.equal(new URL(await cdp.evaluate("location.href")).searchParams.has("scope"), false);
   const bossTable = await cdp.evaluate('document.getElementById("overview-pulls").textContent');
   assert.ok(!bossTable.includes("Trash"));
+  assert.deepEqual(exceptions, []);
+});
+
+function potionLine(ts, guid, name, itemId, item) {
+  return `${ts}  SPELL_CAST_SUCCESS,${guid},"${name}",0x512,0x80000000,0000000000000000,"nil",0x80000000,0x80000000,${itemId},"${item}",0x1,${guid},0000000000000000,1500,1500,430,26,792,0,0,0,3,100,100,0,-31.44,1862.78`;
+}
+function flaskLine(ts, guid, name, itemId, item) {
+  return `${ts}  SPELL_AURA_APPLIED,${guid},"${name}",0x512,0x80000000,${guid},"${name}",0x512,0x80000000,${itemId},"${item}",0x1,BUFF`;
+}
+function contextConsumables() {
+  const lines = context.toString("utf8").split("\n");
+  const idx = lines.findIndex((l) => l.includes("ENCOUNTER_END"));
+  lines.splice(idx, 0,
+    flaskLine("7/27/2026 20:05:20.000-4", "Player-1168-0A1B2C01", "Thraxx-Nebula-US", 17626, "Flask of the Titans"),
+    flaskLine("7/27/2026 20:05:21.000-4", "Player-1168-0A1B2C02", "Mírelle-Nebula-US", 17626, "Flask of the Titans"),
+    potionLine("7/27/2026 20:05:30.000-4", "Player-1168-0A1B2C01", "Thraxx-Nebula-US", 17530, "Major Mana Potion"),
+    potionLine("7/27/2026 20:05:31.000-4", "Player-1168-0A1B2C02", "Mírelle-Nebula-US", 17530, "Major Mana Potion"),
+    potionLine("7/27/2026 20:05:32.000-4", "Player-1168-0A1B2C03", "Kael'thar-Nebula-US", 17530, "Major Mana Potion"),
+    potionLine("7/27/2026 20:05:40.000-4", "Player-1168-0A1B2C01", "Thraxx-Nebula-US", 17530, "Major Mana Potion"),
+  );
+  return Buffer.from(lines.join("\n"), "utf8");
+}
+function aclConsumables() {
+  const lines = acl.toString("utf8").split("\n");
+  const idx = lines.findIndex((l) => l.includes("ENCOUNTER_END"));
+  lines.splice(idx, 0,
+    flaskLine("11/16/2026 23:43:10.0001", "Player-1000-00000001", "Player1-Realm-Normal-EU", 17626, "Flask of the Titans"),
+    potionLine("11/16/2026 23:43:12.5001", "Player-1000-00000001", "Player1-Realm-Normal-EU", 17530, "Major Mana Potion"),
+  );
+  return Buffer.from(lines.join("\n"), "utf8");
+}
+
+test("trash bands, timeline wording, pulls links and Trash/All tabs at 1440 and 390", { timeout: 120000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
+  const raid = crypto.randomBytes(16).toString("hex");
+  const boss1 = contextConsumables();
+  await putPull(raid, 1, boss1);
+  await putPull(raid, 2, aclConsumables());
+  const list = await (await fetch(`${server.base}/api/raids/${raid}`)).json();
+  const starts = list.pulls.map((p) => p.startMs).sort((a, b) => a - b);
+  const tStart = Math.round((starts[0] + starts[1]) / 2);
+  const trashText = boss1.toString("utf8").split("\n").filter((l) => !l.includes("ENCOUNTER_START") && !l.includes("ENCOUNTER_END")).join("\n");
+  await putTrash(raid, 1, Buffer.from(trashText, "utf8"), tStart, tStart + 300000);
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await openReport(raid);
+  await waitBossesLoaded();
+  await sleep(200);
+
+  const copySnapshot = async () => cdp.evaluate(`(function () {
+    var svg = document.querySelector("#overview-timeline-chart svg");
+    return {
+      note: document.getElementById("overview-timeline-note").textContent,
+      caption: document.getElementById("overview-timeline-caption").textContent,
+      idle: document.getElementById("overview-timeline-readout").textContent,
+      aria: svg ? svg.getAttribute("aria-label") : "",
+      sub: document.getElementById("overview-timeline-sub").textContent
+    };
+  })()`);
+  const bossCopy = await copySnapshot();
+  assert.equal(bossCopy.note, "Rates are per pull · hover or use arrow keys");
+  assert.equal(bossCopy.caption, "Boss fights only, time between pulls is not shown");
+  assert.equal(bossCopy.idle, "Hover or focus the chart to read rates by fight. Activate a pull band to open that pull.");
+  assert.match(bossCopy.aria, /Boss fights are laid end to end with time between pulls removed/);
+  assert.equal(bossCopy.sub, "2 pulls");
+  assert.equal(await cdp.evaluate('document.querySelectorAll("#overview-pulls .pull-link-trash").length'), 0);
+
+  const clickScope = async (scope, expected) => {
+    await cdp.evaluate(`document.querySelector("#overview-scope button[data-overview-scope=${scope}]").click(); true`);
+    await cdp.waitFor(`document.getElementById("overview-progress").textContent === ${JSON.stringify(expected)}`, { timeout: 30000 });
+    await cdp.waitFor('!!document.querySelector("#overview-timeline-chart svg")', { timeout: 10000 });
+    await sleep(120);
+  };
+  const clickTab = async (tab, waitSel) => {
+    await cdp.evaluate(`document.querySelector("#tab-btn-${tab}").click(); true`);
+    if (waitSel) await cdp.waitFor(waitSel, { timeout: 15000 });
+  };
+  const backOverview = async (expected) => {
+    await cdp.evaluate('document.getElementById("overview-button").click(); true');
+    await cdp.waitFor(`location.hash === "#overview" && document.getElementById("overview-progress").textContent === ${JSON.stringify(expected)}`, { timeout: 30000 });
+    await sleep(100);
+  };
+
+  // Trash mode copy and band styling/activation.
+  await clickScope("trash", "All 1 stretch loaded");
+  const trashCopy = await copySnapshot();
+  assert.equal(trashCopy.note, "Rates are per stretch · hover or use arrow keys");
+  assert.equal(trashCopy.caption, "Trash stretches only, time outside trash is not shown");
+  assert.equal(trashCopy.idle, "Hover or focus the chart to read rates by stretch. Activate a stretch band to open that stretch.");
+  assert.match(trashCopy.aria, /Trash stretches are laid end to end with time outside trash removed/);
+  assert.equal(trashCopy.sub, "1 stretch");
+  for (const bad of ["Boss fights only", "per pull", "Activate a pull band", "fights"]) {
+    assert.ok(!JSON.stringify(trashCopy).includes(bad), "trash copy has no boss-only wording: " + bad + " " + JSON.stringify(trashCopy));
+  }
+  const bandInfo = async () => cdp.evaluate(`(function () {
+    var band = document.querySelector('#overview-timeline-chart .overview-band.neutral');
+    if (!band) return null;
+    var rect = band.querySelector(".band-rect");
+    var name = band.querySelector(".band-name");
+    var rs = getComputedStyle(rect);
+    var ns = getComputedStyle(name);
+    return {
+      pull: band.getAttribute("data-band-pull"),
+      role: band.getAttribute("role"),
+      tabindex: band.getAttribute("tabindex"),
+      aria: band.getAttribute("aria-label"),
+      fill: rs.fill,
+      stroke: rs.stroke,
+      strokeWidth: rs.strokeWidth,
+      nameFill: ns.fill,
+      text: band.textContent
+    };
+  })()`);
+  const trashBand = await bandInfo();
+  assert.ok(trashBand, "trash band exists");
+  assert.equal(trashBand.pull, "-1");
+  assert.equal(trashBand.role, "button");
+  assert.equal(trashBand.tabindex, "0");
+  assert.match(trashBand.aria, /^Trash 1:/);
+  assert.notEqual(trashBand.fill, "rgb(0, 0, 0)");
+  assert.notEqual(trashBand.fill, "none");
+  assert.notEqual(trashBand.stroke, "none");
+  assert.equal(trashBand.nameFill, "rgb(230, 232, 236)");
+  assert.ok(trashBand.text.includes("Trash"));
+  // Boss band hover/focus rule uses the same generic class rule; neutral band has its own fill/stroke.
+  await cdp.evaluate('document.querySelector("#overview-timeline-chart .overview-band.neutral").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); true');
+  await cdp.waitFor('location.hash === "#trash=1" && document.getElementById("summary").textContent.startsWith("Trash")', { timeout: 20000 });
+  await backOverview("All 1 stretch loaded");
+  await cdp.evaluate('document.querySelector("#overview-timeline-chart .overview-band.neutral").focus(); true');
+  assert.equal(await cdp.evaluate('document.activeElement && document.activeElement.getAttribute("class")'), "overview-band neutral");
+  await cdp.evaluate('document.querySelector("#overview-timeline-chart .overview-band.neutral").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); true');
+  await cdp.waitFor('location.hash === "#trash=1"', { timeout: 20000 });
+  await backOverview("All 1 stretch loaded");
+
+  // Pulls table Trash link: styled as a quieter link, mouse and keyboard open trash page.
+  const linkInfo = await cdp.evaluate(`(function () {
+    var b = document.querySelector("#overview-pulls .pull-link-trash");
+    var cs = getComputedStyle(b);
+    return { tag: b.tagName, color: cs.color, cursor: cs.cursor, opacity: cs.opacity, dataTrash: b.getAttribute("data-trash"), aria: b.getAttribute("aria-label"), text: b.textContent };
+  })()`);
+  assert.equal(linkInfo.tag, "BUTTON");
+  assert.equal(linkInfo.cursor, "pointer");
+  assert.equal(linkInfo.color, "rgb(126, 160, 255)");
+  assert.ok(parseFloat(linkInfo.opacity) < 1 && parseFloat(linkInfo.opacity) > 0.5);
+  assert.equal(linkInfo.dataTrash, "1");
+  await cdp.evaluate('document.querySelector("#overview-pulls .pull-link-trash").click(); true');
+  await cdp.waitFor('location.hash === "#trash=1"', { timeout: 20000 });
+  await backOverview("All 1 stretch loaded");
+  await cdp.evaluate('document.querySelector("#overview-pulls .pull-link-trash").focus(); true');
+  await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  await cdp.send("Input.dispatchKeyEvent", { type: "char", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  await cdp.waitFor('location.hash === "#trash=1"', { timeout: 20000 });
+  await backOverview("All 1 stretch loaded");
+
+  // Trash tab wording (Deaths, Consumes, Utility).
+  await clickTab("deathlog", 'document.getElementById("deathlog-body").textContent.includes("across")');
+  const trashDeathSub = await cdp.evaluate('document.querySelector("#deathlog-body .panel-sub").textContent');
+  assert.match(trashDeathSub, /1 death across 1 trash stretch$/);
+  assert.ok(!trashDeathSub.includes("encounter"));
+  await clickTab("consumes", '!!document.querySelector("#consumables-body .panel-sub")');
+  const trashConsSub = await cdp.evaluate('document.querySelector("#consumables-body .panel-sub").textContent');
+  assert.match(trashConsSub, /^\d+ uses$/);
+  assert.ok(!trashConsSub.includes("fight"));
+  const trashConsPartial = await cdp.evaluate('document.querySelector("#consumables-body .cons-partial").textContent');
+  assert.match(trashConsPartial, /before each trash stretch/);
+  assert.ok(!trashConsPartial.includes("encounter"));
+  assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body .cons-view-tab")).find(function (b) { return b.textContent === "Stretch Matrix"; }) !== undefined'), true);
+  await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body .cons-view-tab")).find(function (b) { return b.textContent === "Timeline"; }).click(); true');
+  await cdp.waitFor('!!document.querySelector("#consumables-body .cons-timeline-chart")', { timeout: 10000 });
+  assert.equal(await cdp.evaluate('!!document.querySelector("#consumables-body .cons-combined-note")'), false, "single trash stretch is not combined");
+  await clickTab("utility", 'document.getElementById("utility-body").textContent.length > 0');
+  const trashUtilityText = await cdp.evaluate('document.getElementById("utility-body").textContent');
+  assert.ok(!/inside this pull|before the pull|full fight\.|pulls contain/i.test(trashUtilityText), trashUtilityText.slice(0, 2000));
+
+  // All mode copy, band, and tab wording.
+  await clickTab("summary", 'document.getElementById("tab-summary").hidden === false');
+  await clickScope("all", "All 3 loaded");
+  const allCopy = await copySnapshot();
+  assert.equal(allCopy.note, "Rates are per pull or stretch · hover or use arrow keys");
+  assert.equal(allCopy.caption, "Boss fights and trash stretches, time outside them is not shown");
+  assert.equal(allCopy.idle, "Hover or focus the chart to read rates by pull or stretch. Activate a band to open that pull or trash stretch.");
+  assert.match(allCopy.aria, /Boss fights and trash stretches are laid end to end with time outside them removed/);
+  assert.equal(allCopy.sub, "2 pulls · 1 trash stretch");
+  assert.ok(!allCopy.sub.includes("fights"));
+  assert.ok(!allCopy.caption.includes("Boss fights only"));
+  const allBand = await bandInfo();
+  assert.equal(allBand.pull, "-1");
+  assert.notEqual(allBand.fill, "rgb(0, 0, 0)");
+  assert.notEqual(allBand.stroke, "none");
+  await clickTab("deathlog", 'document.getElementById("deathlog-body").textContent.includes("across")');
+  const allDeathSub = await cdp.evaluate('document.querySelector("#deathlog-body .panel-sub").textContent');
+  assert.match(allDeathSub, /2 deaths across 2 pulls and 1 trash stretch$/);
+  await clickTab("consumes", '!!document.querySelector("#consumables-body .panel-sub")');
+  const allConsSub = await cdp.evaluate('document.querySelector("#consumables-body .panel-sub").textContent');
+  assert.match(allConsSub, /combined across 2 pulls and 1 trash stretch$/);
+  const allConsPartial = await cdp.evaluate('document.querySelector("#consumables-body .cons-partial").textContent');
+  assert.match(allConsPartial, /before each pull or trash stretch/);
+  assert.ok(!allConsPartial.includes("inside the encounter"));
+  assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body .cons-view-tab")).find(function (b) { return b.textContent === "Pull/Stretch Matrix"; }) !== undefined'), true);
+  await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body .cons-view-tab")).find(function (b) { return b.textContent === "Timeline"; }).click(); true');
+  await cdp.waitFor('!!document.querySelector("#consumables-body .cons-combined-note")', { timeout: 10000 });
+  const allConsNote = await cdp.evaluate('document.querySelector("#consumables-body .cons-combined-note").textContent');
+  assert.match(allConsNote, /^Pulls and trash stretches are laid end to end/);
+  assert.ok(!allConsNote.includes("trash are not shown"));
+  assert.ok(!allConsNote.includes("before a pull are missing"));
+  await cdp.evaluate('(function () { var b = document.querySelector("#consumables-body .cons-select-all"); if (b) b.click(); return true; })()');
+  await cdp.waitFor('!!document.querySelector("#consumables-body [data-pull=\\"-1\\"]")', { timeout: 15000 });
+  const badMarkLabels = await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body [data-pull]")).map(function (m) { return m.getAttribute("aria-label") || ""; }).filter(function (t) { return /P-\\d|Pull -\\d/.test(t); })');
+  assert.deepEqual(badMarkLabels, []);
+  const trashMarkLabels = await cdp.evaluate('Array.from(document.querySelectorAll("#consumables-body [data-pull=\\"-1\\"]")).map(function (m) { return m.getAttribute("aria-label") || ""; })');
+  assert.ok(trashMarkLabels.length > 0 && trashMarkLabels.every((l) => l.startsWith("Trash 1 · ")), JSON.stringify(trashMarkLabels));
+  await clickTab("utility", 'document.getElementById("utility-body").textContent.length > 0');
+  const allUtilityText = await cdp.evaluate('document.getElementById("utility-body").textContent');
+  assert.ok(!/inside this pull|before the pull|full fight\.|pulls contain/i.test(allUtilityText), allUtilityText.slice(0, 2000));
+
+  // Phone width: no horizontal overflow in All mode and on the Consumes, Deaths and Utility tabs.
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await clickTab("summary", 'document.getElementById("tab-summary").hidden === false');
+  await sleep(200);
+  for (const [tab, sel] of [["consumes", "consumables-body"], ["deathlog", "deathlog-body"], ["utility", "utility-body"]]) {
+    await clickTab(tab, `document.getElementById("${sel}").textContent.length > 0`);
+    await sleep(150);
+    const overflow = await cdp.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth");
+    assert.ok(overflow <= 1, `${tab} phone overflow ${overflow}`);
+  }
+  await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
   assert.deepEqual(exceptions, []);
 });

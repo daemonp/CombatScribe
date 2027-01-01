@@ -564,6 +564,9 @@ h1, h2, h3 { margin: 0; font-weight: 400; }
 .overview-band .band-rect { stroke-width: 1; }
 .overview-band.kill .band-rect { fill: rgba(153, 161, 171, 0.08); stroke: rgba(153, 161, 171, 0.5); }
 .overview-band.wipe .band-rect { fill: rgba(255, 90, 100, 0.1); stroke: rgba(255, 90, 100, 0.55); }
+.overview-band.neutral .band-rect { fill: rgba(90, 130, 255, 0.06); stroke: rgba(90, 130, 255, 0.42); }
+.overview-band.neutral .band-name { fill: #e6e8ec; }
+.overview-band.neutral .band-meta { fill: var(--text-dim); }
 .overview-band.placeholder .band-rect { fill: rgba(255, 255, 255, 0.03); stroke: #48505e; stroke-dasharray: 3 3; }
 .overview-band.failed .band-rect { fill: rgba(255, 128, 56, 0.08); stroke: rgba(255, 128, 56, 0.6); stroke-dasharray: 3 3; }
 .overview-band:hover .band-rect, .overview-band:focus-visible .band-rect { stroke: #7ea0ff; stroke-width: 2; }
@@ -713,7 +716,8 @@ table.data td.ability { color: var(--text); overflow-wrap: anywhere; }
 #pulls button.rail-trash .pull-name { font-size: 13px; color: var(--text-secondary); }
 #pulls button.rail-trash[aria-current="true"] .pull-name { color: var(--text); }
 #pulls li.rail-trash-item { list-style: none; }
-.pull-link-trash { color: var(--text-secondary); }
+.pull-link-trash { color: var(--accent-text); opacity: 0.78; }
+.pull-link-trash:hover, .pull-link-trash:focus-visible { color: var(--text-strong); opacity: 1; text-decoration: underline; }
 tr.overview-row-trash { opacity: 0.86; }
 .meter-cols {
   display: flex;

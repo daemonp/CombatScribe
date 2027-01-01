@@ -56,9 +56,9 @@ export const REPORT_BODY = String.raw`
               <h2 id="overview-timeline-title">RAID TIMELINE</h2>
               <span id="overview-timeline-sub" class="panel-sub"></span>
             </div>
-            <span class="panel-note">Rates are per pull · hover or use arrow keys</span>
+            <span id="overview-timeline-note" class="panel-note">Rates are per pull · hover or use arrow keys</span>
           </div>
-          <p class="timeline-caption">Boss fights only, time between pulls is not shown</p>
+          <p id="overview-timeline-caption" class="timeline-caption">Boss fights only, time between pulls is not shown</p>
           <div id="overview-timeline-legend" class="legend" role="group" aria-label="Raid timeline series">
             <button class="legend-btn s-dps" type="button" data-overview-series="dps" aria-pressed="true"><span class="dot"></span>Raid DPS</button>
             <button class="legend-btn s-hps" type="button" data-overview-series="hps" aria-pressed="true"><span class="dot"></span>Raid HPS</button>
