@@ -4970,6 +4970,428 @@ async function scenarioTrashContractTarget() {
   }
 }
 
+function writeTrashTestState(stateRoot, raid, editKey, siteUrl, opts = {}) {
+  const dir = path.join(stateRoot, "combatscribe-live-helper");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const now = Math.floor(Date.now() / 1000);
+  const lines = [
+    "version=2",
+    `raid_id=${raid}`,
+    `edit_key=${editKey}`,
+    `site_url=${siteUrl}`,
+    `next_pull=${opts.nextPull ?? 2}`,
+    `last_pull_sec=${now}`,
+    "log_name_hex=" + Buffer.from(opts.logName ?? "WoWCombatLog-test.txt", "utf8").toString("hex"),
+    `log_offset=${opts.logOffset ?? 0}`,
+    "log_inode=0",
+    "log_inode_hi=0",
+    "log_dev=0",
+    "head_hash=0",
+    "has_log=false",
+    "claimed=true",
+    "run_initialized=true",
+    `run_map_id=${opts.mapId ?? 310}`,
+    "run_copy=9101-310-4101",
+    "run_last_end_ms=0",
+    `trash_next=${opts.trashNext ?? 1}`,
+    `trash_active_offset=${opts.trashActiveOffset ?? 0}`,
+  ];
+  const file = path.join(dir, "state");
+  fs.writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+}
+
+function reportEditKeyForTest(stateDir, raid) {
+  const text = fs.readFileSync(path.join(stateDir, "reports", raid), "utf8");
+  const m = /^edit_key=([0-9a-f]{32})$/m.exec(text);
+  assert.ok(m, "report edit key");
+  return m[1];
+}
+
+function numberedTrashLog(t) {
+  const lines = [
+    `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Fill Zone",1`,
+    ...contractBossLines({ id: 1, boss: "Fill Boss A", startMs: t(1), endMs: t(10), mapId: 310 }),
+    ...contractTrashLines({ startMs: t(11), count: 20, label: "FillTrash1" }),
+    ...contractBossLines({ id: 2, boss: "Fill Boss B", startMs: t(12), endMs: t(20), mapId: 310 }),
+    ...contractTrashLines({ startMs: t(21), count: 20, label: "FillTrash2" }),
+    ...contractBossLines({ id: 3, boss: "Fill Boss C", startMs: t(22), endMs: t(30), mapId: 310 }),
+    ...contractTrashLines({ startMs: t(31), count: 20, label: "FillTrash3" }),
+    ...contractBossLines({ id: 4, boss: "Fill Boss D", startMs: t(32), endMs: t(40), mapId: 310 }),
+  ];
+  return Buffer.from(lines.join("\n") + "\n", "utf8");
+}
+
+async function scenarioTrashFillNumberOverlapAndLive() {
+  console.log("scenario: helper trash keeps free positions, avoids site/stream numbers, skips overlaps and live trailing stretches");
+  const t = (sec) => Date.UTC(2026, 10, 9, 20, 0, 0) + sec * 1000;
+  const fullBytes = numberedTrashLog(t);
+  {
+    // Site has stretch 3 in slot 1; stream next would be 2; missing 1 and 2 must use other free slots.
+    const mock = await startContractMock();
+    const s = newScenario("trash-fill-numbers");
+    const logPath = path.join(s.root, "full.txt");
+    fs.writeFileSync(logPath, fullBytes);
+    try {
+      const up = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(up.code, 0, `${up.stdout}\n${up.stderr}`);
+      const raid = uniqueLinks(up.stdout)[0].split("/r/")[1];
+      const stored = mock.raids.get(raid);
+      const s3 = stored.trash.get(3);
+      stored.trash.clear();
+      stored.trash.set(1, { ...s3, n: 1 });
+      const key = reportEditKeyForTest(path.join(s.stateRoot, "combatscribe-live-helper"), raid);
+      writeTrashTestState(s.stateRoot, raid, key, mock.base, { trashNext: 2, logOffset: fs.statSync(logPath).size });
+      const dry = await runOnce(["trash", logPath, "--url", mock.base, "--dry-run"], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+      const would = dry.stdout.split("\n").filter((l) => l.includes("would upload") && l.includes(`/r/${raid}`));
+      assert.equal(would.length, 2, `two missing stretches, got: ${dry.stdout}`);
+      const nums = would.map((l) => Number(/trash (\d+)/.exec(l)[1]));
+      assert.ok(!nums.includes(1), `site slot 1 is taken: ${nums}`);
+      assert.ok(!nums.includes(2), `stream next slot 2 is reserved: ${nums}`);
+      assert.notEqual(nums[0], nums[1]);
+      const firstPutCount = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+      const r1 = await runOnce(["trash", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(r1.code, 0, `${r1.stdout}\n${r1.stderr}`);
+      assert.ok(!r1.stderr.includes("409") && !r1.stderr.includes("rejected"), r1.stderr);
+      const doc = await waitContractTrash(mock, raid, 3);
+      assert.equal(doc.trash.length, 3);
+      assert.equal(stored.trash.get(1).fingerprint, s3.fingerprint, "original slot 1 stretch preserved");
+      const putsAfterFirst = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+      assert.equal(putsAfterFirst - firstPutCount, 2, "only the two missing stretches uploaded");
+      const r2 = await runOnce(["trash", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(r2.code, 0, `${r2.stdout}\n${r2.stderr}`);
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, putsAfterFirst, "second run uploads nothing");
+      const dupUp = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dupUp.code, 0, `${dupUp.stdout}\n${dupUp.stderr}`);
+      assert.ok(dupUp.stdout.includes("already uploaded"));
+      assert.equal(stored.trash.size, 3, "duplicate upload leaves site trash unchanged");
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, putsAfterFirst, "duplicate upload sends no trash");
+    } finally {
+      await mock.close();
+    }
+  }
+  {
+    // No running stream state: slot 2 is free and must keep its position; slot 1 is taken -> fallback.
+    const mock = await startContractMock();
+    const s = newScenario("trash-fill-keep-pos");
+    const logPath = path.join(s.root, "full.txt");
+    fs.writeFileSync(logPath, fullBytes);
+    try {
+      const up = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(up.code, 0, `${up.stdout}\n${up.stderr}`);
+      const raid = uniqueLinks(up.stdout)[0].split("/r/")[1];
+      const stored = mock.raids.get(raid);
+      const s3 = stored.trash.get(3);
+      stored.trash.clear();
+      stored.trash.set(1, { ...s3, n: 1 });
+      const dry = await runOnce(["trash", logPath, "--url", mock.base, "--dry-run"], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+      const would = dry.stdout.split("\n").filter((l) => l.includes("would upload") && l.includes(`/r/${raid}`));
+      assert.equal(would.length, 2, dry.stdout);
+      const nums = would.map((l) => Number(/trash (\d+)/.exec(l)[1]));
+      assert.notEqual(nums[0], 1, "slot 1 is occupied by a different stretch");
+      assert.equal(nums[1], 2, "free position 2 is kept");
+    } finally {
+      await mock.close();
+    }
+  }
+  {
+    // Site holds only the later part of stretch 1: never upload the full overlapping stretch.
+    const mock = await startContractMock();
+    const s = newScenario("trash-fill-overlap");
+    const logPath = path.join(s.root, "full.txt");
+    fs.writeFileSync(logPath, fullBytes);
+    try {
+      const up = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(up.code, 0, `${up.stdout}\n${up.stderr}`);
+      const raid = uniqueLinks(up.stdout)[0].split("/r/")[1];
+      const stored = mock.raids.get(raid);
+      const s1 = stored.trash.get(1);
+      const s2 = stored.trash.get(2);
+      const s3 = stored.trash.get(3);
+      const mid = s1.startMs + Math.floor((s1.endMs - s1.startMs) / 2);
+      stored.trash.clear();
+      stored.trash.set(1, { ...s1, n: 1, startMs: mid, endMs: s1.endMs });
+      stored.trash.set(2, { ...s2, n: 2 });
+      stored.trash.set(3, { ...s3, n: 3 });
+      const putsBefore = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+      const dry = await runOnce(["trash", logPath, "--url", mock.base, "--dry-run"], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+      assert.ok(dry.stdout.includes("overlaps existing stretch"), `clear overlap line: ${dry.stdout}`);
+      assert.ok(!dry.stdout.includes("would upload"), `no overlapping upload: ${dry.stdout}`);
+      const real = await runOnce(["trash", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(real.code, 0, `${real.stdout}\n${real.stderr}`);
+      assert.ok(real.stdout.includes("overlaps existing stretch"), `clear overlap line real: ${real.stdout}`);
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, putsBefore, "no overlapping upload sent");
+      assert.equal(stored.trash.size, 3);
+    } finally {
+      await mock.close();
+    }
+  }
+  {
+    // A live log's trailing open stretch is left for the JSON stream; upload snapshot still includes it.
+    const mock = await startContractMock();
+    const s = newScenario("trash-fill-live");
+    const now = Date.now();
+    const base = now - 10000;
+    const lines = [
+      `${fmtLogTs(base)}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(base)}  ZONE_CHANGE,310,"Live Zone",1`,
+      ...contractBossLines({ id: 1, boss: "Live Boss", startMs: base + 1000, endMs: base + 4000, mapId: 310 }),
+      ...contractTrashLines({ startMs: base + 5000, count: 20, label: "LiveTrailing" }),
+    ];
+    const logPath = path.join(s.root, "live.txt");
+    fs.writeFileSync(logPath, lines.join("\n") + "\n");
+    try {
+      const up = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(up.code, 0, `${up.stdout}\n${up.stderr}`);
+      const raid = uniqueLinks(up.stdout)[0].split("/r/")[1];
+      const stored = mock.raids.get(raid);
+      assert.ok(stored.trash.has(1), "upload snapshot sends its trailing stretch");
+      stored.trash.clear();
+      const putsBefore = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+      const dry = await runOnce(["trash", logPath, "--url", mock.base, "--dry-run"], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+      assert.ok(dry.stdout.includes("still being written"), `live skip line: ${dry.stdout}`);
+      assert.ok(!dry.stdout.includes("would upload"), dry.stdout);
+      const real = await runOnce(["trash", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(real.code, 0, `${real.stdout}\n${real.stderr}`);
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, putsBefore);
+      assert.equal(stored.trash.size, 0);
+      // Second upload of the same log is a duplicate and must not touch trash or slots.
+      const dup = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dup.code, 0, `${dup.stdout}\n${dup.stderr}`);
+      assert.ok(dup.stdout.includes("already uploaded"));
+      assert.equal(stored.trash.size, 0, "duplicate upload leaves existing site trash alone");
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, putsBefore);
+    } finally {
+      await mock.close();
+    }
+  }
+  {
+    // Last boss recent and player still inside skips even when the last line is older than the live window.
+    const mock = await startContractMock();
+    const s = newScenario("trash-fill-recent-boss");
+    const now = Date.now();
+    const base = now - 300000;
+    const lines = [
+      `${fmtLogTs(base)}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(base)}  ZONE_CHANGE,310,"Recent Zone",1`,
+      ...contractBossLines({ id: 1, boss: "Recent Boss", startMs: base + 1000, endMs: base + 20000, mapId: 310 }),
+      ...contractTrashLines({ startMs: base + 21000, count: 20, label: "RecentTrailing" }),
+    ];
+    const logPath = path.join(s.root, "recent.txt");
+    fs.writeFileSync(logPath, lines.join("\n") + "\n");
+    try {
+      const up = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(up.code, 0, `${up.stdout}\n${up.stderr}`);
+      const raid = uniqueLinks(up.stdout)[0].split("/r/")[1];
+      const stored = mock.raids.get(raid);
+      stored.trash.clear();
+      const dry = await runOnce(["trash", logPath, "--url", mock.base, "--dry-run"], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+      assert.ok(dry.stdout.includes("last boss was recent") && dry.stdout.includes("still inside"), dry.stdout);
+      assert.ok(!dry.stdout.includes("would upload"), dry.stdout);
+      assert.equal(stored.trash.size, 0);
+    } finally {
+      await mock.close();
+    }
+  }
+  {
+    // Old, closed log still uploads its trailing stretch.
+    const mock = await startContractMock();
+    const s = newScenario("trash-fill-old-trailing");
+    const lines = [
+      `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Old Trailing Zone",1`,
+      ...contractBossLines({ id: 1, boss: "Old Trailing Boss", startMs: t(1), endMs: t(10), mapId: 310 }),
+      ...contractTrashLines({ startMs: t(11), count: 20, label: "OldTrailing" }),
+    ];
+    const logPath = path.join(s.root, "oldtrail.txt");
+    fs.writeFileSync(logPath, lines.join("\n") + "\n");
+    try {
+      const up = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(up.code, 0, `${up.stdout}\n${up.stderr}`);
+      const raid = uniqueLinks(up.stdout)[0].split("/r/")[1];
+      const stored = mock.raids.get(raid);
+      stored.trash.clear();
+      const r = await runOnce(["trash", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+      assert.match(r.stdout, /uploaded trash 1:/);
+      assert.equal(stored.trash.size, 1);
+      assert.ok(stored.trash.get(1).raw.toString("utf8").includes("OldTrailing"));
+    } finally {
+      await mock.close();
+    }
+  }
+}
+
+async function scenarioTrashLegacyStateResume() {
+  console.log("scenario: new helper resumes 6a820d3 mid-run and mid-stretch state, then helper trash fills the missed stretch");
+  const mock = await startContractMock();
+  const s = newScenario("trash-legacy-resume");
+  const t = (sec) => Date.UTC(2026, 10, 11, 20, 0, 0) + sec * 1000;
+  const logPath = path.join(s.logsDir, "WoWCombatLog-legacy.txt");
+  const preA = [
+    `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Legacy Zone",1`,
+    ...contractTrashLines({ startMs: t(1), count: 20, label: "LegacyMissed" }),
+    ...contractBossLines({ id: 1, boss: "Legacy Boss A", startMs: t(2), endMs: t(10), mapId: 310 }),
+  ];
+  const stretchPart1 = contractTrashLines({ startMs: t(11), count: 20, label: "LegacySplit" });
+  const part1 = Buffer.from((preA.join("\n") + "\n" + contractBossLines({ id: 1, boss: "Legacy Boss A", startMs: t(2), endMs: t(10), mapId: 310 }).join("\n")).replace(/\n?$/, "\n") + "\n", "utf8");
+  // Build part1 cleanly: header/zone, missed pre-boss trash, boss A complete, then first 20 lines of active stretch.
+  const part1Lines = [
+    `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Legacy Zone",1`,
+    ...contractTrashLines({ startMs: t(1), count: 20, label: "LegacyMissed" }),
+    ...contractBossLines({ id: 1, boss: "Legacy Boss A", startMs: t(2), endMs: t(10), mapId: 310 }),
+    ...stretchPart1,
+  ];
+  fs.writeFileSync(logPath, part1Lines.join("\n") + "\n");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+  let raid;
+  try {
+    raid = await h1.raidId();
+    await waitPullsMock(mock, raid, 1);
+    await sleep(1300);
+  } finally {
+    await h1.stop();
+  }
+  // Replace the new-version state with a 6a820d3-shaped state (no trash keys or active snapshot) and empty site trash.
+  const stored = mock.raids.get(raid);
+  stored.trash.clear();
+  const stateDir = h1.stateDir;
+  const stateFile = path.join(stateDir, "state");
+  const oldLines = fs.readFileSync(stateFile, "utf8").split("\n").filter((l) => !l.startsWith("trash_next=") && !l.startsWith("trash_active_offset="));
+  fs.writeFileSync(stateFile, oldLines.join("\n"), { mode: 0o600 });
+  fs.rmSync(path.join(stateDir, "trash-active"), { recursive: true, force: true });
+  // Finish the stretch with 10 more damage lines and boss B.
+  fs.appendFileSync(logPath,
+    contractTrashLines({ startMs: t(12), count: 10, label: "LegacySplit" }).join("\n") + "\n" +
+    contractBossLines({ id: 2, boss: "Legacy Boss B", startMs: t(13), endMs: t(20), mapId: 310 }).join("\n") + "\n");
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--resume"] });
+  try {
+    assert.equal(await h2.raidId(), raid);
+    await waitPullsMock(mock, raid, 2);
+    const doc = await waitContractTrash(mock, raid, 1, 12000);
+    assert.deepEqual(doc.trash.map((x) => x.n), [1]);
+    const raw = stored.trash.get(1).raw.toString("utf8");
+    assert.equal((raw.match(/SWING_DAMAGE/g) || []).length, 30, "resumed stream uploads the full mid-stretch body");
+    assert.ok(raw.includes("LegacySplit"));
+    await sleep(500);
+    assert.equal(stored.trash.size, 1);
+  } finally {
+    await h2.stop();
+  }
+  const fill = await runOnce(["trash", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+  assert.equal(fill.code, 0, `${fill.stdout}\n${fill.stderr}`);
+  assert.ok(!fill.stderr.includes("409") && !fill.stderr.includes("rejected"), fill.stderr);
+  const doc2 = await waitContractTrash(mock, raid, 2);
+  assert.equal(doc2.trash.length, 2);
+  const rawList = [...stored.trash.values()].map((x) => x.raw.toString("utf8"));
+  assert.ok(rawList.some((x) => x.includes("LegacyMissed")));
+  assert.equal(rawList.filter((x) => x.includes("LegacySplit")).length, 1, "split stretch not duplicated");
+  const puts = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+  const fill2 = await runOnce(["trash", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+  assert.equal(fill2.code, 0, `${fill2.stdout}\n${fill2.stderr}`);
+  assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, puts, "second fill uploads nothing");
+  await mock.close();
+}
+
+async function legacyFixture(name, t) {
+  const mock = await startContractMock();
+  const s = newScenario(name);
+  const logPath = path.join(s.logsDir, "WoWCombatLog-legacy.txt");
+  const part1Lines = [
+    `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Legacy Zone",1`,
+    ...contractTrashLines({ startMs: t(1), count: 20, label: "LegacyMissed" }),
+    ...contractBossLines({ id: 1, boss: "Legacy Boss A", startMs: t(2), endMs: t(10), mapId: 310 }),
+    ...contractTrashLines({ startMs: t(11), count: 20, label: "LegacySplit" }),
+  ];
+  fs.writeFileSync(logPath, part1Lines.join("\n") + "\n");
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+  let raid;
+  try {
+    raid = await h1.raidId();
+    await waitPullsMock(mock, raid, 1);
+    await sleep(1300);
+  } finally {
+    await h1.stop();
+  }
+  const stored = mock.raids.get(raid);
+  const originalA = stored.trash.get(1);
+  stored.trash.clear();
+  const stateDir = h1.stateDir;
+  const stateFile = path.join(stateDir, "state");
+  const oldLines = fs.readFileSync(stateFile, "utf8").split("\n").filter((l) => !l.startsWith("trash_next=") && !l.startsWith("trash_active_offset="));
+  fs.writeFileSync(stateFile, oldLines.join("\n"), { mode: 0o600 });
+  fs.rmSync(path.join(stateDir, "trash-active"), { recursive: true, force: true });
+  return { mock, s, logPath, t, raid, stored, originalA, stateDir };
+}
+
+async function scenarioTrashLegacyResumeExistingSite() {
+  console.log("scenario: resumed 6a820d3 state avoids existing site trash slots and skips overlapping site stretches");
+  const t = (sec) => Date.UTC(2026, 10, 12, 20, 0, 0) + sec * 1000;
+  {
+    const f = await legacyFixture("trash-legacy-slot", t);
+    try {
+      f.stored.trash.set(1, { ...f.originalA, n: 1 });
+      fs.appendFileSync(f.logPath,
+        contractTrashLines({ startMs: t(12), count: 10, label: "LegacySplit" }).join("\n") + "\n" +
+        contractBossLines({ id: 2, boss: "Legacy Boss B", startMs: t(13), endMs: t(20), mapId: 310 }).join("\n") + "\n");
+      const h2 = startHelper({ logsDir: f.s.logsDir, stateRoot: f.s.stateRoot, url: f.mock.base, args: ["--resume"] });
+      try {
+        assert.equal(await h2.raidId(), f.raid);
+        await waitPullsMock(f.mock, f.raid, 2);
+        const doc = await waitContractTrash(f.mock, f.raid, 2, 12000);
+        assert.deepEqual(doc.trash.map((x) => x.n), [1, 2]);
+        assert.equal((f.stored.trash.get(2).raw.toString("utf8").match(/SWING_DAMAGE/g) || []).length, 30);
+        assert.ok(!h2.stderr.includes("409") && !h2.stderr.includes("conflict"), h2.stderr);
+      } finally {
+        await h2.stop();
+      }
+      const puts = f.mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+      const fill = await runOnce(["trash", f.logPath, "--url", f.mock.base], { envExtra: { XDG_STATE_HOME: f.s.stateRoot } });
+      assert.equal(fill.code, 0, `${fill.stdout}\n${fill.stderr}`);
+      assert.equal(f.mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, puts, "both stretches already covered");
+    } finally {
+      await f.mock.close();
+    }
+  }
+  {
+    const f = await legacyFixture("trash-legacy-overlap", t);
+    try {
+      const fakeRaw = Buffer.from("partial later stretch\n");
+      f.stored.trash.set(1, {
+        n: 1, startMs: t(12), endMs: t(13), size: fakeRaw.length, raw: fakeRaw, gzip: zlib.gzipSync(fakeRaw),
+        fingerprint: createHash("sha256").update(fakeRaw).digest("hex"), mapId: 310, headers: {},
+      });
+      fs.appendFileSync(f.logPath,
+        contractTrashLines({ startMs: t(12), count: 10, label: "LegacySplit" }).join("\n") + "\n" +
+        contractBossLines({ id: 2, boss: "Legacy Boss B", startMs: t(13), endMs: t(20), mapId: 310 }).join("\n") + "\n");
+      const putsBefore = f.mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+      const h2 = startHelper({ logsDir: f.s.logsDir, stateRoot: f.s.stateRoot, url: f.mock.base, args: ["--resume"] });
+      try {
+        assert.equal(await h2.raidId(), f.raid);
+        await waitPullsMock(f.mock, f.raid, 2);
+        await waitFor(() => h2.stderr.includes("overlaps an existing site stretch"), 8000, "resumed stream overlap skip line");
+        await sleep(600);
+        assert.equal(f.mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, putsBefore, "overlapping resumed stretch not uploaded");
+        assert.equal(f.stored.trash.size, 1, "existing partial stretch preserved");
+        h2.assertRunning();
+      } finally {
+        await h2.stop();
+      }
+    } finally {
+      await f.mock.close();
+    }
+  }
+}
+
 async function scenarioTrashStreamCutRules() {
   console.log("scenario: stream trash overlap, reload, graveyard, leftover, outside timeout, accents, low-damage drop");
   const mock = await startContractMock();
@@ -5704,6 +6126,9 @@ async function main() {
     scenarioTrashContractTarget,
     scenarioTrashStreamCutRules,
     scenarioTrashRestartMatrix,
+    scenarioTrashFillNumberOverlapAndLive,
+    scenarioTrashLegacyStateResume,
+    scenarioTrashLegacyResumeExistingSite,
     scenarioTrashBeforeFirstBossAndIncomplete,
     scenarioTrashUploadAndTrashCommand,
     scenarioTrashResponseRulesAndNonBlocking,

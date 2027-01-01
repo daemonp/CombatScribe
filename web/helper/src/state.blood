@@ -44,6 +44,7 @@ pub struct State {
     pub raid_keys: Vec<RaidKey>,
     pub trash_next: u64,
     pub trash_active_offset: u64,
+    pub trash_fields_present: bool,
 }
 
 pub fn new_state(raid_id: str, now: u64) -> State {
@@ -71,6 +72,7 @@ pub fn new_state(raid_id: str, now: u64) -> State {
         raid_keys: Vec.new(),
         trash_next: 1,
         trash_active_offset: 0,
+        trash_fields_present: true,
     }
 }
 
@@ -223,6 +225,7 @@ pub fn state_parse(text: str) -> State fails { AppError } {
     let raid_keys: Vec<RaidKey> = Vec.new()
     let trash_next: u64 = 1
     let trash_active_offset: u64 = 0
+    let trash_fields_present = false
     for line in text.split("\n") {
         if line.len() == 0 {
             continue
@@ -287,8 +290,10 @@ pub fn state_parse(text: str) -> State fails { AppError } {
             state_remember_key(mut raid_keys, rk_raid.clone(), rk_key.clone())
         } else if key == "trash_next" {
             trash_next = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: trash_next" }
+            trash_fields_present = true
         } else if key == "trash_active_offset" {
             trash_active_offset = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: trash_active_offset" }
+            trash_fields_present = true
         }
     }
     if !validate_raid_id(raid_id) {
@@ -333,6 +338,7 @@ pub fn state_parse(text: str) -> State fails { AppError } {
         raid_keys,
         trash_next,
         trash_active_offset,
+        trash_fields_present,
     }
 }
 

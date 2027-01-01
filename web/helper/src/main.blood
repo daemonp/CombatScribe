@@ -71,6 +71,8 @@ struct Session {
     trash_next: u64,
     trash_active_offset: u64,
     trash_loaded: bool,
+    trash_legacy_resume: bool,
+    trash_existing: Vec<SiteTrash>,
     trash_disabled: bool,
     trash_retry_key: str,
     trash_retry_attempts: u32,
@@ -146,7 +148,7 @@ fn loot_help() -> str {
 }
 
 fn trash_help() -> str {
-    "usage: helper trash <log file or Logs directory> --url <site> [--dry-run]\n\nScan one WoW: Forever combat log (or the newest log in a Logs directory)\nfor trash stretches between bosses and fill the ones missing from recent\nreports this helper holds keys for. Reads the site's trash list and skips\ncovered stretches. Does not write stream state or pending files.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --dry-run         list what would be uploaded without sending trash\n  -h, --help        show this help"
+    "usage: helper trash <log file or Logs directory> --url <site> [--dry-run]\n\nScan one WoW: Forever combat log (or the newest log in a Logs directory)\nfor trash stretches between bosses and fill the ones missing from recent\nreports this helper holds keys for. Skips stretches already covered or\noverlapping site trash, leaves a live trailing stretch to stream, and picks\nfree numbers without taking the running stream's next slot. Does not write\nstream state or pending files.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --dry-run         list what would be uploaded without sending trash\n  -h, --help        show this help"
 }
 
 fn usage_line() -> str {
@@ -555,6 +557,8 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         trash_next: 1,
         trash_active_offset: 0,
         trash_loaded: false,
+        trash_legacy_resume: false,
+        trash_existing: Vec.new(),
         trash_disabled: false,
         trash_retry_key: "",
         trash_retry_attempts: 0,
@@ -624,6 +628,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         let target_keys = clone_keys(st.raid_keys)
         let target_trash_next = st.trash_next
         let target_trash_active_offset = st.trash_active_offset
+        let target_trash_fields_present = st.trash_fields_present
         match prev_opt {
             .Some(prev) => {
                 if state_is_legacy(prev) {
@@ -650,6 +655,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
                 target_finished = clone_finished_cuts(prev.finished)
                 target_trash_next = prev.trash_next
                 target_trash_active_offset = prev.trash_active_offset
+                target_trash_fields_present = prev.trash_fields_present
                 let pkeys = clone_keys(prev.raid_keys)
                 let pi: u64 = 0
                 while pi < pkeys.len() {
@@ -680,6 +686,7 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         reconcile_pending_trash(state_dir, s.raid_id.clone(), target_trash_next)?
         s.trash_next = target_trash_next
         s.trash_active_offset = target_trash_active_offset
+        s.trash_legacy_resume = !target_trash_fields_present
         s.log_name = target_log_name
         s.has_log = target_has_log && s.log_name.len() > 0
         s.inode = target_inode
@@ -773,6 +780,7 @@ priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
         raid_keys: retain_pending_keys(s.state_dir, clone_keys(s.raid_keys)),
         trash_next: s.trash_next,
         trash_active_offset: s.trash_active_offset,
+        trash_fields_present: true,
     }
 }
 
@@ -920,6 +928,10 @@ priv fn enqueue_trash_for_raid(mut s: Session, move cut: TrashCut, ended_boss: b
     let roster = roster_header_for(body_view)
     let true_start = wall_ms_to_epoch_ms(cut.start_ms)
     let true_end = wall_ms_to_epoch_ms(cut.end_ms)
+    if s.trash_existing.len() > 0 && trash_overlaps(s.trash_existing.clone(), true_start, true_end) {
+        std.sys.Stdio.eprintln("trash stretch overlaps an existing site stretch; skipped")
+        return
+    }
     let held = ended_boss || (s.run_initialized && cut.map_id > 0 && cut.map_id != s.run_map_id)
     if held {
         if trash_pending_count(s.state_dir.clone()) >= MAX_PENDING_TRASH {
@@ -1343,6 +1355,50 @@ priv fn rebuild_context_prefix(path: str, upto: u64, mut cutter: Cutter, mut tra
     }
 }
 
+priv fn rebuild_trash_state_prefix(path: str, upto: u64, mut trash: TrashTracker) needs { std.sys.Host } fails { std.sys.IoError } {
+    if upto == 0 {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK + 4096)
+    let read_off: u64 = 0
+    while read_off < upto {
+        let remaining = upto - read_off
+        let want = if remaining < MAX_READ_CHUNK { remaining } else { MAX_READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, read_off, want, mut buf)?
+        if got == 0 {
+            break
+        }
+        read_off += got
+        loop {
+            let n = buf.len()
+            if n == 0 {
+                break
+            }
+            let nl = std.bytes.find_byte(buf.view_of(), 0, n, '\n')
+            if nl >= n {
+                break
+            }
+            let lend = nl
+            if lend > 0 && buf.byte(lend - 1) == '\r' {
+                lend -= 1
+            }
+            let line = std.text.from_utf8_lossy(buf.view_range(0, lend))
+            let line_start = read_off - n
+            let line_end = line_start + nl + 1
+            buf.consume(nl + 1)
+            trash_tracker_line(mut trash, line, line_start, line_end)
+            loop {
+                match trash_tracker_take_ready(mut trash) {
+                    .Some(_) => {},
+                    .None => { break },
+                }
+            }
+        }
+    }
+}
+
 priv fn init_log_growth(mut s: Session, path: str) needs { std.sys.Host } {
     let st_opt: Option<std.sys.Stat> = try {
         .Some(std.sys.Fs.stat(path)?)
@@ -1460,12 +1516,20 @@ priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std
                     let trash = trash_tracker_new()
                     rebuild_context_prefix(path, resume_at, mut cutter, mut trash)?
                     s.cutter = cutter
-                    let loaded_active = if s.trash_active_offset == resume_at && resume_at > 0 {
-                        trash_load_active(s.state_dir.clone(), s.raid_id.clone(), resume_at, mut trash)
-                    } else {
+                    let loaded_active = if s.trash_legacy_resume {
+                        let replay = trash_tracker_new()
+                        rebuild_trash_state_prefix(path, resume_at, mut replay)?
+                        s.trash = replay
                         false
+                    } else {
+                        let loaded = if s.trash_active_offset == resume_at && resume_at > 0 {
+                            trash_load_active(s.state_dir.clone(), s.raid_id.clone(), resume_at, mut trash)
+                        } else {
+                            false
+                        }
+                        s.trash = trash
+                        loaded
                     }
-                    s.trash = trash
                     s.trash_loaded = true
                     let keep_active = if loaded_active { resume_at } else { 0 }
                     trash_active_cleanup(s.state_dir.clone(), s.raid_id.clone(), keep_active)
@@ -2590,6 +2654,25 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
     }
     say_report(s.base_url, s.raid_id)
     prepare_log(mut s)?
+    if s.trash_legacy_resume {
+        let site_read = read_site_trash(s.site_url.clone(), s.raid_id.clone())
+        if site_read.status == 200 {
+            s.trash_existing = site_read.trash
+            let first_free: u64 = 0
+            let cand: u64 = 1
+            while cand <= TRASH_NUMBER_LIMIT && first_free == 0 {
+                if !site_has_number(s.trash_existing.clone(), cand) {
+                    first_free = cand
+                }
+                cand += 1
+            }
+            if first_free > 0 {
+                s.trash_next = first_free
+            }
+        }
+        s.trash_legacy_resume = false
+        save_session_state(mut s)?
+    }
     say_report(s.base_url, s.raid_id)
     let loot_game_root = game_root_from_logs_dir(args.logs_dir.clone())
     let loot_watcher = loot_watcher_new()

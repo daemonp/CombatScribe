@@ -106,6 +106,9 @@ priv fn record_scanned_cut(cut: CutPull, mut pulls: Vec<PullInfo>) needs { std.s
 pub struct ScannedLog {
     pub pulls: Vec<PullInfo>,
     pub trash: Vec<TrashCut>,
+    pub inside_at_end: bool,
+    pub last_line_ms: u64,
+    pub latest_boss_end_ms: u64,
 }
 
 priv fn drain_scan_trash(mut tracker: TrashTracker, mut out: Vec<TrashCut>) {
@@ -126,6 +129,7 @@ pub fn scan_upload_log(path: str) -> ScannedLog needs { std.sys.Host } fails { A
     let tracker = trash_tracker_new()
     let pending = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK + 4096)
     let read_off: u64 = 0
+    let last_line_ms: u64 = 0
     let first_checked = false
     while true {
         let got = std.sys.Fs.read_at(fd, read_off, MAX_READ_CHUNK, mut pending)?
@@ -147,6 +151,10 @@ pub fn scan_upload_log(path: str) -> ScannedLog needs { std.sys.Host } fails { A
                 lend -= 1
             }
             let line = std.text.from_utf8_lossy(pending.view_range(0, lend))
+            let line_ts = timestamp_ms(line)
+            if line_ts > 0 {
+                last_line_ms = line_ts
+            }
             let line_start = read_off - n
             let line_end = line_start + nl + 1
             pending.consume(nl + 1)
@@ -181,6 +189,10 @@ pub fn scan_upload_log(path: str) -> ScannedLog needs { std.sys.Host } fails { A
             lend -= 1
         }
         let line = std.text.from_utf8_lossy(pending.view_range(0, lend))
+        let line_ts = timestamp_ms(line)
+        if line_ts > 0 {
+            last_line_ms = line_ts
+        }
         let line_start = read_off - n
         pending.consume(n)
         trash_tracker_line(mut tracker, line.clone(), line_start, read_off)
@@ -223,7 +235,16 @@ pub fn scan_upload_log(path: str) -> ScannedLog needs { std.sys.Host } fails { A
     if !first_checked {
         fail AppError { msg: "This is not a WoW: Forever combat log." }
     }
-    ScannedLog { pulls, trash }
+    let latest_boss_end_ms: u64 = 0
+    let pi: u64 = 0
+    while pi < pulls.len() {
+        let pe = if pulls[pi].end_ms > 0 { pulls[pi].end_ms } else { pulls[pi].start_ms + pulls[pi].duration_ms }
+        if pe > latest_boss_end_ms {
+            latest_boss_end_ms = pe
+        }
+        pi += 1
+    }
+    ScannedLog { pulls, trash, inside_at_end: tracker.in_instance, last_line_ms, latest_boss_end_ms }
 }
 
 priv fn wait_child_close(move child: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {

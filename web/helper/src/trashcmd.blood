@@ -20,6 +20,15 @@ pub enum TrashSendResult {
     Failed { fatal: bool, detail: str },
 }
 
+const TRASH_FILL_LIVE_MS: u64 = 2 * 60 * 1000
+const TRASH_FILL_BOSS_RECENT_MS: u64 = 15 * 60 * 1000
+
+pub struct StreamReservation {
+    pub matches: bool,
+    pub next: u64,
+    pub log_offset: u64,
+}
+
 fn trash_find_sub(string: str, needle: str) -> Option<u64> {
     let n = string.len()
     let m = needle.len()
@@ -310,7 +319,7 @@ fn choose_trash_log(path: str) -> Option<str> needs { std.sys.Fs } {
     if have { .Some(best) } else { .None }
 }
 
-fn trash_covered(site: Vec<SiteTrash>, start_ms: u64, end_ms: u64) -> bool {
+pub fn trash_covered(site: Vec<SiteTrash>, start_ms: u64, end_ms: u64) -> bool {
     let i: u64 = 0
     while i < site.len() {
         let s = site[i]
@@ -322,12 +331,164 @@ fn trash_covered(site: Vec<SiteTrash>, start_ms: u64, end_ms: u64) -> bool {
     false
 }
 
+fn trash_interval_overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if a_end <= a_start || b_end <= b_start {
+        return false
+    }
+    a_start < b_end && b_start < a_end
+}
+
+pub fn trash_overlaps(site: Vec<SiteTrash>, start_ms: u64, end_ms: u64) -> bool {
+    let i: u64 = 0
+    while i < site.len() {
+        let s = site[i]
+        if s.start_ms > 0 && s.end_ms > s.start_ms &&
+            trash_interval_overlaps(start_ms, end_ms, s.start_ms, s.end_ms) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn site_has_number(site: Vec<SiteTrash>, n: u64) -> bool {
+    let i: u64 = 0
+    while i < site.len() {
+        if site[i].n == n {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn u64_list_has(items: Vec<u64>, n: u64) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == n {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn site_max_number(site: Vec<SiteTrash>) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < site.len() {
+        if site[i].n > best {
+            best = site[i].n
+        }
+        i += 1
+    }
+    best
+}
+
+fn stream_reservation(state_dir: str, rec: ReportRecord, base_url: str) -> StreamReservation needs { std.sys.Fs } {
+    let empty = StreamReservation { matches: false, next: 1, log_offset: 0 }
+    let loaded: Option<State> = try {
+        state_load(state_dir.clone())?
+    } catch {
+        AppError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match loaded {
+        .Some(st) => {
+            if st.raid_id == rec.raid_id && st.edit_key == rec.edit_key && st.site_url == base_url {
+                return StreamReservation { matches: true, next: st.trash_next, log_offset: st.log_offset }
+            }
+            empty
+        },
+        .None => empty,
+    }
+}
+
+fn pending_numbers_for_raid(state_dir: str, raid_id: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = Vec.new()
+    let items = trash_pending_list(state_dir) catch {
+        std.sys.IoError { .. } => {
+            let none: Vec<PendingTrash> = Vec.new()
+            none
+        },
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].raid == raid_id {
+            out.push(items[i].n)
+        }
+        i += 1
+    }
+    out
+}
+
+fn site_matches_cut_positions(site: Vec<SiteTrash>, cuts: Vec<TrashCut>) -> bool needs { std.sys.Clock } {
+    let si: u64 = 0
+    while si < site.len() {
+        let st = site[si]
+        if st.start_ms > 0 && st.end_ms > st.start_ms {
+            let matched: u64 = 0
+            let ci: u64 = 0
+            while ci < cuts.len() {
+                let cs = wall_ms_to_epoch_ms(cuts[ci].start_ms)
+                let ce = wall_ms_to_epoch_ms(cuts[ci].end_ms)
+                if trash_interval_overlaps(cs, ce, st.start_ms, st.end_ms) {
+                    matched = ci + 1
+                    break
+                }
+                ci += 1
+            }
+            if matched == 0 || matched != st.n {
+                return false
+            }
+        }
+        si += 1
+    }
+    true
+}
+
+fn choose_free_slot(
+    site: Vec<SiteTrash>,
+    pending: Vec<u64>,
+    used_extra: Vec<u64>,
+    total_cuts: u64,
+    reservation: StreamReservation,
+) -> Option<u64> {
+    let site_max = site_max_number(site.clone())
+    let guess_next = if site_max < TRASH_NUMBER_LIMIT { site_max + 1 } else { 0 }
+    let mut_n = TRASH_NUMBER_LIMIT
+    loop {
+        if mut_n <= total_cuts || mut_n == 0 {
+            return .None
+        }
+        let taken = site_has_number(site.clone(), mut_n) || u64_list_has(pending.clone(), mut_n) ||
+            u64_list_has(used_extra.clone(), mut_n) ||
+            (reservation.matches && mut_n == reservation.next) ||
+            (guess_next > 0 && mut_n == guess_next)
+        if !taken {
+            return .Some(mut_n)
+        }
+        mut_n -= 1
+    }
+    .None
+}
+
 pub fn run_trash_command(input_path: str, base_url: str, dry_run: bool) -> u8 needs { std.sys.Host, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { AppError, std.sys.IoError } {
     let log_path = match choose_trash_log(input_path.clone()) {
         .Some(p) => p,
         .None => fail AppError { msg: "cannot access log file or Logs directory: $input_path" },
     }
-    let scanned = scan_upload_log(log_path)?
+    let stat_before = std.sys.Fs.stat(log_path.clone())?
+    let scanned = scan_upload_log(log_path.clone())?
+    let stat_after = std.sys.Fs.stat(log_path.clone())?
+    let now = now_ms()
+    let changed_during_scan = stat_before.len != stat_after.len || stat_before.modified.ns != stat_after.modified.ns
+    let last_line_epoch = if scanned.last_line_ms > 0 { wall_ms_to_epoch_ms(scanned.last_line_ms) } else { 0 }
+    let content_recent = last_line_epoch > 0 && now >= last_line_epoch && now - last_line_epoch <= TRASH_FILL_LIVE_MS
+    let log_live = content_recent || changed_during_scan
+    let boss_end_epoch = if scanned.latest_boss_end_ms > 0 { wall_ms_to_epoch_ms(scanned.latest_boss_end_ms) } else { 0 }
+    let boss_recent = boss_end_epoch > 0 && now >= boss_end_epoch && now - boss_end_epoch <= TRASH_FILL_BOSS_RECENT_MS
+    let recent_boss_inside = boss_recent && scanned.inside_at_end
     let pulls = scanned.pulls
     let cuts = scanned.trash
     if pulls.len() == 0 {
@@ -400,24 +561,63 @@ pub fn run_trash_command(input_path: str, base_url: str, dry_run: bool) -> u8 ne
             continue
         }
         let session_cuts = per_session[si]
+        let reservation = stream_reservation(state_dir.clone(), rec, base_url.clone())
+        let pending_nums = pending_numbers_for_raid(state_dir.clone(), rec.raid_id.clone())
+        let numbered_aligned = site_matches_cut_positions(site_read.trash.clone(), session_cuts.clone())
+        let used_extra: Vec<u64> = Vec.new()
         let ci: u64 = 0
         let report_failed = false
         while ci < session_cuts.len() && !stop_all && !report_failed {
             let cut = session_cuts[ci]
-            let n = ci + 1
+            let preferred = ci + 1
             let true_start = wall_ms_to_epoch_ms(cut.start_ms)
             let true_end = wall_ms_to_epoch_ms(cut.end_ms)
-            if n > TRASH_NUMBER_LIMIT {
-                std.sys.Stdio.eprintln("trash ${n} for ${link}: trash number limit is 999; skipped")
-                failures += 1
+            if cut.open_at_eof && log_live {
+                say("trash ${preferred} for ${link}: trailing stretch skipped: log is still being written (left for stream)")
+                ci += 1
+                continue
+            }
+            if cut.open_at_eof && recent_boss_inside {
+                say("trash ${preferred} for ${link}: trailing stretch skipped: last boss was recent and player is still inside (left for stream)")
                 ci += 1
                 continue
             }
             let covered = trash_covered(site_read.trash.clone(), true_start, true_end)
             if covered {
                 if dry_run {
-                    say("trash ${n} for ${link}: already present")
+                    say("trash ${preferred} for ${link}: already present")
                 }
+                ci += 1
+                continue
+            }
+            if trash_overlaps(site_read.trash.clone(), true_start, true_end) {
+                say("trash ${preferred} for ${link}: overlaps existing stretch on site; skipped")
+                ci += 1
+                continue
+            }
+            let site_taken = site_has_number(site_read.trash.clone(), preferred)
+            let pending_taken = u64_list_has(pending_nums.clone(), preferred)
+            let stream_passed = reservation.matches && preferred == reservation.next &&
+                ((!numbered_aligned) || (reservation.log_offset > 0 && cut.end_offset <= reservation.log_offset))
+            let mut_n = preferred
+            if site_taken || pending_taken || stream_passed {
+                match choose_free_slot(site_read.trash.clone(), pending_nums.clone(), used_extra.clone(), session_cuts.len(), reservation) {
+                    .Some(slot) => {
+                        mut_n = slot
+                        used_extra.push(slot)
+                    },
+                    .None => {
+                        std.sys.Stdio.eprintln("trash ${preferred} for ${link}: no free trash number; skipped")
+                        failures += 1
+                        ci += 1
+                        continue
+                    },
+                }
+            }
+            let n = mut_n
+            if n > TRASH_NUMBER_LIMIT {
+                std.sys.Stdio.eprintln("trash ${n} for ${link}: trash number limit is 999; skipped")
+                failures += 1
                 ci += 1
                 continue
             }

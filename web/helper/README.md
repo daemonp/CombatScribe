@@ -271,18 +271,43 @@ cuts its runs with the same cutter/grouping as `upload`, and fills missing
 trash for reports whose records exist in the private `reports/` directory for
 that site URL. A run matches a report when the exact recorded start ms of at
 least one boss fight in the record equals a pull start in that run. For each
-matching report it reads `GET /api/raids/<raid>` and skips stretches already
-covered by the returned `trash` list (`startMs`/`endMs` containment). It sends
-missing stretches with `PUT /api/raids/<raid>/trash/<n>` using the report's
-stored edit key and deterministic ordinal `n` (the same number stream would
-use), then prints `uploaded trash <n>: <link>`; `--dry-run` prints
-`would upload`/`already present` lines and sends no PUT. A second run skips
-covered stretches; `409` conflicts are reported, `403` gives the same advice
-as uploads, `404 not found` stops with one line, and temporary 429/5xx/network
-errors retry bounded five times. It only reads `reports/`, never writes stream
-`state`, `previous`, `pending/`, `trash-pending/` or `trash-held/`, uses
-temporary files outside the state directory, and is safe to run while stream
-is running.
+matching report it reads `GET /api/raids/<raid>` and uses the returned `trash`
+list (`n`, `startMs`, `endMs`, `size`) before uploading anything:
+
+- A stretch fully contained in one site stretch is `already present` and
+  skipped. Any other strict interval overlap with a site stretch is also never
+  uploaded (rather than double counting those seconds): it prints
+  `trash <pos> for <link>: overlaps existing stretch on site; skipped` and
+  leaves the site entry untouched.
+- A trailing stretch that is still open at EOF is left for the stream when the
+  log looks live: the last log line timestamp is within 120 seconds of now, or
+  the file size/mtime changed during the scan. It is also left for the stream
+  when the latest complete boss `ENCOUNTER_END` is within 15 minutes of now and
+  the latest `ZONE_CHANGE` says the player is still inside the instance. Those
+  lines say `trailing stretch skipped` with the reason. An old, closed log
+  uploads its trailing stretch normally.
+- The preferred slot is the stretch's 1-based accepted position in the log.
+  If that slot is on the site, already reserved by `trash-pending/`, or is the
+  running stream's next `trash_next` (read-only from `state`) for a stretch
+  stream already passed or a shifted numbering, the helper allocates a
+  fallback slot from 999 downward. Fallback skips site slots, pending slots,
+  the current report's preferred positions, already chosen fallback slots, the
+  stream's saved `trash_next`, and the site's highest slot + 1 guess. The
+  running stream's next slot is read from its saved state (and pending files),
+  so the helper never takes that next slot; the low-to-high stream progression
+  and high-to-low fallback keep the two allocations apart. No stream state or
+  pending files are written.
+
+It sends missing stretches with `PUT /api/raids/<raid>/trash/<n>` using the
+report's stored edit key, then prints `uploaded trash <n>: <link>`;
+`--dry-run` prints `would upload`/`already present`/skip lines and sends no
+PUT. A second run uploads nothing when every stretch is covered but still
+prints overlap skips. `409` conflicts are reported, `403` gives the same
+advice as uploads, `404 not found` stops with one line, and temporary
+429/5xx/network errors retry bounded five times. It only reads `reports/`,
+never writes `state`, `previous`, `pending/`, `trash-pending/` or
+`trash-held/`, uses temporary files outside the state directory, and is safe
+to run while stream is running.
 
 ### upload
 
@@ -293,9 +318,13 @@ copy, raid-exception and four hour gap rules as stream and the browser upload
 report. It also cuts trash stretches with the same rules and uploads them
 after every boss session's pulls are done (bosses always first), using each
 session's deterministic numbering. A duplicate session uploads no bosses and
-no trash (existing duplicate behaviour). On an old server a trash `404 not
-found` stops trash attempts with one line and the command still succeeds for
-the uploaded bosses. Duplicate detection still checks the first pull fingerprint of each
+no trash (existing duplicate behaviour), so it cannot collide with or overlap
+trash already on the report. A fresh upload always has an empty report and
+starts slots at 1; its last EOF stretch is part of that one-shot snapshot
+(new report, no later stream writes to it), while the fill-in command leaves a
+live trailing stretch to stream. On an old server a trash `404 not found`
+stops trash attempts with one line and the command still succeeds for the
+uploaded bosses. Duplicate detection still checks the first pull fingerprint of each
 session, so reports uploaded before run splitting are found when the first
 fight is unchanged.
 Before uploading a session it checks `/api/sessions/check?fp=<fingerprint>`
@@ -434,7 +463,11 @@ The directory is created mode 0700 and is used by stream, upload and loot.
   the active snapshot offset as `trash_active_offset`; old helpers ignore the
   new `trash_next` and `trash_active_offset` keys and new helpers accept old
   files without them (`trash_next=1`, offset 0), so state stays readable both
-  ways with 6a820d3.
+  ways with 6a820d3. Resuming a 6a820d3 state rebuilds the open trash stretch
+  and zone state by replaying the log prefix up to the saved offset, loads the
+  site's existing trash read-only to pick the first free slot, and skips any
+  future stretch overlapping a site stretch, so a mid-run switch does not
+  truncate, duplicate or collide with the report's existing trash.
 - `reports/<raid_id>` (0600, directory `reports/` 0700): bounded recent-report
   records (64 newest by last fight) with raid id, edit key, site URL, fight
   pulls with kill times/boss/result, the instance map id and the last loot
@@ -555,11 +588,10 @@ key claims and restarts, quarantine of old state, duplicates, retries, signal
 handling and browser raw-pull parity. It requires the helper binary,
 `worker/node_modules` and `parser/out/scribe_parser.wasm`.
 
-The trash contract scenarios default to a small built-in contract mock in
-`e2e.mjs` (the Worker in this repo does not implement `/trash` yet). Set
-`E2E_TRASH_WORKER=1` to point the baseline contract-target scenario at the
-real wrangler dev Worker instead (useful once the Worker side implements the
-`/trash` contract; the fault-injection scenarios still use mock hooks).
+The fault-injection trash scenarios default to a small built-in contract mock
+in `e2e.mjs`; set `E2E_TRASH_WORKER=1` to point the baseline contract-target
+scenario at the real wrangler dev Worker `/trash` instead (the fault-injection
+scenarios still use mock hooks).
 
 ```sh
 FIXTURES_DIR=/path/to/public-fixtures node helper/test/e2e.mjs

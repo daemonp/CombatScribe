@@ -40,6 +40,7 @@ pub struct TrashCut {
     pub start_offset: u64,
     pub end_offset: u64,
     pub ended_at_boss_start: bool,
+    pub open_at_eof: bool,
 }
 
 pub struct TrashTracker {
@@ -110,7 +111,7 @@ pub fn trash_observe_only(mut t: TrashTracker, line: str) {
         let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? 0
         let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? 0
         let zn = unquote_csv(nth_field(line, 2) ?? "")
-        let inside = diff != 0 && map_id > 0
+        let inside = (diff != 0 && map_id > 0) || map_id > 1
         if inside {
             t.in_instance = true
             t.map_id = map_id
@@ -176,7 +177,7 @@ fn trash_start(mut t: TrashTracker, start_ms: u64, line: str, line_offset: u64, 
     })
 }
 
-fn trash_emit_active(mut t: TrashTracker, move a: TrashActive, end_ms: u64, end_offset: u64, ended_boss: bool) {
+fn trash_emit_active(mut t: TrashTracker, move a: TrashActive, end_ms: u64, end_offset: u64, ended_boss: bool, open_at_eof: bool) {
     if a.dropped || a.damage < TRASH_MIN_DAMAGE {
         return
     }
@@ -192,6 +193,7 @@ fn trash_emit_active(mut t: TrashTracker, move a: TrashActive, end_ms: u64, end_
         start_offset: a.start_offset,
         end_offset,
         ended_at_boss_start: ended_boss,
+        open_at_eof,
     })
 }
 
@@ -204,7 +206,7 @@ fn trash_close(mut t: TrashTracker, end_ms: u64, end_offset: u64, ended_boss: bo
         },
     }
     t.stretch = .None
-    trash_emit_active(mut t, move taken, end_ms, end_offset, ended_boss)
+    trash_emit_active(mut t, move taken, end_ms, end_offset, ended_boss, false)
 }
 
 fn trash_find_encounter(t: TrashTracker, end_id: str, end_name: str) -> Option<u64> {
@@ -289,7 +291,7 @@ fn trash_check_run_gap(mut t: TrashTracker, now_ms: u64, line_start: u64) {
     if last > 0 && now_ms > last && now_ms - last > MAX_SESSION_GAP_MS {
         if a.last_line_ms > 0 && a.end_ms > 0 {
             let end = a.end_ms
-            trash_emit_active(mut t, move a, end, line_start, false)
+            trash_emit_active(mut t, move a, end, line_start, false, false)
         }
     } else {
         t.stretch = .Some(a)
@@ -336,7 +338,7 @@ fn trash_append_line(mut t: TrashTracker, line: str, ts: u64, line_start: u64, l
         }
         if a.raw.len() > 0 {
             let end = if a.last_line_ms > 0 { a.last_line_ms } else { a.end_ms }
-            trash_emit_active(mut t, move a, end, line_start, false)
+            trash_emit_active(mut t, move a, end, line_start, false, false)
         }
         let prefix = build_prefix(t.ctx, line)
         let prefix_len = prefix.len()
@@ -397,7 +399,7 @@ pub fn trash_tracker_line(mut t: TrashTracker, line: str, line_start: u64, line_
         let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? 0
         let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? 0
         let zn = unquote_csv(nth_field(line, 2) ?? "")
-        let inside = diff != 0 && map_id > 0
+        let inside = (diff != 0 && map_id > 0) || map_id > 1
         let is_unknown = trash_zone_unknown(zn.clone())
         if inside {
             if t.in_instance && t.map_id > 0 && t.map_id != map_id {
@@ -452,6 +454,11 @@ pub fn trash_tracker_line(mut t: TrashTracker, line: str, line_start: u64, line_
         let boss = unquote_csv(nth_field(line, 2) ?? "")
         let map_id = parse_u64_text(trim_text(last_trash_csv_field(line))) ?? 0
         let use_map = if map_id > 0 { map_id } else { t.map_id }
+        if !t.in_instance && map_id > 1 {
+            t.in_instance = true
+            t.map_id = map_id
+            t.outside_since_ms = 0
+        }
         if t.active.len() >= MAX_ACTIVE_ENCOUNTERS {
             let oldest = 0
             let j: u64 = 1
@@ -489,9 +496,27 @@ pub fn trash_tracker_line(mut t: TrashTracker, line: str, line_start: u64, line_
         let end_name = unquote_csv(nth_field(line, 2) ?? "")
         match trash_find_encounter(t, end_id, end_name) {
             .Some(idx) => {
+                let enc_start = t.active[idx].start_ms
+                let mut_boundary = ts
+                let dur_opt: Option<f64> = match nth_field(line, 6) {
+                    .Some(v) => parse_f64_text(v),
+                    .None => .None,
+                }
+                match dur_opt {
+                    .Some(dv) => {
+                        if dv >= 0.0 {
+                            let dur_ms = std.f64.floor(dv).to_u64()
+                            let by_dur = enc_start + dur_ms
+                            if by_dur > mut_boundary {
+                                mut_boundary = by_dur
+                            }
+                        }
+                    },
+                    .None => {},
+                }
                 trash_remove_encounter_at(mut t, idx)
                 if t.active.len() == 0 && t.in_instance && t.stretch is .None && t.map_id > 0 {
-                    trash_start(mut t, ts, line.clone(), line_start, t.map_id)
+                    trash_start(mut t, mut_boundary, line.clone(), line_start, t.map_id)
                 }
             },
             .None => {},
@@ -523,7 +548,7 @@ pub fn trash_tracker_finish(mut t: TrashTracker, file_offset: u64) {
     }
     t.stretch = .None
     let end = if a.end_ms > 0 { a.end_ms } else { a.start_ms }
-    trash_emit_active(mut t, move a, end, file_offset, false)
+    trash_emit_active(mut t, move a, end, file_offset, false, true)
 }
 
 pub struct TrashMeta {
@@ -1281,6 +1306,7 @@ pub fn clone_trash_cut(c: TrashCut) -> TrashCut {
         start_offset: c.start_offset,
         end_offset: c.end_offset,
         ended_at_boss_start: c.ended_at_boss_start,
+        open_at_eof: c.open_at_eof,
     }
 }
 
@@ -1355,7 +1381,9 @@ pub fn assign_trash_to_sessions(
             let next_start: u64 = 0
             let p3: u64 = 0
             while p3 < pulls.len() {
-                if pulls[p3].end_offset <= cut.start_offset {
+                let prev_ok = pulls[p3].end_offset <= cut.start_offset ||
+                    (pulls[p3].end_offset <= cut.end_offset && pulls[p3].start_offset < cut.start_offset)
+                if prev_ok {
                     if !prev_found || pulls[p3].end_offset >= prev_end {
                         prev_found = true
                         prev_idx = p3

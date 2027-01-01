@@ -86,6 +86,22 @@ test "trash overlapping bosses: only lines after the last open encounter and bef
     assert !text.contains("AlphaTarget")
 }
 
+test "trash stretch start after boss END covers header duration drift" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Drift Zone\",1"))
+    lines.push(trash_line(trash_ts(1), "ENCOUNTER_START,150,\"Drift Boss\",1,5,77"))
+    lines.push(trash_line(trash_ts(5), "ENCOUNTER_END,150,\"Drift Boss\",1,5,1,5000"))
+    push_damage_lines(mut lines, trash_ts(6), 20, "AfterDrift")
+    lines.push(trash_line(trash_ts(7), "ENCOUNTER_START,151,\"Next Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert cuts[0].start_ms == timestamp_ms(trash_ts(1)) + 5000
+    assert cuts[0].start_ms > timestamp_ms(trash_ts(5))
+}
+
 test "trash leftover encounter without END stops swallowing trash after twenty minutes" {
     let t = trash_tracker_new()
     let lines: Vec<str> = Vec.new()
@@ -127,6 +143,36 @@ test "trash reload mid-stretch keeps one stretch for the same map" {
     assert c.end_ms == timestamp_ms(trash_ts(6))
     assert trash_cut_text(c).contains("BeforeReload Mob 0")
     assert trash_cut_text(c).contains("AfterReload Mob 0")
+}
+
+test "trash re-entry with zero difficulty stays inside an instance map" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,77,\"Reentry Zone\",0"))
+    push_damage_lines(mut lines, trash_ts(1), 20, "Reentry")
+    lines.push(trash_line(trash_ts(2), "ENCOUNTER_START,601,\"Boss\",1,5,77"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert cuts[0].damage == 20
+    assert cuts[0].map_id == 77
+}
+
+test "trash encounter map marks inside when zone change carried zero map" {
+    let t = trash_tracker_new()
+    let lines: Vec<str> = Vec.new()
+    lines.push(trash_line(trash_ts(0), "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1"))
+    lines.push(trash_line(trash_ts(0), "ZONE_CHANGE,0,\"Zero Map Zone\",0"))
+    lines.push(trash_line(trash_ts(1), "ENCOUNTER_START,701,\"Boss One\",1,5,88"))
+    lines.push(trash_line(trash_ts(2), "ENCOUNTER_END,701,\"Boss One\",1,5,1,1000"))
+    push_damage_lines(mut lines, trash_ts(3), 20, "AfterBoss")
+    lines.push(trash_line(trash_ts(4), "ENCOUNTER_START,702,\"Boss Two\",1,5,88"))
+    let cuts: Vec<TrashCut> = Vec.new()
+    let _ = feed_trash_lines(mut t, lines, mut cuts)
+    assert cuts.len() == 1
+    assert cuts[0].damage == 20
+    assert cuts[0].map_id == 88
 }
 
 test "trash graveyard run keeps stretch over short outside and omits outside lines" {

@@ -32,6 +32,7 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
         raid_keys: keys,
         trash_next: 4,
         trash_active_offset: 555,
+        trash_fields_present: true,
     }
     let text = state_serialize(s)
     let back = state_parse(text)?
@@ -81,6 +82,7 @@ test "older version 2 state without site_url parses as resumable" {
     assert st.finished.len() == 0
     assert st.trash_next == 1
     assert st.trash_active_offset == 0
+    assert !st.trash_fields_present
 }
 
 test "legacy version 1 state parses as legacy without edit key" {
