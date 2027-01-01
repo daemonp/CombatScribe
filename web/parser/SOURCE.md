@@ -52,6 +52,14 @@
     from the damage series so it reconciles with the existing `damage` fields.
     A private `is_pet_target` copy mirrors `timeline_builder.blood` (it is
     private there).
+- Trash stretches (logs with no `ENCOUNTER_START`/`ENCOUNTER_END` lines) are
+  parsed as one encounter with `name: null`, `boss: false`, `kill: false`, and
+  a fighting-time `duration`: combat events no more than 15 seconds apart stay
+  in one segment, gaps over 15 seconds without combat are excluded, and the
+  main/lazy timeline buckets use the same compressed fighting axis. No
+  encounter is invented and pull-mode parsing stays byte-identical. Pets,
+  feign death and Spirit of Redemption death correction use the same parser
+  paths as bosses.
 - `package.blood` is the minimal manifest (`scribe-parser`, no capabilities,
   `ffi.symbols: ["scribe_*"]`).
 - Licences: `LICENSE` is CombatScribe's MIT licence;

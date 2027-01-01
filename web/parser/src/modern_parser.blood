@@ -1967,8 +1967,48 @@ pub fn ParseCursor.finish_with_loadouts(move cursor: ParseCursor) -> (LogData, L
             .None => {}
         }
     }
+    let has_logged = false
+    for enc in cursor.data.encounters {
+        if enc.logged {
+            has_logged = true
+        }
+    }
     correct_deaths(mut cursor.data, cursor.units, mut cursor.loadouts, cursor.aura_removals)
     post_process(mut cursor.data)
+    if !has_logged {
+        let segments = live_trash_segments(cursor.data)
+        if !segments.is_empty() {
+            let start = segments[0].0
+            let end = segments[segments.len() - 1].1
+            let fighting = live_trash_fighting_duration(segments)
+            let zone_opt: Option<str> = if cursor.data.zone_name.len() > 0 {
+                .Some(cursor.data.zone_name.clone())
+            } else {
+                .None
+            }
+            let death_count: u32 = 0
+            for d in cursor.data.deaths {
+                if d.timestamp >= start && d.timestamp <= end {
+                    death_count += 1
+                }
+            }
+            let trash: Vec<Encounter> = Vec.new()
+            trash.push(Encounter {
+                name: .None,
+                start,
+                end,
+                duration: fighting,
+                is_boss: false,
+                is_kill: false,
+                zone: zone_opt,
+                attempt: .None,
+                player_deaths: death_count,
+                active_players: 0,
+                logged: false,
+            })
+            cursor.data.encounters = trash
+        }
+    }
     let bounds = build_timestamp_bounds(cursor.data.entries)
     cursor.data.prefix_max_ts = bounds.0
     cursor.data.suffix_min_ts = bounds.1

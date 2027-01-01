@@ -69,12 +69,22 @@ priv fn push_timeline_json(mut out: std.bytes.Bytes, data: LogData, enc: Encount
     for _i in 0..raw_len {
         raw.push(PullBucket.default())
     }
+    let trash_segments = live_trash_segments(data)
+    let use_fighting_axis = enc.name.is_none()
     let i: u64 = 0
     while i < data.entries.len() {
         let entry = data.entries[i]
         let ts = entry.timestamp()
         if ts >= start && ts <= end {
-            let idx = std.f64.floor(ts - start).to_u64()
+            let rel = if use_fighting_axis {
+                match live_trash_relative(trash_segments, ts) {
+                    .Some(v) => v,
+                    .None => end - start + 1.0,
+                }
+            } else {
+                ts - start
+            }
+            let idx = std.f64.floor(rel).to_u64()
             if idx < raw_len {
                 match entry {
                     .Damage { source, target, amount, .. } => {

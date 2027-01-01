@@ -80,6 +80,69 @@ priv fn live_pct_f64(value: f64, total: f64) -> f64 {
     }
 }
 
+pub const TRASH_IDLE_GAP_SECS: f64 = 15.0
+
+/// Fighting segments for a trash stretch: consecutive combat events no more
+/// than 15 seconds apart stay in one segment; gaps over 15 seconds without
+/// combat end a segment. Each segment is [first_event, last_event].
+pub fn live_trash_segments(data: LogData) -> Vec<(f64, f64)> {
+    let segments: Vec<(f64, f64)> = Vec.new()
+    let have = false
+    let seg_start: f64 = 0.0
+    let last: f64 = 0.0
+    for entry in data.entries {
+        let combat = match entry {
+            .Damage { .. } => true,
+            .Healing { .. } => true,
+            .Death { .. } => true,
+            .Dispel { .. } => true,
+            .Interrupt { .. } => true,
+            .Resurrect { .. } => true,
+            .Avoidance { .. } => true,
+            _ => false,
+        }
+        if combat {
+            let ts = entry.timestamp()
+            if !have {
+                have = true
+                seg_start = ts
+                last = ts
+            } else if ts - last > TRASH_IDLE_GAP_SECS {
+                segments.push((seg_start, last))
+                seg_start = ts
+                last = ts
+            } else {
+                last = ts
+            }
+        }
+    }
+    if have {
+        segments.push((seg_start, last))
+    }
+    segments
+}
+
+pub fn live_trash_fighting_duration(segments: Vec<(f64, f64)>) -> f64 {
+    let total: f64 = 0.0
+    for seg in segments {
+        total += seg.1 - seg.0
+    }
+    total
+}
+
+/// Maps an absolute log timestamp onto fighting time (gaps over 15 seconds
+/// removed). Returns .None for timestamps outside all segments.
+pub fn live_trash_relative(segments: Vec<(f64, f64)>, ts: f64) -> Option<f64> {
+    let offset: f64 = 0.0
+    for seg in segments {
+        if ts >= seg.0 - 0.000001 && ts <= seg.1 + 0.000001 {
+            return .Some(offset + ts - seg.0)
+        }
+        offset += seg.1 - seg.0
+    }
+    .None
+}
+
 pub fn live_selected_encounter_index(data: LogData) -> u64 {
     let enc_idx: u64 = 0
     for i in 0..data.encounters.len() {
@@ -1631,12 +1694,21 @@ pub fn live_build_timeline_json(data: LogData, enc_idx: u64) -> std.bytes.Bytes 
     if bucket_count > 0 {
         buckets[0].alive_count = alive
     }
+    let trash_segments = live_trash_segments(data)
+    let use_fighting_axis = enc.name.is_none()
     for entry in data.entries {
         let ts = entry.timestamp()
         if ts < enc.start || ts > enc.end {
             continue
         }
-        let relative = ts - enc.start
+        let relative = if use_fighting_axis {
+            match live_trash_relative(trash_segments, ts) {
+                .Some(rel) => rel,
+                .None => continue,
+            }
+        } else {
+            ts - enc.start
+        }
         let bucket_idx = std.f64.floor(relative).to_u64()
         if bucket_idx < buckets.len() {
             match entry {
