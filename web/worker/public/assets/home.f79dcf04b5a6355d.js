@@ -253,6 +253,10 @@ var CslPullCut = (function () {
 
   // Cut pulls from a byte stream. onPull receives the exact helper raw pull
   // bytes and metadata; onOversized receives skipped oversized pull metadata.
+  function isUnknownZoneName(zn) {
+    return zn === "UNKNOWN AREA";
+  }
+
   function flagsInt(raw) {
     if (raw === null || raw === undefined) return 0;
     var s = String(raw).replace(/^0x/i, "");
@@ -606,8 +610,10 @@ var CslPullCut = (function () {
             }
           }
           if (active.length === 0) {
-            observe(ctx, line, ev);
-            if (zn.length > 0) zoneName = zn;
+            if (!isUnknownZoneName(zn)) {
+              observe(ctx, line, ev);
+              if (zn.length > 0) zoneName = zn;
+            }
             inside = true;
             insideMapId = mapIdZ;
             if (trash && trash.mapId > 0 && trash.mapId !== mapIdZ) finishTrash(trash.lastIncludedEnd, trash.lastIncludedTs);
@@ -625,16 +631,20 @@ var CslPullCut = (function () {
             appendActiveLine(active[az], line, lineStart, lineEnd);
             active[az].lastLineTs = tsMs;
           }
-          observe(ctx, line, ev);
-          if (zn.length > 0) zoneName = zn;
+          if (!isUnknownZoneName(zn)) {
+            observe(ctx, line, ev);
+            if (zn.length > 0) zoneName = zn;
+          }
           inside = insideZ;
           insideMapId = insideZ ? mapIdZ : 0;
           return;
         }
         // No active boss encounters: trash rules.
         if (insideZ) {
-          observe(ctx, line, ev);
-          if (zn.length > 0) zoneName = zn;
+          if (!isUnknownZoneName(zn)) {
+            observe(ctx, line, ev);
+            if (zn.length > 0) zoneName = zn;
+          }
           if (trash && trash.lastGap) trash.lastGap = null;
           if (trash && trash.mapId > 0 && trash.mapId !== mapIdZ) {
             var oldEndOff = trash.lastIncludedEnd;
@@ -653,8 +663,10 @@ var CslPullCut = (function () {
           return;
         }
         // Leaving the instance does not end a stretch; outside lines are skipped.
-        observe(ctx, line, ev);
-        if (zn.length > 0) zoneName = zn;
+        if (!isUnknownZoneName(zn)) {
+          observe(ctx, line, ev);
+          if (zn.length > 0) zoneName = zn;
+        }
         inside = false;
         insideMapId = 0;
         if (trash) {
