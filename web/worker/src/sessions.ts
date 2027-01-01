@@ -545,8 +545,16 @@ export interface RaidPullView {
   roster: RosterEntry[];
 }
 
+export interface RaidTrashView {
+  n: number;
+  startMs: number;
+  endMs: number;
+  size: number;
+}
+
 export interface RaidListView {
   pulls: RaidPullView[];
+  trash: RaidTrashView[];
   now: number;
   heartbeatAt: number | null;
   heartbeatEnded: boolean;
@@ -570,6 +578,7 @@ export async function listRaidPulls(
 ): Promise<RaidListView> {
   const objects = await listRaidObjects(bucket, raidId);
   const pullRe = new RegExp(`^raids/${raidId}/pulls/(\\d{3})\\.txt\\.gz$`);
+  const trashRe = new RegExp(`^raids/${raidId}/trash/(\\d{3})\\.txt\\.gz$`);
   const rosterRe = new RegExp(`^raids/${raidId}/rosters/(\\d{3})\\.json$`);
   const heartbeatRe = new RegExp(`^raids/${raidId}/status\\.json$`);
   const lootRe = new RegExp(`^raids/${raidId}/loot\\.json$`);
@@ -622,8 +631,22 @@ export async function listRaidPulls(
     });
   }
   pulls.sort((a, b) => a.pull - b.pull);
+  const trash: RaidTrashView[] = [];
+  for (const obj of objects) {
+    const m = trashRe.exec(obj.key);
+    if (!m) continue;
+    const n = Number(m[1]);
+    if (!Number.isInteger(n) || n < 1 || n > 999) continue;
+    const meta = obj.customMetadata ?? {};
+    if (meta.v !== "1") continue;
+    const startMs = metadataNumber(meta.start);
+    const endMs = metadataNumber(meta.end);
+    if (startMs === null || startMs <= 0 || endMs === null || endMs < startMs) continue;
+    trash.push({ n, startMs, endMs, size: obj.size });
+  }
+  trash.sort((a, b) => a.startMs - b.startMs || a.n - b.n);
   const live = heartbeatAt !== null && !heartbeatEnded && heartbeatIsLive(heartbeatAt, heartbeatEnded, now);
-  return { pulls, now, heartbeatAt, heartbeatEnded, live, lootVersion };
+  return { pulls, trash, now, heartbeatAt, heartbeatEnded, live, lootVersion };
 }
 
 // ---------------------------------------------------------------------------

@@ -363,6 +363,52 @@ export function pullMetadata(summary: PullSummary, fingerprint: string): Record<
   return fitMetadata(meta);
 }
 
+export interface TrashUploadHeaders {
+  startMs: number;
+  endMs: number;
+  mapId: number;
+  fingerprint: string;
+}
+
+export function parseTrashUploadHeaders(headers: Headers): TrashUploadHeaders {
+  const startRaw = headers.get("X-Trash-Start-Ms");
+  const endRaw = headers.get("X-Trash-End-Ms");
+  const mapRaw = headers.get("X-Trash-Map");
+  const fpRaw = headers.get("X-Trash-Fingerprint");
+  if (startRaw === null || endRaw === null || mapRaw === null || fpRaw === null) {
+    throw new UploadHeaderError("trash uploads require start, end, map and fingerprint headers");
+  }
+  for (const [name, value] of [
+    ["X-Trash-Start-Ms", startRaw],
+    ["X-Trash-End-Ms", endRaw],
+    ["X-Trash-Map", mapRaw],
+    ["X-Trash-Fingerprint", fpRaw],
+  ] as const) {
+    if (value.length === 0 || value.length > 64) {
+      throw new UploadHeaderError(`invalid ${name} header`);
+    }
+  }
+  const parseNonNeg = (raw: string, name: string): number => {
+    if (!/^(0|[1-9][0-9]{0,15})$/.test(raw)) {
+      throw new UploadHeaderError(`${name} must be a non-negative integer`);
+    }
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value)) {
+      throw new UploadHeaderError(`${name} is out of range`);
+    }
+    return value;
+  };
+  const startMs = parseNonNeg(startRaw, "X-Trash-Start-Ms");
+  const endMs = parseNonNeg(endRaw, "X-Trash-End-Ms");
+  if (startMs <= 0) throw new UploadHeaderError("X-Trash-Start-Ms is out of range");
+  if (endMs < startMs) throw new UploadHeaderError("X-Trash-End-Ms must not be before X-Trash-Start-Ms");
+  const mapId = parseNonNeg(mapRaw, "X-Trash-Map");
+  if (!/^[0-9a-f]{64}$/.test(fpRaw)) {
+    throw new UploadHeaderError("X-Trash-Fingerprint must be 64 lowercase hex characters");
+  }
+  return { startMs, endMs, mapId, fingerprint: fpRaw };
+}
+
 export interface UploadSummaryHeaders {
   result: "kill" | "wipe";
   durationMs: number;
@@ -655,4 +701,96 @@ export async function parseUploadPrefix(compressed: Uint8Array): Promise<PullSum
   } finally {
     await scanner.release();
   }
+}
+
+
+// Trash stretches have no ENCOUNTER_START. Validate the same bounded gzip
+// prefix (Forever first line, valid UTF-8, a COMBAT_LOG_VERSION first line)
+// and reject any encounter lines inside the prefix.
+export async function validateTrashPrefix(compressed: Uint8Array): Promise<void> {
+  if (compressed.length === 0) throw new LogPrefixError(400, "log is empty");
+  let decompressor: DecompressionStream;
+  try {
+    decompressor = new DecompressionStream("gzip");
+  } catch {
+    throw new LogPrefixError(400, "invalid gzip");
+  }
+  const writer = decompressor.writable.getWriter();
+  const reader = decompressor.readable.getReader();
+  let writeFailure: unknown = null;
+  const writeDone = (async () => {
+    try {
+      for (let off = 0; off < compressed.length; off += 512) {
+        await writer.write(compressed.subarray(off, Math.min(compressed.length, off + 512)));
+      }
+      await writer.close();
+    } catch (err) {
+      writeFailure = err;
+    }
+  })();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let tooLarge = false;
+  try {
+    for (;;) {
+      const step = await reader.read();
+      if (step.done) break;
+      const chunk = step.value;
+      if (!chunk || chunk.byteLength === 0) continue;
+      if (total + chunk.byteLength > MAX_UPLOAD_PREFIX_BYTES) {
+        tooLarge = true;
+        try { await reader.cancel(); } catch { /* ignore */ }
+        try { await writer.abort(); } catch { /* ignore */ }
+        break;
+      }
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+  } catch {
+    try { await writer.abort(); } catch { /* ignore */ }
+    throw new LogPrefixError(400, "invalid gzip");
+  } finally {
+    await writeDone.catch(() => undefined);
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  if (tooLarge) throw new LogPrefixError(400, "log prefix is too large");
+  if (writeFailure !== null && !(writeFailure instanceof Error && /abort/i.test(writeFailure.message))) {
+    // The reader usually reports the same failure first; this is a fallback.
+  }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    all.set(c, offset);
+    offset += c.byteLength;
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(all);
+  } catch {
+    throw new LogPrefixError(400, "log is not valid UTF-8");
+  }
+  let first = true;
+  let pos = 0;
+  while (pos < text.length) {
+    let end = text.indexOf("\n", pos);
+    if (end < 0) end = text.length;
+    let line = text.slice(pos, end);
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    pos = end + 1;
+    if (line.trim().length === 0) continue;
+    if (first) {
+      first = false;
+      if (!isForeverFirstLine(line)) {
+        throw new LogPrefixError(400, "log is not a WoW Forever combat log");
+      }
+      if (eventName(line) !== "COMBAT_LOG_VERSION") {
+        throw new LogPrefixError(400, "trash log must start with COMBAT_LOG_VERSION");
+      }
+    }
+    const ev = eventName(line);
+    if (ev === "ENCOUNTER_START" || ev === "ENCOUNTER_END") {
+      throw new LogPrefixError(400, "trash log must not contain encounter lines");
+    }
+  }
+  if (first) throw new LogPrefixError(400, "log is empty");
 }

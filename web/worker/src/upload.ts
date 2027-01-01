@@ -147,6 +147,32 @@ export async function authorizeUpload(
 
 // Loot writes require an existing raid record and its edit key, use the
 // normal upload rate limiter, and can never create a raid.
+export async function authorizeTrashUpload(
+  request: Request,
+  env: UploadEnv,
+  raidId: string,
+): Promise<UploadAuth> {
+  checkOrigin(request);
+  if (!publicUploadsEnabled(env)) {
+    throw new UploadError(403, "public uploads are closed");
+  }
+  await enforceRate(env, env.RATE_UPLOAD, request, "upload", "too many uploads; try again later");
+  const key = editKeyFromRequest(request);
+  const record = await getRaidRecord(env.LOGS, raidId);
+  if (!record) {
+    // A report cannot receive trash before its first boss upload claims it.
+    throw new UploadError(409, "report has no boss upload yet");
+  }
+  if (!record.editKeyHash || !(await editKeyMatches(key, record.editKeyHash))) {
+    throw new UploadError(403, "forbidden");
+  }
+  const existing = await env.LOGS.list({ prefix: `raids/${raidId}/pulls/`, limit: 1 });
+  if (existing.objects.length === 0) {
+    throw new UploadError(409, "report has no boss upload yet");
+  }
+  return { record, isNew: false, editKeyHash: record.editKeyHash, editKey: key };
+}
+
 export async function authorizeLootEdit(
   request: Request,
   env: UploadEnv,

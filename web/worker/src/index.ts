@@ -19,13 +19,16 @@ import {
 import {
   cleanMetaText,
   createUploadPrefixScanner,
+  fitMetadata,
   LogPrefixError,
+  parseTrashUploadHeaders,
   parseUploadPrefix,
   parseUploadSummaryHeaders,
   pullMetadata,
   UploadHeaderError,
+  validateTrashPrefix,
 } from "./logmeta";
-import type { PullSummary, UploadSummaryHeaders } from "./logmeta";
+import type { PullSummary, TrashUploadHeaders, UploadSummaryHeaders } from "./logmeta";
 import {
   checkFingerprint,
   deleteRaidRecord,
@@ -55,6 +58,7 @@ import {
   authorizeHeartbeat,
   authorizeLootEdit,
   authorizePresenceWrite,
+  authorizeTrashUpload,
   authorizeUpload,
   checkPublicCaps,
   claimUpload,
@@ -192,6 +196,22 @@ function padPull(n: number): string {
 
 function rawKey(raidId: string, n: number): string {
   return `raids/${raidId}/pulls/${padPull(n)}.txt.gz`;
+}
+
+function trashKey(raidId: string, n: number): string {
+  return `raids/${raidId}/trash/${padPull(n)}.txt.gz`;
+}
+
+function trashMetadata(headers: TrashUploadHeaders, rosterMeta: string): Record<string, string> {
+  const meta: Record<string, string> = {
+    v: "1",
+    start: String(headers.startMs),
+    end: String(headers.endMs),
+    map: String(headers.mapId),
+    fp: headers.fingerprint,
+  };
+  if (rosterMeta.length > 0) meta.r = rosterMeta;
+  return fitMetadata(meta);
 }
 
 // ---------------------------------------------------------------------------
@@ -397,6 +417,87 @@ async function handlePut(
   if (compressed.length === 0) throw new HttpError(400, "request body is empty");
   const prefix = await parseUploadPrefix(compressed);
   return storeBufferedUpload(env, raidId, n, auth, prefix, uploader, rosterMeta, compressed, purger, presenceId, presenceKey);
+}
+
+async function handlePutTrash(
+  request: Request,
+  env: Env,
+  raidId: string,
+  n: number,
+  purger?: SharedCachePurger | null,
+): Promise<Response> {
+  const auth = await authorizeTrashUpload(request, env, raidId);
+  const declared = request.headers.get("Content-Length");
+  if (declared !== null && /^[0-9]+$/.test(declared) && Number(declared) > MAX_COMPRESSED_BYTES) {
+    throw new HttpError(413, `compressed upload exceeds ${MAX_COMPRESSED_MIB} MiB limit`);
+  }
+  const headers = parseTrashUploadHeaders(request.headers);
+  const rosterMeta = rosterMetadataValue(parseRosterHeader(request.headers.get("X-Pull-Roster")));
+  const compressed = await readBodyCapped(request, MAX_COMPRESSED_BYTES);
+  if (compressed.length === 0) throw new HttpError(400, "request body is empty");
+  await validateTrashPrefix(compressed);
+  const key = trashKey(raidId, n);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const existing = await env.LOGS.head(key);
+    if (existing) {
+      const existingFp = existing.customMetadata?.fp ?? "";
+      if (existingFp === headers.fingerprint) {
+        return json(200, {
+          ok: true,
+          trash: n,
+          size: existing.size,
+          etag: existing.httpEtag ?? null,
+        });
+      }
+      throw new HttpError(409, "trash slot already exists with a different fingerprint");
+    }
+    await checkPublicCaps(env, auth, compressed.length);
+    let stored: R2Object | null = null;
+    try {
+      stored = await env.LOGS.put(key, compressed, {
+        httpMetadata: { contentType: "application/gzip", cacheControl: "no-store" },
+        customMetadata: trashMetadata(headers, rosterMeta),
+        onlyIf: new Headers({ "If-None-Match": "*" }),
+      });
+    } catch {
+      stored = null;
+    }
+    if (stored) {
+      await recordAnonUsage(env.LOGS, stored.size ?? compressed.length, false).catch(() => undefined);
+      await invalidateSharedCache(defaultSharedCache(), raidId, purger);
+      return json(200, {
+        ok: true,
+        trash: n,
+        size: stored.size ?? compressed.length,
+        etag: stored.httpEtag ?? null,
+      });
+    }
+  }
+  throw new HttpError(503, "trash could not be stored; try again");
+}
+
+async function handleGetTrashRaw(
+  request: Request,
+  env: Env,
+  raidId: string,
+  n: number,
+): Promise<Response> {
+  const obj = await env.LOGS.get(trashKey(raidId, n));
+  if (!obj) throw new HttpError(404, "trash not found");
+  const httpEtag = obj.httpEtag || `"${obj.etag}"`;
+  const headers = rawHeaders(httpEtag);
+  const inm = request.headers.get("If-None-Match");
+  if (inm !== null && rawEtagMatches(inm, httpEtag, obj.etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  headers.set("Content-Disposition", `attachment; filename="trash-${n}.txt.gz"`);
+  headers.set("Content-Length", String(obj.size));
+  if (!obj.body) throw new HttpError(404, "trash not found");
+  return new Response(obj.body as unknown as BodyInit, {
+    status: 200,
+    headers,
+    encodeBody: "manual",
+  } as ResponseInit);
 }
 
 function metadataNumber(raw: unknown): number | null {
@@ -883,6 +984,25 @@ async function route(
     if (request.method !== "POST") return methodNotAllowed("POST");
     const raidId = parseRaidId(m[1]);
     return handleHeartbeat(request, env, raidId, purger);
+  }
+
+  if ((m = /^\/api\/raids\/([^/]+)\/trash\/([^/]+)\/raw$/.exec(path))) {
+    const raidId = parseRaidId(m[1]);
+    const n = parsePullNumber(m[2]);
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    return handleGetTrashRaw(request, env, raidId, n);
+  }
+
+  if ((m = /^\/api\/raids\/([^/]+)\/trash\/([^/]+)$/.exec(path))) {
+    if (request.method === "PUT") {
+      const raidId = parseRaidId(m[1]);
+      const n = parsePullNumber(m[2]);
+      return handlePutTrash(request, env, raidId, n, purger);
+    }
+    const raidId = parseRaidId(m[1]);
+    parsePullNumber(m[2]);
+    void raidId;
+    return methodNotAllowed("PUT");
   }
 
   if ((m = /^\/api\/raids\/([^/]+)\/pulls\/([^/]+)\/raw$/.exec(path))) {
