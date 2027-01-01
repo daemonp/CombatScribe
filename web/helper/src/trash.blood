@@ -1,0 +1,1412 @@
+namespace helper
+
+pub const TRASH_MIN_DAMAGE: u64 = 20
+pub const TRASH_OUTSIDE_END_MS: u64 = 10 * 60 * 1000
+pub const TRASH_LEFTOVER_MS: u64 = 20 * 60 * 1000
+pub const TRASH_COMBAT_GAP_MS: u64 = 2000
+pub const TRASH_SPLIT_TRIGGER: u64 = 24 * 1024 * 1024
+pub const TRASH_NUMBER_LIMIT: u64 = 999
+pub const MAX_PENDING_TRASH: u64 = 32
+
+pub struct TrashEncounter {
+    id: str,
+    name: str,
+    start_ms: u64,
+    map_id: u64,
+    left: bool,
+}
+
+pub struct TrashActive {
+    prefix: str,
+    prefix_len: u64,
+    raw: std.bytes.Bytes,
+    start_ms: u64,
+    end_ms: u64,
+    last_line_ms: u64,
+    start_offset: u64,
+    end_offset: u64,
+    map_id: u64,
+    damage: u64,
+    dropped: bool,
+}
+
+pub struct TrashCut {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub map_id: u64,
+    pub damage: u64,
+    pub body: std.bytes.Bytes,
+    pub size: u64,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub ended_at_boss_start: bool,
+}
+
+pub struct TrashTracker {
+    pub ctx: Context,
+    pub active: Vec<TrashEncounter>,
+    pub stretch: Option<TrashActive>,
+    pub ready: std.Map<u64, TrashCut>,
+    ready_head: u64,
+    ready_tail: u64,
+    pub in_instance: bool,
+    pub map_id: u64,
+    pub zone_name: str,
+    pub outside_since_ms: u64,
+}
+
+pub fn trash_tracker_new() -> TrashTracker {
+    TrashTracker {
+        ctx: context_new(),
+        active: Vec.new(),
+        stretch: .None,
+        ready: std.Map.new<u64, TrashCut>(),
+        ready_head: 0,
+        ready_tail: 0,
+        in_instance: false,
+        map_id: 0,
+        zone_name: "",
+        outside_since_ms: 0,
+    }
+}
+
+pub fn trash_tracker_has_active(t: TrashTracker) -> bool {
+    t.stretch is .Some(_)
+}
+
+pub fn trash_tracker_take_ready(mut t: TrashTracker) -> Option<TrashCut> {
+    if t.ready_head >= t.ready_tail {
+        return .None
+    }
+    let key = t.ready_head
+    t.ready_head += 1
+    t.ready.remove(key)
+}
+
+fn last_trash_csv_field(line: str) -> str {
+    let i: u64 = 0
+    let last = ""
+    let more = true
+    while more {
+        match nth_field(line, i) {
+            .Some(v) => {
+                last = v.clone()
+                i += 1
+            },
+            .None => { more = false },
+        }
+    }
+    last
+}
+
+fn trash_zone_unknown(zn: str) -> bool {
+    zn == "UNKNOWN AREA"
+}
+
+/// Observes context only, for rebuilding the prefix before a resumed offset.
+pub fn trash_observe_only(mut t: TrashTracker, line: str) {
+    let ev = event_name(line) ?? ""
+    if ev == "ZONE_CHANGE" {
+        let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? 0
+        let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? 0
+        let zn = unquote_csv(nth_field(line, 2) ?? "")
+        let inside = diff != 0 && map_id > 0
+        if inside {
+            t.in_instance = true
+            t.map_id = map_id
+            t.outside_since_ms = 0
+        } else {
+            t.in_instance = false
+            if t.outside_since_ms == 0 {
+                t.outside_since_ms = timestamp_ms(line)
+            }
+        }
+        if !trash_zone_unknown(zn) {
+            context_observe(mut t.ctx, line, ev)
+            t.zone_name = zn.clone()
+        }
+    } else {
+        context_observe(mut t.ctx, line, ev)
+    }
+}
+
+pub fn trash_is_damage(line: str) -> bool {
+    let ev = event_name(line) ?? return false
+    if ev == "ENVIRONMENTAL_DAMAGE" {
+        return false
+    }
+    let is_dmg = ev.ends_with("_DAMAGE") || ev == "DAMAGE_SHIELD" || ev == "DAMAGE_SPLIT"
+    if !is_dmg {
+        return false
+    }
+    let sfl = combat_scribe.flags(trim_text(nth_field(line, 3) ?? ""))
+    let dfl = combat_scribe.flags(trim_text(nth_field(line, 7) ?? ""))
+    (combat_scribe.is_affiliated(sfl) && combat_scribe.is_foe_npc(dfl)) ||
+        (combat_scribe.is_foe_npc(sfl) && combat_scribe.is_affiliated(dfl))
+}
+
+fn trash_clone_active(a: TrashActive) -> TrashActive {
+    let raw = std.bytes.Bytes.with_capacity(a.raw.len())
+    raw.push_bytes(a.raw.view_of())
+    TrashActive {
+        prefix: a.prefix.clone(),
+        prefix_len: a.prefix_len,
+        raw,
+        start_ms: a.start_ms,
+        end_ms: a.end_ms,
+        last_line_ms: a.last_line_ms,
+        start_offset: a.start_offset,
+        end_offset: a.end_offset,
+        map_id: a.map_id,
+        damage: a.damage,
+        dropped: a.dropped,
+    }
+}
+
+fn trash_clone_active_opt(a: Option<TrashActive>) -> Option<TrashActive> {
+    match a {
+        .Some(v) => .Some(trash_clone_active(v)),
+        .None => .None,
+    }
+}
+
+fn trash_cut_body(prefix: str, raw: std.bytes.Bytes) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(prefix.len() + raw.len())
+    body.push_str(prefix.clone())
+    body.push_bytes(raw.view_of())
+    body
+}
+
+fn trash_push_ready(mut t: TrashTracker, move cut: TrashCut) {
+    let key = t.ready_tail
+    t.ready.insert(key, move cut)
+    t.ready_tail += 1
+}
+
+fn trash_start(mut t: TrashTracker, start_ms: u64, line: str, line_offset: u64, map_id: u64) {
+    let prefix = build_prefix(t.ctx, line)
+    let prefix_len = prefix.len()
+    t.stretch = .Some(TrashActive {
+        prefix,
+        prefix_len,
+        raw: std.bytes.Bytes.new(),
+        start_ms,
+        end_ms: start_ms,
+        last_line_ms: 0,
+        start_offset: line_offset,
+        end_offset: line_offset,
+        map_id,
+        damage: 0,
+        dropped: false,
+    })
+}
+
+fn trash_close(mut t: TrashTracker, end_ms: u64, end_offset: u64, ended_boss: bool) {
+    let taken = match move t.stretch {
+        .Some(v) => v,
+        .None => {
+            t.stretch = .None
+            return
+        },
+    }
+    t.stretch = .None
+    if taken.dropped || taken.damage < TRASH_MIN_DAMAGE {
+        return
+    }
+    let body = trash_cut_body(taken.prefix.clone(), taken.raw)
+    let size = body.len()
+    trash_push_ready(mut t, move TrashCut {
+        start_ms: taken.start_ms,
+        end_ms,
+        map_id: taken.map_id,
+        damage: taken.damage,
+        body,
+        size,
+        start_offset: taken.start_offset,
+        end_offset,
+        ended_at_boss_start: ended_boss,
+    })
+}
+
+fn trash_find_encounter(t: TrashTracker, end_id: str, end_name: str) -> Option<u64> {
+    let i: u64 = 0
+    if end_id.len() > 0 {
+        while i < t.active.len() {
+            if t.active[i].id == end_id {
+                return .Some(i)
+            }
+            i += 1
+        }
+        return .None
+    }
+    if end_name.len() > 0 {
+        let found: Option<u64> = .None
+        let count: u64 = 0
+        while i < t.active.len() {
+            if t.active[i].name == end_name {
+                found = .Some(i)
+                count += 1
+            }
+            i += 1
+        }
+        if count == 1 {
+            return found
+        }
+    }
+    .None
+}
+
+fn trash_remove_encounter_at(mut t: TrashTracker, idx: u64) {
+    let last_idx = t.active.len() - 1
+    let last_opt: Option<TrashEncounter> = try {
+        .Some(t.active.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if idx != last_idx {
+        let .Some(last) = last_opt else {
+            return
+        }
+        t.active[idx] = last
+    }
+}
+
+fn trash_prune_stale(mut t: TrashTracker, now_ms: u64) -> u64 {
+    if now_ms == 0 || t.active.len() == 0 {
+        return 0
+    }
+    let cutoff_max: u64 = 0
+    let removed_any = false
+    let i = 0
+    while i < t.active.len() {
+        let stale = now_ms > t.active[i].start_ms && now_ms - t.active[i].start_ms > TRASH_LEFTOVER_MS
+        if stale {
+            let cut_at = t.active[i].start_ms + TRASH_LEFTOVER_MS
+            if cut_at > cutoff_max {
+                cutoff_max = cut_at
+            }
+            removed_any = true
+            trash_remove_encounter_at(mut t, i)
+        } else {
+            i += 1
+        }
+    }
+    if removed_any { cutoff_max } else { 0 }
+}
+
+fn trash_close_for_gap(mut t: TrashTracker, line_start: u64) {
+    let cur = trash_clone_active_opt(t.stretch)
+    let .Some(a) = cur else { return }
+    if a.last_line_ms > 0 && a.end_ms > 0 {
+        let end = a.end_ms
+        trash_close(mut t, end, line_start, false)
+    } else {
+        t.stretch = .None
+    }
+}
+
+fn trash_check_outside_timeout(mut t: TrashTracker, now_ms: u64, line_start: u64) {
+    if now_ms == 0 || t.stretch is .None || t.in_instance || t.outside_since_ms == 0 {
+        return
+    }
+    if now_ms > t.outside_since_ms + TRASH_OUTSIDE_END_MS {
+        let end = t.outside_since_ms + TRASH_OUTSIDE_END_MS
+        trash_close(mut t, end, line_start, false)
+    }
+}
+
+fn trash_check_run_gap(mut t: TrashTracker, now_ms: u64, line_start: u64) {
+    if now_ms == 0 || t.stretch is .None {
+        return
+    }
+    let cur = trash_clone_active_opt(t.stretch)
+    let .Some(a) = cur else { return }
+    let last = if a.last_line_ms > 0 { a.last_line_ms } else { a.start_ms }
+    if last > 0 && now_ms > last && now_ms - last > MAX_SESSION_GAP_MS {
+        trash_close_for_gap(mut t, line_start)
+    }
+}
+
+fn trash_start_split_tail(mut t: TrashTracker, line: str, line_start: u64, map_id: u64, ts: u64) {
+    let prefix = build_prefix(t.ctx, line)
+    let prefix_len = prefix.len()
+    t.stretch = .Some(TrashActive {
+        prefix,
+        prefix_len,
+        raw: std.bytes.Bytes.new(),
+        start_ms: ts,
+        end_ms: ts,
+        last_line_ms: 0,
+        start_offset: line_start,
+        end_offset: line_start,
+        map_id,
+        damage: 0,
+        dropped: false,
+    })
+}
+
+fn trash_split_before_line(mut t: TrashTracker, line: str, ts: u64, line_start: u64, line_end: u64, map_id: u64) -> bool {
+    let cur = trash_clone_active_opt(t.stretch)
+    let .Some(a) = cur else { return false }
+    let add = line.len() + 1
+    let body_size = a.prefix_len + a.raw.len()
+    let gap = ts > 0 && a.last_line_ms > 0 && ts > a.last_line_ms && ts - a.last_line_ms >= TRASH_COMBAT_GAP_MS
+    let near = body_size >= TRASH_SPLIT_TRIGGER
+    let overflow = body_size + add > MAX_RAW_BYTES
+    if !overflow && !(near && gap) {
+        return false
+    }
+    if a.prefix_len + add > MAX_RAW_BYTES {
+        // A single line (plus prefix) cannot fit at all.
+        let b = a
+        b.dropped = true
+        t.stretch = .Some(b)
+        return false
+    }
+    if a.raw.len() == 0 && overflow {
+        let b = a
+        b.dropped = true
+        t.stretch = .Some(b)
+        return false
+    }
+    if a.raw.len() > 0 {
+        let end = if a.last_line_ms > 0 { a.last_line_ms } else { a.end_ms }
+        trash_close(mut t, end, line_start, false)
+    } else {
+        t.stretch = .None
+    }
+    trash_start_split_tail(mut t, line, line_start, map_id, ts)
+    let _ = line_end
+    true
+}
+
+fn trash_append_line(mut t: TrashTracker, line: str, ts: u64, line_start: u64, line_end: u64) {
+    if t.stretch is .None || !t.in_instance || t.active.len() > 0 || t.map_id == 0 {
+        return
+    }
+    let .Some(a) = trash_clone_active_opt(t.stretch) else { return }
+    if a.dropped {
+        return
+    }
+    let _ = trash_split_before_line(mut t, line, ts, line_start, line_end, t.map_id)
+    let .Some(b) = trash_clone_active_opt(t.stretch) else { return }
+    if b.dropped {
+        return
+    }
+    b.raw.push_str(line.clone())
+    b.raw.push_byte('\n')
+    if ts > 0 {
+        b.end_ms = ts
+        b.last_line_ms = ts
+    }
+    if trash_is_damage(line) {
+        b.damage += 1
+    }
+    b.end_offset = line_end
+    t.stretch = .Some(b)
+}
+
+/// Feeds one line to the independent trash tracker.
+pub fn trash_tracker_line(mut t: TrashTracker, line: str, line_start: u64, line_end: u64) {
+    let ev = event_name(line) ?? ""
+    let ts = timestamp_ms(line)
+
+    trash_check_outside_timeout(mut t, ts, line_start)
+    trash_check_run_gap(mut t, ts, line_start)
+
+    let stale_cutoff = trash_prune_stale(mut t, ts)
+    if stale_cutoff > 0 && t.active.len() == 0 && t.stretch is .None && t.in_instance && t.map_id > 0 &&
+        ev != "ZONE_CHANGE" && ev != "ENCOUNTER_START" && ev != "ENCOUNTER_END" {
+        trash_start(mut t, stale_cutoff, line, line_start, t.map_id)
+    }
+
+    if ev == "ZONE_CHANGE" {
+        let map_id = parse_u64_text(trim_text(nth_field(line, 1) ?? "")) ?? 0
+        let diff = parse_u64_text(trim_text(nth_field(line, 3) ?? "")) ?? 0
+        let zn = unquote_csv(nth_field(line, 2) ?? "")
+        let inside = diff != 0 && map_id > 0
+        let is_unknown = trash_zone_unknown(zn.clone())
+        if inside {
+            if t.in_instance && t.map_id > 0 && t.map_id != map_id {
+                if t.stretch is .Some(_) {
+                    trash_close(mut t, ts, line_start, false)
+                }
+                let i = 0
+                while i < t.active.len() {
+                    if t.active[i].map_id > 0 && t.active[i].map_id != map_id {
+                        trash_remove_encounter_at(mut t, i)
+                    } else {
+                        i += 1
+                    }
+                }
+            }
+            t.in_instance = true
+            t.map_id = map_id
+            t.outside_since_ms = 0
+            if !is_unknown {
+                context_observe(mut t.ctx, line.clone(), ev.clone())
+                t.zone_name = zn.clone()
+            }
+            if t.stretch is .None && t.active.len() == 0 {
+                trash_start(mut t, ts, line, line_start, map_id)
+            }
+            return
+        }
+        // Outside: keep any open stretch for up to ten minutes, omit lines.
+        if t.in_instance {
+            t.outside_since_ms = ts
+        } else if t.outside_since_ms == 0 {
+            t.outside_since_ms = ts
+        }
+        t.in_instance = false
+        let i = 0
+        while i < t.active.len() {
+            t.active[i].left = true
+            i += 1
+        }
+        if !is_unknown {
+            context_observe(mut t.ctx, line, ev)
+            t.zone_name = zn.clone()
+        }
+        return
+    }
+
+    if ev == "ENCOUNTER_START" {
+        if t.stretch is .Some(_) {
+            trash_close(mut t, ts, line_start, true)
+        }
+        let start_id = trim_text(nth_field(line, 1) ?? "")
+        let boss = unquote_csv(nth_field(line, 2) ?? "")
+        let map_id = parse_u64_text(trim_text(last_trash_csv_field(line))) ?? 0
+        let use_map = if map_id > 0 { map_id } else { t.map_id }
+        if t.active.len() >= MAX_ACTIVE_ENCOUNTERS {
+            let oldest = 0
+            let j: u64 = 1
+            while j < t.active.len() {
+                if t.active[j].start_ms < t.active[oldest].start_ms {
+                    oldest = j
+                }
+                j += 1
+            }
+            trash_remove_encounter_at(mut t, oldest)
+        }
+        // Existing cutter closes left-aligned or same-id open encounters on a new start.
+        let i = 0
+        while i < t.active.len() {
+            let same_id = start_id.len() > 0 && t.active[i].id == start_id
+            if same_id || t.active[i].left {
+                trash_remove_encounter_at(mut t, i)
+            } else {
+                i += 1
+            }
+        }
+        t.active.push(TrashEncounter {
+            id: start_id,
+            name: boss,
+            start_ms: ts,
+            map_id: use_map,
+            left: false,
+        })
+        context_observe(mut t.ctx, line, ev)
+        return
+    }
+
+    if ev == "ENCOUNTER_END" {
+        let end_id = trim_text(nth_field(line, 1) ?? "")
+        let end_name = unquote_csv(nth_field(line, 2) ?? "")
+        match trash_find_encounter(t, end_id, end_name) {
+            .Some(idx) => {
+                trash_remove_encounter_at(mut t, idx)
+                if t.active.len() == 0 && t.in_instance && t.stretch is .None && t.map_id > 0 {
+                    trash_start(mut t, ts, line.clone(), line_start, t.map_id)
+                }
+            },
+            .None => {},
+        }
+        context_observe(mut t.ctx, line, ev)
+        return
+    }
+
+    // Ordinary line. If an earlier boundary/leftover left us inside with no
+    // encounter and no open stretch, start one at this line.
+    if t.in_instance && t.active.len() == 0 && t.stretch is .None && t.map_id > 0 {
+        trash_start(mut t, ts, line.clone(), line_start, t.map_id)
+    }
+    trash_append_line(mut t, line.clone(), ts, line_start, line_end)
+    context_observe(mut t.ctx, line, ev)
+}
+
+
+pub fn trash_tracker_finish(mut t: TrashTracker, file_offset: u64) {
+    let cur = trash_clone_active_opt(t.stretch)
+    let .Some(a) = cur else { return }
+    let end = if a.end_ms > 0 { a.end_ms } else { a.start_ms }
+    trash_close(mut t, end, file_offset, false)
+}
+
+pub struct TrashMeta {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub map_id: u64,
+    pub fingerprint: str,
+    pub roster: str,
+    pub raw_size: u64,
+}
+
+pub struct PendingTrash {
+    pub raid: str,
+    pub n: u64,
+    pub path: str,
+}
+
+pub struct HeldTrash {
+    pub key: str,
+    pub gz_path: str,
+    pub meta_path: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub map_id: u64,
+    pub fingerprint: str,
+    pub roster: str,
+    pub raw_size: u64,
+    pub gzip_size: u64,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub damage: u64,
+    pub ended_boss: bool,
+}
+
+pub struct TrashWrite {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub map_id: u64,
+    pub fingerprint: str,
+    pub roster: str,
+    pub raw_size: u64,
+    pub gzip_size: u64,
+}
+
+pub fn trash_meta_serialize(m: TrashMeta) -> str {
+    let out = "version=1\n"
+    out.push("start_ms=${m.start_ms}\n")
+    out.push("end_ms=${m.end_ms}\n")
+    out.push("map_id=${m.map_id}\n")
+    out.push("fingerprint=${m.fingerprint}\n")
+    out.push("raw_size=${m.raw_size}\n")
+    if m.roster.len() > 0 {
+        out.push("roster=${m.roster}\n")
+    }
+    out
+}
+
+pub fn parse_trash_meta(text: str) -> Option<TrashMeta> {
+    let version: u64 = 0
+    let start_ms = ""
+    let end_ms = ""
+    let map_id = ""
+    let fingerprint = ""
+    let roster = ""
+    let raw_size = ""
+    for line in text.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let eq = find_byte_from(line, 0, '=') ?? continue
+        let key: str = line[0..eq]
+        let val: str = line[eq + 1..line.len()]
+        if key == "version" {
+            version = parse_u64_text(val) ?? 0
+        } else if key == "start_ms" {
+            start_ms = val.clone()
+        } else if key == "end_ms" {
+            end_ms = val.clone()
+        } else if key == "map_id" {
+            map_id = val.clone()
+        } else if key == "fingerprint" {
+            fingerprint = val.clone()
+        } else if key == "roster" {
+            roster = val.clone()
+        } else if key == "raw_size" {
+            raw_size = val.clone()
+        }
+    }
+    let s_opt = parse_u64_text(start_ms)
+    let e_opt = parse_u64_text(end_ms)
+    let m_opt = parse_u64_text(map_id)
+    let r_opt = parse_u64_text(raw_size)
+    if version == 1 && validate_hex64(fingerprint) && s_opt is .Some(_) && e_opt is .Some(_) &&
+        m_opt is .Some(_) && r_opt is .Some(_) {
+        return .Some(TrashMeta {
+            start_ms: s_opt ?? 0,
+            end_ms: e_opt ?? 0,
+            map_id: m_opt ?? 0,
+            fingerprint,
+            roster,
+            raw_size: r_opt ?? 0,
+        })
+    }
+    .None
+}
+
+pub fn trash_pending_root(state_dir: str) -> str {
+    "$state_dir/trash-pending"
+}
+
+pub fn trash_pending_raid_dir(state_dir: str, raid_id: str) -> str {
+    "$state_dir/trash-pending/$raid_id"
+}
+
+pub fn trash_pending_path(state_dir: str, raid_id: str, n: u64) -> str {
+    "$state_dir/trash-pending/$raid_id/$n.txt.gz"
+}
+
+pub fn trash_pending_meta_path(state_dir: str, raid_id: str, n: u64) -> str {
+    "$state_dir/trash-pending/$raid_id/$n.meta"
+}
+
+pub fn trash_failed_path(state_dir: str, raid_id: str, n: u64) -> str {
+    "$state_dir/failed/$raid_id-trash-$n.txt.gz"
+}
+
+pub fn trash_held_root(state_dir: str) -> str {
+    "$state_dir/trash-held"
+}
+
+pub fn trash_held_gz_path(state_dir: str, key: str) -> str {
+    "$state_dir/trash-held/$key.txt.gz"
+}
+
+pub fn trash_held_meta_path(state_dir: str, key: str) -> str {
+    "$state_dir/trash-held/$key.meta"
+}
+
+pub fn trash_active_root(state_dir: str) -> str {
+    "$state_dir/trash-active"
+}
+
+pub fn trash_active_raid_dir(state_dir: str, raid_id: str) -> str {
+    "$state_dir/trash-active/$raid_id"
+}
+
+pub fn trash_active_body_path(state_dir: str, raid_id: str, offset: u64) -> str {
+    "$state_dir/trash-active/$raid_id/$offset.body"
+}
+
+pub fn trash_active_meta_path(state_dir: str, raid_id: str, offset: u64) -> str {
+    "$state_dir/trash-active/$raid_id/$offset.meta"
+}
+
+pub fn ensure_trash_pending_raid_dir(state_dir: str, raid_id: str) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    ensure_private_dir(trash_pending_root(state_dir))?
+    ensure_private_dir(trash_pending_raid_dir(state_dir, raid_id))?
+}
+
+pub fn ensure_trash_held_dir(state_dir: str) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    ensure_private_dir(trash_held_root(state_dir))?
+}
+
+pub fn ensure_trash_active_raid_dir(state_dir: str, raid_id: str) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    ensure_private_dir(trash_active_root(state_dir))?
+    ensure_private_dir(trash_active_raid_dir(state_dir, raid_id))?
+}
+
+pub fn trash_pending_list(state_dir: str) -> Vec<PendingTrash> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<PendingTrash> = Vec.new()
+    let root = trash_pending_root(state_dir)
+    if !(std.sys.Fs.exists(root)?) {
+        return items
+    }
+    for rd in std.sys.Fs.list(root)? {
+        if !(rd.kind is .Dir) || !validate_raid_id(rd.name) {
+            continue
+        }
+        let rdir = std.path.join(root, rd.name)
+        for fe in std.sys.Fs.list(rdir)? {
+            if !(fe.kind is .File) || !fe.name.ends_with(".txt.gz") {
+                continue
+            }
+            let stem: str = fe.name[0..fe.name.len() - 7]
+            let n = parse_u64_text(stem) ?? continue
+            if n >= 1 && n <= TRASH_NUMBER_LIMIT {
+                items.push(PendingTrash {
+                    raid: rd.name.clone(),
+                    n,
+                    path: std.path.join(rdir, fe.name),
+                })
+            }
+        }
+    }
+    items.sort_by { a, b =>
+        if a.raid != b.raid {
+            a.raid.cmp(b.raid)
+        } else {
+            a.n.cmp(b.n)
+        }
+    }
+    items
+}
+
+pub fn trash_pending_raids(state_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let raids: Vec<str> = Vec.new()
+    let items = trash_pending_list(state_dir) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingTrash> = Vec.new()
+            empty
+        },
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        let r = items[i].raid
+        if !raids.contains(r.clone()) {
+            raids.push(r.clone())
+        }
+        i += 1
+    }
+    raids
+}
+
+pub fn trash_pending_count(state_dir: str) -> u64 needs { std.sys.Fs } {
+    let pending = trash_pending_list(state_dir) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingTrash> = Vec.new()
+            empty
+        },
+    }
+    let held = trash_held_list(state_dir) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<HeldTrash> = Vec.new()
+            empty
+        },
+    }
+    pending.len() + held.len()
+}
+
+pub fn reconcile_pending_trash(state_dir: str, raid_id: str, next_trash: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rdir = trash_pending_raid_dir(state_dir, raid_id)
+    if !(std.sys.Fs.exists(rdir)?) {
+        return
+    }
+    for fe in std.sys.Fs.list(rdir)? {
+        if !(fe.kind is .File) {
+            continue
+        }
+        let is_gz = fe.name.ends_with(".txt.gz")
+        let is_meta = fe.name.ends_with(".meta")
+        if !is_gz && !is_meta {
+            continue
+        }
+        let stem_len = if is_gz { fe.name.len() - 7 } else { fe.name.len() - 5 }
+        let stem: str = fe.name[0..stem_len]
+        let n = parse_u64_text(stem) ?? 0
+        if n >= next_trash {
+            std.sys.Fs.remove(std.path.join(rdir, fe.name))?
+        }
+    }
+}
+
+pub fn trash_pending_write(
+    state_dir: str,
+    raid_id: str,
+    n: u64,
+    gz: [u8],
+    meta: TrashMeta,
+) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    ensure_trash_pending_raid_dir(state_dir, raid_id)?
+    let dest = trash_pending_path(state_dir, raid_id, n)
+    write_private_file(dest, gz)?
+    let mpath = trash_pending_meta_path(state_dir, raid_id, n)
+    let text = trash_meta_serialize(meta)
+    write_private_file(mpath, text)?
+}
+
+pub fn remove_trash_pending(state_dir: str, raid_id: str, n: u64) needs { std.sys.Fs } {
+    let p = trash_pending_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(p) ?? false {
+        let _ = std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => () }
+    }
+    let mp = trash_pending_meta_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(mp) ?? false {
+        let _ = std.sys.Fs.remove(mp) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+pub fn move_trash_pending_to_failed(state_dir: str, raid_id: str, n: u64) -> str needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    ensure_private_dir(failed_root(state_dir))?
+    let dest = trash_failed_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(dest)? {
+        std.sys.Fs.remove(dest)?
+    }
+    let src = trash_pending_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(src)? {
+        std.sys.Fs.rename(src, dest)?
+    }
+    let mp = trash_pending_meta_path(state_dir, raid_id, n)
+    if std.sys.Fs.exists(mp)? {
+        std.sys.Fs.remove(mp)?
+    }
+    dest
+}
+
+pub fn trash_pending_raids_with_failed(state_dir: str) -> u64 {
+    let _ = state_dir
+    0
+}
+
+
+fn trash_held_meta_serialize(h: HeldTrash, ended_boss: bool) -> str {
+    let out = "version=1\n"
+    out.push("start_ms=${h.start_ms}\n")
+    out.push("end_ms=${h.end_ms}\n")
+    out.push("map_id=${h.map_id}\n")
+    out.push("fingerprint=${h.fingerprint}\n")
+    out.push("raw_size=${h.raw_size}\n")
+    out.push("gzip_size=${h.gzip_size}\n")
+    out.push("start_offset=${h.start_offset}\n")
+    out.push("end_offset=${h.end_offset}\n")
+    out.push("damage=${h.damage}\n")
+    out.push("ended_boss=${if ended_boss { "1" } else { "0" }}\n")
+    if h.roster.len() > 0 {
+        out.push("roster=${h.roster}\n")
+    }
+    out
+}
+
+pub fn trash_held_write(
+    state_dir: str,
+    key: str,
+    gz: [u8],
+    h: HeldTrash,
+    ended_boss: bool,
+) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    ensure_trash_held_dir(state_dir)?
+    write_private_file(trash_held_gz_path(state_dir, key.clone()), gz)?
+    write_private_file(trash_held_meta_path(state_dir, key.clone()), trash_held_meta_serialize(h, ended_boss))?
+}
+
+fn parse_held_meta(text: str, key: str, gz_path: str, meta_path: str) -> Option<HeldTrash> {
+    let version: u64 = 0
+    let start_ms: u64 = 0
+    let end_ms: u64 = 0
+    let map_id: u64 = 0
+    let fingerprint = ""
+    let roster = ""
+    let raw_size: u64 = 0
+    let gzip_size: u64 = 0
+    let start_offset: u64 = 0
+    let end_offset: u64 = 0
+    let damage: u64 = 0
+    let ended_boss = false
+    for line in text.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let eq = find_byte_from(line, 0, '=') ?? continue
+        let k: str = line[0..eq]
+        let v: str = line[eq + 1..line.len()]
+        if k == "version" {
+            version = parse_u64_text(v) ?? 0
+        } else if k == "start_ms" {
+            start_ms = parse_u64_text(v) ?? 0
+        } else if k == "end_ms" {
+            end_ms = parse_u64_text(v) ?? 0
+        } else if k == "map_id" {
+            map_id = parse_u64_text(v) ?? 0
+        } else if k == "fingerprint" {
+            fingerprint = v.clone()
+        } else if k == "roster" {
+            roster = v.clone()
+        } else if k == "raw_size" {
+            raw_size = parse_u64_text(v) ?? 0
+        } else if k == "gzip_size" {
+            gzip_size = parse_u64_text(v) ?? 0
+        } else if k == "start_offset" {
+            start_offset = parse_u64_text(v) ?? 0
+        } else if k == "end_offset" {
+            end_offset = parse_u64_text(v) ?? 0
+        } else if k == "damage" {
+            damage = parse_u64_text(v) ?? 0
+        } else if k == "ended_boss" {
+            ended_boss = v == "1"
+        }
+    }
+    if version != 1 || !validate_hex64(fingerprint) || raw_size == 0 {
+        return .None
+    }
+    .Some(HeldTrash {
+        key: key.clone(),
+        gz_path: gz_path.clone(),
+        meta_path: meta_path.clone(),
+        start_ms,
+        end_ms,
+        map_id,
+        fingerprint,
+        roster,
+        raw_size,
+        gzip_size,
+        start_offset,
+        end_offset,
+        damage,
+        ended_boss,
+    })
+}
+
+pub fn trash_held_list(state_dir: str) -> Vec<HeldTrash> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<HeldTrash> = Vec.new()
+    let root = trash_held_root(state_dir)
+    if !(std.sys.Fs.exists(root)?) {
+        return out
+    }
+    for fe in std.sys.Fs.list(root)? {
+        if !(fe.kind is .File) || !fe.name.ends_with(".meta") {
+            continue
+        }
+        let key: str = fe.name[0..fe.name.len() - 5].clone()
+        let mp = std.path.join(root, fe.name)
+        let gp = trash_held_gz_path(state_dir, key.clone())
+        let text: Option<str> = try {
+            .Some(std.sys.Fs.read_text(mp.clone())?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.sys.IoError { .. } => .None,
+        }
+        match text {
+            .Some(t) => match parse_held_meta(t, key, gp.clone(), mp) {
+                .Some(h) => {
+                    if std.sys.Fs.exists(gp)? {
+                        out.push(h)
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    out.sort_by { a, b =>
+        if a.start_offset != b.start_offset {
+            a.start_offset.cmp(b.start_offset)
+        } else if a.end_offset != b.end_offset {
+            a.end_offset.cmp(b.end_offset)
+        } else {
+            a.map_id.cmp(b.map_id)
+        }
+    }
+    out
+}
+
+pub fn trash_held_cleanup_before_offset(state_dir: str, log_offset: u64) needs { std.sys.Fs } {
+    let held = trash_held_list(state_dir) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<HeldTrash> = Vec.new()
+            empty
+        },
+    }
+    let i: u64 = 0
+    while i < held.len() {
+        let h = held[i]
+        if h.ended_boss && h.end_offset < log_offset {
+            let _ = std.sys.Fs.remove(h.gz_path) catch { std.sys.IoError { .. } => () }
+            let _ = std.sys.Fs.remove(h.meta_path) catch { std.sys.IoError { .. } => () }
+        }
+        i += 1
+    }
+}
+
+pub struct HeldAssignResult {
+    pub next_n: u64,
+    pub remove_files: Vec<str>,
+    pub assigned: u64,
+}
+
+pub fn trash_held_assign_and_drop(
+    state_dir: str,
+    raid_id: str,
+    cut_map_id: u64,
+    start_n: u64,
+) -> HeldAssignResult needs { std.sys.Host, std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let held = trash_held_list(state_dir)?
+    let remove_files: Vec<str> = Vec.new()
+    let mut_next = start_n
+    let assigned: u64 = 0
+    let i: u64 = 0
+    while i < held.len() {
+        let h = held[i]
+        let matches = h.map_id == cut_map_id
+        if !matches {
+            remove_files.push(h.gz_path.clone())
+            remove_files.push(h.meta_path.clone())
+            i += 1
+            continue
+        }
+        let n = mut_next
+        mut_next += 1
+        if n > TRASH_NUMBER_LIMIT {
+            std.sys.Stdio.eprintln("trash ${n} cannot be uploaded: trash number limit is 999; kept locally")
+            let _ = ensure_private_dir(failed_root(state_dir))?
+            let _ = ensure_private_dir(trash_pending_raid_dir(state_dir, raid_id))?
+            let _ = ensure_private_dir(failed_root(state_dir))?
+            let dest = failed_path(state_dir, raid_id, n)
+            // Keep a clearly separate trash failed name.
+            let tdest = trash_failed_path(state_dir, raid_id, n)
+            let _ = dest
+            if std.sys.Fs.exists(tdest)? {
+                let _ = std.sys.Fs.remove(tdest)?
+            }
+            std.sys.Fs.rename(h.gz_path.clone(), tdest)?
+            remove_files.push(h.meta_path.clone())
+            i += 1
+            continue
+        }
+        let pending_now = trash_pending_list(state_dir)?
+        if pending_now.len() >= MAX_PENDING_TRASH {
+            std.sys.Stdio.eprintln("trash $n skipped: pending trash queue is full (${MAX_PENDING_TRASH})")
+            remove_files.push(h.gz_path.clone())
+            remove_files.push(h.meta_path.clone())
+            i += 1
+            continue
+        }
+        if h.gzip_size > MAX_GZIP_BYTES {
+            std.sys.Stdio.eprintln("trash $n is too big: gzipped size ${h.gzip_size} exceeds the 8 MiB limit; not uploaded")
+            ensure_private_dir(failed_root(state_dir))?
+            let tdest = trash_failed_path(state_dir, raid_id, n)
+            if std.sys.Fs.exists(tdest)? {
+                std.sys.Fs.remove(tdest)?
+            }
+            std.sys.Fs.rename(h.gz_path.clone(), tdest)?
+            remove_files.push(h.meta_path.clone())
+            i += 1
+            continue
+        }
+        let gz_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(h.gz_path.clone(), MAX_GZIP_BYTES + 1)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(gz) = gz_opt else {
+            std.sys.Stdio.eprintln("trash $n held body could not be read; kept locally")
+            i += 1
+            continue
+        }
+        ensure_trash_pending_raid_dir(state_dir, raid_id)?
+        write_private_file(trash_pending_path(state_dir, raid_id, n), gz.view_of())?
+        let meta = TrashMeta {
+            start_ms: h.start_ms,
+            end_ms: h.end_ms,
+            map_id: h.map_id,
+            fingerprint: h.fingerprint.clone(),
+            roster: h.roster.clone(),
+            raw_size: h.raw_size,
+        }
+        write_private_file(trash_pending_meta_path(state_dir, raid_id, n), trash_meta_serialize(meta))?
+        remove_files.push(h.gz_path.clone())
+        remove_files.push(h.meta_path.clone())
+        assigned += 1
+        i += 1
+    }
+    HeldAssignResult {
+        next_n: mut_next,
+        remove_files,
+        assigned,
+    }
+}
+
+pub fn trash_remove_held_files(remove_files: Vec<str>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < remove_files.len() {
+        if std.sys.Fs.exists(remove_files[i]) ?? false {
+            let _ = std.sys.Fs.remove(remove_files[i]) catch { std.sys.IoError { .. } => () }
+        }
+        i += 1
+    }
+}
+
+pub fn trash_pending_meta_load(state_dir: str, raid_id: str, n: u64) -> Option<TrashMeta> needs { std.sys.Fs } {
+    let mp = trash_pending_meta_path(state_dir, raid_id, n)
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(mp)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match text {
+        .Some(t) => parse_trash_meta(t),
+        .None => .None,
+    }
+}
+
+pub fn trash_save_active(
+    state_dir: str,
+    raid_id: str,
+    offset: u64,
+    t: TrashTracker,
+) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let cur = t.stretch
+    let .Some(a) = cur else { return }
+    ensure_trash_active_raid_dir(state_dir, raid_id)?
+    let body = trash_cut_body(a.prefix.clone(), a.raw)
+    let meta = "version=1\n"
+    meta.push("offset=${offset}\n")
+    meta.push("prefix_len=${a.prefix_len}\n")
+    meta.push("start_ms=${a.start_ms}\n")
+    meta.push("end_ms=${a.end_ms}\n")
+    meta.push("last_line_ms=${a.last_line_ms}\n")
+    meta.push("start_offset=${a.start_offset}\n")
+    meta.push("end_offset=${a.end_offset}\n")
+    meta.push("map_id=${a.map_id}\n")
+    meta.push("damage=${a.damage}\n")
+    meta.push("dropped=${if a.dropped { "1" } else { "0" }}\n")
+    meta.push("in_instance=${if t.in_instance { "true" } else { "false" }}\n")
+    meta.push("outside_since_ms=${t.outside_since_ms}\n")
+    meta.push("zone_name_hex=${hex_encode_str(t.zone_name.clone())}\n")
+    write_private_file(trash_active_body_path(state_dir, raid_id, offset), body.view_of())?
+    write_private_file(trash_active_meta_path(state_dir, raid_id, offset), meta)?
+}
+
+pub fn trash_active_cleanup(state_dir: str, raid_id: str, keep_offset: u64) needs { std.sys.Fs } {
+    let dir = trash_active_raid_dir(state_dir, raid_id)
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        return
+    }
+    let entries = std.sys.Fs.list(dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<std.sys.DirEntry> = Vec.new()
+            empty
+        },
+    }
+    let keep_body = "${keep_offset}.body"
+    let keep_meta = "${keep_offset}.meta"
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if (e.name != keep_body && e.name != keep_meta) && (e.name.ends_with(".body") || e.name.ends_with(".meta")) {
+            let p = std.path.join(dir.clone(), e.name)
+            let _ = std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => () }
+        }
+        i += 1
+    }
+}
+
+pub fn trash_load_active(
+    state_dir: str,
+    raid_id: str,
+    offset: u64,
+    mut t: TrashTracker,
+) -> bool needs { std.sys.Fs } {
+    let mp = trash_active_meta_path(state_dir, raid_id, offset)
+    let bp = trash_active_body_path(state_dir, raid_id, offset)
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(mp)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(meta_text) = text else { return false }
+    let version: u64 = 0
+    let meta_offset: u64 = 0
+    let prefix_len: u64 = 0
+    let start_ms: u64 = 0
+    let end_ms: u64 = 0
+    let last_line_ms: u64 = 0
+    let start_offset: u64 = 0
+    let end_offset: u64 = 0
+    let map_id: u64 = 0
+    let damage: u64 = 0
+    let dropped = false
+    let in_instance = false
+    let outside_since_ms: u64 = 0
+    let zone_name_hex = ""
+    for line in meta_text.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let eq = find_byte_from(line, 0, '=') ?? continue
+        let k: str = line[0..eq]
+        let v: str = line[eq + 1..line.len()]
+        if k == "version" {
+            version = parse_u64_text(v) ?? 0
+        } else if k == "offset" {
+            meta_offset = parse_u64_text(v) ?? 0
+        } else if k == "prefix_len" {
+            prefix_len = parse_u64_text(v) ?? 0
+        } else if k == "start_ms" {
+            start_ms = parse_u64_text(v) ?? 0
+        } else if k == "end_ms" {
+            end_ms = parse_u64_text(v) ?? 0
+        } else if k == "last_line_ms" {
+            last_line_ms = parse_u64_text(v) ?? 0
+        } else if k == "start_offset" {
+            start_offset = parse_u64_text(v) ?? 0
+        } else if k == "end_offset" {
+            end_offset = parse_u64_text(v) ?? 0
+        } else if k == "map_id" {
+            map_id = parse_u64_text(v) ?? 0
+        } else if k == "damage" {
+            damage = parse_u64_text(v) ?? 0
+        } else if k == "dropped" {
+            dropped = v == "1"
+        } else if k == "in_instance" {
+            in_instance = v == "true"
+        } else if k == "outside_since_ms" {
+            outside_since_ms = parse_u64_text(v) ?? 0
+        } else if k == "zone_name_hex" {
+            zone_name_hex = v.clone()
+        }
+    }
+    if version != 1 || meta_offset != offset {
+        return false
+    }
+    let body_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(bp, MAX_RAW_BYTES + 65536)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(body) = body_opt else { return false }
+    if prefix_len > body.len() {
+        return false
+    }
+    let prefix = std.text.from_utf8_lossy(body.view_range(0, prefix_len))
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(body.view_range(prefix_len, body.len()))
+    t.stretch = .Some(TrashActive {
+        prefix,
+        prefix_len,
+        raw,
+        start_ms,
+        end_ms,
+        last_line_ms,
+        start_offset,
+        end_offset,
+        map_id,
+        damage,
+        dropped,
+    })
+    t.in_instance = in_instance
+    t.map_id = map_id
+    t.outside_since_ms = outside_since_ms
+    t.zone_name = hex_decode_str(zone_name_hex) ?? ""
+    true
+}
+
+pub fn clone_trash_cut(c: TrashCut) -> TrashCut {
+    let body = std.bytes.Bytes.with_capacity(c.body.len())
+    body.push_bytes(c.body.view_of())
+    TrashCut {
+        start_ms: c.start_ms,
+        end_ms: c.end_ms,
+        map_id: c.map_id,
+        damage: c.damage,
+        body,
+        size: c.size,
+        start_offset: c.start_offset,
+        end_offset: c.end_offset,
+        ended_at_boss_start: c.ended_at_boss_start,
+    }
+}
+
+/// Assigns accepted trash stretches to pull sessions using the same run
+/// boundaries as group_sessions. Order is preserved and stays deterministic
+/// between stream, upload and the trash command.
+pub fn assign_trash_to_sessions(
+    pulls: Vec<PullInfo>,
+    sessions: Vec<SessionGroup>,
+    cuts: Vec<TrashCut>,
+) -> Vec<Vec<TrashCut>> {
+    let out: Vec<Vec<TrashCut>> = Vec.new()
+    let si_init: u64 = 0
+    while si_init < sessions.len() {
+        let empty: Vec<TrashCut> = Vec.new()
+        out.push(empty)
+        si_init += 1
+    }
+    let sentinel = sessions.len()
+    let pull_session: Vec<u64> = Vec.new()
+    let pi_init: u64 = 0
+    while pi_init < pulls.len() {
+        pull_session.push(sentinel)
+        pi_init += 1
+    }
+    let si: u64 = 0
+    while si < sessions.len() {
+        let idxs = sessions[si].pull_indices
+        let j: u64 = 0
+        while j < idxs.len() {
+            let pi = idxs[j]
+            if pi < pull_session.len() {
+                pull_session[pi] = si
+            }
+            j += 1
+        }
+        si += 1
+    }
+    let ci: u64 = 0
+    while ci < cuts.len() {
+        let cut = cuts[ci]
+        let mut_pull: Option<u64> = .None
+        if cut.ended_at_boss_start {
+            let p: u64 = 0
+            while p < pulls.len() {
+                if pulls[p].start_offset == cut.end_offset {
+                    mut_pull = .Some(p)
+                    break
+                }
+                p += 1
+            }
+            if mut_pull is .None {
+                // Fallback to the next same-map pull for a stretch ending at a
+                // boss start split chunk boundary.
+                let best_off: u64 = 0
+                let p2: u64 = 0
+                while p2 < pulls.len() {
+                    if pulls[p2].map_id == cut.map_id && pulls[p2].start_offset >= cut.end_offset &&
+                        (mut_pull is .None || pulls[p2].start_offset < best_off) {
+                        mut_pull = .Some(p2)
+                        best_off = pulls[p2].start_offset
+                    }
+                    p2 += 1
+                }
+            }
+        } else {
+            let prev_found = false
+            let prev_idx: u64 = 0
+            let prev_end: u64 = 0
+            let next_found = false
+            let next_idx: u64 = 0
+            let next_start: u64 = 0
+            let p3: u64 = 0
+            while p3 < pulls.len() {
+                if pulls[p3].end_offset <= cut.start_offset {
+                    if !prev_found || pulls[p3].end_offset >= prev_end {
+                        prev_found = true
+                        prev_idx = p3
+                        prev_end = pulls[p3].end_offset
+                    }
+                }
+                if pulls[p3].start_offset >= cut.end_offset {
+                    if !next_found || pulls[p3].start_offset <= next_start {
+                        next_found = true
+                        next_idx = p3
+                        next_start = pulls[p3].start_offset
+                    }
+                }
+                p3 += 1
+            }
+            if prev_found && pulls[prev_idx].map_id == cut.map_id {
+                mut_pull = .Some(prev_idx)
+            } else if next_found && pulls[next_idx].map_id == cut.map_id {
+                mut_pull = .Some(next_idx)
+            }
+        }
+        match mut_pull {
+            .Some(p) => {
+                if p < pull_session.len() {
+                    let s = pull_session[p]
+                    if s < out.len() {
+                        out[s].push(clone_trash_cut(cut))
+                    }
+                }
+            },
+            .None => {},
+        }
+        ci += 1
+    }
+    out
+}

@@ -340,6 +340,244 @@ function startFakeServer(handler) {
   });
 }
 
+// Small switchable contract mock for the trash endpoint. The Worker in this
+// repo does not implement /trash yet. Set E2E_TRASH_WORKER=1 to point the
+// trash contract scenarios at the real wrangler dev server instead.
+const trashUseRealWorker = process.env.E2E_TRASH_WORKER === "1";
+
+async function startContractMock(options = {}) {
+  const mock = {
+    base: "",
+    raids: new Map(),
+    duplicates: new Map(),
+    requests: [],
+    trashNextResponses: [],
+    oldSite: !!options.oldSite,
+    trashDelayMs: 0,
+    trashResponseCount: 0,
+  };
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const body = Buffer.concat(chunks);
+      const url = new URL(req.url, "http://x");
+      const pathname = url.pathname;
+      const info = {
+        at: Date.now(),
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body,
+      };
+      mock.requests.push(info);
+      const jsonOut = (status, obj, headers = {}) => {
+        res.writeHead(status, { "Content-Type": "application/json", ...headers });
+        res.end(JSON.stringify(obj));
+      };
+      let m;
+      try {
+        if (req.method === "GET" && pathname === "/api/config") {
+          return jsonOut(200, { uploadsOpen: true });
+        }
+        if (req.method === "GET" && pathname === "/api/sessions/check") {
+          const fp = url.searchParams.get("fp") || "";
+          const raid = mock.duplicates.get(fp);
+          return jsonOut(200, raid ? { duplicate: true, raidId: raid, link: `/r/${raid}` } : { duplicate: false });
+        }
+        if (req.method === "PUT" && (m = /^\/api\/raids\/([^/]+)\/pulls\/([^/]+)$/.exec(pathname))) {
+          const raid = m[1];
+          const n = Number(m[2]);
+          const key = req.headers["x-edit-key"];
+          let r = mock.raids.get(raid);
+          if (!r) {
+            r = { editKey: key, pulls: new Map(), trash: new Map(), claimed: false };
+            mock.raids.set(raid, r);
+          }
+          if (!/^[0-9a-f]{32}$/.test(String(key || "")) || r.editKey !== key) {
+            return jsonOut(403, { error: "forbidden edit key" });
+          }
+          const raw = zlib.gunzipSync(body);
+          const fp = req.headers["x-pull-fingerprint"];
+          if (createHash("sha256").update(raw).digest("hex") !== fp) {
+            return jsonOut(400, { error: "fingerprint mismatch" });
+          }
+          const old = r.pulls.get(n);
+          if (old && old.fingerprint !== fp) {
+            return jsonOut(409, { error: "pull number conflict" });
+          }
+          const startMs = Number(req.headers["x-pull-start-ms"] || 0);
+          r.pulls.set(n, {
+            n,
+            raw,
+            gzip: body,
+            fingerprint: fp,
+            boss: "",
+            result: req.headers["x-pull-result"] || "",
+            durationMs: Number(req.headers["x-pull-duration-ms"] || 0),
+            startMs,
+            headers: req.headers,
+          });
+          r.claimed = true;
+          mock.duplicates.set(fp, raid);
+          return jsonOut(old ? 200 : 201, { ok: true, pull: n, size: body.length });
+        }
+        if (req.method === "PUT" && (m = /^\/api\/raids\/([^/]+)\/trash\/([^/]+)$/.exec(pathname))) {
+          const raid = m[1];
+          const n = Number(m[2]);
+          if (mock.oldSite) {
+            return jsonOut(404, { error: "not found" });
+          }
+          if (mock.trashNextResponses.length > 0) {
+            const next = mock.trashNextResponses.shift();
+            if (next.delayMs) await sleep(next.delayMs);
+            if (next.destroy) {
+              req.socket.destroy();
+              return;
+            }
+            return jsonOut(next.status ?? 500, next.body ?? { error: "mock error" }, next.headers || {});
+          }
+          const r = mock.raids.get(raid);
+          if (!r) return jsonOut(404, { error: "not found" });
+          const key = req.headers["x-edit-key"];
+          if (r.editKey !== key) return jsonOut(403, { error: "forbidden edit key" });
+          if (!r.claimed || r.pulls.size === 0) {
+            return jsonOut(409, { error: "no boss upload yet" });
+          }
+          const fp = req.headers["x-trash-fingerprint"];
+          const old = r.trash.get(n);
+          if (old && old.fingerprint !== fp) {
+            return jsonOut(409, { error: "trash number conflicts with a different stretch" });
+          }
+          let raw;
+          try {
+            raw = zlib.gunzipSync(body);
+          } catch {
+            return jsonOut(400, { error: "body is not gzip" });
+          }
+          if (body.length > 8 * 1024 * 1024) return jsonOut(413, { error: "compressed trash exceeds 8 MiB" });
+          if (raw.length > 32 * 1024 * 1024) return jsonOut(413, { error: "trash exceeds 32 MiB" });
+          if (createHash("sha256").update(raw).digest("hex") !== fp) {
+            return jsonOut(400, { error: "fingerprint mismatch" });
+          }
+          if (!old) {
+            r.trash.set(n, {
+              n,
+              raw,
+              gzip: body,
+              fingerprint: fp,
+              startMs: Number(req.headers["x-trash-start-ms"]),
+              endMs: Number(req.headers["x-trash-end-ms"]),
+              mapId: Number(req.headers["x-trash-map"]),
+              size: body.length,
+              headers: req.headers,
+            });
+          }
+          if (mock.trashDelayMs > 0) await sleep(mock.trashDelayMs);
+          mock.trashResponseCount += 1;
+          return jsonOut(200, { ok: true, trash: n, size: body.length });
+        }
+        if (req.method === "GET" && (m = /^\/api\/raids\/([^/]+)$/.exec(pathname))) {
+          const r = mock.raids.get(m[1]);
+          if (!r) return jsonOut(200, { pulls: [], now: Date.now(), live: false });
+          const pulls = [...r.pulls.values()]
+            .sort((a, b) => a.n - b.n)
+            .map((p) => ({
+              pull: p.n,
+              size: p.size,
+              boss: p.boss,
+              result: p.result,
+              startMs: p.startMs || null,
+              durationMs: p.durationMs,
+              zone: "",
+              roster: [],
+            }));
+          const trash = [...r.trash.values()]
+            .sort((a, b) => a.n - b.n)
+            .map((t) => ({ n: t.n, startMs: t.startMs, endMs: t.endMs, size: t.size }));
+          const out = { pulls, now: Date.now(), live: false };
+          if (!mock.oldSite) out.trash = trash;
+          return jsonOut(200, out);
+        }
+        if (req.method === "GET" && /\/loot$/.test(pathname)) {
+          return jsonOut(200, { items: [] });
+        }
+        if (req.method === "PUT" && /\/loot$/.test(pathname)) {
+          return jsonOut(200, { ok: true });
+        }
+        if (req.method === "POST" && /\/heartbeat$/.test(pathname)) {
+          return jsonOut(200, { ok: true });
+        }
+        if ((req.method === "PUT" || req.method === "DELETE") && pathname.startsWith("/api/presence/")) {
+          return jsonOut(200, { ok: true });
+        }
+        return jsonOut(404, { error: "not found" });
+      } catch (err) {
+        try { jsonOut(500, { error: String(err && err.message ? err.message : err) }); } catch {}
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      mock.base = `http://127.0.0.1:${srv.address().port}`;
+      mock.close = async () => {
+        try { srv.closeAllConnections?.(); } catch {}
+        await new Promise((r) => srv.close(() => r()));
+      };
+      resolve();
+    });
+  });
+  return mock;
+}
+
+function trashPieceLog({
+  zone = "Trash Test Zone",
+  mapId = 310,
+  server = 9101,
+  uid = 4101,
+  timeMs,
+  label = "Trash",
+  count = 20,
+  player = "Élara",
+  target = "Enemy",
+}) {
+  const lines = [];
+  for (let i = 0; i < count; i++) {
+    const ts = fmtLogTs(timeMs + i * 10);
+    const enemyGuid = `Creature-0-${server}-${mapId}-${uid}-0001`;
+    if (i % 2 === 0) {
+      lines.push(`${ts}  SWING_DAMAGE,Player-1,"${player}",0x511,0x80000000,${enemyGuid},"${target}",0xa48,0x80,1,2,3`);
+    } else {
+      lines.push(`${ts}  SWING_DAMAGE,${enemyGuid},"${target}",0xa48,0x80,Player-1,"${player}",0x511,0x80000000,1,2,3`);
+    }
+  }
+  return Buffer.from(lines.join("\n") + "\n", "utf8");
+}
+
+function trashBossLog({
+  zone = "Trash Test Zone",
+  mapId = 310,
+  server = 9101,
+  uid = 4101,
+  boss = "Trash Boss",
+  startMs,
+  durationMs = 20000,
+  success = 1,
+  id = 1,
+  groupSize = 5,
+} = {}) {
+  const ts = fmtLogTs(startMs);
+  const end = fmtLogTs(startMs + durationMs);
+  const enemy = `Creature-0-${server}-${mapId}-${uid}-0002`;
+  const lines = [
+    `${ts}  ENCOUNTER_START,${id},"${boss}",1,${groupSize},${mapId}`,
+    `${ts}  SWING_DAMAGE,Player-1,"Élara",0x511,0x80000000,${enemy},"${boss}",0xa48,0x80,1,2,3`,
+    `${end}  ENCOUNTER_END,${id},"${boss}",1,${groupSize},${success},${durationMs}`,
+  ];
+  return Buffer.from(lines.join("\n") + "\n", "utf8");
+}
+
 async function listPulls(raidId) {
   const res = await fetch(`${server.base}/api/raids/${raidId}`);
   assert.equal(res.status, 200);
@@ -4652,6 +4890,557 @@ async function scenarioLootUnicode() {
   assert.equal(logItem.winner, "Élara");
 }
 
+async function contractRaid(mock, raid) {
+  const res = await fetch(`${mock.base}/api/raids/${raid}`);
+  assert.equal(res.status, 200);
+  return await res.json();
+}
+
+async function waitContractTrash(mock, raid, count, timeoutMs = 15000) {
+  return waitFor(async () => {
+    const doc = await contractRaid(mock, raid);
+    return (doc.trash || []).length >= count ? doc : null;
+  }, timeoutMs, `${count} trash stretch(es) for ${raid}`);
+}
+
+function contractTrashLines({ startMs, count, label, player = "Élara", stepMs = 10 }) {
+  const lines = [];
+  for (let i = 0; i < count; i++) {
+    const ts = fmtLogTs(startMs + i * stepMs);
+    const enemy = "Creature-0-9101-310-4101-0001";
+    if (i % 2 === 0) {
+      lines.push(`${ts}  SWING_DAMAGE,Player-1,"${player}",0x511,0x80000000,${enemy},"${label}",0xa48,0x80,1,2,3`);
+    } else {
+      lines.push(`${ts}  SWING_DAMAGE,${enemy},"${label}",0xa48,0x80,Player-1,"${player}",0x511,0x80000000,1,2,3`);
+    }
+  }
+  return lines;
+}
+
+function contractBossLines({ id, boss, startMs, endMs, label = "Boss", mapId = 310 }) {
+  const enemy = "Creature-0-9101-310-4101-0002";
+  return [
+    `${fmtLogTs(startMs)}  ENCOUNTER_START,${id},"${boss}",1,5,${mapId}`,
+    `${fmtLogTs(startMs)}  SWING_DAMAGE,Player-1,"Élara",0x511,0x80000000,${enemy},"${label}",0xa48,0x80,1,2,3`,
+    `${fmtLogTs(endMs)}  ENCOUNTER_END,${id},"${boss}",1,5,1,${endMs - startMs}`,
+  ];
+}
+
+async function scenarioTrashStreamCutRules() {
+  console.log("scenario: stream trash overlap, reload, graveyard, leftover, outside timeout, accents, low-damage drop");
+  const mock = await startContractMock();
+  const s = newScenario("trash-rules");
+  const t = (sec) => Date.UTC(2026, 11, 1, 20, 0, 0) + sec * 1000;
+  const lines = [];
+  lines.push(`${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`);
+  lines.push(`${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Rule Zone",1`);
+  // Overlapping bosses: only the stretch after the last open END counts.
+  lines.push(`${fmtLogTs(t(1))}  ENCOUNTER_START,1,"Overlap A",1,5,310`);
+  lines.push(...contractBossLines({ id: 1, boss: "Overlap A", startMs: t(1), endMs: t(3), mapId: 310 }).slice(1, 2));
+  lines.push(`${fmtLogTs(t(2))}  ENCOUNTER_START,2,"Overlap B",1,5,310`);
+  lines.push(`${fmtLogTs(t(3))}  ENCOUNTER_END,1,"Overlap A",1,5,1,2000`);
+  lines.push(...contractBossLines({ id: 2, boss: "Overlap B", startMs: t(2), endMs: t(5), mapId: 310 }).slice(1, 2));
+  lines.push(`${fmtLogTs(t(5))}  ENCOUNTER_END,2,"Overlap B",1,5,1,3000`);
+  lines.push(...contractTrashLines({ startMs: t(6), count: 20, label: "OverlapTrash" }));
+  // Mid-trash /reload header and same-map zone rename keep one stretch.
+  lines.push(`${fmtLogTs(t(7))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`);
+  lines.push(`${fmtLogTs(t(7))}  ZONE_CHANGE,310,"Rule Zone",1`);
+  lines.push(...contractTrashLines({ startMs: t(8), count: 20, label: "ReloadTrash" }));
+  // Graveyard run: short outside detour omits outside lines and keeps the stretch.
+  lines.push(`${fmtLogTs(t(9))}  ZONE_CHANGE,0,"Searing Gorge",0`);
+  lines.push(...contractTrashLines({ startMs: t(10), count: 20, label: "OutsideTrash" }));
+  lines.push(`${fmtLogTs(t(11))}  ZONE_CHANGE,310,"Rule Zone",1`);
+  lines.push(...contractTrashLines({ startMs: t(12), count: 20, label: "ReturnTrash" }));
+  lines.push(...contractBossLines({ id: 3, boss: "Rule Boss C", startMs: t(13), endMs: t(14), mapId: 310 }));
+  // Ten minutes outside ends the stretch and re-entry starts a new one.
+  lines.push(...contractTrashLines({ startMs: t(15), count: 20, label: "AfterC" }));
+  lines.push(`${fmtLogTs(t(16))}  ZONE_CHANGE,0,"Searing Gorge",0`);
+  const reenter = 16 + 11 * 60;
+  lines.push(`${fmtLogTs(t(reenter))}  ZONE_CHANGE,310,"Rule Zone",1`);
+  lines.push(...contractTrashLines({ startMs: t(reenter + 1), count: 20, label: "SecondOutside" }));
+  lines.push(...contractBossLines({ id: 4, boss: "Rule Boss D", startMs: t(reenter + 2), endMs: t(reenter + 3), mapId: 310 }));
+  // Leftover encounter with no END stops swallowing trash after twenty minutes.
+  const leftover = reenter + 4;
+  lines.push(`${fmtLogTs(t(leftover))}  ENCOUNTER_START,5,"Leftover Boss",1,5,310`);
+  lines.push(...contractTrashLines({ startMs: t(leftover) + 1000, count: 20, label: "InsideLeftover" }));
+  const afterLeftover = leftover + 20 * 60 + 1;
+  lines.push(...contractTrashLines({ startMs: t(afterLeftover), count: 20, label: "AfterLeftover" }));
+  lines.push(...contractBossLines({ id: 6, boss: "Rule Boss F", startMs: t(afterLeftover + 1), endMs: t(afterLeftover + 2), mapId: 310 }));
+  // 19 damage events do not use a trash number; the next 20 do.
+  const lowAt = afterLeftover + 3;
+  lines.push(...contractTrashLines({ startMs: t(lowAt), count: 19, label: "LowTrash" }));
+  lines.push(...contractBossLines({ id: 7, boss: "Rule Boss G", startMs: t(lowAt + 1), endMs: t(lowAt + 2), mapId: 310 }));
+  lines.push(...contractTrashLines({ startMs: t(lowAt + 3), count: 20, label: "AfterLow" }));
+  lines.push(...contractBossLines({ id: 8, boss: "Rule Boss H", startMs: t(lowAt + 4), endMs: t(lowAt + 5), mapId: 310 }));
+  const logPath = path.join(s.logsDir, "WoWCombatLog-rules.txt");
+  fs.writeFileSync(logPath, lines.join("\n") + "\n");
+  const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+  try {
+    const raid = await h.raidId();
+    await waitPullsMock(mock, raid, 7);
+    const doc = await waitContractTrash(mock, raid, 5, 20000);
+    const r = mock.raids.get(raid);
+    assert.equal(r.trash.size, 5, "exactly five numbered stretches");
+    const n1 = r.trash.get(1).raw.toString("utf8");
+    assert.ok(n1.split("\n")[0].includes("COMBAT_LOG_VERSION"), "prefix header");
+    assert.ok(n1.includes('ZONE_CHANGE,310,"Rule Zone",1'));
+    assert.equal((n1.match(/SWING_DAMAGE/g) || []).length, 60, "overlap/reload/graveyard stretch has 60 damage events");
+    assert.ok(n1.includes("OverlapTrash") && n1.includes("ReloadTrash") && n1.includes("ReturnTrash"));
+    assert.ok(!n1.includes("OutsideTrash"));
+    assert.ok(!n1.includes("ENCOUNTER_START") && !n1.includes("ENCOUNTER_END"));
+    assert.ok(n1.includes("Élara"), "accented name bytes survive");
+    const n2 = r.trash.get(2).raw.toString("utf8");
+    assert.ok(n2.includes("AfterC") && !n2.includes("SecondOutside"));
+    const n3 = r.trash.get(3).raw.toString("utf8");
+    assert.ok(n3.includes("SecondOutside") && !n3.includes("AfterC"));
+    const n4 = r.trash.get(4).raw.toString("utf8");
+    assert.ok(n4.includes("AfterLeftover") && !n4.includes("InsideLeftover"));
+    assert.equal((n4.match(/SWING_DAMAGE/g) || []).length, 20);
+    const n5 = r.trash.get(5).raw.toString("utf8");
+    assert.ok(n5.includes("AfterLow") && !n5.includes("LowTrash"));
+    assert.deepEqual(doc.trash.map((x) => x.n), [1, 2, 3, 4, 5]);
+    for (const t of doc.trash) {
+      assert.ok(t.startMs > 0 && t.endMs >= t.startMs, `trash ${t.n} timestamps`);
+      assert.equal(t.size, r.trash.get(t.n).size);
+    }
+    const firstPullReq = mock.requests.find((x) => x.method === "PUT" && x.url.includes("/pulls/"));
+    const firstTrashReq = mock.requests.find((x) => x.method === "PUT" && x.url.includes("/trash/"));
+    assert.ok(firstPullReq && firstTrashReq && firstPullReq.at <= firstTrashReq.at, "boss uploads precede trash");
+    assert.ok(h.stderr.includes("skipped incomplete pull 5"), "leftover pull skipped");
+    h.assertRunning();
+  } finally {
+    await h.stop();
+    await mock.close();
+  }
+}
+
+async function waitPullsMock(mock, raid, count, timeoutMs = 15000) {
+  return waitFor(async () => {
+    const doc = await contractRaid(mock, raid);
+    return doc.pulls.length >= count ? doc.pulls : null;
+  }, timeoutMs, `${count} mock pull(s) for ${raid}`);
+}
+
+async function stateField(stateDir, key) {
+  const text = fs.readFileSync(path.join(stateDir, "state"), "utf8");
+  const m = new RegExp(`^${key}=(\\d+)$`, "m").exec(text);
+  return m ? Number(m[1]) : null;
+}
+
+async function scenarioTrashRestartMatrix() {
+  console.log("scenario: trash restart mid-stretch (SIGTERM and kill -9) and held across a killed boss");
+  const mock = await startContractMock();
+  const s = newScenario("trash-restarts");
+  const logPath = path.join(s.logsDir, "WoWCombatLog-restarts.txt");
+  const t = (sec) => Date.UTC(2026, 11, 2, 20, 0, 0) + sec * 1000;
+  let written = Buffer.concat([
+    Buffer.from(`${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Restart Zone",1\n`, "utf8"),
+    Buffer.from(contractBossLines({ id: 1, boss: "Restart A", startMs: t(1), endMs: t(10) }).join("\n") + "\n"),
+    Buffer.from(contractTrashLines({ startMs: t(11), count: 20, label: "PartOne" }).join("\n") + "\n"),
+  ]);
+  const h1 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base });
+  let raid;
+  try {
+    raid = await h1.raidId();
+    await waitFor(() => h1.stdout.includes("waiting for a combat log"), 4000, "waiting log");
+    fs.writeFileSync(logPath, written);
+    await waitPullsMock(mock, raid, 1);
+    await waitFor(async () => {
+      const off = await stateField(h1.stateDir, "log_offset");
+      const active = await stateField(h1.stateDir, "trash_active_offset");
+      return off && active === off;
+    }, 6000, "active trash snapshot");
+  } finally {
+    h1.signal("SIGTERM");
+    await h1.waitExit(12000);
+  }
+  const tail2 = Buffer.from(
+    contractTrashLines({ startMs: t(12), count: 20, label: "PartTwo" }).join("\n") + "\n" +
+    contractBossLines({ id: 2, boss: "Restart B", startMs: t(13), endMs: t(20) }).join("\n") + "\n",
+    "utf8",
+  );
+  fs.appendFileSync(logPath, tail2);
+  written = Buffer.concat([written, tail2]);
+  const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--resume"] });
+  try {
+    assert.equal(await h2.raidId(), raid);
+    await waitPullsMock(mock, raid, 2);
+    const doc = await waitContractTrash(mock, raid, 1);
+    const r = mock.raids.get(raid);
+    const n1 = r.trash.get(1).raw.toString("utf8");
+    assert.equal((n1.match(/SWING_DAMAGE/g) || []).length, 40, "SIGTERM restart continues the same stretch");
+    assert.ok(n1.includes("PartOne") && n1.includes("PartTwo"));
+    assert.equal((await waitContractTrash(mock, raid, 1)).trash.length, 1);
+    // Kill -9 mid-stretch.
+    const tail3 = Buffer.from(contractTrashLines({ startMs: t(21), count: 20, label: "KillPartOne" }).join("\n") + "\n", "utf8");
+    fs.appendFileSync(logPath, tail3);
+    written = Buffer.concat([written, tail3]);
+    await waitFor(async () => {
+      const off = await stateField(h2.stateDir, "log_offset");
+      const active = await stateField(h2.stateDir, "trash_active_offset");
+      return off === written.length && active === off;
+    }, 6000, "kill-9 active snapshot");
+    h2.signal("SIGKILL");
+    await h2.waitExit(8000);
+  } finally {
+    await h2.stop();
+  }
+  const tail4 = Buffer.from(
+    contractTrashLines({ startMs: t(22), count: 20, label: "KillPartTwo" }).join("\n") + "\n" +
+    contractBossLines({ id: 3, boss: "Restart C", startMs: t(23), endMs: t(30) }).join("\n") + "\n",
+    "utf8",
+  );
+  fs.appendFileSync(logPath, tail4);
+  written = Buffer.concat([written, tail4]);
+  const h3 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--resume"] });
+  try {
+    assert.equal(await h3.raidId(), raid);
+    await waitPullsMock(mock, raid, 3);
+    await waitContractTrash(mock, raid, 2);
+    const r = mock.raids.get(raid);
+    const n2 = r.trash.get(2).raw.toString("utf8");
+    assert.equal((n2.match(/SWING_DAMAGE/g) || []).length, 40, "kill -9 restart continues the same stretch");
+    assert.ok(n2.includes("KillPartOne") && n2.includes("KillPartTwo"));
+    // Stretch closes at boss START and is held while the boss is active; kill -9 before END.
+    const beforeBossD = written.length;
+    const heldPrefix = Buffer.from(contractTrashLines({ startMs: t(31), count: 20, label: "HeldTrash" }).join("\n") + "\n", "utf8");
+    const bossDStart = Buffer.from(`${fmtLogTs(t(32))}  ENCOUNTER_START,4,"Restart D",1,5,310\n`, "utf8");
+    fs.appendFileSync(logPath, heldPrefix);
+    fs.appendFileSync(logPath, bossDStart);
+    written = Buffer.concat([written, heldPrefix, bossDStart]);
+    const bossDOffset = beforeBossD + heldPrefix.length;
+    await waitFor(() => {
+      try {
+        const heldDir = path.join(h3.stateDir, "trash-held");
+        const metas = fs.existsSync(heldDir) ? fs.readdirSync(heldDir).filter((x) => x.endsWith(".meta")) : [];
+        return metas.length >= 1 && fs.readFileSync(path.join(h3.stateDir, "state"), "utf8").includes(`log_offset=${bossDOffset}`);
+      } catch {
+        return false;
+      }
+    }, 6000, "held stretch while boss active");
+    h3.signal("SIGKILL");
+    await h3.waitExit(8000);
+  } finally {
+    await h3.stop();
+  }
+  const tail5 = Buffer.from(`${fmtLogTs(t(33))}  ENCOUNTER_END,4,"Restart D",1,5,1,1000\n`, "utf8");
+  fs.appendFileSync(logPath, tail5);
+  const h4 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--resume"] });
+  try {
+    assert.equal(await h4.raidId(), raid);
+    await waitPullsMock(mock, raid, 4);
+    await waitContractTrash(mock, raid, 3);
+    const r = mock.raids.get(raid);
+    const n3 = r.trash.get(3).raw.toString("utf8");
+    assert.equal((n3.match(/SWING_DAMAGE/g) || []).length, 20);
+    assert.ok(n3.includes("HeldTrash"));
+    await sleep(1300);
+    assert.equal((await contractRaid(mock, raid)).trash.length, 3, "no duplicate held stretch");
+    h4.assertRunning();
+  } finally {
+    await h4.stop();
+    await mock.close();
+  }
+}
+
+async function scenarioTrashUploadAndTrashCommand() {
+  console.log("scenario: upload sends trash; old site 404 stops once; trash command fills missing safely alongside stream");
+  const t = (sec) => Date.UTC(2026, 11, 3, 20, 0, 0) + sec * 1000;
+  {
+    const mock = await startContractMock();
+    const s = newScenario("trash-upload");
+    const lines = [
+      `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Upload Zone",1`,
+      ...contractTrashLines({ startMs: t(1), count: 20, label: "UploadPre" }),
+      ...contractBossLines({ id: 1, boss: "Upload Boss A", startMs: t(2), endMs: t(10) }),
+      ...contractTrashLines({ startMs: t(11), count: 20, label: "UploadBetween" }),
+      ...contractBossLines({ id: 2, boss: "Upload Boss B", startMs: t(12), endMs: t(20) }),
+      ...contractTrashLines({ startMs: t(21), count: 20, label: "UploadAfter" }),
+    ];
+    const logPath = path.join(s.root, "upload-trash.txt");
+    fs.writeFileSync(logPath, lines.join("\n") + "\n");
+    try {
+      const r = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+      const raid = uniqueLinks(r.stdout)[0].split("/r/")[1];
+      const doc = await waitContractTrash(mock, raid, 3);
+      assert.deepEqual(doc.trash.map((x) => x.n), [1, 2, 3]);
+      const stored = mock.raids.get(raid);
+      assert.equal(stored.pulls.size, 2);
+      assert.ok(stored.trash.get(1).raw.toString("utf8").includes("UploadPre"));
+      assert.ok(stored.trash.get(2).raw.toString("utf8").includes("UploadBetween"));
+      assert.ok(stored.trash.get(3).raw.toString("utf8").includes("UploadAfter"));
+      const firstTrash = mock.requests.findIndex((x) => x.method === "PUT" && x.url.includes("/trash/"));
+      const lastPull = mock.requests.map((x) => x.method === "PUT" && x.url.includes("/pulls/")).lastIndexOf(true);
+      assert.ok(firstTrash > lastPull, "all boss uploads precede trash");
+      for (const n of [1, 2, 3]) {
+        const x = stored.trash.get(n);
+        assert.equal(x.headers["x-trash-fingerprint"], createHash("sha256").update(x.raw).digest("hex"));
+        assert.equal(Number(x.headers["x-trash-start-ms"]), x.startMs);
+        assert.equal(Number(x.headers["x-trash-end-ms"]), x.endMs);
+        assert.equal(Number(x.headers["x-trash-map"]), 310);
+        assert.ok(!x.raw.toString("utf8").includes("ENCOUNTER_START"));
+      }
+    } finally {
+      await mock.close();
+    }
+  }
+  {
+    const mock = await startContractMock({ oldSite: true });
+    const s = newScenario("trash-upload-old");
+    const lines = [
+      `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Old Site Zone",1`,
+      ...contractTrashLines({ startMs: t(1), count: 20, label: "OldPre" }),
+      ...contractBossLines({ id: 1, boss: "Old Boss", startMs: t(2), endMs: t(10) }),
+      ...contractTrashLines({ startMs: t(11), count: 20, label: "OldBetween" }),
+      ...contractTrashLines({ startMs: t(12), count: 20, label: "OldAfter" }),
+    ];
+    const logPath = path.join(s.root, "old-site.txt");
+    fs.writeFileSync(logPath, lines.join("\n") + "\n");
+    try {
+      const r = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(r.code, 0, `${r.stdout}\n${r.stderr}`);
+      const raid = uniqueLinks(r.stdout)[0].split("/r/")[1];
+      assert.equal(mock.raids.get(raid).pulls.size, 1, "boss upload still succeeds on old site");
+      assert.equal(mock.raids.get(raid).trash.size, 0);
+      const trashPuts = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/"));
+      assert.equal(trashPuts.length, 1, "stops after first 404");
+      const lines404 = r.stderr.split("\n").filter((l) => l.includes("404 not found"));
+      assert.equal(lines404.length, 1, `one 404 log line, got: ${r.stderr}`);
+    } finally {
+      await mock.close();
+    }
+  }
+  {
+    const mock = await startContractMock();
+    const s = newScenario("trash-command-concurrent");
+    const header = `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Command Zone",1\n`;
+    const boss1 = contractBossLines({ id: 1, boss: "Command Boss A", startMs: t(1), endMs: t(10) }).join("\n") + "\n";
+    const tail = contractTrashLines({ startMs: t(11), count: 20, label: "TrashCollide" }).join("\n") + "\n" +
+      contractBossLines({ id: 2, boss: "Command Boss B", startMs: t(12), endMs: t(20) }).join("\n") + "\n";
+    const livePath = path.join(s.logsDir, "WoWCombatLog-live.txt");
+    fs.writeFileSync(livePath, header + boss1);
+    const fullPath = path.join(s.root, "full.txt");
+    fs.writeFileSync(fullPath, header + boss1 + tail);
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+    try {
+      const raid = await h.raidId();
+      await waitPullsMock(mock, raid, 1);
+      await sleep(1300);
+      const statePath = path.join(h.stateDir, "state");
+      const stateBefore = fs.readFileSync(statePath);
+      const mtimeBefore = fs.statSync(statePath).mtimeMs;
+      const pendingBefore = listFilesRec(path.join(h.stateDir, "pending"));
+      const trashPendingBefore = listFilesRec(path.join(h.stateDir, "trash-pending"));
+      const dry = await runOnce(["trash", fullPath, "--url", mock.base, "--dry-run"], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+      assert.match(dry.stdout, /trash 1 for .*would upload raw=\d+ gzip=\d+ damage=20/);
+      assert.equal(mock.requests.filter((x) => x.url.includes("/trash/")).length, 0, "dry run sends no trash");
+      assert.deepEqual(fs.readFileSync(statePath), stateBefore, "helper trash did not rewrite stream state");
+      assert.equal(fs.statSync(statePath).mtimeMs, mtimeBefore, "helper trash did not touch state mtime");
+      assert.deepEqual(listFilesRec(path.join(h.stateDir, "pending")), pendingBefore);
+      assert.deepEqual(listFilesRec(path.join(h.stateDir, "trash-pending")), trashPendingBefore);
+      const r1 = await runOnce(["trash", fullPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(r1.code, 0, `${r1.stdout}\n${r1.stderr}`);
+      assert.match(r1.stdout, /uploaded trash 1:/);
+      const doc1 = await waitContractTrash(mock, raid, 1);
+      assert.equal(doc1.trash.length, 1);
+      const storedN1 = mock.raids.get(raid).trash.get(1);
+      assert.ok(storedN1.raw.toString("utf8").includes("TrashCollide"));
+      assert.equal(storedN1.fingerprint, createHash("sha256").update(storedN1.raw).digest("hex"));
+      assert.deepEqual(fs.readFileSync(statePath), stateBefore, "helper trash did not rewrite stream state after upload");
+      assert.deepEqual(listFilesRec(path.join(h.stateDir, "pending")), pendingBefore);
+      assert.deepEqual(listFilesRec(path.join(h.stateDir, "trash-pending")), trashPendingBefore);
+      const trashPutsAfterFirst = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length;
+      const r2 = await runOnce(["trash", s.logsDir, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot } });
+      assert.equal(r2.code, 0, `${r2.stdout}\n${r2.stderr}`);
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, trashPutsAfterFirst, "second trash run skips covered stretch");
+      // Stream now sees the same stretch and sends the same n + fingerprint: idempotent, no 409.
+      fs.appendFileSync(livePath, tail);
+      await waitPullsMock(mock, raid, 2);
+      await waitFor(() => mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/1")).length >= 2, 8000, "stream repeats same trash number");
+      await sleep(600);
+      const trashPuts = mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/1"));
+      assert.ok(trashPuts.every((x) => x.headers["x-trash-fingerprint"] === storedN1.fingerprint), "same number has same fingerprint");
+      assert.equal(mock.raids.get(raid).trash.size, 1, "concurrent stream/trash numbering never collides");
+      assert.ok(!h.stderr.includes("409") && !h.stderr.includes("conflict"), `no conflict: ${h.stderr}`);
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+}
+
+async function scenarioTrashNearCapGapSplit() {
+  console.log("scenario: a near-32MiB trash stretch splits at a combat gap into two numbered stretches");
+  const mock = await startContractMock();
+  const s = newScenario("trash-cap");
+  const t = (sec) => Date.UTC(2026, 11, 5, 20, 0, 0) + sec * 1000;
+  const filler = "X".repeat(512 * 1024);
+  const lines = [
+    `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+    `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Cap Zone",1`,
+  ];
+  let ms = t(1);
+  for (let i = 0; i < 48; i++) {
+    lines.push(`${fmtLogTs(ms)}  SPELL_HEAL,Player-1,"Élara",0x511,0x80000000,Player-1,"Élara",0x511,0x80000000,1,"Filler",0x1,0,0,0,0,${filler}`);
+    ms += 10;
+  }
+  lines.push(...contractTrashLines({ startMs: ms, count: 20, label: "BeforeGap" }));
+  const gapAt = ms + 6000;
+  lines.push(...contractTrashLines({ startMs: gapAt, count: 20, label: "AfterGap" }));
+  lines.push(...contractBossLines({ id: 1, boss: "Cap Boss", startMs: gapAt + 1000, endMs: gapAt + 5000, mapId: 310 }));
+  const logPath = path.join(s.root, "cap.txt");
+  fs.writeFileSync(logPath, lines.join("\n") + "\n");
+  try {
+    const r = await runOnce(["upload", logPath, "--url", mock.base], { envExtra: { XDG_STATE_HOME: s.stateRoot }, timeoutMs: 60000 });
+    assert.equal(r.code, 0, `${r.stdout.slice(-500)}\n${r.stderr.slice(-500)}`);
+    const raid = uniqueLinks(r.stdout)[0].split("/r/")[1];
+    const doc = await waitContractTrash(mock, raid, 2, 20000);
+    assert.deepEqual(doc.trash.map((x) => x.n), [1, 2]);
+    const stored = mock.raids.get(raid);
+    const a = stored.trash.get(1).raw.toString("utf8");
+    const b = stored.trash.get(2).raw.toString("utf8");
+    assert.ok(a.includes("BeforeGap") && !a.includes("AfterGap"));
+    assert.ok(b.includes("AfterGap") && !b.includes("BeforeGap"));
+    assert.ok(a.length <= 32 * 1024 * 1024 && b.length <= 32 * 1024 * 1024);
+    assert.equal(stored.trash.get(1).headers["x-trash-fingerprint"], createHash("sha256").update(stored.trash.get(1).raw).digest("hex"));
+    assert.equal(stored.trash.get(2).headers["x-trash-fingerprint"], createHash("sha256").update(stored.trash.get(2).raw).digest("hex"));
+  } finally {
+    await mock.close();
+  }
+}
+
+async function scenarioTrashResponseRulesAndNonBlocking() {
+  console.log("scenario: trash 404 stops until restart; 409/429/503/413 handling; slow trash never blocks bosses");
+  const t = (sec) => Date.UTC(2026, 11, 4, 20, 0, 0) + sec * 1000;
+  {
+    const mock = await startContractMock({ oldSite: true });
+    const s = newScenario("trash-404");
+    const lines = [
+      `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Old Stream Zone",1`,
+      ...contractTrashLines({ startMs: t(1), count: 20, label: "OldStreamPre" }),
+      ...contractBossLines({ id: 1, boss: "Old Stream A", startMs: t(2), endMs: t(10) }),
+      ...contractTrashLines({ startMs: t(11), count: 20, label: "OldStreamBetween" }),
+      ...contractBossLines({ id: 2, boss: "Old Stream B", startMs: t(12), endMs: t(20) }),
+    ];
+    fs.writeFileSync(path.join(s.logsDir, "WoWCombatLog-old.txt"), lines.join("\n") + "\n");
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+    let raid;
+    try {
+      raid = await h.raidId();
+      await waitPullsMock(mock, raid, 2);
+      await waitFor(() => h.stderr.includes("404 not found"), 8000, "one 404 line");
+      await sleep(1300);
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/")).length, 1, "only one trash attempt after 404");
+      assert.equal(h.stderr.split("\n").filter((l) => l.includes("404 not found")).length, 1, "one line for 404");
+      assert.equal(mock.raids.get(raid).trash.size, 0);
+      h.assertRunning();
+    } finally {
+      await h.stop();
+    }
+    mock.oldSite = false;
+    const h2 = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--resume"] });
+    try {
+      assert.equal(await h2.raidId(), raid);
+      const doc = await waitContractTrash(mock, raid, 2, 15000);
+      assert.deepEqual(doc.trash.map((x) => x.n), [1, 2]);
+      assert.ok(!h2.stderr.includes("404 not found"));
+      h2.assertRunning();
+    } finally {
+      await h2.stop();
+      await mock.close();
+    }
+  }
+  {
+    const mock = await startContractMock();
+    const s = newScenario("trash-responses");
+    const lines = [
+      `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1`,
+      `${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Response Zone",1`,
+      ...contractBossLines({ id: 1, boss: "Resp A", startMs: t(1), endMs: t(10) }),
+      ...contractTrashLines({ startMs: t(11), count: 20, label: "RespTrash1" }),
+      ...contractBossLines({ id: 2, boss: "Resp B", startMs: t(12), endMs: t(20) }),
+    ];
+    fs.writeFileSync(path.join(s.logsDir, "WoWCombatLog-resp.txt"), lines.join("\n") + "\n");
+    mock.trashNextResponses.push(
+      { status: 409, body: { error: "no boss upload yet" } },
+      { status: 503, headers: { "Retry-After": "1" }, body: { error: "busy" } },
+    );
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+    try {
+      const raid = await h.raidId();
+      await waitPullsMock(mock, raid, 2);
+      await waitContractTrash(mock, raid, 1, 15000);
+      assert.ok(h.stderr.includes("waiting for the report's first boss upload"));
+      assert.ok(h.stderr.includes("retrying"));
+      // Next stretch: 429 then success.
+      mock.trashNextResponses.push({ status: 429, headers: { "Retry-After": "1" }, body: { error: "slow down" } });
+      fs.appendFileSync(path.join(s.logsDir, "WoWCombatLog-resp.txt"),
+        contractTrashLines({ startMs: t(21), count: 20, label: "RespTrash2" }).join("\n") + "\n" +
+        contractBossLines({ id: 3, boss: "Resp C", startMs: t(22), endMs: t(30) }).join("\n") + "\n");
+      await waitPullsMock(mock, raid, 3);
+      await waitContractTrash(mock, raid, 2, 15000);
+      // 409 number conflict moves the stretch to failed, boss still uploads.
+      mock.trashNextResponses.push({ status: 409, body: { error: "trash number conflicts with a different stretch" } });
+      fs.appendFileSync(path.join(s.logsDir, "WoWCombatLog-resp.txt"),
+        contractTrashLines({ startMs: t(31), count: 20, label: "RespTrash3" }).join("\n") + "\n" +
+        contractBossLines({ id: 4, boss: "Resp D", startMs: t(32), endMs: t(40) }).join("\n") + "\n");
+      await waitPullsMock(mock, raid, 4);
+      const failed3 = path.join(h.stateDir, "failed", `${raid}-trash-3.txt.gz`);
+      await waitFor(() => fs.existsSync(failed3), 8000, "conflict trash kept locally");
+      assert.equal(mock.requests.filter((x) => x.method === "PUT" && x.url.includes("/trash/3")).length, 1, "conflict not retried");
+      // 413 moves to failed like pulls, boss still uploads.
+      mock.trashNextResponses.push({ status: 413, body: { error: "compressed trash exceeds 8 MiB" } });
+      fs.appendFileSync(path.join(s.logsDir, "WoWCombatLog-resp.txt"),
+        contractTrashLines({ startMs: t(41), count: 20, label: "RespTrash4" }).join("\n") + "\n" +
+        contractBossLines({ id: 5, boss: "Resp E", startMs: t(42), endMs: t(50) }).join("\n") + "\n");
+      await waitPullsMock(mock, raid, 5);
+      const failed4 = path.join(h.stateDir, "failed", `${raid}-trash-4.txt.gz`);
+      await waitFor(() => fs.existsSync(failed4), 8000, "413 trash kept locally");
+      assert.ok(h.stderr.includes("413"));
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+  {
+    const mock = await startContractMock();
+    const s = newScenario("trash-slow");
+    const live = path.join(s.logsDir, "WoWCombatLog-slow.txt");
+    const header = `${fmtLogTs(t(0))}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1\n${fmtLogTs(t(0))}  ZONE_CHANGE,310,"Slow Zone",1\n`;
+    fs.writeFileSync(live, header + contractBossLines({ id: 1, boss: "Slow A", startMs: t(1), endMs: t(10) }).join("\n") + "\n");
+    const h = startHelper({ logsDir: s.logsDir, stateRoot: s.stateRoot, url: mock.base, args: ["--from-start"] });
+    try {
+      const raid = await h.raidId();
+      await waitPullsMock(mock, raid, 1);
+      mock.trashDelayMs = 5000;
+      fs.appendFileSync(live,
+        contractTrashLines({ startMs: t(11), count: 20, label: "SlowTrash" }).join("\n") + "\n" +
+        contractBossLines({ id: 2, boss: "Slow B", startMs: t(12), endMs: t(20) }).join("\n") + "\n");
+      await waitPullsMock(mock, raid, 2);
+      await waitFor(() => mock.requests.some((x) => x.method === "PUT" && x.url.includes("/trash/1")), 8000, "slow trash request started");
+      const started = Date.now();
+      fs.appendFileSync(live, contractBossLines({ id: 3, boss: "Slow C", startMs: t(21), endMs: t(30) }).join("\n") + "\n");
+      await waitPullsMock(mock, raid, 3, 3500);
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 3500, `boss upload was not delayed by slow trash (${elapsed}ms)`);
+      assert.equal(mock.trashResponseCount, 0, "boss upload landed while trash response was still in flight");
+      await waitFor(() => mock.trashResponseCount >= 1, 9000, "slow trash response completes");
+      h.assertRunning();
+    } finally {
+      await h.stop();
+      await mock.close();
+    }
+  }
+}
+
+
 async function main() {
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "helper-e2e-"));
   const port = await getFreePort();
@@ -4713,6 +5502,11 @@ async function main() {
     scenarioOverlapPresenceLootSplit,
     scenarioOverlapRestartNoDuplicates,
     scenarioLootUnicode,
+    scenarioTrashStreamCutRules,
+    scenarioTrashRestartMatrix,
+    scenarioTrashUploadAndTrashCommand,
+    scenarioTrashResponseRulesAndNonBlocking,
+    scenarioTrashNearCapGapSplit,
     scenarioCurlrcDisable,
     scenarioOversized,
     scenarioSignalIdleAndBeforeFight,

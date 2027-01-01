@@ -4,7 +4,10 @@ A small Blood command-line uploader for World of Warcraft: Forever combat
 logs. It cuts boss pulls with the same context and prefix rules as the
 browser, sends the four upload summary headers (result, duration, end marker
 and raw-pull SHA-256 fingerprint) and uploads each finished pull as gzipped
-raw text to the combatscribe-live Worker. It reads the CombatScribeLive addon's
+raw text to the combatscribe-live Worker. It also cuts and uploads trash
+stretches between bosses under their own per-report numbers, using the same
+context prefix and a separate trash contract, and can fill missing trash for
+recent reports with the `trash` command. It reads the CombatScribeLive addon's
 live `General.log` records and SavedVariables backup and the OneForAll addon's
 SavedVariables as fallback (read-only, never executing Lua) and uploads loot
 for recent reports. The browser parses pull logs; the Worker validates a small
@@ -35,10 +38,12 @@ HOME=/writable/home \
 helper/out/helper stream <Logs directory> --url <site> [--from-start] [--resume]
 helper/out/helper upload <log file> --url <site>
 helper/out/helper loot <Logs directory> --url <site>
+helper/out/helper trash <log file or Logs directory> --url <site> [--dry-run]
 helper/out/helper --help
 helper/out/helper stream --help
 helper/out/helper upload --help
 helper/out/helper loot --help
+helper/out/helper trash --help
 ```
 
 Both modes share the same pull cutter, context prefix builder and session
@@ -95,6 +100,76 @@ and failures only warn and retry later.
 The run identity (map, copy, killed bosses, last pull end) is stored in state;
 `--resume` behaves the same across splits and old state without an identity
 adopts the first resumed pull without splitting.
+
+#### Trash stretches in stream
+
+Trash is uploaded separately from boss pulls under `PUT
+/api/raids/<raid>/trash/<n>`, with its own number space `1..999` per report.
+The body is gzipped text: one `COMBAT_LOG_VERSION` line plus the same context
+prefix as a pull (latest `ZONE_CHANGE`, capped `SPELL_SUMMON` and
+`COMBATANT_INFO` lines), followed by the raw trash lines. No
+`ENCOUNTER_START`/`ENCOUNTER_END` markers are included. Headers are
+`X-Edit-Key`, optional `X-Pull-Roster`, `X-Trash-Start-Ms`, `X-Trash-End-Ms`,
+`X-Trash-Map` and `X-Trash-Fingerprint` (SHA-256 of the uncompressed body).
+Times use the same epoch-ms basis as a pull's recorded start.
+
+A stretch starts when entering an instance or at the `ENCOUNTER_END` of the
+last open encounter, and ends at the next `ENCOUNTER_START`. Lines inside any
+active encounter never enter trash. Overlapping bosses follow start/end IDs:
+trash starts only after the last open encounter ends. A `/reload` (new
+`COMBAT_LOG_VERSION`, same-map `ZONE_CHANGE`) keeps one stretch. Leaving the
+instance does not end a stretch (graveyard run, `/reload`); outside lines are
+omitted, and re-entering the same map within 10 minutes continues it. A
+different instance map, a run split, or more than 10 minutes outside ends it.
+The 10-minute boundary is the leave timestamp plus 10 minutes. A leftover
+encounter with no `ENCOUNTER_END` does not swallow trash forever: for trash
+boundaries it is treated as closed 20 minutes after its `ENCOUNTER_START` (the
+same stale limit the pull cutter uses), and at the next `ENCOUNTER_START` it
+also closes like a left/restarted encounter. Lines inside those 20 minutes
+are still omitted.
+
+A stretch is kept only when it contains at least 20 damage events between a
+group member/pet and an enemy NPC, judged from the combat-log unit flags (not
+names, so accented names work); otherwise it is dropped without using a
+number. Near the 32 MiB raw cap (once the body reaches 24 MiB) a stretch is
+split at a combat gap of at least 2 seconds into another numbered stretch;
+there is also a hard boundary fallback before overflow. Each piece repeats
+the context prefix and is independently kept/dropped by the 20-event rule.
+Raw bodies over 32 MiB and gzipped bodies over 8 MiB are never uploaded.
+
+Trash belongs to the run report of the next boss cut (or the current run for
+a tail that ends on leaving/map timeout). A stretch between bosses is held
+until that next boss cut decides same-run/new-run ownership; this includes
+copy-based splits. Trash before the first boss waits locally until the first
+boss upload claims the report: the uploader only sends trash for a report
+that is claimed locally (current report) or has a recent-report record with a
+successful fight (older report). A run with no completed boss never uploads
+trash or creates a report. Boss uploads always go first; trash is spawned as
+an asynchronous curl request and never blocks or delays boss, loot, presence
+or heartbeat uploads.
+
+Responses match the pull rules with trash-specific cases: 200 stores or
+idempotently accepts the same `n` and fingerprint; 409 is kept pending when
+it says the report has no boss upload yet, while a 409 number conflict moves
+the local file to `failed/<raid>-trash-<n>.txt.gz`; 403 keeps it pending with
+the server reason and advice; 413/other 4xx move it to `failed/`; 429/503 and
+network errors retry with exponential backoff (1, 2, 4, 8, 16, 30 s capped,
+honouring `Retry-After`) independent of the boss queue. A 404 `not found`
+stops all trash attempts for this process with one line until restart (old
+servers without the endpoint), keeping pending files and leaving boss
+uploads alone. Trash success is printed as `uploaded trash <n>: <link>`.
+Pending trash does not affect the shutdown exit code or the boss summary.
+
+Numbers are the deterministic 1-based ordinal of accepted stretches in each
+run report (the same order in stream, `upload` and `trash`). Dropped
+low-damage stretches and covered stretches do not renumber later ones. If
+stream and `trash` both upload the same stretch they use the same `n` and
+fingerprint, so the server's idempotent 200 path handles the race and a
+different-fingerprint collision cannot be produced by the helper. A
+`SIGKILL` or `SIGTERM` restart continues an open stretch: while a stretch is
+active its prefix/raw body is snapshotted under `trash-active/<raid>/` keyed by
+the saved log offset, and held stretches are files under `trash-held/`; both
+are reconciled on `--resume`, so a stretch is neither lost nor duplicated.
 
 - Every start creates a new report and edit key by default. It skips pulls
   already finished at startup and keeps an in-progress pull to upload when it
@@ -182,13 +257,39 @@ oversized OneForAll file with no addon data is skipped with a plain message,
 and stored loot is never erased because the Worker unions uploads. A failed
 upload prints a plain line and exits 1; other reports are still attempted.
 
+### trash
+
+`trash <log file or Logs directory> --url <site> [--dry-run]` scans one
+complete Forever log (or the newest `WoWCombatLog*.txt` in a Logs directory),
+cuts its runs with the same cutter/grouping as `upload`, and fills missing
+trash for reports whose records exist in the private `reports/` directory for
+that site URL. A run matches a report when the exact recorded start ms of at
+least one boss fight in the record equals a pull start in that run. For each
+matching report it reads `GET /api/raids/<raid>` and skips stretches already
+covered by the returned `trash` list (`startMs`/`endMs` containment). It sends
+missing stretches with `PUT /api/raids/<raid>/trash/<n>` using the report's
+stored edit key and deterministic ordinal `n` (the same number stream would
+use), then prints `uploaded trash <n>: <link>`; `--dry-run` prints
+`would upload`/`already present` lines and sends no PUT. A second run skips
+covered stretches; `409` conflicts are reported, `403` gives the same advice
+as uploads, `404 not found` stops with one line, and temporary 429/5xx/network
+errors retry bounded five times. It only reads `reports/`, never writes stream
+`state`, `previous`, `pending/`, `trash-pending/` or `trash-held/`, uses
+temporary files outside the state directory, and is safe to run while stream
+is running.
+
 ### upload
 
 `upload` reads one combat log file incrementally (never holding the whole file
 in memory), cuts the same pulls and splits sessions with the same map, run
 copy, raid-exception and four hour gap rules as stream and the browser upload
 (`groupSessions`). Each session gets its own new raid id and edit key, one
-report. Duplicate detection still checks the first pull fingerprint of each
+report. It also cuts trash stretches with the same rules and uploads them
+after every boss session's pulls are done (bosses always first), using each
+session's deterministic numbering. A duplicate session uploads no bosses and
+no trash (existing duplicate behaviour). On an old server a trash `404 not
+found` stops trash attempts with one line and the command still succeeds for
+the uploaded bosses. Duplicate detection still checks the first pull fingerprint of each
 session, so reports uploaded before run splitting are found when the first
 fight is unchanged.
 Before uploading a session it checks `/api/sessions/check?fp=<fingerprint>`
@@ -307,6 +408,27 @@ The directory is created mode 0700 and is used by stream, upload and loot.
 - `failed/<raid>-pull-<n>.txt.gz` (0600): pulls kept locally after a 4xx
   response, a skipped oversized/overflow pull, or an old pending file from a
   state without edit keys. The helper reports the path and keeps reading.
+- `failed/<raid>-trash-<n>.txt.gz` (0600): trash kept after a permanent
+  rejection (409 number conflict, 413 or other 4xx), number overflow or
+  compressed overflow.
+- `trash-pending/<raid>/<n>.txt.gz` and `n.meta` (0600): gzipped final trash
+  stretches waiting for upload, separate from `pending/`. The `.meta` sidecar
+  holds epoch start/end ms, map id, raw SHA-256 fingerprint, raw size and
+  optional percent-encoded roster. The queue is bounded to 32 pending/held
+  stretches total; new accepted stretches past the cap are reported and
+  skipped (numbering still advances so later numbers stay deterministic).
+- `trash-held/` (0600): completed stretches waiting for the next boss cut to
+  decide their report (stretch ended at a boss START or in a pre-boss map).
+  They are copied into `trash-pending/` and removed only after the state save
+  commits their numbers.
+- `trash-active/<raid>/<offset>.body` and `.meta` (0600): snapshot of the one
+  currently open stretch at the saved log offset (prefix+raw body and tracker
+  boundary/damage/outside state), capped by the 32 MiB raw body limit. Older
+  offsets are removed after each successful state save. The state file records
+  the active snapshot offset as `trash_active_offset`; old helpers ignore the
+  new `trash_next` and `trash_active_offset` keys and new helpers accept old
+  files without them (`trash_next=1`, offset 0), so state stays readable both
+  ways with 6a820d3.
 - `reports/<raid_id>` (0600, directory `reports/` 0700): bounded recent-report
   records (64 newest by last fight) with raid id, edit key, site URL, fight
   pulls with kill times/boss/result, the instance map id and the last loot
@@ -338,9 +460,10 @@ contents change.
 ## Limits and parsing rules
 
 - Pulls run from `ENCOUNTER_START` through a matching `ENCOUNTER_END`
-  inclusive. Incomplete pulls (no matching end) and trash are skipped with one
-  plain message; they are not sent or retried. A new `ENCOUNTER_START` or a
-  log-file switch closes an open pull as incomplete.
+  inclusive. Incomplete pulls (no matching end) are skipped with one plain
+  message; they are not sent or retried. A new `ENCOUNTER_START` or a log-file
+  switch closes an open pull as incomplete. Trash is cut separately and never
+  contains encounter markers or lines inside active encounters.
 - Context prepended to each pull, built from lines before the pull: one
   `COMBAT_LOG_VERSION` (falling back to the first pull line's timestamp if the
   log had no header), the latest `ZONE_CHANGE`, then the newest
@@ -384,9 +507,11 @@ contents change.
   takes over (stream) or at end of file (upload), but not while waiting for it
   to complete in stream mode.
 - The helper does not rotate or delete old `failed/` files, and a single
-  writer is assumed per state directory. Upload mode uses only unique temp
-  files and never writes stream state, though it may add a recent-report
-  record for later loot. OneForAll files over 8 MiB or mid-write/truncated
+  writer is assumed per state directory (except `helper trash`, which is
+  read-only for stream files). Upload mode uses only unique temp files and
+  never writes stream state, though it may add a recent-report record for
+  later loot. While a trash stretch is open, stream rewrites its bounded
+  `trash-active` snapshot at poll state saves (up to the 32 MiB raw cap). OneForAll files over 8 MiB or mid-write/truncated
   files are skipped until they change or a 30 s retry; the addon keeps at
   most 100 runs and 60 rolls per run.
 
@@ -412,8 +537,10 @@ BLOOD=/path/to/blood BLOOD_CC=clang HOME=/writable/home ./blood.sh lint
 
 `blood.sh` stages the sibling `blood/src` parser modules before running Blood;
 the tests cover roster extraction parity with the browser parser, heartbeat
-growth/ended behaviour and silent failures. The end-to-end test reads public,
-anonymised fixtures from `FIXTURES_DIR`
+growth/ended behaviour, silent failures, and trash cutting (overlap, leftover
+encounter timeout, reload, graveyard run, 10-minute outside end, accented
+names, low-damage drop, map change) plus state compatibility. The
+end-to-end test reads public, anonymised fixtures from `FIXTURES_DIR`
 (sylvanai MIT and wowdps MIT/Apache-2.0; licences are in those fixture trees;
 treat fixture data as untrusted input, never run code from it), writes them
 into temporary directories and drives a local `wrangler dev` with temporary
@@ -422,6 +549,12 @@ key claims and restarts, quarantine of old state, duplicates, retries, signal
 handling and browser raw-pull parity. It requires the helper binary,
 `worker/node_modules` and `parser/out/scribe_parser.wasm`.
 
+The trash contract scenarios default to a small built-in contract mock in
+`e2e.mjs` (the Worker in this repo does not implement `/trash` yet). Set
+`E2E_TRASH_WORKER=1` to point those scenarios at the real wrangler dev Worker
+instead (useful once the Worker side lands).
+
 ```sh
 FIXTURES_DIR=/path/to/public-fixtures node helper/test/e2e.mjs
+FIXTURES_DIR=/path/to/public-fixtures E2E_TRASH_WORKER=1 node helper/test/e2e.mjs
 ```

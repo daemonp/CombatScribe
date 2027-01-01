@@ -42,6 +42,8 @@ pub struct State {
     pub run_killed: Vec<str>,
     pub finished: Vec<FinishedCut>,
     pub raid_keys: Vec<RaidKey>,
+    pub trash_next: u64,
+    pub trash_active_offset: u64,
 }
 
 pub fn new_state(raid_id: str, now: u64) -> State {
@@ -67,6 +69,8 @@ pub fn new_state(raid_id: str, now: u64) -> State {
         run_killed: Vec.new(),
         finished: Vec.new(),
         raid_keys: Vec.new(),
+        trash_next: 1,
+        trash_active_offset: 0,
     }
 }
 
@@ -190,6 +194,8 @@ pub fn state_serialize(s: State) -> str {
         out.push("raid_key=${s.raid_keys[i].raid_id}:${s.raid_keys[i].edit_key}\n")
         i += 1
     }
+    out.push("trash_next=${s.trash_next}\n")
+    out.push("trash_active_offset=${s.trash_active_offset}\n")
     out
 }
 
@@ -215,6 +221,8 @@ pub fn state_parse(text: str) -> State fails { AppError } {
     let run_killed: Vec<str> = Vec.new()
     let finished: Vec<FinishedCut> = Vec.new()
     let raid_keys: Vec<RaidKey> = Vec.new()
+    let trash_next: u64 = 1
+    let trash_active_offset: u64 = 0
     for line in text.split("\n") {
         if line.len() == 0 {
             continue
@@ -277,6 +285,10 @@ pub fn state_parse(text: str) -> State fails { AppError } {
                 fail AppError { msg: "invalid state file: raid_key" }
             }
             state_remember_key(mut raid_keys, rk_raid.clone(), rk_key.clone())
+        } else if key == "trash_next" {
+            trash_next = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: trash_next" }
+        } else if key == "trash_active_offset" {
+            trash_active_offset = parse_u64_text(val) ?? fail AppError { msg: "invalid state file: trash_active_offset" }
         }
     }
     if !validate_raid_id(raid_id) {
@@ -293,6 +305,9 @@ pub fn state_parse(text: str) -> State fails { AppError } {
     }
     if next_pull < 1 {
         fail AppError { msg: "invalid state file: next_pull" }
+    }
+    if trash_next < 1 {
+        fail AppError { msg: "invalid state file: trash_next" }
     }
     State {
         version,
@@ -316,6 +331,8 @@ pub fn state_parse(text: str) -> State fails { AppError } {
         run_killed,
         finished,
         raid_keys,
+        trash_next,
+        trash_active_offset,
     }
 }
 
@@ -552,6 +569,14 @@ pub fn pending_raids(state_dir: str) -> Vec<str> needs { std.sys.Fs } {
 /// Retains keys only for raids that still have pending pulls.
 pub fn retain_pending_keys(state_dir: str, keys: Vec<RaidKey>) -> Vec<RaidKey> needs { std.sys.Fs } {
     let needed = pending_raids(state_dir)
+    let trash_needed = trash_pending_raids(state_dir)
+    let ti: u64 = 0
+    while ti < trash_needed.len() {
+        if !needed.contains(trash_needed[ti].clone()) {
+            needed.push(trash_needed[ti].clone())
+        }
+        ti += 1
+    }
     let out: Vec<RaidKey> = Vec.new()
     let i: u64 = 0
     while i < keys.len() {

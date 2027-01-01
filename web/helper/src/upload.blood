@@ -6,6 +6,8 @@ struct UploadReport {
     raid_id: str,
     uploaded_pulls: u64,
     duplicate: bool,
+    edit_key: str,
+    session_index: u64,
 }
 
 enum AttemptResult {
@@ -101,11 +103,27 @@ priv fn record_scanned_cut(cut: CutPull, mut pulls: Vec<PullInfo>) needs { std.s
     pulls.push(pull_info(cut))
 }
 
-priv fn scan_upload_file(path: str) -> Vec<PullInfo> needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+pub struct ScannedLog {
+    pub pulls: Vec<PullInfo>,
+    pub trash: Vec<TrashCut>,
+}
+
+priv fn drain_scan_trash(mut tracker: TrashTracker, mut out: Vec<TrashCut>) {
+    loop {
+        match trash_tracker_take_ready(mut tracker) {
+            .Some(cut) => out.push(cut),
+            .None => { break },
+        }
+    }
+}
+
+pub fn scan_upload_log(path: str) -> ScannedLog needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     let pulls: Vec<PullInfo> = Vec.new()
+    let trash: Vec<TrashCut> = Vec.new()
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let cutter = cutter_new(false, 1)
+    let tracker = trash_tracker_new()
     let pending = std.bytes.Bytes.with_capacity(MAX_READ_CHUNK + 4096)
     let read_off: u64 = 0
     let first_checked = false
@@ -132,6 +150,8 @@ priv fn scan_upload_file(path: str) -> Vec<PullInfo> needs { std.sys.Host } fail
             let line_start = read_off - n
             let line_end = line_start + nl + 1
             pending.consume(nl + 1)
+            trash_tracker_line(mut tracker, line.clone(), line_start, line_end)
+            drain_scan_trash(mut tracker, mut trash)
             match cutter_line(mut cutter, line, line_start, line_end) {
                 .Some(cut) => record_scanned_cut(cut, mut pulls),
                 .None => {},
@@ -163,6 +183,8 @@ priv fn scan_upload_file(path: str) -> Vec<PullInfo> needs { std.sys.Host } fail
         let line = std.text.from_utf8_lossy(pending.view_range(0, lend))
         let line_start = read_off - n
         pending.consume(n)
+        trash_tracker_line(mut tracker, line.clone(), line_start, read_off)
+        drain_scan_trash(mut tracker, mut trash)
         match cutter_line(mut cutter, line, line_start, read_off) {
             .Some(cut) => record_scanned_cut(cut, mut pulls),
             .None => {},
@@ -196,10 +218,12 @@ priv fn scan_upload_file(path: str) -> Vec<PullInfo> needs { std.sys.Host } fail
             .None => { break },
         }
     }
+    trash_tracker_finish(mut tracker, read_off)
+    drain_scan_trash(mut tracker, mut trash)
     if !first_checked {
         fail AppError { msg: "This is not a WoW: Forever combat log." }
     }
-    pulls
+    ScannedLog { pulls, trash }
 }
 
 priv fn wait_child_close(move child: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
@@ -307,8 +331,11 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host, std
     }
     std.sys.Fs.close_quiet(move probe)
 
-    let pulls = scan_upload_file(file_path)?
-    let sessions = group_sessions(pulls, MAX_SESSION_GAP_MS)
+    let scanned = scan_upload_log(file_path)?
+    let pulls = scanned.pulls
+    let trash_cuts = scanned.trash
+    let sessions = group_sessions(pulls.clone(), MAX_SESSION_GAP_MS)
+    let per_session_trash = assign_trash_to_sessions(pulls.clone(), sessions.clone(), trash_cuts)
     if sessions.len() == 0 {
         fail AppError { msg: "No boss pulls found. Only pulls with ENCOUNTER_START and ENCOUNTER_END are uploaded." }
     }
@@ -336,10 +363,16 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host, std
         let first_fp = sha256_hex(first_raw.view_of())
         if check_duplicate(base_url, first_fp) is .Some(existing) {
             std.sys.Stdio.write_out("session ${si + 1}/${sessions.len()} already uploaded: ${base_url}/r/${existing}\n") ?? ()
+            let dup_key = match report_record_load(state_dir.clone(), existing.clone()) catch { AppError { .. } => .None, std.sys.IoError { .. } => .None } {
+                .Some(rec) => if rec.site_url == base_url { rec.edit_key.clone() } else { "" },
+                .None => "",
+            }
             reports.push(UploadReport {
                 raid_id: existing.clone(),
                 uploaded_pulls: 0,
                 duplicate: true,
+                edit_key: dup_key,
+                session_index: si,
             })
             touched.push(existing.clone())
             si += 1
@@ -418,6 +451,8 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host, std
                 raid_id: raid_id.clone(),
                 uploaded_pulls: uploaded_count,
                 duplicate: false,
+                edit_key: edit_key.clone(),
+                session_index: si,
             })
             touched.push(raid_id.clone())
         }
@@ -426,6 +461,70 @@ pub fn run_upload(file_path: str, base_url: str) -> u8 needs { std.sys.Host, std
         }
         si += 1
     }
+
+    let trash_stop = false
+    let trash_uploaded: u64 = 0
+    let tri: u64 = 0
+    while tri < reports.len() && !trash_stop {
+        let rep = reports[tri]
+        if !rep.duplicate && rep.edit_key.len() > 0 && rep.session_index < per_session_trash.len() {
+            let session_cuts = per_session_trash[rep.session_index]
+            let link = "${base_url}/r/${rep.raid_id}"
+            let tci: u64 = 0
+            let report_failed = false
+            while tci < session_cuts.len() && !trash_stop && !report_failed {
+                let cut = session_cuts[tci]
+                let n = tci + 1
+                if n > TRASH_NUMBER_LIMIT {
+                    std.sys.Stdio.eprintln("trash ${n} for ${link}: trash number limit is 999; skipped")
+                    tci += 1
+                    continue
+                }
+                let body_view = cut.body.view_of()
+                let gz = std.compress.gzip.compress(body_view)
+                if gz.len() > MAX_GZIP_BYTES {
+                    std.sys.Stdio.eprintln("skipped trash ${n}: compressed size ${gz.len()} exceeds the 8 MiB limit")
+                    tci += 1
+                    continue
+                }
+                let meta = TrashMeta {
+                    start_ms: wall_ms_to_epoch_ms(cut.start_ms),
+                    end_ms: wall_ms_to_epoch_ms(cut.end_ms),
+                    map_id: cut.map_id,
+                    fingerprint: sha256_hex(body_view),
+                    roster: roster_header_for(body_view),
+                    raw_size: cut.size,
+                }
+                match trash_send_blob(base_url.clone(), rep.raid_id.clone(), n, rep.edit_key.clone(), meta, gz) {
+                    .Success => {
+                        trash_uploaded += 1
+                        std.sys.Stdio.write_out("uploaded trash ${n}: ${link}\n") ?? ()
+                    },
+                    .NotFound { .. } => {
+                        std.sys.Stdio.eprintln("trash uploads stopped: server returned 404 not found; restart to try again")
+                        trash_stop = true
+                    },
+                    .ConflictNoBoss { detail } => {
+                        std.sys.Stdio.eprintln("error: trash ${n} for ${link} rejected ($detail); report has no boss upload yet")
+                        report_failed = true
+                    },
+                    .Failed { fatal, detail } => {
+                        if fatal {
+                            let advice = advice_for(detail.clone())
+                            std.sys.Stdio.eprintln("error: trash ${n} for ${link} cannot be uploaded ($detail); $advice")
+                            report_failed = true
+                        } else {
+                            std.sys.Stdio.eprintln("trash ${n} for ${link} rejected by server ($detail)")
+                        }
+                    },
+                }
+                tci += 1
+            }
+            let _ = link
+        }
+        tri += 1
+    }
+    let _ = trash_uploaded
 
     let uploaded_sessions: u64 = 0
     let duplicate_sessions: u64 = 0

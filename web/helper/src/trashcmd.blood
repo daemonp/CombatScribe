@@ -1,0 +1,485 @@
+namespace helper
+
+pub struct SiteTrash {
+    pub n: u64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub size: u64,
+}
+
+pub struct SiteTrashRead {
+    pub status: u64,
+    pub error: str,
+    pub trash: Vec<SiteTrash>,
+}
+
+pub enum TrashSendResult {
+    Success,
+    NotFound { detail: str },
+    ConflictNoBoss { detail: str },
+    Failed { fatal: bool, detail: str },
+}
+
+fn trash_find_sub(string: str, needle: str) -> Option<u64> {
+    let n = string.len()
+    let m = needle.len()
+    if m == 0 {
+        return .Some(0)
+    }
+    if m > n {
+        return .None
+    }
+    let last = n - m
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let ok = true
+        while j < m {
+            if string.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn json_u64(obj: str, key: str) -> Option<u64> {
+    let quoted = "\"${key}\""
+    let pos = trash_find_sub(obj, quoted) ?? return .None
+    let n = obj.len()
+    let i0 = pos + quoted.len()
+    let i = i0
+    while i < n && is_space_byte(obj.byte(i)) {
+        i += 1
+    }
+    if i >= n || obj.byte(i) != ':' {
+        return .None
+    }
+    i += 1
+    let mut_i = i
+    while mut_i < n && is_space_byte(obj.byte(mut_i)) {
+        mut_i += 1
+    }
+    let start = mut_i
+    while mut_i < n && obj.byte(mut_i) >= '0' && obj.byte(mut_i) <= '9' {
+        mut_i += 1
+    }
+    if mut_i == start {
+        return .None
+    }
+    let digits: str = obj[start..mut_i]
+    parse_u64_text(digits)
+}
+
+fn parse_site_trash_object(obj: str) -> Option<SiteTrash> {
+    let n = json_u64(obj, "n") ?? return .None
+    let start_ms = json_u64(obj, "startMs") ?? 0
+    let end_ms = json_u64(obj, "endMs") ?? 0
+    let size = json_u64(obj, "size") ?? 0
+    .Some(SiteTrash { n, start_ms, end_ms, size })
+}
+
+pub fn parse_site_trash(body: str) -> Vec<SiteTrash> {
+    let out: Vec<SiteTrash> = Vec.new()
+    let key_pos = trash_find_sub(body, "\"trash\"") ?? return out
+    let n = body.len()
+    let i = key_pos + 7
+    let colon = find_byte_from(body, i, ':') ?? return out
+    let lb = find_byte_from(body, colon + 1, '[') ?? return out
+    let mut_i = lb + 1
+    let depth: u64 = 0
+    let obj_start: u64 = 0
+    let in_str = false
+    while mut_i < n {
+        let b = body.byte(mut_i)
+        if in_str {
+            if b == '\\' && mut_i + 1 < n {
+                mut_i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            mut_i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '{' {
+            if depth == 0 {
+                obj_start = mut_i
+            }
+            depth += 1
+        } else if b == '}' {
+            if depth > 0 {
+                depth -= 1
+                if depth == 0 {
+                    let obj: str = body[obj_start..mut_i + 1]
+                    match parse_site_trash_object(obj) {
+                        .Some(st) => out.push(st),
+                        .None => {},
+                    }
+                }
+            }
+        } else if b == ']' && depth == 0 {
+            break
+        }
+        mut_i += 1
+    }
+    out
+}
+
+pub fn read_site_trash(base_url: str, raid_id: str) -> SiteTrashRead needs { std.sys.Host, std.sys.Fs, std.sys.Process } {
+    let empty: Vec<SiteTrash> = Vec.new()
+    let spawned = try {
+        spawn_get_raid(base_url.clone(), raid_id.clone())?
+    } catch {
+        std.sys.IoError { .. } => return SiteTrashRead { status: 0, error: "could not run curl", trash: empty },
+    }
+    let out = try {
+        std.sys.IoChild.close(move spawned)?
+    } catch {
+        std.sys.IoError { .. } => return SiteTrashRead { status: 0, error: "could not read response", trash: empty },
+    }
+    let parsed = match parse_response(out.stdout) {
+        .Some(p) => p,
+        .None => return SiteTrashRead { status: 0, error: "invalid response from server", trash: empty },
+    }
+    if parsed.code != 200 {
+        let detail = if parsed.body.len() > 0 { clean_snippet(parsed.body, 120) } else { "HTTP ${parsed.code}".clone() }
+        return SiteTrashRead { status: parsed.code, error: detail, trash: empty }
+    }
+    let items = parse_site_trash(parsed.body)
+    SiteTrashRead { status: 200, error: "", trash: items }
+}
+
+fn trash_retry_delay_ms(attempt: u32, retry_after: Option<u64>) -> u64 {
+    let delay: u64 = 500
+    let i: u32 = 0
+    while i < attempt {
+        delay = delay * 2
+        if delay > 5000 {
+            delay = 5000
+        }
+        i += 1
+    }
+    match retry_after {
+        .Some(sec) => {
+            let ra = sec * 1000
+            if ra > delay {
+                delay = if ra > 60000 { 60000 } else { ra }
+            }
+        },
+        .None => {},
+    }
+    delay
+}
+
+pub fn trash_send_blob(
+    base_url: str,
+    raid_id: str,
+    n: u64,
+    edit_key: str,
+    meta: TrashMeta,
+    gz: [u8],
+) -> TrashSendResult needs { std.sys.Host, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let attempt: u32 = 0
+    while true {
+        let cfg_path = temp_config_path() catch {
+            AppError { .. } => return .Failed { fatal: false, detail: "could not create temp config".clone() },
+        }
+        let data_path = "${cfg_path}.gz"
+        let wrote = try {
+            write_curl_config(cfg_path.clone(), edit_key.clone())?
+            write_private_file(data_path.clone(), gz)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            remove_quiet(cfg_path)
+            remove_quiet(data_path)
+            return .Failed { fatal: false, detail: "could not write temp upload".clone() }
+        }
+        let child_opt: Option<std.sys.IoChild> = try {
+            .Some(spawn_put_trash(base_url.clone(), cfg_path.clone(), data_path.clone(), raid_id.clone(), n, meta.clone(), 60)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let outcome_opt: Option<TrashOutcome> = match child_opt {
+            .Some(child) => {
+                let out_opt: Option<std.sys.Output> = try {
+                    .Some(std.sys.IoChild.close(move child)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match out_opt {
+                    .Some(out) => .Some(trash_outcome_from_output(out)),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+        remove_quiet(cfg_path)
+        remove_quiet(data_path)
+        match outcome_opt {
+            .Some(outcome) => match outcome {
+                .Success { .. } => return .Success,
+                .NotFound { detail } => return .NotFound { detail },
+                .ConflictNoBoss { detail } => return .ConflictNoBoss { detail },
+                .Blocked { detail, .. } => return .Failed { fatal: true, detail },
+                .ConflictOther { detail } => return .Failed { fatal: false, detail },
+                .Permanent { detail, .. } => return .Failed { fatal: false, detail },
+                .Retryable { detail, retry_after, .. } => {
+                    if attempt >= UPLOAD_MAX_RETRIES {
+                        return .Failed { fatal: false, detail }
+                    }
+                    let delay = trash_retry_delay_ms(attempt, retry_after)
+                    let secs = (delay + 999) / 1000
+                    std.sys.Stdio.eprintln("upload of trash ${n} failed ($detail); retrying in ${secs}s")
+                    std.time.sleep(std.time.millis(delay.to_i64()))
+                    attempt += 1
+                },
+            },
+            .None => {
+                if attempt >= UPLOAD_MAX_RETRIES {
+                    return .Failed { fatal: false, detail: "could not read curl output".clone() }
+                }
+                let delay = trash_retry_delay_ms(attempt, .None)
+                let secs = (delay + 999) / 1000
+                std.sys.Stdio.eprintln("upload of trash ${n} failed (could not read curl output); retrying in ${secs}s")
+                std.time.sleep(std.time.millis(delay.to_i64()))
+                attempt += 1
+            },
+        }
+    }
+    .Failed { fatal: false, detail: "trash upload loop ended".clone() }
+}
+
+fn choose_trash_log(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = st_opt else { return .None }
+    if st.kind is .File {
+        return .Some(path.clone())
+    }
+    if !(st.kind is .Dir) {
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let best = ""
+    let best_ns: i64 = 0
+    let have = false
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if (e.kind is .File) && e.name.starts_with("WoWCombatLog") && e.name.ends_with(".txt") {
+            let p = std.path.join(path.clone(), e.name.clone())
+            let s_opt: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.stat(p.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match s_opt {
+                .Some(s) => {
+                    let better = !have || s.modified.ns > best_ns || (s.modified.ns == best_ns && e.name > best)
+                    if better {
+                        best = p
+                        best_ns = s.modified.ns
+                        have = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        i += 1
+    }
+    if have { .Some(best) } else { .None }
+}
+
+fn trash_covered(site: Vec<SiteTrash>, start_ms: u64, end_ms: u64) -> bool {
+    let i: u64 = 0
+    while i < site.len() {
+        let s = site[i]
+        if s.start_ms > 0 && s.end_ms >= s.start_ms && start_ms >= s.start_ms && end_ms <= s.end_ms {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn run_trash_command(input_path: str, base_url: str, dry_run: bool) -> u8 needs { std.sys.Host, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { AppError, std.sys.IoError } {
+    let log_path = match choose_trash_log(input_path.clone()) {
+        .Some(p) => p,
+        .None => fail AppError { msg: "cannot access log file or Logs directory: $input_path" },
+    }
+    let scanned = scan_upload_log(log_path)?
+    let pulls = scanned.pulls
+    let cuts = scanned.trash
+    if pulls.len() == 0 {
+        say("no complete boss pulls found; nothing to do")
+        return 0
+    }
+    let sessions = group_sessions(pulls.clone(), MAX_SESSION_GAP_MS)
+    let per_session = assign_trash_to_sessions(pulls.clone(), sessions.clone(), cuts)
+    let state_dir = resolve_state_dir()?
+    let all_records = list_report_records(state_dir.clone())
+    let record_idx: Vec<u64> = Vec.new()
+    let ri: u64 = 0
+    while ri < all_records.len() {
+        let r = all_records[ri]
+        if r.site_url == base_url && r.fights.len() > 0 {
+            record_idx.push(ri)
+        }
+        ri += 1
+    }
+    if record_idx.len() == 0 {
+        say("no recent reports for this site; trash skipped")
+        return 0
+    }
+    let failures: u64 = 0
+    let uploaded: u64 = 0
+    let stop_all = false
+    let si: u64 = 0
+    while si < sessions.len() && !stop_all {
+        let sess = sessions[si]
+        let best_rec: Option<u64> = .None
+        let best_count: u64 = 0
+        let rj: u64 = 0
+        while rj < record_idx.len() {
+            let rec = all_records[record_idx[rj]]
+            let count: u64 = 0
+            let pj: u64 = 0
+            while pj < sess.pull_indices.len() {
+                let pi = sess.pull_indices[pj]
+                let true_start = wall_ms_to_epoch_ms(pulls[pi].start_ms)
+                let fj: u64 = 0
+                while fj < rec.fights.len() {
+                    if rec.fights[fj].start_ms == true_start {
+                        count += 1
+                    }
+                    fj += 1
+                }
+                pj += 1
+            }
+            if count > 0 && (best_rec is .None || count > best_count) {
+                best_rec = .Some(rj)
+                best_count = count
+            }
+            rj += 1
+        }
+        let .Some(rec_idx) = best_rec else {
+            si += 1
+            continue
+        }
+        let rec = all_records[record_idx[rec_idx]]
+        let link = report_url(base_url.clone(), rec.raid_id.clone())
+        let site_read = read_site_trash(base_url.clone(), rec.raid_id.clone())
+        if site_read.status != 200 {
+            if site_read.status == 404 {
+                say("trash for ${link}: report not found on server; skipped")
+            } else {
+                std.sys.Stdio.eprintln("error: trash for ${link}: could not read server trash list (${site_read.error})")
+                failures += 1
+            }
+            si += 1
+            continue
+        }
+        let session_cuts = per_session[si]
+        let ci: u64 = 0
+        let report_failed = false
+        while ci < session_cuts.len() && !stop_all && !report_failed {
+            let cut = session_cuts[ci]
+            let n = ci + 1
+            let true_start = wall_ms_to_epoch_ms(cut.start_ms)
+            let true_end = wall_ms_to_epoch_ms(cut.end_ms)
+            if n > TRASH_NUMBER_LIMIT {
+                std.sys.Stdio.eprintln("trash ${n} for ${link}: trash number limit is 999; skipped")
+                failures += 1
+                ci += 1
+                continue
+            }
+            let covered = trash_covered(site_read.trash.clone(), true_start, true_end)
+            if covered {
+                if dry_run {
+                    say("trash ${n} for ${link}: already present")
+                }
+                ci += 1
+                continue
+            }
+            let body_view = cut.body.view_of()
+            let gz = std.compress.gzip.compress(body_view)
+            if gz.len() > MAX_GZIP_BYTES {
+                std.sys.Stdio.eprintln("trash ${n} for ${link}: compressed size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+                failures += 1
+                ci += 1
+                continue
+            }
+            if dry_run {
+                say("trash ${n} for ${link}: would upload raw=${cut.size} gzip=${gz.len()} damage=${cut.damage} startMs=${true_start} endMs=${true_end}")
+                ci += 1
+                continue
+            }
+            let meta = TrashMeta {
+                start_ms: true_start,
+                end_ms: true_end,
+                map_id: cut.map_id,
+                fingerprint: sha256_hex(body_view),
+                roster: roster_header_for(body_view),
+                raw_size: cut.size,
+            }
+            match trash_send_blob(base_url.clone(), rec.raid_id.clone(), n, rec.edit_key.clone(), meta, gz) {
+                .Success => {
+                    uploaded += 1
+                    say("uploaded trash ${n}: ${link}")
+                },
+                .NotFound { .. } => {
+                    std.sys.Stdio.eprintln("trash uploads stopped: server returned 404 not found; restart to try again")
+                    stop_all = true
+                    failures += 1
+                },
+                .ConflictNoBoss { detail } => {
+                    std.sys.Stdio.eprintln("error: trash ${n} for ${link} rejected ($detail); report has no boss upload yet")
+                    failures += 1
+                    report_failed = true
+                },
+                .Failed { fatal, detail } => {
+                    failures += 1
+                    if fatal {
+                        let advice = advice_for(detail.clone())
+                        std.sys.Stdio.eprintln("error: trash ${n} for ${link} cannot be uploaded ($detail); $advice")
+                        report_failed = true
+                    } else {
+                        std.sys.Stdio.eprintln("trash ${n} for ${link} rejected by server ($detail)")
+                    }
+                },
+            }
+            ci += 1
+        }
+        si += 1
+    }
+    if dry_run {
+        return if failures > 0 { 1 } else { 0 }
+    }
+    if failures > 0 {
+        return 1
+    }
+    if uploaded > 0 {
+        say("uploaded ${uploaded} trash stretch(es)")
+    }
+    0
+}

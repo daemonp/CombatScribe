@@ -67,6 +67,21 @@ struct Session {
     fb_zone: str,
     fb_at_ms: u64,
     cutter: Cutter,
+    trash: TrashTracker,
+    trash_next: u64,
+    trash_active_offset: u64,
+    trash_loaded: bool,
+    trash_disabled: bool,
+    trash_retry_key: str,
+    trash_retry_attempts: u32,
+    trash_retry_next_sec: u64,
+    trash_blocked_announced: str,
+    trash_child_raid: str,
+    trash_child_n: u64,
+    trash_child_pending: str,
+    trash_child_meta: TrashMeta,
+    trash_child_cfg: str,
+    trash_child_data: str,
     pending_buf: std.bytes.Bytes,
     retry_key: str,
     retry_attempts: u32,
@@ -80,6 +95,7 @@ enum CliAction {
     Stream { args: StreamArgs },
     Upload { file: str, url: str },
     Loot { logs_dir: str, url: str },
+    Trash { input_path: str, url: str, dry_run: bool },
 }
 
 pub struct LogChoice {
@@ -112,24 +128,29 @@ priv fn say_report(base_url: str, raid_id: str) needs { std.sys.Host } {
 }
 
 fn top_help() -> str {
-    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file and matching loot\n  loot <Logs directory> --url <site>\n      send new CombatScribeLive/OneForAll loot for recent reports\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
+    "usage: helper <command> [options]\n\ncommands:\n  stream <Logs directory> --url <site> [--from-start] [--resume]\n      follow the newest WoW: Forever combat log and upload fights as they end\n      (one report per dungeon run; new report by default, --resume continues)\n  upload <log file> --url <site>\n      upload the boss pulls in one combat log file and matching loot and trash\n  loot <Logs directory> --url <site>\n      send new CombatScribeLive/OneForAll loot for recent reports\n  trash <log file or Logs directory> --url <site> [--dry-run]\n      fill missing trash stretches for recent reports this helper holds\n\noptions:\n  -h, --help    show this help\n\nuploads generate a per-raid edit key automatically; no token file is needed"
 }
 
 fn stream_help() -> str {
-    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report. Live CombatScribeLive loot from\nGeneral.log and SavedVariables (OneForAll fallback) is sent for recent reports\nwithout delaying fight uploads.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
+    "usage: helper stream <Logs directory> --url <site> [--from-start] [--resume]\n\nFollow the newest WoW: Forever combat log in <Logs directory> and upload\nfinished boss pulls. Each start creates a new report and skips fights already\nfinished at startup unless --resume is given. A new dungeon run (different map\nor run copy, or a gap over 4 hours) starts a new report. Trash stretches\nbetween bosses are uploaded separately without delaying boss, loot,\npresence or heartbeat uploads. Live CombatScribeLive loot from General.log\nand SavedVariables (OneForAll fallback) is sent for recent reports without\ndelaying fight uploads.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --from-start      upload pulls already present in the newest log to a new raid\n  --resume          continue the last saved report with its edit key and catch up\n                    (cannot be combined with --from-start)\n  -h, --help        show this help"
 }
 
 fn upload_help() -> str {
-    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each dungeon run\ngets its own report link (a new map or run copy, or a gap over 4 hours,\nstarts a new report); pulls already uploaded are skipped. When the log is in
-a game Logs folder, matching CombatScribeLive and OneForAll loot is sent too.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
+    "usage: helper upload <log file> --url <site>\n\nUpload the boss pulls in one WoW: Forever combat log file. Each dungeon run\ngets its own report link (a new map or run copy, or a gap over 4 hours,\nstarts a new report); pulls already uploaded are skipped. Trash stretches
+between bosses are uploaded after the boss pulls. When the log is in a game
+Logs folder, matching CombatScribeLive and OneForAll loot is sent too.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
 }
 
 fn loot_help() -> str {
     "usage: helper loot <Logs directory> --url <site>\n\nLook for new CombatScribeLive (SavedVariables/General.log) and OneForAll loot\nfor recent reports this helper holds the edit keys for and send it. Prints\none plain line per report.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  -h, --help        show this help"
 }
 
+fn trash_help() -> str {
+    "usage: helper trash <log file or Logs directory> --url <site> [--dry-run]\n\nScan one WoW: Forever combat log (or the newest log in a Logs directory)\nfor trash stretches between bosses and fill the ones missing from recent\nreports this helper holds keys for. Reads the site's trash list and skips\ncovered stretches. Does not write stream state or pending files.\n\noptions:\n  --url <site>      worker base URL, e.g. https://worker.example or http://127.0.0.1:8787\n  --dry-run         list what would be uploaded without sending trash\n  -h, --help        show this help"
+}
+
 fn usage_line() -> str {
-    "use \"helper stream <Logs directory> --url <site> [--from-start] [--resume]\", \"helper upload <log file> --url <site>\" or \"helper loot <Logs directory> --url <site>\""
+    "use \"helper stream <Logs directory> --url <site> [--from-start] [--resume]\", \"helper upload <log file> --url <site>\", \"helper loot <Logs directory> --url <site>\" or \"helper trash <log file or Logs directory> --url <site> [--dry-run]\""
 }
 
 priv fn wants_help(raw: Vec<str>) -> bool {
@@ -300,6 +321,52 @@ priv fn parse_loot_args(raw: Vec<str>) -> CliAction {
     .Loot { logs_dir, url: trim_trailing_slashes(url) }
 }
 
+priv fn parse_trash_args(raw: Vec<str>) -> CliAction {
+    let input_path = ""
+    let url = ""
+    let dry_run = false
+    let positional: Vec<str> = Vec.new()
+    let only_positional = false
+    let i: u64 = 1
+    while i < raw.len() {
+        let a = raw[i]
+        if only_positional {
+            positional.push(a.clone())
+        } else if a == "--" {
+            only_positional = true
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--url" {
+            i += 1
+            if i >= raw.len() {
+                return .Usage { msg: "--url needs a value\n${trash_help()}" }
+            }
+            url = raw[i].clone()
+        } else if a.starts_with("--url=") {
+            url = a[6..a.len()].clone()
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            return .Usage { msg: "unknown option: $a\n${trash_help()}" }
+        } else {
+            positional.push(a.clone())
+        }
+        i += 1
+    }
+    if positional.len() == 0 {
+        return .Usage { msg: "missing log file or Logs directory\n${trash_help()}" }
+    }
+    if positional.len() > 1 {
+        return .Usage { msg: "expected one log file or Logs directory, got ${positional.len()}\n${trash_help()}" }
+    }
+    input_path = positional[0].clone()
+    if url.len() == 0 {
+        return .Usage { msg: "missing --url\n${trash_help()}" }
+    }
+    if validate_url(url) is .Some(err) {
+        return .Usage { msg: err }
+    }
+    .Trash { input_path, url: trim_trailing_slashes(url), dry_run }
+}
+
 priv fn parse_cli(raw: Vec<str>) -> CliAction {
     if has_removed_option(raw) {
         return .Usage { msg: "--token-file is not supported; uploads use X-Edit-Key automatically. ${usage_line()}" }
@@ -325,6 +392,12 @@ priv fn parse_cli(raw: Vec<str>) -> CliAction {
             return .Help { text: loot_help() }
         }
         return parse_loot_args(raw)
+    }
+    if first == "trash" {
+        if wants_help(raw) {
+            return .Help { text: trash_help() }
+        }
+        return parse_trash_args(raw)
     }
     if first == "--help" || first == "-h" {
         return .Help { text: top_help() }
@@ -478,6 +551,28 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         fb_zone: "",
         fb_at_ms: 0,
         cutter: cutter_new(true, 1),
+        trash: trash_tracker_new(),
+        trash_next: 1,
+        trash_active_offset: 0,
+        trash_loaded: false,
+        trash_disabled: false,
+        trash_retry_key: "",
+        trash_retry_attempts: 0,
+        trash_retry_next_sec: 0,
+        trash_blocked_announced: "",
+        trash_child_raid: "",
+        trash_child_n: 0,
+        trash_child_pending: "",
+        trash_child_meta: TrashMeta {
+            start_ms: 0,
+            end_ms: 0,
+            map_id: 0,
+            fingerprint: "",
+            roster: "",
+            raw_size: 0,
+        },
+        trash_child_cfg: "",
+        trash_child_data: "",
         pending_buf: std.bytes.Bytes.new(),
         retry_key: "",
         retry_attempts: 0,
@@ -527,6 +622,8 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         let target_run_killed = clone_strings(st.run_killed)
         let target_finished = clone_finished_cuts(st.finished)
         let target_keys = clone_keys(st.raid_keys)
+        let target_trash_next = st.trash_next
+        let target_trash_active_offset = st.trash_active_offset
         match prev_opt {
             .Some(prev) => {
                 if state_is_legacy(prev) {
@@ -551,6 +648,8 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
                 target_run_last_end_ms = prev.run_last_end_ms
                 target_run_killed = clone_strings(prev.run_killed)
                 target_finished = clone_finished_cuts(prev.finished)
+                target_trash_next = prev.trash_next
+                target_trash_active_offset = prev.trash_active_offset
                 let pkeys = clone_keys(prev.raid_keys)
                 let pi: u64 = 0
                 while pi < pkeys.len() {
@@ -578,6 +677,9 @@ priv fn session_init(a: StreamArgs) -> Session needs { std.sys.Host } fails { Ap
         s.next_pull = target_next
         s.last_pull_sec = target_last
         reconcile_pending(state_dir, s.raid_id.clone(), s.next_pull)?
+        reconcile_pending_trash(state_dir, s.raid_id.clone(), target_trash_next)?
+        s.trash_next = target_trash_next
+        s.trash_active_offset = target_trash_active_offset
         s.log_name = target_log_name
         s.has_log = target_has_log && s.log_name.len() > 0
         s.inode = target_inode
@@ -669,17 +771,45 @@ priv fn session_state(s: Session) -> State needs { std.sys.Fs } {
         run_killed: clone_strings(s.run_killed),
         finished: clone_finished_cuts(s.finished),
         raid_keys: retain_pending_keys(s.state_dir, clone_keys(s.raid_keys)),
+        trash_next: s.trash_next,
+        trash_active_offset: s.trash_active_offset,
     }
 }
 
 priv fn save_session_state(mut s: Session) needs { std.sys.Host } fails { std.sys.IoError } {
+    let active = s.trash_loaded && trash_tracker_has_active(s.trash)
+    let active_offset: u64 = if !s.trash_loaded {
+        s.trash_active_offset
+    } else if active {
+        s.committed_offset
+    } else {
+        0
+    }
+    if s.trash_loaded {
+        s.trash_active_offset = active_offset
+    }
     let st = session_state(s)
     let text = state_serialize(st)
     if text == s.last_saved_state {
         return
     }
+    if active {
+        let saved = try {
+            trash_save_active(s.state_dir.clone(), s.raid_id.clone(), active_offset, s.trash)?
+            true
+        } catch {
+            AppError { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !saved {
+            return
+        }
+    }
     state_save(s.state_dir, st)?
     s.last_saved_state = text
+    if s.trash_loaded {
+        trash_active_cleanup(s.state_dir.clone(), s.raid_id.clone(), active_offset)
+    }
 }
 
 priv fn session_key_for(s: Session, raid_id: str) -> Option<str> {
@@ -771,6 +901,172 @@ priv fn apply_skipped_finished(mut s: Session, cut: CutPull) {
     note_session_report(mut s, s.raid_id.clone())
 }
 
+priv fn write_failed_trash(state_dir: str, raid_id: str, n: u64, gz: [u8]) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        ensure_private_dir(failed_root(state_dir.clone()))?
+        write_private_file(trash_failed_path(state_dir.clone(), raid_id, n), gz)?
+        true
+    } catch {
+        AppError { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn enqueue_trash_for_raid(mut s: Session, move cut: TrashCut, ended_boss: bool) needs { std.sys.Host, std.sys.Clock } {
+    let body_view = cut.body.view_of()
+    let gz = std.compress.gzip.compress(body_view)
+    let fingerprint = sha256_hex(body_view)
+    let roster = roster_header_for(body_view)
+    let true_start = wall_ms_to_epoch_ms(cut.start_ms)
+    let true_end = wall_ms_to_epoch_ms(cut.end_ms)
+    let held = ended_boss || (s.run_initialized && cut.map_id > 0 && cut.map_id != s.run_map_id)
+    if held {
+        if trash_pending_count(s.state_dir.clone()) >= MAX_PENDING_TRASH {
+            std.sys.Stdio.eprintln("trash skipped: pending trash queue is full (${MAX_PENDING_TRASH})")
+            return
+        }
+        if gz.len() > MAX_GZIP_BYTES {
+            std.sys.Stdio.eprintln("trash is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+            return
+        }
+        let key = "${cut.map_id}-${cut.start_offset}-${cut.end_offset}"
+        let h = HeldTrash {
+            key: key.clone(),
+            gz_path: trash_held_gz_path(s.state_dir.clone(), key.clone()),
+            meta_path: trash_held_meta_path(s.state_dir.clone(), key.clone()),
+            start_ms: true_start,
+            end_ms: true_end,
+            map_id: cut.map_id,
+            fingerprint,
+            roster,
+            raw_size: cut.size,
+            gzip_size: gz.len(),
+            start_offset: cut.start_offset,
+            end_offset: cut.end_offset,
+            damage: cut.damage,
+            ended_boss,
+        }
+        let wrote = try {
+            trash_held_write(s.state_dir.clone(), key.clone(), gz.view_of(), h, ended_boss)?
+            true
+        } catch {
+            AppError { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            warn("could not save held trash stretch locally")
+        }
+        return
+    }
+    let n = s.trash_next
+    s.trash_next += 1
+    if n > TRASH_NUMBER_LIMIT {
+        std.sys.Stdio.eprintln("trash $n cannot be uploaded: trash number limit is 999; kept locally")
+        let wrote_failed = write_failed_trash(s.state_dir.clone(), s.raid_id.clone(), n, gz)
+        if wrote_failed {
+            warn("saved trash locally at ${trash_failed_path(s.state_dir.clone(), s.raid_id.clone(), n)}")
+        }
+        return
+    }
+    if gz.len() > MAX_GZIP_BYTES {
+        std.sys.Stdio.eprintln("trash $n is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+        let wrote_failed = write_failed_trash(s.state_dir.clone(), s.raid_id.clone(), n, gz)
+        if wrote_failed {
+            warn("saved trash locally at ${trash_failed_path(s.state_dir.clone(), s.raid_id.clone(), n)}")
+        }
+        return
+    }
+    let pending_now = trash_pending_list(s.state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingTrash> = Vec.new()
+            empty
+        },
+    }
+    if pending_now.len() >= MAX_PENDING_TRASH {
+        std.sys.Stdio.eprintln("trash $n skipped: pending trash queue is full (${MAX_PENDING_TRASH})")
+        return
+    }
+    let meta = TrashMeta {
+        start_ms: true_start,
+        end_ms: true_end,
+        map_id: cut.map_id,
+        fingerprint,
+        roster,
+        raw_size: cut.size,
+    }
+    let wrote = try {
+        trash_pending_write(s.state_dir.clone(), s.raid_id.clone(), n, gz.view_of(), meta)?
+        true
+    } catch {
+        AppError { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        warn("could not save trash $n locally")
+    }
+}
+
+priv fn handle_trash_cut(mut s: Session, move cut: TrashCut) needs { std.sys.Host, std.sys.Clock } {
+    if s.pre_start_suppress {
+        return
+    }
+    enqueue_trash_for_raid(mut s, move cut, false)
+}
+
+priv fn drain_trash_cuts(mut s: Session) needs { std.sys.Host, std.sys.Clock } {
+    loop {
+        match trash_tracker_take_ready(mut s.trash) {
+            .Some(cut) => {
+                let is_boss = cut.ended_at_boss_start
+                if s.pre_start_suppress {
+                    // keep suppress semantics; drop pre-start completed cuts
+                } else if is_boss {
+                    enqueue_trash_for_raid(mut s, move cut, true)
+                } else {
+                    enqueue_trash_for_raid(mut s, move cut, false)
+                }
+            },
+            .None => { break },
+        }
+    }
+}
+
+priv fn assign_held_for_cut(mut s: Session, cut_map_id: u64) -> Vec<str> needs { std.sys.Host } {
+    let empty: Vec<str> = Vec.new()
+    let res_opt: Option<HeldAssignResult> = try {
+        .Some(trash_held_assign_and_drop(s.state_dir.clone(), s.raid_id.clone(), cut_map_id, s.trash_next)?)
+    } catch {
+        AppError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match res_opt {
+        .Some(res) => {
+            s.trash_next = res.next_n
+            res.remove_files
+        },
+        .None => {
+            warn("could not assign held trash stretches")
+            empty
+        },
+    }
+}
+
+priv fn drop_all_held_trash(state_dir: str) needs { std.sys.Fs } {
+    let held = trash_held_list(state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<HeldTrash> = Vec.new()
+            empty
+        },
+    }
+    let i: u64 = 0
+    while i < held.len() {
+        let _ = std.sys.Fs.remove(held[i].gz_path) catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.Fs.remove(held[i].meta_path) catch { std.sys.IoError { .. } => () }
+        i += 1
+    }
+}
+
 priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
     if s.pre_start_suppress {
         return
@@ -786,12 +1082,30 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
         std.sys.Stdio.eprintln("skipped incomplete pull $cut_n: no matching ENCOUNTER_END")
         s.next_pull = cut_n + 1
         s.last_pull_sec = now_secs()
+        let held_remove = if s.run_initialized && cut.map_id == s.run_map_id {
+            assign_held_for_cut(mut s, cut.map_id)
+        } else {
+            drop_all_held_trash(s.state_dir.clone())
+            let none: Vec<str> = Vec.new()
+            none
+        }
+        save_session_state(mut s)?
+        trash_remove_held_files(held_remove)
         return
     }
     if cut.oversized {
         std.sys.Stdio.eprintln("pull $cut_n is too big: exceeds the 32 MiB raw limit; not uploaded")
         s.next_pull = cut_n + 1
         s.last_pull_sec = now_secs()
+        let held_remove = if s.run_initialized && cut.map_id == s.run_map_id {
+            assign_held_for_cut(mut s, cut.map_id)
+        } else {
+            drop_all_held_trash(s.state_dir.clone())
+            let none: Vec<str> = Vec.new()
+            none
+        }
+        save_session_state(mut s)?
+        trash_remove_held_files(held_remove)
         return
     }
     let boss = cut.boss.clone()
@@ -836,6 +1150,11 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
             s.run_last_end_ms = 0
             s.run_killed.clear()
             s.finished = Vec.new()
+            s.trash_next = 1
+            s.trash_retry_key = ""
+            s.trash_retry_attempts = 0
+            s.trash_retry_next_sec = 0
+            s.trash_blocked_announced = ""
             n = 1
             send_ended_heartbeat_for(s, old_raid, old_key)
             say("new run detected; starting a new report: ${report_url(s.base_url, s.raid_id)}")
@@ -854,6 +1173,7 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
     s.run_last_end_ms = if cut_end_ms > 0 { cut_end_ms } else { cut_start_ms + cut_duration_ms }
     remember_finished(mut s, cut_start_ms, cut.start_id.clone())
     note_session_report(mut s, s.raid_id.clone())
+    let held_remove = assign_held_for_cut(mut s, cut_map_id)
     if new_run {
         cutter_renumber_active(mut s.cutter, n + 1)
     }
@@ -868,6 +1188,8 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
         warn("saved pull locally at $p")
         s.next_pull = n + 1
         s.last_pull_sec = now_secs()
+        save_session_state(mut s)?
+        trash_remove_held_files(held_remove)
         return
     }
     if gz.len() > MAX_GZIP_BYTES {
@@ -876,6 +1198,8 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
         warn("saved pull locally at $p")
         s.next_pull = n + 1
         s.last_pull_sec = now_secs()
+        save_session_state(mut s)?
+        trash_remove_held_files(held_remove)
         return
     }
     ensure_pending_raid_dir(s.state_dir, s.raid_id)?
@@ -892,6 +1216,7 @@ priv fn handle_cut(mut s: Session, cut: CutPull) needs { std.sys.Host } fails { 
     s.next_pull = n + 1
     s.last_pull_sec = now_secs()
     save_session_state(mut s)?
+    trash_remove_held_files(held_remove)
 }
 
 priv fn close_active_pull(mut s: Session) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
@@ -924,6 +1249,8 @@ priv fn handle_line(mut s: Session, line: str, start_abs: u64, end_abs: u64) nee
             .None => {},
         }
     }
+    trash_tracker_line(mut s.trash, line.clone(), start_abs, end_abs)
+    drain_trash_cuts(mut s)
     match cutter_line(mut s.cutter, line, start_abs, end_abs) {
         .Some(cut) => handle_cut(mut s, cut)?,
         .None => {},
@@ -1010,7 +1337,7 @@ priv fn flush_trailing_partial(mut s: Session) needs { std.sys.Host } fails { st
     handle_line(mut s, line, line_start, line_end)?
 }
 
-priv fn rebuild_context_prefix(path: str, upto: u64, mut cutter: Cutter) needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn rebuild_context_prefix(path: str, upto: u64, mut cutter: Cutter, mut trash: TrashTracker) needs { std.sys.Host } fails { std.sys.IoError } {
     if upto == 0 {
         return
     }
@@ -1040,7 +1367,8 @@ priv fn rebuild_context_prefix(path: str, upto: u64, mut cutter: Cutter) needs {
                 lend -= 1
             }
             let line = std.text.from_utf8_lossy(buf.view_range(0, lend))
-            cutter_observe_only(mut cutter, line)
+            cutter_observe_only(mut cutter, line.clone())
+            trash_observe_only(mut trash, line)
             buf.consume(nl + 1)
         }
     }
@@ -1077,6 +1405,19 @@ priv fn init_log_growth(mut s: Session, path: str) needs { std.sys.Host } {
 }
 
 priv fn adopt_log(mut s: Session, c: LogChoice, suppress: bool, message: str) needs { std.sys.Host } fails { AppError, std.sys.IoError } {
+    if trash_tracker_has_active(s.trash) {
+        trash_tracker_finish(mut s.trash, s.read_offset)
+        loop {
+            match trash_tracker_take_ready(mut s.trash) {
+                .Some(cut) => handle_trash_cut(mut s, move cut),
+                .None => { break },
+            }
+        }
+    }
+    s.trash = trash_tracker_new()
+    s.trash_active_offset = 0
+    s.trash_loaded = true
+    trash_active_cleanup(s.state_dir.clone(), s.raid_id.clone(), 0)
     if cutter_is_active(s.cutter) {
         close_active_pull(mut s)?
     }
@@ -1119,6 +1460,9 @@ priv fn clear_log_state(mut s: Session) {
     s.last_seen_len = 0
     s.last_seen_mtime_ns = 0
     s.cutter = cutter_new(true, s.next_pull)
+    s.trash = trash_tracker_new()
+    s.trash_active_offset = 0
+    s.trash_loaded = true
     s.pending_buf.clear()
     s.pre_start_suppress = false
 }
@@ -1144,8 +1488,19 @@ priv fn prepare_log(mut s: Session) needs { std.sys.Host } fails { AppError, std
                 if identity_ok && hash_ok {
                     let resume_at = s.read_offset
                     let cutter = cutter_new(true, s.next_pull)
-                    rebuild_context_prefix(path, resume_at, mut cutter)?
+                    let trash = trash_tracker_new()
+                    rebuild_context_prefix(path, resume_at, mut cutter, mut trash)?
                     s.cutter = cutter
+                    let loaded_active = if s.trash_active_offset == resume_at && resume_at > 0 {
+                        trash_load_active(s.state_dir.clone(), s.raid_id.clone(), resume_at, mut trash)
+                    } else {
+                        false
+                    }
+                    s.trash = trash
+                    s.trash_loaded = true
+                    let keep_active = if loaded_active { resume_at } else { 0 }
+                    trash_active_cleanup(s.state_dir.clone(), s.raid_id.clone(), keep_active)
+                    trash_held_cleanup_before_offset(s.state_dir.clone(), resume_at)
                     s.committed_offset = resume_at
                     s.pending_buf.clear()
                     s.pre_start_suppress = false
@@ -1466,6 +1821,341 @@ priv fn upload_pending(
         }
     }
     0
+}
+
+priv fn pending_has_raid(items: Vec<PendingItem>, raid_id: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].raid == raid_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn report_claimed_for_trash(s: Session, raid_id: str) -> bool needs { std.sys.Fs } {
+    if raid_id == s.raid_id {
+        return s.claimed
+    }
+    let loaded: Option<ReportRecord> = try {
+        report_record_load(s.state_dir.clone(), raid_id.clone())?
+    } catch {
+        AppError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match loaded {
+        .Some(rec) => rec.fights.len() > 0,
+        .None => false,
+    }
+}
+
+priv fn schedule_trash_retry(mut s: Session, key: str, now: u64, retry_after: Option<u64>) -> u64 {
+    let was_same = key == s.trash_retry_key
+    let attempts: u32 = if was_same { s.trash_retry_attempts + 1 } else { 1 }
+    let shift: u64 = if attempts > 5 { 5 } else { attempts.to_u64() - 1 }
+    let one: u64 = 1
+    let delay: u64 = one << shift
+    let capped: u64 = if delay > 30 { 30 } else { delay }
+    let delay_sec = schedule_delay_sec(capped, retry_after)
+    s.trash_retry_key = key.clone()
+    s.trash_retry_attempts = attempts
+    s.trash_retry_next_sec = now + delay_sec
+    delay_sec
+}
+
+priv fn abort_trash_child(move child: Option<std.sys.IoChild>, cfg_path: str, data_path: str) needs { std.sys.Host } {
+    match child {
+        .Some(c) => {
+            std.sys.IoChild.abort(move c)
+            remove_quiet(cfg_path)
+            remove_quiet(data_path)
+        },
+        .None => {},
+    }
+}
+
+priv fn cancel_trash_child(move child: Option<std.sys.IoChild>, mut s: Session) needs { std.sys.Host } {
+    let cfg = s.trash_child_cfg.clone()
+    let data = s.trash_child_data.clone()
+    abort_trash_child(move child, cfg, data)
+    clear_trash_child(mut s)
+}
+
+priv fn start_trash_upload(mut s: Session) -> Option<std.sys.IoChild> needs { std.sys.Host, std.sys.Clock } {
+    if s.trash_disabled {
+        return .None
+    }
+    let items = trash_pending_list(s.state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingTrash> = Vec.new()
+            empty
+        },
+    }
+    if items.len() == 0 {
+        return .None
+    }
+    let pulls = pending_list(s.state_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            let empty: Vec<PendingItem> = Vec.new()
+            empty
+        },
+    }
+    let now = now_secs()
+    let i = 0
+    while i < items.len() {
+        let item = items[i]
+        let key = "${item.raid}/${item.n}"
+        if key == s.trash_retry_key && now < s.trash_retry_next_sec {
+            return .None
+        }
+        if pending_has_raid(pulls.clone(), item.raid.clone()) {
+            i += 1
+            continue
+        }
+        if !report_claimed_for_trash(s, item.raid.clone()) {
+            i += 1
+            continue
+        }
+        let edit_key = match session_key_for(s, item.raid.clone()) {
+            .Some(k) => k,
+            .None => {
+                let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                    AppError { .. } => "",
+                    std.sys.IoError { .. } => "",
+                }
+                if moved.len() > 0 {
+                    std.sys.Stdio.eprintln("trash ${item.n} has no edit key; kept locally at $moved")
+                }
+                i += 1
+                continue
+            },
+        }
+        let meta_opt = trash_pending_meta_load(s.state_dir.clone(), item.raid.clone(), item.n)
+        let meta = match meta_opt {
+            .Some(m) => m,
+            .None => {
+                let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                    AppError { .. } => "",
+                    std.sys.IoError { .. } => "",
+                }
+                if moved.len() > 0 {
+                    std.sys.Stdio.eprintln("trash ${item.n} has no complete summary metadata; kept locally at $moved")
+                }
+                i += 1
+                continue
+            },
+        }
+        let gz_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(item.path.clone(), MAX_GZIP_BYTES + 1)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let gz = match gz_opt {
+            .Some(v) => v,
+            .None => {
+                let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                    AppError { .. } => "",
+                    std.sys.IoError { .. } => "",
+                }
+                if moved.len() > 0 {
+                    std.sys.Stdio.eprintln("trash ${item.n} body missing; kept locally at $moved")
+                }
+                i += 1
+                continue
+            },
+        }
+        if gz.len() == 0 || gz.len() > MAX_GZIP_BYTES {
+            let moved = move_trash_pending_to_failed(s.state_dir.clone(), item.raid.clone(), item.n) catch {
+                AppError { .. } => "",
+                std.sys.IoError { .. } => "",
+            }
+            if gz.len() > MAX_GZIP_BYTES {
+                std.sys.Stdio.eprintln("trash ${item.n} is too big: gzipped size ${gz.len()} exceeds the 8 MiB limit; not uploaded")
+            }
+            if moved.len() > 0 {
+                warn("saved trash locally at $moved")
+            }
+            i += 1
+            continue
+        }
+        let cfg_path = temp_config_path() catch {
+            AppError { .. } => {
+                i += 1
+                continue
+            },
+        }
+        let data_path = "${cfg_path}.gz"
+        let wrote = try {
+            write_curl_config(cfg_path.clone(), edit_key.clone())?
+            write_private_file(data_path.clone(), gz.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            remove_quiet(cfg_path)
+            remove_quiet(data_path)
+            i += 1
+            continue
+        }
+        let child_opt: Option<std.sys.IoChild> = try {
+            .Some(spawn_put_trash(s.base_url.clone(), cfg_path.clone(), data_path.clone(), item.raid.clone(), item.n, meta.clone(), 30)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let child = match child_opt {
+            .Some(c) => c,
+            .None => {
+                remove_quiet(cfg_path)
+                remove_quiet(data_path)
+                let delay = schedule_trash_retry(mut s, key, now, .None)
+                std.sys.Stdio.eprintln("upload of trash ${item.n} could not start; retrying in ${delay}s")
+                return .None
+            },
+        }
+        s.trash_child_raid = item.raid.clone()
+        s.trash_child_n = item.n
+        s.trash_child_pending = item.path.clone()
+        s.trash_child_meta = meta
+        s.trash_child_cfg = cfg_path
+        s.trash_child_data = data_path
+        return .Some(child)
+    }
+    .None
+}
+
+priv fn clear_trash_child(mut s: Session) {
+    s.trash_child_raid = ""
+    s.trash_child_n = 0
+    s.trash_child_pending = ""
+    s.trash_child_cfg = ""
+    s.trash_child_data = ""
+    s.trash_child_meta = TrashMeta {
+        start_ms: 0,
+        end_ms: 0,
+        map_id: 0,
+        fingerprint: "",
+        roster: "",
+        raw_size: 0,
+    }
+}
+
+priv fn reap_trash_child(move child_opt: Option<std.sys.IoChild>, mut s: Session) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    match child_opt {
+        .Some(c) => {
+            let cc = c
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut cc)?
+            } catch {
+                std.sys.IoError { .. } => .Some(.Unknown),
+            }
+            match waited {
+                .None => .Some(cc),
+                .Some(_) => {
+                    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                        .Ok(std.sys.IoChild.close(move cc)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(std.sys.IoError { kind: .Other { code: 0 }, path: "" }),
+                    }
+                    let cfg_path = s.trash_child_cfg.clone()
+                    let data_path = s.trash_child_data.clone()
+                    remove_quiet(cfg_path)
+                    remove_quiet(data_path)
+                    let raid_id = s.trash_child_raid.clone()
+                    let n = s.trash_child_n
+                    let pending_path = s.trash_child_pending.clone()
+                    clear_trash_child(mut s)
+                    let out_opt: Option<std.sys.Output> = match closed {
+                        .Ok(out) => .Some(out),
+                        .Err(_) => .None,
+                    }
+                    let key = "${raid_id}/${n}"
+                    let now = now_secs()
+                    match out_opt {
+                        .Some(out) => {
+                            match trash_outcome_from_output(out) {
+                                .Success { .. } => {
+                                    remove_trash_pending(s.state_dir.clone(), raid_id.clone(), n)
+                                    say("uploaded trash ${n}: ${report_url(s.base_url.clone(), raid_id.clone())}")
+                                    if key == s.trash_retry_key {
+                                        s.trash_retry_key = ""
+                                        s.trash_retry_attempts = 0
+                                        s.trash_retry_next_sec = 0
+                                    }
+                                    s.trash_blocked_announced = ""
+                                },
+                                .Retryable { detail, retry_after, .. } => {
+                                    let delay = schedule_trash_retry(mut s, key, now, retry_after)
+                                    std.sys.Stdio.eprintln("upload of trash ${n} failed ($detail); retrying in ${delay}s")
+                                },
+                                .Blocked { detail, retry_after, .. } => {
+                                    if s.trash_blocked_announced != detail {
+                                        s.trash_blocked_announced = detail.clone()
+                                        let advice = advice_for(detail)
+                                        std.sys.Stdio.eprintln("error: trash ${n} cannot be uploaded ($detail); keeping it pending at $pending_path; $advice")
+                                    }
+                                    let delay = schedule_trash_retry(mut s, key, now, retry_after)
+                                    std.sys.Stdio.eprintln("retrying trash ${n} in ${delay}s")
+                                },
+                                .ConflictNoBoss { .. } => {
+                                    let delay = schedule_trash_retry(mut s, key, now, .None)
+                                    std.sys.Stdio.eprintln("trash ${n} is waiting for the report's first boss upload; retrying in ${delay}s")
+                                },
+                                .ConflictOther { detail } => {
+                                    let moved = move_trash_pending_to_failed(s.state_dir.clone(), raid_id.clone(), n) catch {
+                                        AppError { .. } => "",
+                                        std.sys.IoError { .. } => "",
+                                    }
+                                    if moved.len() > 0 {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept locally at $moved")
+                                    } else {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept pending")
+                                    }
+                                    if key == s.trash_retry_key {
+                                        s.trash_retry_key = ""
+                                        s.trash_retry_attempts = 0
+                                        s.trash_retry_next_sec = 0
+                                    }
+                                },
+                                .NotFound { .. } => {
+                                    s.trash_disabled = true
+                                    std.sys.Stdio.eprintln("trash uploads stopped: server returned 404 not found; restart to try again")
+                                    s.trash_retry_key = ""
+                                    s.trash_retry_attempts = 0
+                                    s.trash_retry_next_sec = 0
+                                },
+                                .Permanent { status, detail } => {
+                                    let moved = move_trash_pending_to_failed(s.state_dir.clone(), raid_id.clone(), n) catch {
+                                        AppError { .. } => "",
+                                        std.sys.IoError { .. } => "",
+                                    }
+                                    if status == 413 {
+                                        std.sys.Stdio.eprintln("trash ${n} is too big: server rejected it (413); kept locally at $moved")
+                                    } else if moved.len() > 0 {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept locally at $moved")
+                                    } else {
+                                        std.sys.Stdio.eprintln("trash ${n} rejected by server ($detail); kept locally")
+                                    }
+                                    if key == s.trash_retry_key {
+                                        s.trash_retry_key = ""
+                                        s.trash_retry_attempts = 0
+                                        s.trash_retry_next_sec = 0
+                                    }
+                                },
+                            }
+                        },
+                        .None => {
+                            let delay = schedule_trash_retry(mut s, key, now, .None)
+                            std.sys.Stdio.eprintln("upload of trash ${n} failed (could not read curl output); retrying in ${delay}s")
+                        },
+                    }
+                    .None
+                },
+            }
+        },
+        .None => .None,
+    }
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -1938,6 +2628,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
     let first_loot_tick = true
     let hb_cfg = std.path.join(s.state_dir, "heartbeat.config")
     let hb_child: Option<std.sys.IoChild> = .None
+    let trash_child: Option<std.sys.IoChild> = .None
     let presence_cfg = std.path.join(s.state_dir, "presence.config")
     let presence_child: Option<std.sys.IoChild> = .None
     let presence = presence_new(now_ms())
@@ -1946,6 +2637,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
     while true {
         let rc = poll_watcher(mut run, w)
         if rc == 2 {
+            cancel_trash_child(move trash_child, mut s)
             abort_heartbeat(move hb_child, hb_cfg)
             abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
@@ -1957,11 +2649,13 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             poll_file(mut s)?
         } catch {
             AppError { msg } => {
+                cancel_trash_child(move trash_child, mut s)
                 abort_heartbeat(move hb_child, hb_cfg)
                 abort_presence_child(move presence_child, presence_cfg.clone())
                 fail AppError { msg }
             },
             std.sys.IoError { kind, path } => {
+                cancel_trash_child(move trash_child, mut s)
                 abort_heartbeat(move hb_child, hb_cfg)
                 abort_presence_child(move presence_child, presence_cfg.clone())
                 fail std.sys.IoError { kind, path }
@@ -1969,6 +2663,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         }
         let rc2 = poll_watcher(mut run, w)
         if rc2 == 2 {
+            cancel_trash_child(move trash_child, mut s)
             abort_heartbeat(move hb_child, hb_cfg)
             abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
@@ -1976,25 +2671,33 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         if rc2 == 1 {
             break
         }
+        trash_child = reap_trash_child(move trash_child, mut s)
         presence_sync_report(mut presence, s.raid_id.clone())
         let up = try {
             upload_pending(mut s, mut run, w, false, mut presence)?
         } catch {
             AppError { msg } => {
+                cancel_trash_child(move trash_child, mut s)
                 abort_heartbeat(move hb_child, hb_cfg)
                 abort_presence_child(move presence_child, presence_cfg.clone())
                 fail AppError { msg }
             },
             std.sys.IoError { kind, path } => {
+                cancel_trash_child(move trash_child, mut s)
                 abort_heartbeat(move hb_child, hb_cfg)
                 abort_presence_child(move presence_child, presence_cfg.clone())
                 fail std.sys.IoError { kind, path }
             },
         }
         if up == 2 {
+            cancel_trash_child(move trash_child, mut s)
             abort_heartbeat(move hb_child, hb_cfg)
             abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
+        }
+        trash_child = match move trash_child {
+            .Some(c) => .Some(c),
+            .None => start_trash_upload(mut s),
         }
         let force_loot = first_loot_tick
         first_loot_tick = false
@@ -2087,6 +2790,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
         }
         let sl = sleep_interruptible(mut run, w, 1000)
         if sl == 2 {
+            cancel_trash_child(move trash_child, mut s)
             abort_heartbeat(move hb_child, hb_cfg)
             abort_presence_child(move presence_child, presence_cfg.clone())
             return 130
@@ -2095,6 +2799,7 @@ priv fn run_stream(args: StreamArgs) -> u8 needs { std.sys.Host } fails { AppErr
             break
         }
     }
+    cancel_trash_child(move trash_child, mut s)
     abort_heartbeat(move hb_child, hb_cfg)
     abort_presence_child(move presence_child, presence_cfg.clone())
     presence_queue_clear(mut presence)
@@ -2212,6 +2917,21 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 let game_root = game_root_from_logs_dir(logs_dir.clone()) ?? fail AppError { msg: "cannot find the game folder above $logs_dir" }
                 let state_dir = resolve_state_dir()?
                 loot_command(state_dir, url.clone(), url, logs_dir.clone(), game_root)
+            } catch {
+                AppError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    2
+                },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                    1
+                },
+            }
+            code
+        },
+        .Trash { input_path, url, dry_run } => {
+            let code = try {
+                run_trash_command(input_path, url, dry_run)?
             } catch {
                 AppError { msg } => {
                     std.sys.Stdio.eprintln("error: $msg")

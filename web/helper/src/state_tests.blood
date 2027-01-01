@@ -30,6 +30,8 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
         run_killed: killed,
         finished,
         raid_keys: keys,
+        trash_next: 4,
+        trash_active_offset: 555,
     }
     let text = state_serialize(s)
     let back = state_parse(text)?
@@ -59,6 +61,8 @@ test "state serialize parse round trip keeps edit key and known raid keys" {
     assert back.finished[0].encounter_id == "3588"
     assert back.raid_keys.len() == 1
     assert back.raid_keys[0].raid_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert back.trash_next == 4
+    assert back.trash_active_offset == 555
     assert !text.contains("token")
     assert !text.contains("Token")
 }
@@ -75,6 +79,8 @@ test "older version 2 state without site_url parses as resumable" {
     assert st.run_last_end_ms == 0
     assert st.run_killed.len() == 0
     assert st.finished.len() == 0
+    assert st.trash_next == 1
+    assert st.trash_active_offset == 0
 }
 
 test "legacy version 1 state parses as legacy without edit key" {
