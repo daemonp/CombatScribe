@@ -730,7 +730,7 @@ export async function validateTrashPrefix(compressed: Uint8Array): Promise<void>
   })();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  let tooLarge = false;
+  let truncated = false;
   try {
     for (;;) {
       const step = await reader.read();
@@ -738,7 +738,7 @@ export async function validateTrashPrefix(compressed: Uint8Array): Promise<void>
       const chunk = step.value;
       if (!chunk || chunk.byteLength === 0) continue;
       if (total + chunk.byteLength > MAX_UPLOAD_PREFIX_BYTES) {
-        tooLarge = true;
+        truncated = true;
         try { await reader.cancel(); } catch { /* ignore */ }
         try { await writer.abort(); } catch { /* ignore */ }
         break;
@@ -753,7 +753,6 @@ export async function validateTrashPrefix(compressed: Uint8Array): Promise<void>
     await writeDone.catch(() => undefined);
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
-  if (tooLarge) throw new LogPrefixError(400, "log prefix is too large");
   if (writeFailure !== null && !(writeFailure instanceof Error && /abort/i.test(writeFailure.message))) {
     // The reader usually reports the same failure first; this is a fallback.
   }
@@ -763,9 +762,24 @@ export async function validateTrashPrefix(compressed: Uint8Array): Promise<void>
     all.set(c, offset);
     offset += c.byteLength;
   }
+  let validateLen = total;
+  if (truncated) {
+    let lastNl = -1;
+    let firstNl = -1;
+    for (let i = 0; i < total; i++) {
+      if (all[i] === 0x0a) {
+        if (firstNl < 0) firstNl = i;
+        lastNl = i;
+      }
+    }
+    if (lastNl < 0 || lastNl === firstNl) {
+      throw new LogPrefixError(400, "log prefix is too large");
+    }
+    validateLen = lastNl + 1;
+  }
   let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(all);
+    text = new TextDecoder("utf-8", { fatal: true }).decode(all.subarray(0, validateLen));
   } catch {
     throw new LogPrefixError(400, "log is not valid UTF-8");
   }

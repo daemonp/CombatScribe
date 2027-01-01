@@ -277,6 +277,23 @@ test("trash upload stores, lists in time order, serves raw, is idempotent and co
   assert.equal(list.json.trash.length, 2);
 });
 
+test("trash upload accepts real-sized bodies larger than the validation prefix", async () => {
+  const raid = rid();
+  assert.equal((await putPull(raid, 1, gz(acl))).status, 201);
+  const sample = trashLog().toString("utf8").split("\n").find((l) => l.includes("SWING_DAMAGE,"));
+  const big = trashLog().toString("utf8") + (sample + "\n").repeat(8000);
+  assert.ok(Buffer.byteLength(big) > 1024 * 1024, "body exceeds the 1 MiB validation prefix");
+  assert.ok(Buffer.byteLength(big) < 32 * 1024 * 1024);
+  const res = await read(await putTrash(raid, 2, gz(Buffer.from(big, "utf8")), {
+    overrides: { "X-Trash-Start-Ms": "1763334656000", "X-Trash-End-Ms": "1763334686000" },
+  }));
+  assert.equal(res.status, 200, res.text);
+  assert.ok(res.json.size > 1024);
+  const raw = await fetch(`${server.base}/api/raids/${raid}/trash/2/raw`);
+  assert.equal(raw.status, 200);
+  assert.ok(zlib.gunzipSync(Buffer.from(await raw.arrayBuffer())).length > 1024 * 1024);
+});
+
 test("trash objects do not break pull summary refresh or legacy/repair reads", async () => {
   const raid = rid();
   assert.equal((await putPull(raid, 1, gz(acl))).status, 201);
