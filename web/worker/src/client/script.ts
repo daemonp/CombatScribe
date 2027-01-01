@@ -4118,7 +4118,8 @@ export const REPORT_SCRIPT = String.raw`
             else metaText = overviewTruncate(bseg.outcomeText, maxMeta);
           }
         } else {
-          bossText = overviewTruncate("Pull " + bseg.pull, maxBoss);
+          var bandLabel = bseg.trash ? "Trash " + (-bseg.pull) : "Pull " + bseg.pull;
+          bossText = overviewTruncate(bandLabel, maxBoss);
           var placeholderMeta = bseg.kind === "failed" ? "failed" : "loading";
           if (maxMeta >= 2) metaText = placeholderMeta;
         }
@@ -7630,8 +7631,9 @@ export const REPORT_SCRIPT = String.raw`
   function consumeUseTimesText(times, combined) {
     if (!times || times.length === 0) return "";
     var sorted = times.slice().sort(function (a, b) {
-      if (a.pull !== b.pull) return a.pull - b.pull;
-      return nonNeg(a.localT) - nonNeg(b.localT);
+      var at = a.t !== null && a.t !== undefined && Number.isFinite(Number(a.t)) ? Number(a.t) : nonNeg(a.localT);
+      var bt = b.t !== null && b.t !== undefined && Number.isFinite(Number(b.t)) ? Number(b.t) : nonNeg(b.localT);
+      return at - bt || nonNeg(a.localT) - nonNeg(b.localT);
     });
     var parts = [];
     var lastLabel = null;
@@ -8398,11 +8400,13 @@ export const REPORT_SCRIPT = String.raw`
 
   function deathsForView(parsed) {
     var out = [];
+    var hasTrash = false;
     for (var pi = 0; pi < parsed.length; pi++) {
       var n = parsed[pi].n;
       var data = parsed[pi].data;
       var enc = data.encounter && typeof data.encounter === "object" ? data.encounter : {};
       var trashEnc = isTrashId(n) || enc.boss === false;
+      if (isTrashId(n)) hasTrash = true;
       var boss = trashEnc ? "Trash" : (cleanStr(enc.name) || "Encounter");
       var attemptLabel = trashEnc ? (isTrashId(n) ? "Trash " + (-n) : "Trash") : boss + " - " + (enc.kill ? "Kill" : "Wipe");
       var deaths = safeDeaths(data);
@@ -8416,7 +8420,8 @@ export const REPORT_SCRIPT = String.raw`
         });
       }
     }
-    out.sort(function (a, b) { return a.pull - b.pull || a.t - b.t; });
+    if (hasTrash) out.sort(function (a, b) { return a.ts - b.ts || a.pull - b.pull || a.t - b.t; });
+    else out.sort(function (a, b) { return a.pull - b.pull || a.t - b.t; });
     return out;
   }
 

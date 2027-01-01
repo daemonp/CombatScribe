@@ -519,3 +519,98 @@ test("trash bands, timeline wording, pulls links and Trash/All tabs at 1440 and 
   await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
   assert.deepEqual(exceptions, []);
 });
+
+function shiftLogTimes(text, addMinutes) {
+  const two = (v) => String(v).padStart(2, "0");
+  return text.split("\n").map((line) => {
+    const m = /^7\/27\/2026 (\d{2}):(\d{2}):(\d{2})\.(\d{3})(-\d+)?(.*)$/.exec(line);
+    if (!m) return line;
+    const total = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + addMinutes * 60;
+    const h = Math.floor(total / 3600);
+    const min = Math.floor((total % 3600) / 60);
+    const sec = total % 60;
+    return "7/27/2026 " + two(h) + ":" + two(min) + ":" + two(sec) + "." + m[4] + (m[5] || "") + m[6];
+  }).join("\n");
+}
+
+test("death log orders by real time across bosses and trash in All and Trash modes", { timeout: 120000 }, async (t) => {
+  if (!hasChromium) return t.skip("chromium not installed");
+  const raid = crypto.randomBytes(16).toString("hex");
+  const contextText = contextConsumables().toString("utf8");
+  const trashText = contextText.split("\n").filter((l) => !l.includes("ENCOUNTER_START") && !l.includes("ENCOUNTER_END")).join("\n");
+  for (const i of [0, 1, 2]) {
+    await putPull(raid, i + 1, Buffer.from(shiftLogTimes(contextText, i * 10), "utf8"));
+  }
+  const list = await (await fetch(`${server.base}/api/raids/${raid}`)).json();
+  const starts = list.pulls.map((p) => p.startMs).sort((a, b) => a - b);
+  const step = starts[1] - starts[0];
+  const trashStarts = [
+    Math.round((starts[0] + starts[1]) / 2),
+    Math.round((starts[1] + starts[2]) / 2),
+    starts[2] + Math.round(step / 2),
+  ];
+  for (let i = 0; i < 3; i++) {
+    await putTrash(raid, i + 1, Buffer.from(shiftLogTimes(trashText, (i + 1) * 10 - 5), "utf8"), trashStarts[i], trashStarts[i] + 300000);
+  }
+
+  const deathRows = () => cdp.evaluate(`Array.from(document.querySelectorAll("#deathlog-body tbody tr")).map(function (tr) {
+    return {
+      time: tr.children[0].textContent,
+      encounter: tr.querySelector(".death-encounter").textContent
+    };
+  })`);
+  const waitDeathRows = async (count) => {
+    await cdp.waitFor(`document.querySelectorAll("#deathlog-body tbody tr").length === ${count}`, { timeout: 20000 });
+    await sleep(100);
+    return deathRows();
+  };
+  const switchScope = async (scope, progress) => {
+    await cdp.evaluate(`document.querySelector("#overview-scope button[data-overview-scope=${scope}]").click(); true`);
+    await cdp.waitFor(`document.getElementById("overview-progress").textContent === ${JSON.stringify(progress)}`, { timeout: 30000 });
+  };
+
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await openReport(raid);
+  await cdp.waitFor('document.getElementById("overview-progress").textContent === "All 3 pulls loaded"', { timeout: 30000 });
+  await cdp.evaluate('document.querySelector("#tab-btn-deathlog").click(); true');
+  await cdp.waitFor('document.getElementById("tab-deathlog").hidden === false', { timeout: 10000 });
+  const bossRows = await waitDeathRows(3);
+  assert.deepEqual(bossRows.map((r) => r.encounter), [
+    "The Ashen Warden - Kill (pull 1)",
+    "The Ashen Warden - Kill (pull 2)",
+    "The Ashen Warden - Kill (pull 3)",
+  ]);
+
+  await switchScope("trash", "All 3 stretches loaded");
+  const trashRows = await waitDeathRows(3);
+  assert.deepEqual(trashRows, [
+    { time: "20:10:55", encounter: "Trash 1" },
+    { time: "20:20:55", encounter: "Trash 2" },
+    { time: "20:30:55", encounter: "Trash 3" },
+  ]);
+
+  await switchScope("all", "All 6 loaded");
+  const allRows = await waitDeathRows(6);
+  assert.deepEqual(allRows, [
+    { time: "20:05:55", encounter: "The Ashen Warden - Kill (pull 1)" },
+    { time: "20:10:55", encounter: "Trash 1" },
+    { time: "20:15:55", encounter: "The Ashen Warden - Kill (pull 2)" },
+    { time: "20:20:55", encounter: "Trash 2" },
+    { time: "20:25:55", encounter: "The Ashen Warden - Kill (pull 3)" },
+    { time: "20:30:55", encounter: "Trash 3" },
+  ]);
+  await cdp.evaluate('document.querySelector("#tab-btn-consumes").click(); true');
+  await cdp.waitFor('!!document.querySelector("#consumables-body .cons-item-times")', { timeout: 15000 });
+  const consumeTimes = await cdp.evaluate(`(function () {
+    var rows = Array.from(document.querySelectorAll("#consumables-body .cons-item-row"));
+    var row = rows.find(function (r) { return r.querySelector(".cons-item-name").textContent === "Major Mana Potion"; });
+    return row ? row.querySelector(".cons-item-times").textContent : "";
+  })()`);
+  const consumeOrder = [];
+  for (const m of consumeTimes.matchAll(/[PT]\d+/g)) {
+    if (consumeOrder[consumeOrder.length - 1] !== m[0]) consumeOrder.push(m[0]);
+  }
+  assert.deepEqual(consumeOrder, ["P1", "T1", "P2", "T2", "P3", "T3"], consumeTimes);
+  await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+  assert.deepEqual(exceptions, []);
+});
